@@ -1,0 +1,50 @@
+{
+ "outcome": "red won",
+ "sim_time": 74.5,
+ "aircraft": {
+  "R1": {
+   "outcome": "arrived",
+   "distance_to_goal": 0.4
+  },
+  "R2": {
+   "outcome": "arrived",
+   "distance_to_goal": 0.7
+  },
+  "B1": {
+   "outcome": "crashed",
+   "distance_to_goal": 2.1,
+   "crash": {
+    "sim_time": 59.48,
+    "with": "B2",
+    "hit": "aircraft",
+    "height": 40.9,
+    "speed": 2.5
+   }
+  },
+  "B2": {
+   "outcome": "crashed",
+   "distance_to_goal": 6.1,
+   "crash": {
+    "sim_time": 59.48,
+    "with": "B1",
+    "hit": "aircraft",
+    "height": 40.8,
+    "speed": 2.4
+   }
+  }
+ },
+ "ended_by": "arrived",
+ "winner": "red",
+ "sides": {
+  "blue": {
+   "aircraft": 2,
+   "arrived": 0,
+   "crashed": 2
+  },
+  "red": {
+   "aircraft": 2,
+   "arrived": 2,
+   "crashed": 0
+  }
+ }
+}
