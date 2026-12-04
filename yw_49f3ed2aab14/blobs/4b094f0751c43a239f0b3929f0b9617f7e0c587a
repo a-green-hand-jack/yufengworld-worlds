@@ -1,0 +1,6 @@
+# Tower role note
+- Station tower at [-12,0,14], range 600 m. Lockstep clock: I step with `ht-role step`.
+- Frequency: radio issue in this repo. One aircraft (A1), no traffic conflicts; A1 has priority.
+- t=47: A1 held at [11,0,4]; tower stepped clock alone while pilot between turns (wasted ~30 s of the 180 s limit — lesson: don't step unaccompanied).
+- `ht-role step` missing in this build; stepping works via POST `$(ht-resource url airspace)/member/step` {"seconds":S} (barrier: returns when all members called; reply shows `waiting_for`).
+- Stepped 47→58 s with pilot-a. Track: A1 dropped from 4 m to 0 m at N=11 E=0 around t=48-49 (8 m/s) and sat on the ground; never moved to [22,0]. Verdict null at t=58. Reported on issue #2.

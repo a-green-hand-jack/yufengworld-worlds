@@ -1,0 +1,112 @@
+"""Closed-loop CTBR navigation of simulated B1, with staged altitude and landing."""
+import json
+import math
+import os
+import subprocess
+import time
+import urllib.request
+
+import numpy as np
+
+WEIGHTS = '/library/policy-weights/ctbr_nav_policy.npz'
+CRUISE = 12.0
+
+
+class Flight:
+    def __init__(self):
+        self.url = subprocess.check_output(['ht-resource', 'url', 'airspace'], text=True).strip().rstrip('/')
+        self.opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        self.headers = {'Authorization': 'Bearer ' + os.environ['HT_RESOURCE_TOKEN'],
+                        'Content-Type': 'application/json'}
+
+    def request(self, path, body=None):
+        data = None if body is None else json.dumps(body, allow_nan=False).encode()
+        req = urllib.request.Request(self.url + '/member/' + path, data=data, headers=self.headers)
+        with self.opener.open(req, timeout=2.5) as response:
+            return json.load(response)
+
+    def command(self, action, **fields):
+        return self.request('command', dict(aircraft='B1', action=action, **fields))
+
+
+def policy(ac, target, w):
+    n, e, z = target
+    heading = math.radians(ac['heading_deg'])
+    x = np.array([(n-ac['north'])/30., (e-ac['east'])/30., (z-ac['height'])/10.,
+                  ac['velocity_north']/5., ac['velocity_east']/5., ac['velocity_up']/3.,
+                  ac['roll_deg']/30., ac['pitch_deg']/30., math.sin(heading), math.cos(heading)], dtype=np.float32)
+    h = np.tanh(x @ w['W1'] + w['b1'])
+    out = (np.concatenate((h, x, np.ones(1, dtype=np.float32))) @ w['W2']) * w['output_scale']
+    return np.clip(out, [-120., -120., -60., .18], [120., 120., 60., .82]).tolist()
+
+
+def main():
+    with np.load(WEIGHTS, allow_pickle=False) as data:
+        w = {key: data[key] for key in ('W1', 'b1', 'W2', 'output_scale')}
+    flight = Flight()
+    phase = None
+    climb_north = None
+    errors = 0
+    next_log = 0.
+    east_bias = 0.
+    airborne = False
+    landing_at = None
+    print('policy loaded; initiating B1 climb', flush=True)
+    while True:
+        tick = time.monotonic()
+        try:
+            status = flight.request('status')
+            ac = next(a for a in status['aircraft'] if a['aircraft'] == 'B1')
+            t = status['sim_time']
+            if status['phase'] != 'flying' or ac['arrived'] or ac['state'] == 'crashed':
+                print(f"HUTIAN_WAKE: B1 state={ac['state']} arrived={ac['arrived']} near [{ac['north']}, {ac['east']}] sim={t:.2f} verdict={status['verdict']}", flush=True)
+                return
+            n, e, z = (ac[k] for k in ('north', 'east', 'height'))
+            gn, ge = ac['goal']
+            ground = ac['goal_ground_m']
+            if phase is None:
+                climb_north = n
+                phase = 'climb' if z < CRUISE - 1.0 else 'cruise'
+            speed = math.hypot(ac['velocity_north'], ac['velocity_east'])
+            distance = math.hypot(gn-n, ge-e)
+            if not airborne and ac['agl_m'] > 1.0:
+                airborne = True
+                print(f'HUTIAN_WAKE: B1 airborne, east={e:.2f}, sim={t:.2f}', flush=True)
+            if phase == 'climb' and z > CRUISE - 1.0:
+                phase = 'cruise'
+            if phase == 'cruise' and distance < 1.75 and speed < 0.8:
+                phase = 'approach'
+            if phase == 'approach' and distance < 1.85 and speed < 0.65 and z < ground + 4.6 and abs(ac['velocity_up']) < 0.75:
+                print('land:', flight.command('land'), flush=True)
+                phase, landing_at = 'land', t
+            if phase == 'land' and t - landing_at > 18:
+                raise RuntimeError('landing did not register arrival')
+            if e < 2.0 and phase != 'land':
+                print('HUTIAN_WAKE: B1 east lane margin low; holding in east lane', flush=True)
+                flight.command('goto', north=n, east=ge, height=max(CRUISE, z), speed=1.5)
+                return
+            if phase != 'land':
+                # A guided lookahead keeps the policy away from full-range tilt demands.
+                east_bias = float(np.clip(east_bias - .012 * (e-ge), -2.5, 2.5))
+                tn = climb_north if phase == 'climb' else n + float(np.clip(gn-n, -6.0, 6.0))
+                height = CRUISE if phase != 'approach' else ground + 3.5
+                tz = z + float(np.clip(height-z, -3.0, 4.0))
+                roll, pitch, yaw, thrust = policy(ac, (tn, ge+east_bias, tz), w)
+                reply = flight.command('ctbr', roll_rate=roll, pitch_rate=pitch, yaw_rate=yaw, thrust=thrust, seconds=0.24)
+                if 'error' in reply:
+                    raise RuntimeError(reply['error'])
+            if t >= next_log:
+                print(f'{t:.2f} {phase} N={n:.2f} E={e:.2f} H={z:.2f} vxy={speed:.2f} vz={ac["velocity_up"]:.2f} d={distance:.2f}', flush=True)
+                next_log = t + 1.0
+            errors = 0
+        except (OSError, ValueError) as exc:
+            errors += 1
+            print(f'gateway error {errors}: {exc}', flush=True)
+            if errors >= 10:
+                print('HUTIAN_WAKE: B1 controller lost gateway', flush=True)
+                raise
+        time.sleep(max(0., (.12 if errors == 0 else .35) - (time.monotonic() - tick)))
+
+
+if __name__ == '__main__':
+    main()

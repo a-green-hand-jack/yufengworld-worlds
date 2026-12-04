@@ -1,0 +1,4 @@
+ht-role aircraft | python3 -c "
+import json,sys
+d=json.load(sys.stdin);print(d['sim_time'],d['verdict'])
+for a in d['aircraft']: print(a['aircraft'],a['state'],a['height'],a['north'],a['east'],a['clearance_up_m'],a['contacts'])"

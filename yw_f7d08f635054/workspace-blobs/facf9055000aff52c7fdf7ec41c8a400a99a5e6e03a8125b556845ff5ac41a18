@@ -1,0 +1,17 @@
+import json
+import subprocess
+import sys
+import time
+
+mode = sys.argv[1]
+while True:
+    data = json.loads(subprocess.check_output(['ht-role', 'aircraft']))
+    a = next(item for item in data['aircraft'] if item['aircraft'] == 'B1')
+    obstacles = [o for o in a['obstacles'] if o['distance'] < 35 and o['rises_to'] >= a['height'] - 6]
+    conflicts = [c for c in a['contacts'] if c['seen_seconds_ago'] < 2 and c['distance'] < 40 and abs(c['height'] - a['height']) < 10]
+    arrived = a['arrived'] or a['state'] == 'crashed' or data['phase'] != 'flying'
+    on_goal = a['distance_to_goal'] < 1.5 and (a['velocity_east']**2 + a['velocity_north']**2)**0.5 < 1
+    if arrived or (mode == 'cruise' and (on_goal or obstacles or conflicts)):
+        print('HUTIAN_WAKE: B1 telemetry ' + json.dumps(data), flush=True)
+        break
+    time.sleep(0.6)

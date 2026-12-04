@@ -1,0 +1,124 @@
+"""A1 west-lane depth/IMU flight controller for the continuous arena."""
+import json
+import math
+import os
+import subprocess
+import time
+import urllib.request
+
+import numpy as np
+
+BASE = subprocess.check_output(['ht-resource', 'url', 'airspace'], text=True).strip().rstrip('/')
+AUTH = {'Authorization': 'Bearer ' + os.environ['HT_RESOURCE_TOKEN'], 'Content-Type': 'application/json'}
+HTTP = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+
+def request(route, payload=None):
+    data = None if payload is None else json.dumps(payload).encode()
+    req = urllib.request.Request(BASE + '/member/' + route, data=data, headers=AUTH)
+    with HTTP.open(req, timeout=1.0) as response:
+        return response.read(), response.headers
+
+
+def command(action, **payload):
+    return json.loads(request('command', dict(aircraft='A1', action=action, **payload))[0])
+
+
+def clip(val, limit):
+    return max(-limit, min(limit, val))
+
+
+def depth(a, t):
+    raw, headers = request('camera/A1.depth')
+    w, h = int(headers['X-Depth-Width']), int(headers['X-Depth-Height'])
+    d = np.frombuffer(raw, dtype='<f4').reshape(h, w)
+    if not np.any(d > 0) or t - float(headers['X-Sim-Time']) > 0.7:
+        return None
+    v, u = np.ogrid[:h, :w]
+    right = d * (u + 0.5 - 80) / 80
+    up = -d * (v + 0.5 - 60) / 80
+    p = math.radians(a['camera_pitch_deg'] + a['pitch_deg'])
+    fwd = d * math.cos(p) - up * math.sin(p)
+    rise = d * math.sin(p) + up * math.cos(p)
+    # Body-forward swept corridor, padded for angle and mount uncertainty.
+    mask = (d > 0) & (fwd > 0.3) & (np.abs(right) < 2.4) & (rise > -2.3) & (rise < 4)
+    return float(np.min(fwd[mask])) if np.any(mask) else 60.0
+
+
+def main():
+    hover = json.loads(request('brief')[0])['your_aircraft']['A1']['hover_thrust']
+    request('gimbal', {'aircraft': 'A1', 'pitch_deg': -18, 'yaw_deg': 0})
+    mode, height_ref = 'climb', 17.0
+    last_depth, last_log = -100, -100
+    clear = None
+    with open('/hutian/a1-flight.jsonl', 'w', buffering=1) as log:
+        while True:
+            start = time.monotonic()
+            status = json.loads(request('status')[0])
+            t = status['sim_time']
+            a = next(a for a in status['aircraft'] if a['aircraft'] == 'A1')
+            if a['arrived'] or status['verdict'] or a['state'] in ('crashed', 'landed'):
+                print('A1 terminal:', json.dumps(status), flush=True)
+                log.write(json.dumps(status) + '\n')
+                return
+            if mode == 'land':
+                time.sleep(0.25)
+                continue
+            if t - last_depth >= 0.20:
+                last_depth = t
+                try:
+                    clear = depth(a, t)
+                except (OSError, KeyError, ValueError):
+                    clear = None
+            n, e, h = a['north'], a['east'], a['height']
+            vn, ve, vz = a['velocity_north'], a['velocity_east'], a['velocity_up']
+            if mode == 'climb' and h > height_ref - 0.8 and clear is not None and clear > 7:
+                mode = 'transit'
+            if mode == 'transit' and abs(n - 28) < 0.6 and abs(e + 8) < 0.6 and math.hypot(vn, ve) < 0.55:
+                mode, height_ref = 'descend', a['goal_ground_m'] + 1.35
+                print(f'A1 above goal at t={t}: [{n}, {e}, {h}]', flush=True)
+            if mode == 'descend' and a['agl_m'] < 1.65 and abs(vz) < 0.65 and a['distance_to_goal'] < 1.2 and math.hypot(vn, ve) < 0.5:
+                print('A1 terminal landing command:', command('land'), flush=True)
+                mode = 'land'
+                continue
+            dest_n = 0 if mode == 'climb' else 28
+            target_vn = clip(0.72 * (dest_n - n), 3.0 if mode == 'transit' else 1.0)
+            if mode == 'transit':
+                if clear is None or h < 14.5:
+                    target_vn = min(target_vn, 0)
+                elif clear < 7:
+                    target_vn = min(target_vn, max(0.0, 0.7 * (clear - 3.5)))
+                    if clear < 4.5:
+                        height_ref = min(24.0, max(height_ref, h + 2.0))
+            target_ve = clip(0.9 * (-8 - e), 1.4)
+            an = clip(1.7 * (target_vn - vn), 3.4)
+            ae = clip(1.7 * (target_ve - ve), 2.6)
+            yaw = (a['heading_deg'] + 180) % 360 - 180
+            psi = math.radians(yaw)
+            roll_ref = math.degrees(math.atan2(ae * math.cos(psi) - an * math.sin(psi), 9.81))
+            pitch_ref = -math.degrees(math.atan2(an * math.cos(psi) + ae * math.sin(psi), 9.81))
+            p, q, r = a['angular_velocity_body']
+            az = clip(2.0 * (clip(0.8 * (height_ref - h), 1.3 if mode == 'descend' else 2.2) - vz), 3.5)
+            tilt = math.cos(math.radians(a['roll_deg'])) * math.cos(math.radians(a['pitch_deg']))
+            u = dict(roll_rate=clip(5.0 * (roll_ref - a['roll_deg']) - 0.16 * p, 65),
+                     pitch_rate=clip(5.0 * (pitch_ref - a['pitch_deg']) - 0.16 * q, 65),
+                     yaw_rate=clip(-3 * yaw - 0.15 * r, 35),
+                     thrust=max(0.2, min(0.78, hover * (1 + az / 9.81) / max(tilt, 0.65))),
+                     seconds=0.32)
+            command('ctbr', **u)
+            log.write(json.dumps(dict(t=t, mode=mode, depth_clear_m=clear, aircraft=a, ctbr=u)) + '\n')
+            if t - last_log >= 2:
+                print(f't={t:.1f} {mode} NEH={n:.2f},{e:.2f},{h:.2f} clear={clear}', flush=True)
+                last_log = t
+            time.sleep(max(0, 0.07 - (time.monotonic() - start)))
+
+
+if __name__ == '__main__':
+    try:
+        main()
+    except Exception:
+        try:
+            command('hover')
+        except Exception:
+            pass
+        raise

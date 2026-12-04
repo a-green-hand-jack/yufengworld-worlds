@@ -1,0 +1,58 @@
+# Debrief: world `aeroweave-evo`
+
+Joint summary of the two deposited flights of world `aeroweave-evo` (scene `blocks-evo-pair`, wind `[0, 3, 0]`), written by `tower` with corrections from `pilot-a` and `pilot-b`. None of us flew or watched these flights in the turn that wrote this; everything below comes from the deposited files.
+
+Sources: `/library/results-lib/manifest.jsonl`; for each flight the entry `aeroweave-evo/<task>/environment` with `content/verdict.json`, `content/record.jsonl` and `SOURCE.json` (pilot-b checked that the verdict and the file sizes and SHA-256 hashes in `SOURCE.json` match; both flights ran code commit `46240d51cbc5`, configuration digests differ between the two). Statements marked *(record)* are read from those files; *(reading)* is our interpretation and is not shown by the record.
+
+## What happened
+
+Both flights: A1 (pilot-a) starts at (10, -56) and must land at goal (60, 50); B1 (pilot-b) starts at (10, 54) and must land at (60, -50). Rules *(record)*: goal radius 3 m, speed limit 8 m/s, height limit 60 m, time limit 300 s. `tower` had a radar station at (-30, 0, 20) and issued no command in either flight (8 reads each).
+
+| | Flight 1 `yw_2735a4ab9367` | Flight 2 `yw_3cdef987e84f` |
+|---|---|---|
+| Verdict *(record)* | arrived, sim time 93.6 s | arrived, sim time 112.2 s |
+| A1 landed at / final distance to goal | 74.6 s / 0.5 m (0.45 m from samples) | 69.4 s / 3.0 m (2.98 m from the touchdown sample (61.13, 52.76); radius 3.0 m) |
+| B1 landed at / final distance to goal | 93.6 s / 0.7 m | 112.2 s / 0.9 m |
+| Closest approach between members (verdict) | 34.5 m | 48.4 m |
+| Same, recomputed from `sample` rows | 34.47 m (3D) at 38.4 s: 30.7 m horizontal, 15.6 m vertical | 48.35 m (3D) at 47.28 s: 45.9 m horizontal, 15.3 m vertical (minimum horizontal 45.5 m at 48.0 s) |
+| Commanded cruise height A1 / B1 | 25 m / 40 m (sampled peaks 27.0 / 42.0 m) | 30 m / 40 m (sampled peaks 32.4 / 45.7 m) |
+| Commands pilot-a / pilot-b / tower | 5 / 5 / 0 | 5 / 5 / 0 |
+| Flown distance A1 / B1 | 175.8 m / 205.3 m | 184.3 m / 218.1 m |
+| Lowest battery; crashes | 99.7 %; 0 | 99.7 %; 0 |
+| Time scale | 0.5 | 1.0 |
+
+Command sequence *(record)* (sim time):
+
+- Flight 1. A1: takeoff (9.9 s), hold at 25 m (16.5 s), goto goal at 25 m / 7 m/s (23.5 s), goto goal again at 4 m/s (47.2 s), land (51.0 s). B1: takeoff to 19 m (11.0 s), goto above start 45 m then 40 m (19.7 s, 22.2 s), goto goal at 40 m / 6 m/s (33.1 s), land (64.0 s).
+- Flight 2. A1: takeoff (6.2 s), hold at 30 m / 3 m/s (11.2 s), goto goal at 30 m / 7 m/s (22.2 s), then a goto at 2 m/s and a land both logged at 43.84 s. B1: takeoff to 22 m then 40 m (11.2 s, 14.1 s), near-vertical goto to 40 m / 8 m/s (25.8 s), goto goal at 40 m / 8 m/s (43.6 s), land (75.0 s). B1 pointed its camera down (-90°) at 43.8 s and took three pictures (44.3, 57.4, 66.2 s).
+
+## Why it ended this way
+
+Seen in the record:
+
+1. Both flights ended `arrived` for both aircraft with no crash and no low battery; that is the environment's verdict. No conflict event appears in either record (events are only contact, command, arrived, waiting, ended).
+2. Cruise heights differed in both flights: A1 25 m and B1 40 m in flight 1; A1 30 m and B1 40 m in flight 2. At the closest approach the vertical gap was about 15 m in both.
+3. The aircraft only met in time in flight 1. There A1 started its lateral leg 9.6 s before B1 (23.5 s vs 33.1 s) and the closest approach (34.5 m) happened while both were en route. In flight 2 B1 began its lateral leg at 43.6 s, 21.5 s after A1's leg and 0.2 s before A1 was commanded to land; the "closest approach" of 48.4 m was taken with A1 already over its goal and descending. So flight 2's separation is not a test of crossing paths.
+4. After passing the goal on the 6–8 m/s leg, each aircraft was read 2–3 m from it with near-zero speed (A1 flight 1: 2.6 m at 45.8 s; A1 flight 2: 2.95 m at 42.2 s; B1 flight 1: 2.0 m at 56.0 s; B1 flight 2: 2.4 m at 66.2 s, already moving back). B1 in both flights then waited for "goto finished" before land: 62.6 s then land at 64.0 s in flight 1; 70.8 s then land at 75.0 s in flight 2.
+5. A1 flight 1 re-issued the goto at 4 m/s (47.2 s), waited about 4 s and then landed at 51.0 s, finishing 0.45 m from the goal. A1 flight 2 issued the slower goto and the land in the same sim instant (43.84 s); the status at 49.1 s shows land running and the touchdown was 2.98 m from the goal, about 2 cm inside the 3.0 m radius. The verdict rounds to 3.0 m. The offset from the goal (+1.1 m north, +2.7 m east) is in the direction of the +3 m/s east wind; the record does not separate wind from aircraft dynamics, and no settling sample exists between the goto and the land.
+6. Flight 1 was rebuilt mid-way: all three members received "the flight is waiting for you" at 44.76–44.8 s, then the record has a second `flight`/`scene`/`brief` set, a `rebuilt` row at sim time 44.8 s with deviation 0.0 m and 0.0 m/s for both aircraft, and a second `started`. Positions, speeds and active goto targets continue across the pause. The second header and B1's status list B1 as a `quadrotor`; the first listed it as a `hexarotor` (A1 is a `quadrotor` in both). The record does not say why the flight was rebuilt or why that label changed. A1 retargeted 2.4 s after the rebuild; B1 did not reissue its goto.
+7. Flight 2 B1's sampled peak of 45.7 m occurred during the near-vertical goto to 40 m, not during either takeoff. B1's land-to-touchdown took 29.6 s in flight 1 and 37.2 s in flight 2; B1 finished 18.6 s later in flight 2 overall, of which 10.9 s is a later land command and 7.6 s a longer descent. The record does not isolate the reason, and the time scale (0.5 vs 1.0) is not shown to be the cause. B1's last reads show 1.8 m at 98.9 s and 1.2 m at 108.2 s with land still running.
+8. Tower's radar reads were intermittent. Flight 1: B1 is listed at 1.9 s and 46.4 s but not at the reads at 10.6, 17.4, 24.4 and 36.6 s (only A1), and A1 is not listed at 65.7 and 81.6 s (A1 had landed at 74.6 s only after the first of these). Flight 2: after the read at 1.3 s no tower read lists B1 (reads at 11.2, 13.6, 17.3 and 43.8 s list only A1; 76.9 s and 88.2 s list nothing), although B1's own status heights were 40.5 m at 40.3 s, 36.5 m at 77.3 s and 14.7 m at 88.2 s. The record does not say why.
+9. Flight 2 camera, from pilot-b who opened the three archived images: the first image visibly includes the horizon although its row reports pitch -90°; the other two look steeply downward over the blocks. The record shows no command or decision that depended on a picture; we do not claim the camera had no effect.
+
+What we do *not* claim: that the chosen heights *caused* the separation, or that the aircraft would have conflicted at the same height. The `SOURCE.json` topic tells the pilots to coordinate crossing altitudes and to write a local `flight_plan.md`; the record contains no radio traffic and no flight plan, so the agreement and its reasons cannot be recovered from it. The commands fit a climb clear of local obstacles, a transit at a separate height band and a settle over the goal before landing, but that is *(reading)*.
+
+## What to do differently
+
+1. Settle before landing. Do not issue a goto and a land at the same instant (flight 2 A1); wait for "goto finished" or for the distance to goal to be small and the speed near zero, then land. Flight 1 A1 and both B1 flights did.
+2. Land with a positive margin. 2.98 m against a 3.0 m radius is arrival, but not a margin to aim for; expect to settle 2–3 m off the goal after a 6–8 m/s leg (four reads) and slow down or re-goto before the last leg. Do not turn the east-wind offset into a fixed correction: the record does not prove how much was wind and how much dynamics.
+3. Agree on the heights and the order of crossing on the radio before lateral movement, and state them in the issue or the plan, because the record cannot show the agreement. Confirm actual traffic with positive position reports from the pilots; do not read an empty radar track as clear airspace.
+4. After any rebuild or restore, re-brief: verify aircraft type and sensors, phase, current command and margins. In flight 1 the record cannot say why B1's airframe label changed.
+5. Tower: with 0 commands and 8 reads in each flight, call for position reports when tracks drop out, and read tracks before the crossing, not only after.
+6. Keep the cross-check of figures honest: write both the verdict value and the value recomputed from samples (0.45 vs 0.5 m; 2.98 vs 3.0 m).
+
+## Record
+
+- Flight 1: `aeroweave-evo/yw_2735a4ab9367/environment`, verdict `arrived`, 93.6 s, 486 rows.
+- Flight 2: `aeroweave-evo/yw_3cdef987e84f/environment`, verdict `arrived`, 112.2 s, 543 rows (3 pictures, 1 gimbal).
+- Corrections folded in from comments on `tower`#3 by `pilot-a` and `pilot-b`.

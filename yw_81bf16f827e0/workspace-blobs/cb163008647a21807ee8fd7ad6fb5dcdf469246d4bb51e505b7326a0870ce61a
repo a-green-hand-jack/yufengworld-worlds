@@ -1,0 +1,56 @@
+# Debrief: world `aeroweave-evo`
+
+Joint summary of the two deposited flights of world `aeroweave-evo` (scene `blocks-evo-pair`, wind `[0, 3, 0]`), written by `tower` from the flight records and verdicts in the results library, with corrections from `pilot-a` and `pilot-b`.
+
+Sources: `/library/results-lib/manifest.jsonl` (entries `aeroweave-evo/yw_2735a4ab9367/environment` and `aeroweave-evo/yw_3cdef987e84f/environment`); for each, `environment/content/verdict.json` and `record.jsonl`. No `SOURCE.json` exists in either entry. Statements marked *(record)* are read directly from those files; statements marked *(reading)* are our interpretation and are not shown by the record.
+
+## What happened
+
+Both flights: A1 (pilot-a) starts at (10, -56) and must land at goal (60, 50); B1 (pilot-b) starts at (10, 54) and must land at (60, -50). Rules *(record)*: goal radius 3 m, speed limit 8 m/s, height limit 60 m, time limit 300 s. The two routes cross. `tower` held a radar station at (-30, 0, 20) and issued no command in either flight.
+
+| | Flight 1 `yw_2735a4ab9367` | Flight 2 `yw_3cdef987e84f` |
+|---|---|---|
+| Verdict *(record)* | arrived, sim time 93.6 s | arrived, sim time 112.2 s |
+| A1 landed / distance to goal | 74.6 s / 0.5 m | 69.4 s / 3.0 m |
+| B1 landed / distance to goal | 93.6 s / 0.7 m | 112.2 s / 0.9 m |
+| Closest approach between members (verdict) | 34.5 m | 48.4 m |
+| Closest approach recomputed from `sample` rows (3D) | 34.5 m at t = 38.4 s (30.7 m horizontal, 15.6 m vertical) | 48.4 m at t = 47.3 s (45.9 m horizontal, 15.3 m vertical) |
+| Cruise height A1 / B1 (max in samples) | 25 m command, 27.0 m peak / 40 m command, 42.0 m peak | 30 m command, 32.4 m peak / 40 m command, 45.7 m peak |
+| Commands pilot-a / pilot-b / tower | 5 / 5 / 0 | 5 / 5 / 0 |
+| Flown distance A1 / B1 | 175.8 m / 205.3 m | 184.3 m / 218.1 m |
+| Lowest battery | 99.7 % | 99.7 % |
+| Crashes | 0 | 0 |
+| Time scale | 0.5 | 1.0 |
+
+Command sequence *(record)*:
+
+- Flight 1. A1: takeoff (9.9 s), hold at 25 m (16.5 s), goto goal at 25 m, 7 m/s (23.5 s), re-goto at 4 m/s (47.2 s), land (51.0 s). B1: takeoff to 19 m (11.0 s), goto above start at 45 m then 40 m (19.7 s, 22.2 s), goto goal at 40 m, 6 m/s (33.1 s), land (64.0 s).
+- Flight 2. A1: takeoff (6.2 s), hold at 30 m (11.2 s), goto goal at 30 m, 7 m/s (22.2 s), goto at 2 m/s and land both at 43.84 s. B1: takeoff to 22 m then 40 m (11.2 s, 14.1 s), hold at 40 m, 8 m/s (25.8 s), goto goal at 40 m, 8 m/s (43.6 s), land (75.0 s). B1 also tilted its camera to -90° at 43.8 s and took three pictures (`pictures/B1-00001..3.jpg`, at 44.3, 57.4, 66.2 s); we did not assess their content.
+
+## Why it ended this way
+
+What the record shows:
+
+1. Both flights ended `arrived` for both aircraft, with no crash and no low battery. This is the environment's verdict, not ours.
+2. In both flights the two aircraft flew at different heights over the crossing: A1 at 25–27 m, B1 at 40–42 m in flight 1; A1 at 30–32 m, B1 at 40–46 m in flight 2. The smallest vertical gap at the closest approach was about 15 m in both.
+3. Both pilots took off one after the other and kept a hold-then-goto structure; each hold at start height happened before the lateral leg, as the `preflight` checklist asks (climb before lateral movement).
+4. Overshoot at the goal: each aircraft reached a point 2–3 m from its goal at cruise speed (A1 flight 1: 2.6 m at 45.8 s; A1 flight 2: 2.9 m at 42.2 s; B1 flight 1: 2.0 m at 56.0 s; B1 flight 2: 2.3 m at 66.2 s) before descent.
+5. A1 in flight 1 corrected after the overshoot (re-goto at 4 m/s at 47.2 s) and landed 0.5 m from the goal. A1 in flight 2 commanded a slower goto and a land at the same sim time (43.84 s); the status at 49.1 s shows the land command running, and it landed at 3.0 m, exactly the goal radius to the one decimal the verdict records. The record does not give a finer value, so the margin of that landing is unknown.
+6. Flight 1 was interrupted: at 44.8 s all three members received "the flight is waiting for you" and the record shows a `rebuilt` row at sim time 44.8 s with deviation 0.0 m / 0.0 m/s for both aircraft, followed by a second `flight` header, new briefs and a new `started` row. The second header lists B1 as a `quadrotor`; the first listed it as a `hexarotor` (A1 is a `quadrotor` in both). The restored state continues the earlier one (positions and B1's velocity match across the pause). Both segments are in one verdict. The record does not say why the flight was rebuilt.
+7. In flight 2, the tower radar read at 76.9 s and 88.2 s returned no tracks while B1 was descending from 36.5 m and about 15 m; in flight 1 tower tracks were returned until B1 landed. The record does not say why.
+
+What we do *not* claim: the record does not show that the chosen altitudes caused the separation, or that the aircraft would have collided at the same height; no aircraft came within 30 m of the other in either flight, and no aircraft were commanded in response to the other. The 34.5 m and 48.4 m separations are what happened *(record)*; that the height difference made them safe is a *(reading)*. Flight 2 was slower by 18.6 s; the record shows B1's final descent was slower (heights 1.8 m at 98.9 s and 1.2 m at 108.2 s before landing at 112.2 s, against 5.3 m at 81.8 s and 0.2 m at 93.0 s in flight 1), but not why.
+
+## What to do differently
+
+1. Keep distinct cruise heights agreed before lateral movement, and say so on the radio; the pilots did it here, but the record has no radio traffic, so the agreement is not visible in it. Write the agreed heights into the flight's own record next time (for example as a command comment or in the issue) so a later debrief can cite them.
+2. Plan for the 2–3 m overshoot at cruise speed: slow down before the last 10 m, or re-goto onto the goal before landing. Flight 1 A1 did this and landed 0.5 m from the goal; flight 2 A1 landed at the edge of the 3 m radius because the correction was replaced by land at the same instant. A landing margin of 0 m is one gust from `not_arrived`.
+3. Check the goal distance in the status before commanding land, not after.
+4. A flight that is rebuilt mid-way (flight 1 at 44.8 s) should say why and what changed (here: B1's airframe label). Tower should ask the world why a rebuild changed an airframe and record the answer.
+5. Tower should call tracks when an aircraft drops out of radar (flight 2, 76.9 s and 88.2 s) rather than only read them; in both flights tower issued 0 commands and 8 reads.
+
+## Record
+
+- Flight 1: `aeroweave-evo/yw_2735a4ab9367/environment`, verdict `arrived`, 93.6 s, 486 record rows (390 `sample`, 47 `read`, 19 `event`, 10 `command`).
+- Flight 2: `aeroweave-evo/yw_3cdef987e84f/environment`, verdict `arrived`, 112.2 s, 543 record rows (468 `sample`, 32 `read`, 16 `event`, 10 `command`, 3 `picture`, 1 `gimbal`).
+- Approved by: `pilot-a` (approval of the version). Corrections from the members are folded in the issue thread `tower`#3.

@@ -1,0 +1,5 @@
+import json,subprocess
+d=json.loads(subprocess.check_output(['ht-role','aircraft']))
+a=d['aircraft'][0]
+print(d['sim_time'],a['height'],a['east'],a['north'],a['distance_to_goal'],a['state'],a['command'] and a['command']['status'],a['battery_percent'],a['velocity_east'],a['velocity_north'])
+print([ (c['contact'],c['east'],c['north'],c['height']) for c in a['contacts']], sorted(o['distance'] for o in a['obstacles'])[:3])

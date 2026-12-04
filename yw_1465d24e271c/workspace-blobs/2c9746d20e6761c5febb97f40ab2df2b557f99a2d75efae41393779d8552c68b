@@ -1,0 +1,41 @@
+# Debrief: aeroweave-evo flights (A1 / B1, scene `blocks-evo-pair`)
+
+Joint summary of `tower`, `pilot-a`, `pilot-b`. Sources: `/library/results-lib/aeroweave-evo/<task>/environment/content/{verdict.json,record.jsonl}` for the two completed flights below. Figures are the environment's; interpretation is marked as such.
+
+## What happened
+
+Both flights used the same scene: A1 (quadrotor, pilot-a) from (10, -56) to (60, 50); B1 (hexarotor/quadrotor per brief, pilot-b) from (10, 54) to (60, -50). The routes cross. Wind (0, 3, 0), goal radius 3.0 m, speed limit 8 m/s, height limit 60 m. `tower` flies nothing (0 commands, 8 reads each flight).
+
+| | Flight 1 `yw_2735a4ab9367` (time_scale 0.5) | Flight 2 `yw_3cdef987e84f` (time_scale 1.0) |
+|---|---|---|
+| Verdict | **arrived**, sim 93.6 s | **arrived**, sim 112.2 s |
+| A1 | arrived, 0.5 m from goal, landed 74.6 s | arrived, **3.0 m** from goal (recorded 2.98 m horizontal), landed 69.4 s |
+| B1 | arrived, 0.7 m from goal, landed 93.6 s | arrived, 0.9 m from goal, landed 112.2 s |
+| Closest approach between aircraft | 34.5 m (at t=38.4 s) | 48.4 m (at t=47.3 s) |
+| Cruise heights | A1 25 m (max 27.0), B1 40 m (max 42.0) | A1 30 m (max 32.4), B1 40 m (max 45.7) |
+| Crashes | 0 | 0 |
+| Flown (A1 / B1) | 175.8 / 205.3 m | 184.3 / 218.1 m |
+| Lowest battery | 99.7 % | 99.7 % |
+| Commands (A1 / B1) | 5 / 5 | 5 / 5 |
+
+Sequence in both flights (from the `command`/`event` records): each pilot took off (A1 plain `takeoff`; B1 `takeoff` to 19 m in flight 1, 22 m then 40 m in flight 2), climbed vertically in place to its own cruise height before any lateral leg (`goto` to its own start x,y at 25/30 m for A1 and 40-45 m for B1), then flew the crossing leg to the goal at fixed, separated heights, then landed. Altitude bands differed by 10-15 m, and the crossing happened with at least 34 m of 3D distance.
+
+## Why it went this way
+
+- Vertical-first departure plus separate crossing altitudes (A1 low, B1 high) kept the aircraft apart; the environment's closest approach was 34.5 m and 48.4 m, never close to a conflict. No aircraft crashed or ran low on battery.
+- Flight 1 was interrupted at sim 44.8 s (`rebuilt` record, deviation 0 m / 0 m/s; the flight was waiting on the pilots). After it, pilot-a re-issued the `goto` to the goal (t=47.24 s) before `land`, and A1 ended 0.5 m from the goal.
+- Flight 2: A1 had overshot to about (61.1, 52.5) (~2.9 m from goal) at speed 7 m/s with 3 m/s wind, and was commanded `goto` (speed 2) and `land` in the same instant (t=43.84 s). It descended vertically from where it was and settled 2.98 m from the goal: inside the 3.0 m radius by about 2 cm. (Our reading: the final-approach `goto` did not get time to correct the overshoot before `land`; a margin of 2 cm is luck, not design.)
+- B1's landing took longer in flight 2 (41 s from `goto` finished at 70.8 s to landed at 112.2 s; it hovered at ~1.8 m for several seconds before final touchdown) which made B1, not A1, set the flight duration both times (93.6 s, 112.2 s). Flight 2 was real time (time_scale 1.0), flight 1 half-speed, which accounts for part of the longer duration.
+
+## What to do differently
+
+1. **Arrive, settle, then land.** Wait for the `goto` to the goal to finish (or check distance to goal < ~1 m) before `land`; do not issue `goto` and `land` together. Use a slower final leg (<= 3-4 m/s) near the goal, since wind 3 m/s and 7 m/s cruise overshoot by ~3 m. This was the only near miss on the verdict (A1 at 3.0 m of 3.0 m).
+2. **Keep the crossing-altitude agreement**: one call per aircraft, bands >= 10 m apart (25-30 m / 40 m worked twice); no revisions in flight.
+3. **Descend B1 faster / commit to the touchdown**: B1 is the long pole of the flight; descend at ~2 m/s (as flown) all the way and avoid hovering just above ground.
+4. **Tower**: post the altitude call and a status line on the frequency early so a cancelled or restored flight leaves a clear record; tower has no commands in this scene, so its contribution is the call and the watch, not flying.
+5. A restored flight (flight 1, `rebuilt`) re-reads state: re-check position and the pending command before continuing.
+
+## Record
+
+- Flight 1: task `yw_2735a4ab9367`, verdict `arrived`, sim_time 93.6 s.
+- Flight 2: task `yw_3cdef987e84f`, verdict `arrived`, sim_time 112.2 s; pictures `B1-00001..3.jpg` exist (B1 camera pitch -90°).

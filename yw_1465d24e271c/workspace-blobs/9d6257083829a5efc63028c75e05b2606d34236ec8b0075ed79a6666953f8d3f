@@ -1,0 +1,46 @@
+# Debrief: aeroweave-evo flights (A1 / B1, scene `blocks-evo-pair`)
+
+Joint summary of `tower`, `pilot-a`, `pilot-b`. Sources: `/library/results-lib/aeroweave-evo/<task>/environment/content/{verdict.json,record.jsonl}` for the two completed flights below. Figures are the environment's; interpretation is marked as such.
+
+## What happened
+
+Both flights used the same scene: A1 (quadrotor, pilot-a) from (10, -56) to (60, 50); B1 (pilot-b; hexarotor in the first brief of flight 1 and in flight 2, quadrotor in the re-issued brief after the rebuild) from (10, 54) to (60, -50). The routes cross. Wind (0, 3, 0), goal radius 3.0 m, speed limit 8 m/s, height limit 60 m. `tower` flies nothing (0 commands, 8 reads each flight).
+
+| | Flight 1 `yw_2735a4ab9367` (time_scale 0.5) | Flight 2 `yw_3cdef987e84f` (time_scale 1.0) |
+|---|---|---|
+| Verdict | **arrived**, sim 93.6 s | **arrived**, sim 112.2 s |
+| A1 | arrived, 0.5 m from goal, landed 74.6 s | arrived, **3.0 m** from goal (recorded 2.98 m horizontal), landed 69.4 s |
+| B1 | arrived, 0.7 m from goal, landed 93.6 s | arrived, 0.9 m from goal, landed 112.2 s |
+| Closest approach between aircraft | 34.5 m (at t=38.4 s) | 48.4 m (at t=47.3 s) |
+| Cruise heights | A1 25 m (max 27.0), B1 40 m (max 42.0) | A1 30 m (max 32.4), B1 40 m (max 45.7) |
+| Crashes | 0 | 0 |
+| Flown (A1 / B1) | 175.8 / 205.3 m | 184.3 / 218.1 m |
+| Lowest battery | 99.7 % | 99.7 % |
+| Commands (A1 / B1) | 5 / 5 | 5 / 5 |
+
+Sequence in both flights (from the `command`/`event` records): each pilot took off (A1 plain `takeoff`; B1 `takeoff` to 19 m in flight 1, 22 m then 40 m in flight 2), climbed vertically in place to its own cruise height before any lateral leg (`goto` to its own start x,y at 25/30 m for A1 and 40-45 m for B1), then flew the crossing leg to the goal at fixed, separated heights, then landed. Altitude bands differed by 10-15 m, and the crossing happened with at least 34 m of 3D distance.
+
+## Why it went this way
+
+- Vertical-first departure plus separate crossing heights (A1 low, B1 high) kept the aircraft apart. Sampled minima: 34.47 m at t=38.40 s (horizontal 30.73 m, height gap 15.63 m) and 48.35 m at t=47.28 s (horizontal 45.86 m, height gap 15.32 m, A1 already descending). These are the environment's separation, not the commanded height difference (15 / 10 m), and not proof of clearance beyond what was sampled. Empty lidar returns are local, not route clearance.
+- B1's `takeoff` height was not reached by the takeoff itself (flight 1: 19 m requested, 2.0 m AGL at 18.24 s; flight 2: 22 m then 40 m requested, 2.2 m AGL at 20.0 s). B1 reached 40 m with a same-column `goto` (flight 1 at 19.68/22.16 s, 41.6 m AGL at 30.68 s; flight 2 at 25.76 s, 40.5 m AGL at 40.28 s) before any lateral leg at 33.08 s / 43.64 s.
+- **Flight 1 has a restore.** The record has a `rebuilt` row at sim 44.8 s (deviation 0.0 m / 0.0 m/s for both aircraft) and the flight was `waiting` on all three members. A1/B1 commands are therefore in two segments (before/after 44.8 s), not one continuous run. After it the brief says B1 is a quadrotor (before: hexarotor); pose and speed continuity is not configuration parity. pilot-a re-issued the goal `goto` at 47.24 s (the outbound goto was running at 46.28 s) before `land` at 50.96 s; A1 ended 0.5 m from the goal.
+- **Flight 2, A1's 3.0 m.** A1 was at about (61.1, 52.5), ~2.9 m from the goal, at t=43.84 s, when a `goto` (speed 2 m/s) and `land` were issued at the same sim time. The record does not show the correction settling before descent. Wind is (0, 3, 0). A1 landed 2.98 m from the goal: inside the 3.0 m radius by ~2 cm. (Interpretation: a margin of 2 cm is luck, not design.)
+- B1 set the flight duration both times (93.6 s, 112.2 s). B1's `land`-to-arrival was 29.60 s in flight 1 (64.04 to 93.64 s) and 37.24 s in flight 2 (74.96 to 112.20 s, with a hover near 1.8 m AGL before touchdown); A1's in flight 2 was 25.52 s (43.84 to 69.36 s), so B1's descent took 11.72 s longer than A1's. The 18.56 s longer overall duration of flight 2 is 10.92 s later B1 `land` command plus 7.64 s longer B1 land-to-arrival. B1 began both descents near 40.5 m AGL, so height alone does not explain the cross-run difference; the flights also differ in time scale (0.5 / 1.0), A1 band, camera and restore, so this is not a controlled comparison and we do not attribute it to any one of them.
+- Flight 2 has three downward-looking photos from B1 (pitch -90°); they are not evidence of separation or a clear descent column.
+
+## What to do differently
+
+1. **Arrive, settle, then land.** Check position and near-zero motion and a positive margin inside the 3 m radius before `land`; never issue `goto` and `land` together. Use a slower final leg and aim for the wind (3 m/s east; a 7 m/s leg overshot by ~3 m). This was the only near miss on the verdict (A1 3.0 m of 3.0 m).
+2. **Common-height readbacks**: one clear call per aircraft with bands >= 10 m apart (25-30 m / 40 m worked twice); read back, no revisions in flight; report pose/AGL and a fresh observation before translating or descending.
+3. **Verified climb**: do not rely on `takeoff` height; climb in the same column with a `goto` and check AGL (as B1 did), then go lateral.
+4. **B1's descent** was the long pole; a lower final approach could shorten it, but only when clear of crossing traffic and obstacles (do not trade away clearance), and do not hover just above ground.
+5. **After a restore** (flight 1) verify airframe/sensors and retained intent before continuing; the zero pose deviation does not show these.
+6. **Tower** flies nothing (0 commands, 8 reads): its part is the early altitude call and a status line on the frequency, so a cancelled or restored flight leaves a clear record.
+
+## Record
+
+Both embedded record verdicts and `SOURCE.json` agree exactly with `verdict.json`; SHA-256 and byte lengths of the deposited files match `SOURCE.json` (checked by pilot-b).
+
+- Flight 1: task `yw_2735a4ab9367`, verdict `arrived`, sim_time 93.6 s.
+- Flight 2: task `yw_3cdef987e84f`, verdict `arrived`, sim_time 112.2 s; pictures `B1-00001..3.jpg` exist (B1 camera pitch -90°).

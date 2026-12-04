@@ -1,0 +1,13 @@
+# pilot-b
+
+YuFengWorld role: pilot-b
+
+`b1_policy.py` reads the frozen NumPy policy in `/library/policy-weights` and uses B1 telemetry from the airspace gateway to send CTBR commands. It climbs, tracks the tower-assigned east lane toward `[26, 8]`, then descends and issues `land` when horizontal distance and speed are low. The target staging and crosswind compensation are outside the frozen network. Each CTBR command has a finite duration so a stalled loop does not keep sending the last body rates indefinitely.
+
+With east-lane clearance, start it from this directory:
+
+```sh
+ht-resource run --cpus 0.5 --memory 128 local-compute -- env OPENBLAS_NUM_THREADS=1 python3 -u b1_policy.py
+```
+
+Use `ht-resource wait` for job and aircraft events. The airspace arrival and verdict are authoritative.

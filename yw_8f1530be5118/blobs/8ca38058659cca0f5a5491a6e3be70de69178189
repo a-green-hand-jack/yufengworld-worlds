@@ -1,0 +1,151 @@
+"""A1 west-lane depth/IMU closed-loop CTBR flight in the simulator."""
+import json
+import math
+import os
+import subprocess
+import time
+import urllib.error
+import urllib.request
+
+import numpy as np
+
+NAME = 'A1'
+EAST = -8.0
+GOAL = 28.0
+CRUISE = 17.0
+BASE = subprocess.check_output(['ht-resource', 'url', 'airspace'], text=True).strip()
+OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+HEADERS = {'Authorization': 'Bearer ' + os.environ['HT_RESOURCE_TOKEN'],
+           'Content-Type': 'application/json'}
+
+
+def request(path, body=None):
+    data = None if body is None else json.dumps(body).encode()
+    req = urllib.request.Request(BASE + path, data=data, headers=HEADERS)
+    # Fetch fresh status after a failed control iteration rather than retrying
+    # an old CTBR setpoint whose aircraft state may no longer be current.
+    with OPENER.open(req, timeout=.85) as response:
+        return response.read(), response.headers
+
+
+def command(action, **params):
+    reply = json.loads(request('/member/command', dict(aircraft=NAME, action=action, **params))[0])
+    if not reply.get('accepted'):
+        raise RuntimeError(f'Command rejected: {reply}')
+    return reply
+
+
+def clearance(ac, sim):
+    raw, headers = request(f'/member/camera/{NAME}.depth')
+    width, height = int(headers['X-Depth-Width']), int(headers['X-Depth-Height'])
+    frame_time = float(headers['X-Sim-Time'])
+    if abs(frame_time - sim) > .45:
+        raise ValueError('Depth frame too far from status timestamp')
+    frame = np.frombuffer(raw, '<f4').reshape(height, width)
+    v, u = np.mgrid[0:height:2, 0:width:2]
+    z = frame[::2, ::2]
+    # CV z is optical-axis distance, not range. At zero gimbal:
+    # body forward=z, right=(u-80)z/80, up=-(v-60)z/80.
+    x = z + .25
+    y = (u - 80) * z / 80
+    up = -(v - 60) * z / 80 - .05
+    r, p, h = map(math.radians, (ac['roll_deg'], ac['pitch_deg'], ac['heading_deg']))
+    if abs(ac['camera_yaw_deg']) > .1 or abs(ac['camera_pitch_deg']) > .1:
+        raise ValueError('Expected centered camera gimbal')
+    yr = y * math.cos(r) + up * math.sin(r)
+    ur = -y * math.sin(r) + up * math.cos(r)
+    xf = x * math.cos(p) - ur * math.sin(p)
+    uz = x * math.sin(p) + ur * math.cos(p)
+    dn = xf * math.cos(h) - yr * math.sin(h)
+    east = ac['east'] + xf * math.sin(h) + yr * math.cos(h)
+    corridor = (z > 0) & np.isfinite(z) & (dn > .4) & (dn < 17) & (abs(east - EAST) < 2.0)
+    hazard = dn[corridor & (uz > -2.5) & (uz < 4.0)]
+    return float(hazard.min()) if hazard.size else math.inf, int(np.count_nonzero(z > 0))
+
+
+def clip(x, lim):
+    return max(-lim, min(lim, x))
+
+
+def flight_loop():
+    last_depth = last_log = -math.inf
+    near, valid = 0, 0
+    departed = False
+    target_h = CRUISE
+    while True:
+        began = time.monotonic()
+        status = json.loads(request('/member/status')[0])
+        ac = next(a for a in status['aircraft'] if a['aircraft'] == NAME)
+        sim = status['sim_time']
+        if ac['arrived'] or status.get('verdict') or ac['state'] == 'crashed':
+            print('HUTIAN_WAKE:', json.dumps(status), flush=True)
+            return
+        landing = (ac.get('command') or {}).get('action') == 'land'
+        if not landing:
+            if sim - last_depth >= .16:
+                try:
+                    near, valid = clearance(ac, sim)
+                except ValueError:
+                    near, valid = 0, 0
+                last_depth = sim
+            n, e, h = (ac[k] for k in ('north', 'east', 'height'))
+            vn, ve, vu = (ac[k] for k in ('velocity_north', 'velocity_east', 'velocity_up'))
+            if e > -3:
+                raise RuntimeError(f'Unexpected departure from west lane: east={e}')
+            if valid and near < 8 and h >= target_h - .5:
+                target_h = min(25., target_h + 1.)
+            departed |= h >= CRUISE - .6
+            reached = abs(n - GOAL) < 1.0 and abs(e - EAST) < 1.0 and math.hypot(vn, ve) < .35
+            if reached and abs(vu) < .3:
+                print('Landing handoff', sim, n, e, h, flush=True)
+                command('land')
+                continue
+            target_n = GOAL if departed else 0.
+            v_n = clip(.65 * (target_n - n), 2.7)
+            if not valid or near < 8 or h < target_h - .8:
+                v_n = min(v_n, 0.)
+            v_e = clip(.75 * (EAST - e), 1.8)
+            a_n, a_e = clip(1.55 * (v_n - vn), 2.5), clip(1.7 * (v_e - ve), 2.3)
+            hdg = math.radians(ac['heading_deg'])
+            a_f = a_n * math.cos(hdg) + a_e * math.sin(hdg)
+            a_r = -a_n * math.sin(hdg) + a_e * math.cos(hdg)
+            pitch_ref = -math.degrees(math.atan2(a_f, 9.81)) + 1.6
+            roll_ref = math.degrees(math.atan2(a_r, 9.81)) + 1.0
+            roll, pitch = ac['roll_deg'], ac['pitch_deg']
+            rr, pr, yr = ac['angular_velocity_body']
+            v_u = clip(.85 * (target_h - h), 1.2)
+            a_u = clip(1.8 * (v_u - vu), 2.4)
+            tilt_cos = math.cos(math.radians(roll)) * math.cos(math.radians(pitch))
+            thrust = .4545 * (1.0 + a_u / 9.81) / max(.8, tilt_cos)
+            yaw_err = (180 - ac['heading_deg']) % 360 - 180
+            command('ctbr', roll_rate=clip(4.2 * (roll_ref - roll) - .15 * rr, 70.),
+                    pitch_rate=clip(4.2 * (pitch_ref - pitch) - .15 * pr, 70.),
+                    yaw_rate=clip(2.3 * yaw_err - .12 * yr, 35.),
+                    thrust=thrust, seconds=.45)
+            if sim - last_log >= 1.0:
+                print(f't={sim:.1f} N/E/H={n:.2f}/{e:.2f}/{h:.2f} vn={vn:.2f} '
+                      f'roll/pitch={roll:.1f}/{pitch:.1f} depth={valid} nearest_hazard={near:.1f} '
+                      f'IMU={ac["angular_velocity_body"]}', flush=True)
+                last_log = sim
+        time.sleep(max(0., (.30 if landing else .12) - (time.monotonic() - began)))
+
+
+def main():
+    failures = 0
+    while True:
+        try:
+            return flight_loop()
+        except urllib.error.HTTPError as exc:
+            if exc.code < 500:
+                raise RuntimeError(f'HTTP {exc.code}: {exc.read().decode()}') from exc
+            print(f'Transient HTTP error: {exc}', flush=True)
+        except (OSError, urllib.error.URLError) as exc:
+            print(f'Transient gateway error: {exc}', flush=True)
+        failures += 1
+        if failures >= 20:
+            raise RuntimeError('Too many airspace gateway failures')
+        time.sleep(min(1.5, .2 * failures))
+
+
+if __name__ == '__main__':
+    main()

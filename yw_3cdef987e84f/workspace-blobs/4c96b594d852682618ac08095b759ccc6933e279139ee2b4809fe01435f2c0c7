@@ -1,0 +1,6 @@
+# B1 flight plan — Blocks
+
+- B1, hexarotor. Start N 10 m, E 54 m; goal N 60 m, E −50 m (ground height 0 m). Arrival requires landing within 3 m.
+- Real time (1×); time limit 300 s, max height 60 m, max speed 8 m/s. Wind N 0, E +3, up 0 m/s.
+- Initial B1 height and AGL both 0.6 m. No upward obstruction indicated; highest local `rises_to` 10.4 m. Take off and climb vertically in the start column. Verify actual height, AGL and fresh obstacles before translating. Tower #3 revised clearance: B1 40 m, A1 30 m, minimum 10 m separation. Readback in comment 8. Both keep their band while crossing, descend only within their own goal radius. No sequential priority was assigned.
+- Takeoff initially commanded to 22 m at sim 11.2 s. A revised takeoff command was acknowledged but completed near 2.2 m; recovered with a same-column `goto` to 40 m. At sim 40.3 s, verified height and AGL 40.5 m, negligible lateral velocity, and no local obstacle returns. Departed on direct `goto` at 43.6 s, commanded 8 m/s at the assigned height. Verify settled offset inside 3 m, descent clearance and traffic, and report to tower before vertical descent. Distinguish landing telemetry from the resulting environment verdict.
