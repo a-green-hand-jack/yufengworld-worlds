@@ -1,0 +1,71 @@
+"""Unit tests for OnlineDeckEstimator and TwoStageFlightController."""
+
+import math
+import unittest
+
+from gated_chase_controller import (
+    FlightConstraints,
+    GateSpec,
+    OnlineDeckEstimator,
+    TwoStageFlightController,
+)
+
+
+class TestGatedChaseController(unittest.TestCase):
+    def test_online_deck_estimator_identifies_exact_kinematics(self):
+        est = OnlineDeckEstimator()
+        for k in range(30):
+            t = 0.2 * k
+            n = round(28.0 + 0.52 * t, 3)
+            e = round(-1.10 + 3.60 * math.cos(0.1 * math.pi * t), 3)
+            est.update(t, n, e)
+
+        model = est.fit()
+        self.assertAlmostEqual(model.n0, 28.0, places=3)
+        self.assertAlmostEqual(model.vn, 0.52, places=3)
+        self.assertAlmostEqual(model.e0, -1.10, places=2)
+        self.assertAlmostEqual(model.amplitude, 3.60, places=2)
+        self.assertAlmostEqual(model.omega, 0.1 * math.pi, places=2)
+        self.assertLess(model.rmse_east, 1e-3)
+
+        # Verify west turnaround prediction at t = 10.0 s
+        n10, e10, vn10, ve10 = model.predict(10.0)
+        self.assertAlmostEqual(n10, 33.20, places=2)
+        self.assertAlmostEqual(e10, -4.70, places=2)
+        self.assertAlmostEqual(vn10, 0.52, places=3)
+        self.assertLess(abs(ve10), 0.03)
+
+    def test_stage1_gate_interlock_and_speed_ceiling(self):
+        ctrl = TwoStageFlightController()
+        # Misaligned right before gate (north=12.0, east=-1.0) -> slows northward speed
+        vn, ve, vu = ctrl.compute_stage1_velocity(12.0, -1.0, 2.0, 4.0, 0.0, 0.0)
+        self.assertLessEqual(vn, 0.1)
+        self.assertLess(ve, -1.5)  # drives west toward -4.5
+        self.assertGreater(vu, 1.0)  # climbs toward 4.0
+        self.assertLessEqual(math.sqrt(vn * vn + ve * ve + vu * vu), FlightConstraints().cmd_speed_ceiling_m_s + 1e-6)
+
+        # Centered before gate -> cruises through at ~5.0 m/s command (< 8.5 m/s limit)
+        vn2, ve2, vu2 = ctrl.compute_stage1_velocity(12.0, -4.5, 4.0, 4.8, 0.0, 0.0)
+        self.assertGreater(vn2, 4.5)
+        self.assertLess(math.sqrt(vn2 * vn2 + ve2 * ve2 + vu2 * vu2), FlightConstraints().speed_limit_m_s)
+
+    def test_stage2_landing_window_trigger(self):
+        est = OnlineDeckEstimator()
+        for k in range(25):
+            t = 0.2 * k
+            est.update(t, 28.0 + 0.52 * t, -1.10 + 3.60 * math.cos(0.1 * math.pi * t))
+        model = est.fit()
+        ctrl = TwoStageFlightController()
+
+        # High AGL -> continues velocity accompaniment
+        action_hi, vel_hi = ctrl.compute_stage2_command(10.0, 33.25, -4.70, 1.50, 1.40, 0.52, 0.0, -0.4, model)
+        self.assertEqual(action_hi, "velocity")
+        self.assertLess(vel_hi[2], 0.0)
+
+        # Low AGL, centered, turnaround window (t=10.0 s) -> triggers land
+        action_lo, _ = ctrl.compute_stage2_command(10.0, 33.30, -4.72, 0.62, 0.52, 0.55, 0.02, -0.3, model)
+        self.assertEqual(action_lo, "land")
+
+
+if __name__ == "__main__":
+    unittest.main()

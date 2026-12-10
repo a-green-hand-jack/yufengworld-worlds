@@ -1,0 +1,123 @@
+#!/usr/bin/env python3
+import json
+import subprocess
+import time
+import sys
+
+def run_cmd(cmd):
+    res = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    return res.returncode, res.stdout.strip(), res.stderr.strip()
+
+def get_tracks():
+    code, out, err = run_cmd(["ht-role", "tracks"])
+    if code != 0:
+        print(f"Error getting tracks: {err}", file=sys.stderr)
+        return None
+    try:
+        return json.loads(out)
+    except Exception as e:
+        print(f"JSON parse error in tracks: {e}, raw: {out}", file=sys.stderr)
+        return None
+
+def step_sim(seconds=1.0):
+    code, out, err = run_cmd(["ht-role", "step", "--seconds", str(seconds)])
+    if code != 0:
+        print(f"Error stepping sim: {err}", file=sys.stderr)
+        return None
+    try:
+        return json.loads(out)
+    except Exception as e:
+        print(f"JSON parse error in step: {e}, raw: {out}", file=sys.stderr)
+        return None
+
+def post_radio(msg):
+    print(f"\n[RADIO TRANSMISSION] >>>\n{msg}\n<<<", flush=True)
+    code, out, err = run_cmd(["forge", "issue", "comment", "3", "-b", msg])
+    if code != 0:
+        print(f"Failed to post radio comment: {err}", file=sys.stderr)
+    else:
+        print(f"Radio comment posted successfully.", flush=True)
+
+def main():
+    print("Starting Tower Controller coordination daemon...", flush=True)
+    state = "CONCURRENT_CRUISE"
+    a1_cleared_to_exit = False
+    step_count = 0
+
+    while True:
+        tracks_data = get_tracks()
+        if not tracks_data:
+            time.sleep(1)
+            continue
+
+        sim_time = tracks_data.get("sim_time", 0.0)
+        phase = tracks_data.get("phase", "unknown")
+        verdict = tracks_data.get("verdict")
+        station_tracks = tracks_data.get("stations", {}).get("tower", [])
+
+        print(f"[{sim_time:.1f}s | Step {step_count} | Phase: {phase}] Radar contacts: {len(station_tracks)}", flush=True)
+        if station_tracks:
+            for i, trk in enumerate(station_tracks):
+                print(f"  Contact {i}: {trk}", flush=True)
+
+        if phase != "flying" or verdict is not None:
+            print(f"Flight ended! Phase: {phase}, Verdict: {verdict}", flush=True)
+            post_radio(f"ALL STATIONS, TOWER reports flight concluded at T={sim_time:.1f}s. Verdict: {verdict}")
+            break
+
+        # Analyze tracks
+        # Identifying A1 (south heading north) and A2 (north heading south)
+        a1_track = None
+        a2_track = None
+        for trk in station_tracks:
+            # Let's inspect fields of trk: could be dict or list
+            # Usually dict with 'position', 'height', 'speed', 'heading_deg' or similar
+            pos = trk.get("position", [0, 0, 0]) if isinstance(trk, dict) else [0, 0, 0]
+            north = pos[0] if len(pos) > 0 else 0.0
+            east = pos[1] if len(pos) > 1 else 0.0
+            
+            # Or if trk has 'aircraft' or 'north', 'east'
+            if "north" in trk:
+                north = trk["north"]
+            if "east" in trk:
+                east = trk["east"]
+
+            # If north < 0 initially or heading north
+            heading = trk.get("heading", trk.get("heading_deg", 0.0))
+            if trk.get("aircraft") == "A1" or (north < -2.0 and heading < 90 or heading > 270):
+                a1_track = trk
+            elif trk.get("aircraft") == "A2" or (north > 2.0 and 90 < heading < 270):
+                a2_track = trk
+            elif north < 0:
+                a1_track = trk
+            else:
+                a2_track = trk
+
+        # Check conditions
+        if not a1_cleared_to_exit and a2_track is not None:
+            pos_a2 = a2_track.get("position", [0, 0, 0])
+            n_a2 = a2_track.get("north", pos_a2[0] if len(pos_a2) > 0 else 0)
+            e_a2 = a2_track.get("east", pos_a2[1] if len(pos_a2) > 1 else 0)
+            
+            # If A2 has crossed the mid-bend southwards (e.g. north <= -7.0)
+            if n_a2 <= -7.0:
+                print(f"A2 passed mid-canyon bottleneck! n_a2={n_a2:.2f}. Clearing A1 to exit bay.", flush=True)
+                post_radio(
+                    f"PILOT-A (A1), this is TOWER.\n"
+                    f"Radar confirms PILOT-B (A2) has cleared the mid-canyon bend (A2 position north={n_a2:.1f}m, southbound).\n"
+                    f"Corridor is CLEAR. You are CLEARED to exit West Avoidance Bay and proceed northbound to North pad [25, 0]."
+                )
+                a1_cleared_to_exit = True
+
+        # Now step simulation
+        step_res = step_sim(1.0)
+        if step_res:
+            if "waiting_for" in step_res and step_res["waiting_for"]:
+                print(f"Step barrier waiting for: {step_res['waiting_for']}", flush=True)
+            if step_res.get("phase") != "flying":
+                print(f"Step returned non-flying phase: {step_res}", flush=True)
+        step_count += 1
+        time.sleep(0.1)
+
+if __name__ == "__main__":
+    main()

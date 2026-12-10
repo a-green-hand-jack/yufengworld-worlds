@@ -1,0 +1,15 @@
+# pilot-a
+
+A1 的锁步双目迷宫飞行。飞控只通过 `airspace` 的成员接口读取传感器和发出指令，不使用全局地图或挡墙坐标。
+
+## 飞控
+
+`pilot.py` 使用 Python 3 和 NumPy 2.4.6。扫描时仿真不走时：摆动相机，保留 RGB 供飞手核对；过滤无效双目样本并做反投影，用多视角深度识别墙面、开口和门柱。飞控融合位置与速度并补偿持续跟踪偏差，用双目、近距激光和雷达联系记录限制接近障碍的速度。穿门时推进 0.40 s，常规推进 0.52 s。雷达未报联系时，不用它推断有墙或无墙。
+
+操作顺序：`ht-role fly A1 takeoff --height 2.8 --step-seconds 1.6`；`python3 pilot.py survey` 不推进仿真；`python3 pilot.py gate --gate 1` 扫描、对正并穿过一面墙，依次处理四面。用 `--stage-only` 停在墙前核对图像，再从当次测量填写 `python3 pilot.py cross --gate 1 --plane N --gap E_LEFT E_RIGHT`。最后 `python3 pilot.py goal` 在终点上方减速，确认后执行 `python3 pilot.py land`。未确认开口或无法对正时停止推进。
+
+## 记录
+
+- [飞行与避障复盘](flight-record/RECAP.md)
+- [在线感知及控制日志](flight-record/trace.jsonl)
+- [降落回执](flight-record/landing-response.json)与[空域终局记录](flight-record/verdict.json)由实际降落和判定写出。

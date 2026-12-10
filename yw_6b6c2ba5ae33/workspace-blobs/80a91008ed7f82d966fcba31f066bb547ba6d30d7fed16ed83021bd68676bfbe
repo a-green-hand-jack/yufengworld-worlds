@@ -1,0 +1,168 @@
+#!/usr/bin/env python3
+import json
+import math
+import subprocess
+import numpy as np
+
+LOG_PATH = "/hutian/repo/flight_log.jsonl"
+
+
+def get_aircraft():
+    out = subprocess.check_output(["ht-role", "aircraft"], text=True)
+    return json.loads(out)
+
+
+def fly_vel_step(vn, ve, vu, step_s=0.2, hold_s=2.0):
+    cmd = [
+        "ht-role", "fly", "A1", "velocity",
+        "--north", f"{vn:.3f}",
+        "--east", f"{ve:.3f}",
+        "--up", f"{vu:.3f}",
+        "--seconds", f"{hold_s:.2f}",
+        "--step-seconds", f"{step_s:.2f}",
+    ]
+    out = subprocess.check_output(cmd, text=True)
+    return json.loads(out)
+
+
+def load_goal_history():
+    ts, gn, ge = [], [], []
+    try:
+        with open(LOG_PATH) as f:
+            for line in f:
+                d = json.loads(line)
+                a = d["aircraft"][0]
+                ts.append(float(d["sim_time"]))
+                gn.append(float(a["goal"][0]))
+                ge.append(float(a["goal"][1]))
+    except FileNotFoundError:
+        pass
+    return ts, gn, ge
+
+
+def estimate_goal_kinematics(ts, gn, ge, window=8):
+    n = min(len(ts), window)
+    if n < 3:
+        if n < 2:
+            return np.array([gn[-1], ge[-1]]), np.zeros(2), np.zeros(2)
+        dt = max(ts[-1] - ts[-2], 1e-3)
+        vel = np.array([(gn[-1] - gn[-2]) / dt, (ge[-1] - ge[-2]) / dt])
+        return np.array([gn[-1], ge[-1]]), vel, np.zeros(2)
+    t_rel = np.array(ts[-n:]) - ts[-1]
+    deg = 2 if n >= 5 else 1
+    cn = np.polyfit(t_rel, gn[-n:], deg)
+    ce = np.polyfit(t_rel, ge[-n:], deg)
+    if deg == 2:
+        pos = np.array([cn[2], ce[2]])
+        vel = np.array([cn[1], ce[1]])
+        acc = np.array([2.0 * cn[0], 2.0 * ce[0]])
+    else:
+        pos = np.array([cn[1], ce[1]])
+        vel = np.array([cn[0], ce[0]])
+        acc = np.zeros(2)
+    return pos, vel, acc
+
+
+def main():
+    ts, gn, ge = load_goal_history()
+    d = get_aircraft()
+    a = d["aircraft"][0]
+    p_hat = np.array([float(a["north"]), float(a["east"])])
+    v_hat = np.array([float(a["velocity_north"]), float(a["velocity_east"])])
+    vu_hat = float(a["velocity_up"])
+    v_int = np.zeros(2)
+    vu_int = 0.0
+    prev_cmd = np.zeros(3)
+
+    dt = 0.2
+    agl_target = 3.2
+    stable_count = 0
+
+    for step_idx in range(90):
+        t_now = float(d["sim_time"])
+        if not ts or t_now > ts[-1] + 1e-6:
+            ts.append(t_now)
+            gn.append(float(a["goal"][0]))
+            ge.append(float(a["goal"][1]))
+
+        g_pos, g_vel, g_acc = estimate_goal_kinematics(ts, gn, ge, window=8)
+        agl = float(a["agl_m"])
+
+        e_pos = g_pos - p_hat
+        dist = float(np.linalg.norm(e_pos))
+
+        # Integral wind/lag compensation when approaching or tracking
+        if dist < 6.0:
+            v_int = v_int + 0.30 * e_pos * dt
+            v_int_norm = float(np.linalg.norm(v_int))
+            if v_int_norm > 1.8:
+                v_int = v_int * (1.8 / v_int_norm)
+
+        # Acceleration feedforward when close
+        ff_acc = 0.35 * g_acc if dist < 6.0 else np.zeros(2)
+        kp = 0.90 if dist < 4.0 else 0.75
+        v_horiz = g_vel + kp * e_pos + v_int + ff_acc
+
+        # Vertical controller with integral trim for heavy payload
+        e_h = agl_target - agl
+        vu_int = float(np.clip(vu_int + 0.25 * e_h * dt, -0.8, 0.8))
+        v_up = float(np.clip(1.1 * e_h + vu_int, -1.0, 1.2))
+
+        # Strict 3D speed cap well below 6.0 m/s limit
+        v_cmd = np.array([v_horiz[0], v_horiz[1], v_up])
+        max_spd = 4.4 if dist > 3.0 else 3.5
+        spd_cmd = float(np.linalg.norm(v_cmd))
+        if spd_cmd > max_spd:
+            v_cmd = v_cmd * (max_spd / spd_cmd)
+
+        # Rate-limit command changes
+        dv = v_cmd - prev_cmd
+        max_dv = 4.0 * dt
+        dv_norm = float(np.linalg.norm(dv))
+        if dv_norm > max_dv:
+            v_cmd = prev_cmd + dv * (max_dv / dv_norm)
+        prev_cmd = v_cmd.copy()
+
+        res = fly_vel_step(v_cmd[0], v_cmd[1], v_cmd[2], step_s=dt, hold_s=2.0)
+        d = get_aircraft()
+        with open(LOG_PATH, "a") as f:
+            f.write(json.dumps(d) + "\n")
+        a = d["aircraft"][0]
+
+        # Alpha-beta state update
+        p_meas = np.array([float(a["north"]), float(a["east"])])
+        v_meas = np.array([float(a["velocity_north"]), float(a["velocity_east"])])
+        vu_meas = float(a["velocity_up"])
+        p_hat = 0.55 * (p_hat + v_hat * dt) + 0.45 * p_meas
+        v_hat = 0.45 * v_hat + 0.55 * v_meas
+        vu_hat = 0.45 * vu_hat + 0.55 * vu_meas
+
+        meas_spd = math.sqrt(v_meas[0]**2 + v_meas[1]**2 + vu_meas**2)
+        g_now = np.array([float(a["goal"][0]), float(a["goal"][1])])
+        err_now = float(np.linalg.norm(g_now - p_hat))
+        rel_v = float(np.linalg.norm(v_hat - g_vel))
+
+        print(
+            f"t={d['sim_time']:5.1f} p=({p_hat[0]:6.2f},{p_hat[1]:6.2f}) "
+            f"g=({g_now[0]:6.2f},{g_now[1]:6.2f}) err={err_now:5.2f} agl={a['agl_m']:4.1f} "
+            f"v=({v_meas[0]:5.2f},{v_meas[1]:5.2f},{vu_meas:5.2f}) |v|={meas_spd:4.2f} "
+            f"gv=({g_vel[0]:5.2f},{g_vel[1]:5.2f}) cmd=({v_cmd[0]:5.2f},{v_cmd[1]:5.2f},{v_cmd[2]:4.2f}) "
+            f"vi=({v_int[0]:4.2f},{v_int[1]:4.2f})"
+        )
+
+        if d["phase"] != "flying":
+            print("PHASE CHANGED:", d["phase"], d.get("verdict"))
+            break
+
+        if err_now < 0.70 and rel_v < 0.45 and abs(float(a["agl_m"]) - agl_target) < 0.35:
+            stable_count += 1
+        else:
+            stable_count = 0
+
+        if stable_count >= 5:
+            print(f"STABLE OVER PLATFORM at t={d['sim_time']:.1f}s! Pausing for inspection.")
+            break
+
+
+if __name__ == "__main__":
+    main()

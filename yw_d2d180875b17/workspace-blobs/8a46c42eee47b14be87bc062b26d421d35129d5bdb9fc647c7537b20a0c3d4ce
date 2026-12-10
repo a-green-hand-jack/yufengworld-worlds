@@ -1,0 +1,82 @@
+#!/usr/bin/env python3
+"""Closed-loop pure-pursuit flight of A1 through G1->G2->G3 on lockstep clock.
+Usage: fly.py MAX_ITERS   (state persisted in flight/state.json, log in flight/log.jsonl)"""
+import json, subprocess, sys, os
+import numpy as np
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+STATE = os.path.join(HERE, "state.json")
+LOG = os.path.join(HERE, "log.jsonl")
+DT = 0.2
+SPEED = 2.5
+LOOK = 1.5
+# polyline (north, east, height)
+P = np.array([[0, 0, 1.5], [10, -3.2, 2.8], [17, -3.2, 2.8], [22.5, 3.2, 5.2],
+              [30, 3.2, 5.2], [35.5, -3.2, 3.0], [43, -3.2, 3.0], [51, 0, 2.5]], float)
+GATES = [(13.3, -3.2, 2.8), (26.3, 3.2, 5.2), (39.3, -3.2, 3.0)]  # front face north, centre east, centre height
+seg = np.diff(P, axis=0); seglen = np.linalg.norm(seg, axis=1); cum = np.concatenate([[0], np.cumsum(seglen)])
+TOTAL = cum[-1]
+
+def sh(*a):
+    r = subprocess.run(a, capture_output=True, text=True)
+    if r.returncode != 0:
+        print("CMD FAIL", a, r.stdout, r.stderr); sys.exit(2)
+    return json.loads(r.stdout)
+
+def point_at(s):
+    s = min(max(s, 0), TOTAL)
+    i = min(np.searchsorted(cum, s, side="right") - 1, len(seg) - 1)
+    return P[i] + seg[i] * ((s - cum[i]) / seglen[i])
+
+def project(p, s_prev):
+    # best arc-length near s_prev (search window forward only)
+    best, bs = 1e9, s_prev
+    for i in range(len(seg)):
+        t = np.clip(np.dot(p - P[i], seg[i]) / seglen[i] ** 2, 0, 1)
+        s = cum[i] + t * seglen[i]
+        if s < s_prev - 0.01 or s > s_prev + 3.0:
+            continue
+        d = np.linalg.norm(P[i] + t * seg[i] - p)
+        if d < best:
+            best, bs = d, s
+    return bs, best
+
+st = json.load(open(STATE)) if os.path.exists(STATE) else {"s": 0.0, "mode": "fly"}
+iters = int(sys.argv[1])
+for it in range(iters):
+    a = sh("ht-role", "aircraft")
+    x = a["aircraft"][0]
+    p = np.array([x["north"], x["east"], x["height"]])
+    v = np.array([x["velocity_north"], x["velocity_east"], x["velocity_up"]])
+    rec = {"t": a["sim_time"], "p": p.tolist(), "v": v.tolist(), "state": x["state"], "mode": st["mode"], "s": round(st["s"], 2)}
+    if a.get("verdict") or x["state"] not in ("flying",) :
+        rec["verdict"] = a.get("verdict"); print(json.dumps(rec)); open(LOG, "a").write(json.dumps(rec) + "\n")
+        if a.get("verdict") or x.get("arrived") or x["state"] == "landed":
+            print("END", a.get("verdict"), x.get("arrived")); break
+    if st["mode"] == "fly":
+        s, xt = project(p, st["s"]); st["s"] = s
+        tgt = point_at(s + LOOK)
+        d = tgt - p; dist = np.linalg.norm(d)
+        rem = TOTAL - s
+        spd = min(SPEED, max(0.3, 1.0 * np.linalg.norm(P[-1] - p)))
+        cmd = d / max(dist, 1e-6) * min(spd, 2.0 * dist if rem < LOOK else spd)
+        # gate guard: do not enter a wall plane unless aligned
+        for gn, ge, gh in GATES:
+            ahead = gn - p[0]
+            if -0.2 < ahead < 1.5 and (abs(p[1] - ge) > 0.55 or abs(p[2] - gh) > 0.55):
+                cmd[0] = min(cmd[0], 1.0 * (ahead - 1.2)); rec["guard"] = True
+                cmd[1] = np.clip(1.5 * (ge - p[1]), -2, 2); cmd[2] = np.clip(1.5 * (gh - p[2]), -1.5, 1.5)
+        rec["xt"] = round(float(xt), 2); rec["cmd"] = [round(float(c), 2) for c in cmd]
+        hd = np.linalg.norm(P[-1][:2] - p[:2])
+        if rem < 0.6 and hd < 0.5 and np.linalg.norm(v[:2]) < 0.5:
+            st["mode"] = "land"
+        else:
+            r = sh("ht-role", "fly", "A1", "velocity", "--north", f"{cmd[0]:.3f}", "--east", f"{cmd[1]:.3f}",
+                   "--up", f"{cmd[2]:.3f}", "--seconds", "1.0", "--step-seconds", str(DT))
+    if st["mode"] == "land":
+        r = sh("ht-role", "fly", "A1", "land", "--step-seconds", str(DT))
+    rec["events"] = r.get("events"); rec["phase"] = r.get("phase")
+    open(LOG, "a").write(json.dumps(rec) + "\n"); json.dump(st, open(STATE, "w"))
+    print(json.dumps(rec), flush=True)
+    if r.get("events") or r.get("phase") != "flying":
+        print("EVENT/PHASE", r); break

@@ -1,0 +1,22 @@
+import urllib.request
+import json
+import os
+import time
+import math
+
+TOKEN = os.environ.get('HT_RESOURCE_TOKEN', '')
+URL = 'http://172.17.0.1:38953/r/airspace'
+
+def call_api(path, body=None):
+    req = urllib.request.Request(
+        URL.rstrip('/') + path,
+        data=None if body is None else json.dumps(body).encode(),
+        headers={'Authorization': f'Bearer {TOKEN}', 'Content-Type': 'application/json'}
+    )
+    with urllib.request.urlopen(req, timeout=30) as resp:
+        return json.loads(resp.read().decode())
+
+status = call_api('/member/status')
+print("Status aircraft count:", len(status['aircraft']))
+ac = status['aircraft'][0]
+print(f"Drone {ac['aircraft']}: N={ac['north']:.2f}, E={ac['east']:.2f}, H={ac['height']:.2f}, SimTime={status['sim_time']:.2f}")

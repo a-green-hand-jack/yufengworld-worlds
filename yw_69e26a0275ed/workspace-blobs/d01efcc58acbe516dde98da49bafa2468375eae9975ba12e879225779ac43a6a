@@ -1,0 +1,349 @@
+#!/usr/bin/env python3
+"""
+Closed-loop predictive wind-compensated controller and turnaround-window
+soft-landing guidance for quadrotor A1 on the coupled-lissajous-deck scene.
+
+Role: pilot-a
+Clock: lockstep (dt = 0.02s, 50 Hz)
+"""
+
+import http.client
+import json
+import math
+import os
+import subprocess
+import sys
+import time
+from urllib.parse import urlparse
+import numpy as np
+
+
+# Stationary launchpad sensor zero-bias calibration (26 samples at t=0.00..0.50s, true pos=[0,0])
+BIAS_N = 0.2650
+BIAS_E = -0.1508
+
+# Identified closed-loop velocity actuator time constants [North, East, Up] (s)
+TAU_ACT = np.array([0.390, 0.420, 0.225], dtype=float)
+
+# Coupled harmonic frequency of the moving ship deck (T = 16.0s -> w = pi/8 rad/s)
+W_DECK = math.pi / 8.0
+
+
+class AirspaceClient:
+    def __init__(self):
+        url_base = subprocess.check_output(["ht-resource", "url", "airspace"], text=True).strip()
+        u = urlparse(url_base)
+        self.base_path = u.path
+        self.conn = http.client.HTTPConnection(u.netloc, timeout=30)
+        self.headers = {
+            "Authorization": f"Bearer {os.environ['HT_RESOURCE_TOKEN']}",
+            "Content-Type": "application/json",
+        }
+
+    def get_status(self):
+        self.conn.request("GET", f"{self.base_path}/member/status", headers=self.headers)
+        r = self.conn.getresponse()
+        b = r.read()
+        if r.status != 200:
+            raise RuntimeError(f"GET /member/status -> {r.status}: {b}")
+        return json.loads(b)
+
+    def command(self, payload):
+        self.conn.request(
+            "POST",
+            f"{self.base_path}/member/command",
+            body=json.dumps(payload),
+            headers=self.headers,
+        )
+        r = self.conn.getresponse()
+        b = r.read()
+        if r.status != 200:
+            raise RuntimeError(f"POST /member/command -> {r.status}: {b}")
+        return json.loads(b)
+
+    def step(self, seconds=0.02):
+        self.conn.request(
+            "POST",
+            f"{self.base_path}/member/step",
+            body=json.dumps({"seconds": float(seconds)}),
+            headers=self.headers,
+        )
+        r = self.conn.getresponse()
+        b = r.read()
+        if r.status != 200:
+            raise RuntimeError(f"POST /member/step -> {r.status}: {b}")
+        return json.loads(b)
+
+
+def fit_deck_harmonics(t_hist, gn_hist, ge_hist):
+    ta = np.asarray(t_hist, dtype=float)
+    X = np.column_stack([np.ones_like(ta), ta, np.cos(W_DECK * ta), np.sin(W_DECK * ta)])
+    bn, *_ = np.linalg.lstsq(X, np.asarray(gn_hist, dtype=float), rcond=None)
+    be, *_ = np.linalg.lstsq(X, np.asarray(ge_hist, dtype=float), rcond=None)
+    return bn, be
+
+
+def eval_deck_kinematics(t, bn, be):
+    c = math.cos(W_DECK * t)
+    s = math.sin(W_DECK * t)
+    gn = bn[0] + bn[1] * t + bn[2] * c + bn[3] * s
+    ge = be[0] + be[1] * t + be[2] * c + be[3] * s
+    gvn = bn[1] - bn[2] * W_DECK * s + bn[3] * W_DECK * c
+    gve = be[1] - be[2] * W_DECK * s + be[3] * W_DECK * c
+    gan = -(W_DECK ** 2) * (bn[2] * c + bn[3] * s)
+    gae = -(W_DECK ** 2) * (be[2] * c + be[3] * s)
+    return np.array([gn, ge]), np.array([gvn, gve]), np.array([gan, gae])
+
+
+def find_next_turnaround_window(t_now, bn, be):
+    """Find the optimal low-groundspeed / turnaround landing time in [t_now + 2.0, 42.0]."""
+    ts = np.arange(max(t_now + 2.0, 18.0), 42.0, 0.05)
+    best_t = 23.70
+    best_score = 1e9
+    for tc in ts:
+        _, gv, ga = eval_deck_kinematics(tc, bn, be)
+        # Prefer minimum world-frame deck speed so touchdown + motor cutoff has near-zero slip
+        score = float(np.linalg.norm(gv)) + 0.25 * abs(float(gv[1]))
+        if score < best_score:
+            best_score = score
+            best_t = float(tc)
+    return best_t
+
+
+def run_terminal_guidance(log_path="/tmp/flight_log.jsonl"):
+    client = AirspaceClient()
+    dt = 0.02
+
+    prev_rows = []
+    if os.path.exists(log_path):
+        with open(log_path, "r") as f:
+            prev_rows = [json.loads(line) for line in f if line.strip()]
+
+    st0 = client.get_status()
+    if st0.get("verdict") is not None or st0.get("phase") != "flying":
+        print("Flight already finished:", st0)
+        return
+
+    a0 = st0["aircraft"][0]
+    if prev_rows:
+        last = prev_rows[-1]
+        p_est = np.array(last["p_est"], dtype=float)
+        v_est = np.array(last["v_est"], dtype=float)
+        u_int = np.array(last["u_int"], dtype=float)
+        v_des_prev = np.array(last["v_des"], dtype=float)
+        v_ref = v_est.copy()
+        t_hist = [0.00, 0.10, 0.20, 0.32, 0.44, 0.50, 0.60] + [r["t"] for r in prev_rows]
+        gn_hist = [32.000, 32.151, 32.303, 32.484, 32.664, 32.754, 32.904] + [r["goal"][0] for r in prev_rows]
+        ge_hist = [2.000, 2.015, 2.022, 2.023, 2.014, 2.005, 1.986] + [r["goal"][1] for r in prev_rows]
+    else:
+        p_est = np.array([a0["north"] - BIAS_N, a0["east"] - BIAS_E, a0["height"]], dtype=float)
+        v_est = np.array([a0["velocity_north"], a0["velocity_east"], a0["velocity_up"]], dtype=float)
+        u_int = np.array([0.14, -0.17, 0.0], dtype=float)
+        v_des_prev = v_est.copy()
+        v_ref = v_est.copy()
+        t_hist = [st0["step"] * dt]
+        gn_hist = [a0["goal"][0]]
+        ge_hist = [a0["goal"][1]]
+
+    bn, be = fit_deck_harmonics(t_hist, gn_hist, ge_hist)
+    t0 = st0["step"] * dt
+    t_touch = find_next_turnaround_window(t0, bn, be)
+    _, gv_touch, ga_touch = eval_deck_kinematics(t_touch, bn, be)
+    print(f"Selected optimal turnaround touchdown time t_touch={t_touch:.2f}s "
+          f"(predicted deck vel={np.round(gv_touch, 3)} m/s, |v|={np.linalg.norm(gv_touch):.3f} m/s)")
+
+    landing_commanded = False
+    landing_cmd_time = None
+
+    with open(log_path, "a") as log_f:
+        for k in range(1500):  # up to 30s (well past 46s limit)
+            st = client.get_status()
+            a = st["aircraft"][0]
+            t = st["step"] * dt
+
+            if st.get("verdict") is not None or a.get("arrived") or a.get("state") == "landed" or st.get("phase") != "flying":
+                print(f"TERMINAL STATE at step={st['step']} t={t:.2f}s: "
+                      f"phase={st.get('phase')} state={a.get('state')} arrived={a.get('arrived')} "
+                      f"dist_to_goal={a.get('distance_to_goal')} verdict={st.get('verdict')}")
+                break
+
+            z_pos = np.array([a["north"] - BIAS_N, a["east"] - BIAS_E, a["height"]], dtype=float)
+            z_vel = np.array([a["velocity_north"], a["velocity_east"], a["velocity_up"]], dtype=float)
+
+            # Complementary kinematic state filter
+            p_pred = p_est + v_est * dt
+            p_est = 0.88 * p_pred + 0.12 * z_pos
+            v_est = 0.80 * v_est + 0.20 * z_vel
+
+            t_hist.append(t)
+            gn_hist.append(a["goal"][0])
+            ge_hist.append(a["goal"][1])
+            if k % 10 == 0 and len(t_hist) >= 20:
+                bn, be = fit_deck_harmonics(t_hist, gn_hist, ge_hist)
+
+            g_pos, g_vel, g_acc = eval_deck_kinematics(t, bn, be)
+            pos_err_ne = g_pos - p_est[:2]
+            vel_err_ne = g_vel - v_est[:2]
+            herr = float(np.linalg.norm(pos_err_ne))
+
+            # Effective vertical clearance estimate above deck surface
+            gg = float(a["goal_ground_m"])
+            h_rel = p_est[2] - gg
+            agl = float(a["agl_m"]) if a.get("agl_m") is not None else h_rel
+            clr_dn = float(a["clearance_down_m"]) if a.get("clearance_down_m") is not None else agl
+            contacts = a.get("contacts") or []
+
+            if landing_commanded:
+                # Safety guard: if deck drifts away before state=='landed', abort and re-lock
+                if herr > 1.05 and t < 41.0:
+                    print(f"[t={t:.2f}s] Abort land (herr={herr:.2f}m), re-engaging velocity lock")
+                    landing_commanded = False
+                    t_touch = find_next_turnaround_window(t + 1.0, bn, be)
+                elif (t - landing_cmd_time) > 2.2 and agl > 0.35 and t < 42.0:
+                    # Ground effect held aircraft slightly above deck during land; push down gently under velocity control
+                    print(f"[t={t:.2f}s] Ground-effect float detected during land (agl={agl:.2f}m), nudging down")
+                    landing_commanded = False
+                    t_touch = t + 0.4
+                else:
+                    rec = {
+                        "step": st["step"],
+                        "t": round(t, 4),
+                        "mode": "land",
+                        "raw_pos": [a["north"], a["east"], a["height"]],
+                        "raw_vel": [a["velocity_north"], a["velocity_east"], a["velocity_up"]],
+                        "agl_m": a["agl_m"],
+                        "clearance_down_m": a["clearance_down_m"],
+                        "goal": a["goal"],
+                        "p_est": p_est.tolist(),
+                        "v_est": v_est.tolist(),
+                        "herr": round(herr, 4),
+                    }
+                    log_f.write(json.dumps(rec) + "\n")
+                    step_res = client.step(dt)
+                    if step_res.get("phase") != "flying":
+                        st_f = client.get_status()
+                        print("Completed after step:", st_f)
+                        break
+                    continue
+
+            # Update model-reference anti-wind & anti-ground-effect integrator
+            v_ref += (dt / TAU_ACT) * (v_des_prev - v_ref)
+            ki = np.array([0.90, 0.90, 1.45], dtype=float)
+            u_int += ki * (v_ref - v_est) * dt
+            u_int = np.clip(u_int, [-1.8, -1.8, -1.3], [1.8, 1.8, 1.3])
+
+            # Planned vertical trajectory synchronized to turnaround window t_touch (~23.70s)
+            t_rem = t_touch - t
+            if t_rem > 4.0:
+                h_target = gg + 1.25
+                vz_ff = 0.0
+            elif t_rem > 1.2:
+                # Smooth approach from 1.25m down to 0.55m over 2.8s (-0.25 m/s)
+                frac = (4.0 - t_rem) / 2.8
+                h_target = gg + (1.25 - 0.70 * frac)
+                vz_ff = -0.25
+            elif t_rem > 0.0:
+                # Final soft flare inside quasi-stationary turnaround window: 0.55m -> 0.22m over 1.2s (-0.275 m/s)
+                frac = (1.2 - t_rem) / 1.2
+                h_target = gg + (0.55 - 0.33 * frac)
+                vz_ff = -0.28
+            else:
+                # Gently press to deck contact if not yet triggered
+                h_target = gg + 0.18
+                vz_ff = -0.32
+
+            # Hold descent above 0.55m if horizontal alignment is ever > 0.65m
+            if herr > 0.65 and h_target < gg + 0.60:
+                h_target = gg + 0.60
+                vz_ff = 0.0
+
+            # Trigger "land" right at ultra-low deck proximity inside goal zone with gentle sink rate
+            low_touch_ready = (
+                herr < 0.55
+                and abs(v_est[2]) < 0.85
+                and (
+                    len(contacts) > 0
+                    or (t >= t_touch - 0.35 and (h_rel <= 0.32 or agl <= 0.30 or clr_dn <= 0.25))
+                    or (t >= t_touch + 0.30 and (h_rel <= 0.38 or agl <= 0.35))
+                )
+            )
+
+            if low_touch_ready:
+                print(f"[t={t:.2f}s] Triggering LAND at herr={herr:.3f}m, h_rel={h_rel:.3f}m, "
+                      f"agl={agl:.2f}m, clr_dn={clr_dn:.2f}m, v_est={np.round(v_est,3)}, deck_v={np.round(g_vel,3)}")
+                client.command({"aircraft": "A1", "action": "land"})
+                landing_commanded = True
+                landing_cmd_time = t
+                step_res = client.step(dt)
+                if step_res.get("phase") != "flying":
+                    st_f = client.get_status()
+                    print("Completed right on land step:", st_f)
+                    break
+                continue
+
+            # Horizontal lead-predictive feedforward + PD tracking
+            v_ff_ne = g_vel + TAU_ACT[:2] * g_acc
+            v_des_ne = v_ff_ne + 1.25 * pos_err_ne + 0.30 * vel_err_ne
+            hn = np.linalg.norm(v_des_ne)
+            if hn > 4.6:
+                v_des_ne *= (4.6 / hn)
+
+            # Vertical velocity command with soft sink-rate safety clamp
+            v_des_u = vz_ff + 1.65 * (h_target - p_est[2]) - 0.15 * (v_est[2] - vz_ff)
+            # Never exceed -0.60 m/s downward desired speed near deck
+            min_vz = -0.55 if h_rel < 0.80 else -0.95
+            v_des_u = float(np.clip(v_des_u, min_vz, 1.4))
+
+            v_des = np.array([v_des_ne[0], v_des_ne[1], v_des_u], dtype=float)
+            spd_des = np.linalg.norm(v_des)
+            if spd_des > 5.0:
+                v_des *= (5.0 / spd_des)
+
+            v_cmd = v_des + u_int
+            # Prevent excessive downward command near deck even with anti-ground-effect integral
+            if h_rel < 0.65:
+                v_cmd[2] = max(v_cmd[2], -0.85)
+            spd_cmd = np.linalg.norm(v_cmd)
+            if spd_cmd > 5.8:
+                v_cmd *= (5.8 / spd_cmd)
+
+            v_des_prev = v_des.copy()
+
+            rec = {
+                "step": st["step"],
+                "t": round(t, 4),
+                "mode": "velocity",
+                "raw_pos": [a["north"], a["east"], a["height"]],
+                "raw_vel": [a["velocity_north"], a["velocity_east"], a["velocity_up"]],
+                "agl_m": a["agl_m"],
+                "clearance_down_m": a["clearance_down_m"],
+                "goal": a["goal"],
+                "p_est": p_est.tolist(),
+                "v_est": v_est.tolist(),
+                "u_int": u_int.tolist(),
+                "v_des": v_des.tolist(),
+                "v_cmd": v_cmd.tolist(),
+                "herr": round(herr, 4),
+            }
+            log_f.write(json.dumps(rec) + "\n")
+
+            client.command({
+                "aircraft": "A1",
+                "action": "velocity",
+                "north": float(v_cmd[0]),
+                "east": float(v_cmd[1]),
+                "up": float(v_cmd[2]),
+                "seconds": 0.5,
+            })
+            step_res = client.step(dt)
+            if k % 50 == 0:
+                print(f"[t={t:5.2f}s] herr={herr:.3f}m h_rel={h_rel:.2f}m agl={agl:.2f}m "
+                      f"v_est={np.round(v_est,2)} g_vel={np.round(g_vel,2)} u_int={np.round(u_int,2)}")
+            if step_res.get("phase") != "flying":
+                st_f = client.get_status()
+                print("Completed after velocity step:", st_f)
+                break
+
+
+if __name__ == "__main__":
+    run_terminal_guidance()

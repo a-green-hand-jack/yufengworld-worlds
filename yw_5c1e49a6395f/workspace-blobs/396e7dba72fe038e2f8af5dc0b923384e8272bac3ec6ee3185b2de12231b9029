@@ -1,0 +1,100 @@
+import math, json, os, subprocess, urllib.request, time, heapq
+import numpy as np
+
+url=subprocess.check_output(['ht-resource','url','airspace'],text=True).strip()+'/member/'
+headers={'Authorization':'Bearer '+os.environ['HT_RESOURCE_TOKEN'],'Content-Type':'application/json'}
+http=urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+def get(path, data=None, raw=False):
+    with http.open(urllib.request.Request(url+path, None if data is None else json.dumps(data).encode(),headers), timeout=1.1) as response:
+        body=response.read()
+        return body if raw else json.loads(body)
+
+def command(action,**args):
+    return get('command',dict(aircraft='A1',action=action,**args))
+
+origin=np.array([-5.,-10.]); shape=(150,41); goal=np.array([66.,0.]); evidence=np.zeros(shape)
+angles=[(dn,de,math.hypot(dn,de)) for dn in [-1,0,1] for de in [-1,0,1] if dn or de]
+log=open('/hutian/repo/flight.jsonl','a',buffering=1)
+
+def cells(point): return np.rint((point-origin)*2).astype(int)
+
+def scan(aircraft,here):
+    depth=np.frombuffer(get('camera/A1.depth',raw=True),'<f4').reshape(360,640)
+    cols=np.arange(6,635,4); measured=np.median(depth[68:169:8,cols],axis=0)
+    mask=(measured>.7)&(measured<18); dist=measured[mask]; right=(cols[mask]-320)/320
+    yaw,pitch,roll=np.radians([aircraft['heading_deg'],aircraft['pitch_deg'],aircraft['roll_deg']]); up=0.19
+    right=right*np.cos(roll)+up*np.sin(roll)
+    forward=np.cos(pitch)-(up-right*np.sin(roll))*np.sin(pitch)
+    pts=here+np.column_stack([dist*(forward*np.cos(yaw)-right*np.sin(yaw))+.25*np.cos(yaw),dist*(forward*np.sin(yaw)+right*np.cos(yaw))+.25*np.sin(yaw)])
+    hits=cells(pts); hits=hits[((hits>=0)&(hits<shape)).all(axis=1)]
+    coords,counts=np.unique(hits,axis=0,return_counts=True); evidence[tuple(coords.T)]+=np.minimum(counts,3)
+    return pts
+
+def path(here,bounds):
+    occ=evidence>=3; east=origin[1]+np.arange(shape[1])*.5
+    occ[:,(east<=bounds[0])|(east>=bounds[1])]=True; occ[:6]=True
+    room=np.full(shape,3.1)
+    for dn in range(-6,7):
+        for de in range(-6,7):
+            rad=.5*math.hypot(dn,de)
+            if rad<=3.0:
+                hit=np.roll(occ,(dn,de),axis=(0,1)); room[hit]=np.minimum(room[hit],rad)
+    start=tuple(cells(here)); finish=tuple(cells(goal)); horizon=min(finish[0],start[0]+25)
+    if not (0<=start[0]<shape[0] and 0<=start[1]<shape[1]): return here
+    for margin in (1.5,1.05):
+        frontier=[(0.,0.,start)]; best={start:0.}; parent={}
+        while frontier:
+            _, cost, cell=heapq.heappop(frontier)
+            if cost!=best[cell]: continue
+            if cell==finish or (horizon<finish[0] and cell[0]>=horizon):
+                route=[cell]
+                while route[-1]!=start: route.append(parent[route[-1]])
+                target=here
+                for node in route[-2::-1]:
+                    target=origin+np.array(node)*.5
+                    if np.linalg.norm(target-here)>2.15: break
+                return target
+            for dn,de,length in angles:
+                nn,ee=adj=(cell[0]+dn,cell[1]+de)
+                if not (max(0,start[0]-12)<=nn<shape[0] and 0<=ee<shape[1]): continue
+                free=room[adj]
+                if free<margin and free<=room[cell]: continue
+                if dn and de and min(room[nn,cell[1]],room[cell[0],ee])<min(margin,free): continue
+                new=cost+length*(1+2.9/max(free,.4)**2)+(.3 if dn<0 else 0.)
+                if new<best.get(adj,math.inf):
+                    best[adj]=new; parent[adj]=cell
+                    heapq.heappush(frontier,(new+math.hypot(max(0,horizon-nn),finish[1]-ee if horizon==finish[0] else 0),new,adj))
+    return here
+
+def main():
+    get('gimbal',dict(aircraft='A1',pitch_deg=0,yaw_deg=0))
+    state=get('status'); a=state['aircraft'][0]; here=np.array([a['north'],a['east']]); pts=scan(a,here)
+    bounds=[float(np.median(pts[(sign*(pts[:,1]-here[1])>2)&(pts[:,0]<here[0]+9.3),1])) for sign in (-1,1)]
+    if not np.isfinite(bounds).all() or bounds[1]-bounds[0]<7: raise RuntimeError(f'Invalid boundaries: {bounds}')
+    print('preflight',state['sim_time'],bounds,path(here,bounds),flush=True)
+    get('params',dict(aircraft='A1',params={'MPC_XY_VEL_MAX':4.6,'MPC_XY_VEL_I_ACC':.85,'MPC_XY_VEL_P_ACC':2.2}))
+    command('takeoff',height=3.6); landing=False; last=-10.; report=-10.; target=here
+    while True:
+        tick=time.monotonic()
+        try:
+            state=get('status'); now=state['sim_time']; a=state['aircraft'][0]; here=np.array([a['north'],a['east']]); h=a['agl_m']
+            speed=math.hypot(a['velocity_north'],a['velocity_east']); dist=np.linalg.norm(goal-here)
+            if state['phase']!='flying' or a['arrived']:
+                print(json.dumps(state),flush=True); print(json.dumps(dict(terminal=state)),file=log); return
+            if not landing and dist<.85 and speed<1.05:
+                command('land'); landing=True; print('landing',now,here.tolist(),flush=True)
+            if not landing and h>2.15:
+                if now-last>=.25:
+                    scan(a,here); target=path(here,bounds); last=now
+                if dist<2.4: target=goal
+                v=(target-here)*1.65; v*=min(1.,3.9/max(.01,np.linalg.norm(v)))
+                yaw=math.radians(a['heading_deg']); yaw_error=(a['heading_deg']+180)%360-180
+                command('stick',forward=float(v[0]*math.cos(yaw)+v[1]*math.sin(yaw)),right=float(-v[0]*math.sin(yaw)+v[1]*math.cos(yaw)),up=float(np.clip(1.1*(3.6-h),-.9,1.)),yaw_rate=float(np.clip(-1.6*yaw_error,-55,55)),seconds=.75)
+            print(json.dumps(dict(time=now,aircraft=a,target=target.tolist())),file=log)
+            if now-report>=1.8:
+                print('flight',now,here.tolist(),'target',target.tolist(),'agl',h,'speed',round(speed,2),'yaw',a['heading_deg'],flush=True); report=now
+        except (OSError,ValueError) as error: print('link',repr(error),flush=True)
+        time.sleep(max(.025,.13-(time.monotonic()-tick)))
+
+if __name__=='__main__': main()

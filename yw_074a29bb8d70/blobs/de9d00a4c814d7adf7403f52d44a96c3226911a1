@@ -1,0 +1,116 @@
+#!/usr/bin/env python3
+"""Privileged lockstep flight with RGB/depth/lidar safety feedback.
+Map geometry plans passage centres; onboard sensing gates each command.
+Run staged so evidence can be published before the final landing verdict.
+"""
+import argparse, json, math, subprocess, sys
+from pathlib import Path
+import numpy as np
+ROOT=Path(__file__).resolve().parent
+REC=ROOT/'records'; SEN=ROOT/'sensors'
+
+def call(*args):
+    p=subprocess.run(['ht-role',*map(str,args)],capture_output=True,text=True)
+    if p.returncode:
+        raise RuntimeError(f'ht-role {args[0]} failed: {p.stderr.strip()}')
+    return json.loads(p.stdout)
+
+def save(name,obj):
+    (REC/name).write_text(json.dumps(obj,ensure_ascii=False,indent=2)+'\n')
+
+def clearance(p, boxes):
+    return min(math.hypot(max(b['north'][0]-p[0],0,p[0]-b['north'][1]),
+                          max(b['east'][0]-p[1],0,p[1]-b['east'][1])) for b in boxes)
+
+def plan(f):
+    boxes=f['obstacles']; a=f['your_aircraft']['A1']; start=a['start']; goal=a['goal']
+    # Sidewalls run along the whole start-goal interval.
+    walls=[b for b in boxes if b['north'][0]<start[0] and b['north'][1]>goal[0]]
+    west=max(b['east'][1] for b in walls if b['east'][1]<start[1])
+    east=min(b['east'][0] for b in walls if b['east'][0]>start[1])
+    piers=sorted([b for b in boxes if start[0]<b['north'][0]<goal[0]],key=lambda b:b['north'][0])
+    route=[]
+    for b in piers:
+        gaps=[(west,b['east'][0]),(b['east'][1],east)]
+        lo,hi=max(gaps,key=lambda g:g[1]-g[0])
+        if hi-lo<7: raise RuntimeError('Insufficient passage width')
+        centre=(lo+hi)/2
+        route.extend([[b['north'][0]-5,centre,5.0],[b['north'][1]+4,centre,5.0]])
+    route.append([*goal,5.0])
+    previous=[start[0],start[1],5.0]
+    for point in route:
+        for fraction in np.linspace(0,1,201):
+            p=np.array(previous)+(np.array(point)-previous)*fraction
+            if clearance(p,boxes)<3.5: raise RuntimeError('Unsafe planned segment')
+        previous=point
+    return route
+
+def observe(index, target, state):
+    a=state['aircraft'][0]
+    bearing=math.degrees(math.atan2(target[1]-a['east'],target[0]-a['north']))
+    yaw=(bearing-a['heading_deg']+180)%360-180
+    # Camera gimbal covers +/-90 degrees; all route segments point forward.
+    if abs(yaw)>90: raise RuntimeError('Target outside camera gimbal coverage')
+    prefix=SEN/f'frame_{index:04d}'
+    metadata=call('camera','A1','--pitch',0,'--yaw',yaw,
+                  '--output',str(prefix)+'.jpg','--depth',str(prefix)+'.npy')
+    z=np.load(str(prefix)+'.npy')
+    patch=z[155:205,296:344]; valid=patch[patch>0]
+    if len(valid)<patch.size*.8: raise RuntimeError('Insufficient valid metric depth')
+    depth=float(np.quantile(valid,.1))
+    lidar=[o['distance'] for o in a['obstacles']
+           if abs((o['bearing_deg']-bearing+180)%360-180)<20]
+    front=min([depth]+lidar)
+    return dict(depth_m=depth,lidar_forward_m=lidar,front_m=front,
+                rgb=str(prefix.relative_to(ROOT))+'.jpg',
+                depth_file=str(prefix.relative_to(ROOT))+'.npy',camera=metadata)
+
+def main():
+    parser=argparse.ArgumentParser(); parser.add_argument('--through',type=int,default=5)
+    opts=parser.parse_args(); f=json.loads((REC/'flight.json').read_text())
+    route=plan(f); save('route.json',route)
+    progress=REC/'progress.json'
+    done=json.loads(progress.read_text())['completed'] if progress.exists() else 0
+    log=REC/'telemetry.jsonl'
+    index=sum(1 for _ in log.open()) if log.exists() else 0
+    for waypoint in range(done,min(opts.through,len(route))):
+        target=route[waypoint]; last_speed=None
+        while True:
+            s=call('aircraft'); a=s['aircraft'][0]
+            if s.get('verdict') is not None or s.get('phase')!='flying':
+                save('environment_terminal.json',s); return
+            p=[a['north'],a['east'],a['height']]
+            v=[a['velocity_north'],a['velocity_east'],a['velocity_up']]
+            distance=math.dist(p,target); speed=math.sqrt(sum(x*x for x in v))
+            if distance<.55 and speed<.65:
+                save('progress.json',{'completed':waypoint+1,'state':s})
+                print(f'Waypoint {waypoint+1}: time={s["sim_time"]:.2f}, position={p}',flush=True)
+                break
+            if a['contacts'] or a['height']>12 or speed>7 or s['sim_time']>105:
+                call('fly','A1','hover'); save('safety_stop.json',s)
+                raise RuntimeError('Safety envelope exceeded')
+            sensed=observe(index,target,s)
+            # Depth and lidar restrict cruising speed by a braking envelope.
+            allowed=min(3.0,math.sqrt(max(0,2*1.5*(sensed['front_m']-2.8))))
+            if allowed<.4:
+                call('fly','A1','hover');save('safety_stop.json',{'state':s,'sensors':sensed})
+                raise RuntimeError('Observed forward clearance insufficient')
+            predicted=[[p[j]+v[j]*t for j in range(3)] for t in np.linspace(0,1,11)]
+            margin=min(clearance(q,f['obstacles']) for q in predicted)
+            if margin<2.5:
+                call('fly','A1','hover');save('safety_stop.json',s)
+                raise RuntimeError('Predicted map clearance insufficient')
+            row={'state':s,'waypoint':waypoint+1,'target':target,'sensors':sensed,
+                 'map_clearance_m':clearance(p,f['obstacles']),
+                 'predicted_clearance_m':margin,'allowed_speed_m_s':allowed}
+            with log.open('a') as stream: stream.write(json.dumps(row)+'\n')
+            if last_speed is None or abs(allowed-last_speed)>.25:
+                result=call('fly','A1','goto','--north',target[0],'--east',target[1],
+                            '--height',target[2],'--speed',allowed)
+                last_speed=allowed
+            result=call('step','--seconds',.5)
+            with (REC/'steps.jsonl').open('a') as stream: stream.write(json.dumps(result)+'\n')
+            index+=1
+    save('stage_complete.json',call('aircraft'))
+    print('HUTIAN_WAKE: Requested route stage finished; aircraft holding.',flush=True)
+if __name__=='__main__':main()

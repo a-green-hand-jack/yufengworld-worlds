@@ -1,0 +1,9 @@
+# B1 flight observations
+
+Environment scene `s5-dual-choke-downwash-cross`, lockstep, no resets. Limits: 74 s, 11.5 m height, 8 m/s, landing radius 1.8 m.
+
+Own observations and actions: concurrent takeoff, north approach to (17,5.5,3.5), north throat east lane to (8,5.5), east side of pillar to (-5,5.5), west crossover at N=-5 to E=-5.5, south throat exit, goal approach (-23.5,0,2). Command speeds 2.5–3 m/s. Aircraft onboard position control executed waypoints; I reviewed noisy telemetry and lidar every 1–2 simulated seconds, using depth at key transitions. RGB/gimbal calls returned upstream KeyError A1; gimbal changes applied and separate depth-only capture worked. No radar contacts observed; this does not prove exact inter-aircraft separation.
+
+Depth and lidar showed north throat E≈5.5, opposite south throat E≈-5.5 and pillar face near N=2.5. At south crossover t16.7, own lidar north clearance2.9m, south3.9m, west10.1m. Peer pilot-a supplied south pillar face near N=-2.3 and south throat evacuation t9.18. Coordination agreed B1 H3.5 east lane and A1 H7.5 west lane, crossing behind respective pillar ends. I confirmed north throat evacuated before clearing A1 to cross east. Peer statements are handoff evidence, not my direct observations.
+
+At t27.2 (step1359), own measured N=-23.09,E=-0.45,H=2.18, distance to goal0.6m, still airborne. Latest environment sensor snapshot is flight-latest.json. Environment verdict pending; arrival or success must be established by the final environment record. Detailed contemporaneous flight and coordination record: pilot-b issues #2 and #3.

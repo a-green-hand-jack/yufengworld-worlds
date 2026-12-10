@@ -1,0 +1,77 @@
+import json
+import math
+from flight_client import AirspaceClient, get_a1
+
+LOG_PATH = "/hutian/repo/telemetry.jsonl"
+
+
+def log_row(st, cmd_sent=None):
+    rec = {"sim_time": st["sim_time"], "step": st["step"], "phase": st.get("phase"),
+           "verdict": st.get("verdict"), "a1": get_a1(st), "cmd": cmd_sent}
+    with open(LOG_PATH, "a") as f:
+        f.write(json.dumps(rec) + "\n")
+    a = rec["a1"]
+    vn, ve, vu = a["velocity_north"], a["velocity_east"], a["velocity_up"]
+    spd = math.sqrt(vn*vn + ve*ve + vu*vu)
+    gn, ge = a["goal"]
+    print(
+        f"t={st['sim_time']:5.2f} st={a['state']:8s} "
+        f"pos=({a['north']:6.2f},{a['east']:5.2f},{a['height']:4.2f}) agl={a['agl_m']:4.2f} "
+        f"vel=({vn:5.2f},{ve:5.2f},{vu:5.2f}) |v|={spd:4.2f} "
+        f"goal=({gn:6.2f},{ge:5.2f},z={a['goal_ground_m']:4.2f}) d={a['distance_to_goal']:5.2f}"
+    )
+
+
+def main():
+    cli = AirspaceClient()
+    st = cli.status()
+    log_row(st, {"init": True})
+
+    # Send takeoff and advance in 0.2s increments until airborne
+    cmd = {"aircraft": "A1", "action": "takeoff", "step_seconds": 0.2}
+    cli.command(cmd)
+    st = cli.status()
+    log_row(st, cmd)
+
+    while st["sim_time"] < 1.2:
+        a = get_a1(st)
+        if a["state"] != "landed" and a["agl_m"] >= 0.7:
+            break
+        cli.step(0.2)
+        st = cli.status()
+        log_row(st, {"step": 0.2})
+
+    # Immediately start climbing + moving north using velocity command
+    while st["sim_time"] < 2.59:
+        a = get_a1(st)
+        if st.get("verdict") is not None:
+            print("VERDICT:", st["verdict"])
+            break
+        h = a["height"]
+        up_cmd = max(0.0, min(1.5, 1.5 * (3.5 - h)))
+        vn_cmd = 3.7 if up_cmd > 0.5 else 3.9
+        # Gentle east alignment toward goal
+        ge = a["goal"][1]
+        ve_cmd = max(-0.8, min(0.8, 0.3 * (ge - a["east"])))
+        # Cap total commanded speed at 4.0 m/s
+        norm = math.sqrt(vn_cmd**2 + ve_cmd**2 + up_cmd**2)
+        if norm > 4.0:
+            s = 4.0 / norm
+            vn_cmd, ve_cmd, up_cmd = vn_cmd * s, ve_cmd * s, up_cmd * s
+
+        cmd = {
+            "aircraft": "A1",
+            "action": "velocity",
+            "north": round(vn_cmd, 3),
+            "east": round(ve_cmd, 3),
+            "up": round(up_cmd, 3),
+            "seconds": 0.5,
+            "step_seconds": 0.1,
+        }
+        cli.command(cmd)
+        st = cli.status()
+        log_row(st, cmd)
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,36 @@
+import subprocess, json, time, math, numpy as np
+def sh(*a):
+    return subprocess.run(a, capture_output=True, text=True).stdout
+def state():
+    return json.loads(sh('ht-role','aircraft'))['aircraft'][0]
+def depth():
+    sh('ht-role','camera','A1','--pitch','0','--depth','/tmp/dd.npy')
+    return np.load('/tmp/dd.npy')
+H=3.0; V=4.0; log=open('/tmp/fly.log','a')
+t0=time.time()
+while True:
+    s=state()
+    n,e,h,hd=s['north'],s['east'],s['height'],s['heading_deg']
+    if n>41: break
+    d=depth().copy(); d[d<=0.2]=60.0
+    band=d[110:230]
+    col=np.percentile(band,5,axis=0)   # per-column near obstacle
+    col=np.minimum(col,45)
+    sc=np.zeros(640)
+    for c in range(0,640):
+        w=int(min(120,max(12,1.6/max(col[c],2)*320)))
+        sc[c]=col[max(0,c-w):c+w].min()
+    # smooth preference for center + goal
+    best=sc.max()
+    cand=np.where(sc>=min(0.75*best,best-2))[0]
+    c=cand[np.argmin(abs(cand-320))]
+    ang=math.degrees(math.atan((c-320)/320))
+    fwd=sc[300:340].min()
+    sp=V*min(1.0,max(0.15,(fwd-2.5)/6)) if abs(ang)<35 else 0.8
+    brg=math.radians(hd+ang)
+    vn,ve=sp*math.cos(brg),sp*math.sin(brg)
+    vu=max(-1,min(1,(H-h)*0.8))
+    sh('ht-role','fly','A1','velocity','--north',f'{vn:.2f}','--east',f'{ve:.2f}','--up',f'{vu:.2f}','--seconds','1.0')
+    log.write(f'{s["sim_time"] if "sim_time" in s else 0} n={n:.1f} e={e:.1f} h={h:.1f} hd={hd:.0f} ang={ang:.0f} best={best:.1f} fwd={fwd:.1f} sp={sp:.1f}\n'); log.flush()
+    print(f'n={n:.1f} e={e:.1f} h={h:.1f} hd={hd:.0f} ang={ang:.0f} best={best:.1f} fwd={fwd:.1f} sp={sp:.1f}',flush=True)
+sh('ht-role','fly','A1','goto','--north','48','--east','0','--height','3','--speed','3')

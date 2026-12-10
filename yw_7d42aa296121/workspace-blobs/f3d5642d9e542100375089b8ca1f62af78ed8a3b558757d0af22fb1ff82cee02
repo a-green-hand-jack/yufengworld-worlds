@@ -1,0 +1,307 @@
+#!/usr/bin/env python3
+"""Closed-loop corridor flight controller for pilot-a (aircraft A1)."""
+import argparse
+import json
+import math
+import subprocess
+import sys
+
+
+def load_obstacles(path="/tmp/flight.json"):
+    with open(path) as f:
+        data = json.load(f)
+    return data["obstacles"]
+
+
+def get_aircraft_state():
+    out = subprocess.check_output(["ht-role", "aircraft"], text=True)
+    data = json.loads(out)
+    ac = data["aircraft"][0]
+    return data, ac
+
+
+def fly_velocity(vn, ve, vu, cmd_seconds, step_seconds):
+    cmd = [
+        "ht-role", "fly", "A1", "velocity",
+        "--north", f"{vn:.3f}",
+        "--east", f"{ve:.3f}",
+        "--up", f"{vu:.3f}",
+        "--seconds", f"{cmd_seconds:.2f}",
+        "--step-seconds", f"{step_seconds:.2f}",
+    ]
+    out = subprocess.check_output(cmd, text=True)
+    return json.loads(out)
+
+
+def fly_land(step_seconds):
+    cmd = [
+        "ht-role", "fly", "A1", "land",
+        "--step-seconds", f"{step_seconds:.2f}",
+    ]
+    out = subprocess.check_output(cmd, text=True)
+    return json.loads(out)
+
+
+def step_sim(step_seconds):
+    out = subprocess.check_output(
+        ["ht-role", "step", "--seconds", f"{step_seconds:.2f}"], text=True
+    )
+    return json.loads(out)
+
+
+def clamp(x, lo, hi):
+    return max(lo, min(hi, x))
+
+
+def min_wall_clearance_and_repulsion(n, e, h, obstacles, margin=2.0):
+    min_dist = 999.0
+    rep_n, rep_e = 0.0, 0.0
+    for obs in obstacles:
+        if h < obs["bottom"] or h > obs["top"]:
+            continue
+        cn = clamp(n, obs["north"][0], obs["north"][1])
+        ce = clamp(e, obs["east"][0], obs["east"][1])
+        dn = n - cn
+        de = e - ce
+        dist = math.hypot(dn, de)
+        if dist < min_dist:
+            min_dist = dist
+        if 1e-6 < dist < margin:
+            strength = 2.0 * (margin - dist) / margin
+            rep_n += strength * (dn / dist)
+            rep_e += strength * (de / dist)
+    return min_dist, rep_n, rep_e
+
+
+def segment_velocity(
+    n, e, h, vn, ve, vu,
+    p0, p1, h_target,
+    v_cruise, v_end, a_brake,
+    ct_int, z_int, dt,
+    obstacles,
+):
+    dn_seg = p1[0] - p0[0]
+    de_seg = p1[1] - p0[1]
+    seg_len = math.hypot(dn_seg, de_seg)
+    if seg_len < 1e-6:
+        # Point hold mode
+        err_n = p1[0] - n
+        err_e = p1[1] - e
+        dist = math.hypot(err_n, err_e)
+        # Integral for wind cancellation in hover
+        ct_int[0] = clamp(ct_int[0] + err_n * dt, -2.5, 2.5)
+        ct_int[1] = clamp(ct_int[1] + err_e * dt, -2.5, 2.5)
+        vn_des = 1.6 * err_n + 0.45 * ct_int[0] - 0.35 * vn
+        ve_des = 1.6 * err_e + 0.45 * ct_int[1] - 0.35 * ve
+        sp = math.hypot(vn_des, ve_des)
+        if sp > v_cruise:
+            vn_des *= v_cruise / sp
+            ve_des *= v_cruise / sp
+    else:
+        un = dn_seg / seg_len
+        ue = de_seg / seg_len
+        # Perpendicular (left of travel)
+        pn = -ue
+        pe = un
+
+        # Vector from current pos to p1
+        rn = p1[0] - n
+        re = p1[1] - e
+        s_rem = rn * un + re * ue
+        e_ct = rn * pn + re * pe
+        v_act_ct = vn * pn + ve * pe
+
+        ct_int[0] = clamp(ct_int[0] + e_ct * dt, -2.0, 2.0)
+
+        if s_rem >= 0.0:
+            v_brake = math.sqrt(v_end * v_end + 2.0 * a_brake * s_rem)
+            v_along = min(v_cruise, v_brake)
+        else:
+            v_along = clamp(1.5 * s_rem, -2.0, 0.0)
+
+        v_ct = clamp(1.8 * e_ct + 0.45 * ct_int[0] - 0.25 * v_act_ct, -2.5, 2.5)
+
+        vn_des = v_along * un + v_ct * pn
+        ve_des = v_along * ue + v_ct * pe
+
+    # Vertical control
+    err_z = h_target - h
+    z_int[0] = clamp(z_int[0] + err_z * dt, -2.0, 2.0)
+    vu_des = clamp(1.6 * err_z + 0.35 * z_int[0] - 0.2 * vu, -1.8, 2.2)
+
+    # Hard altitude safety cap (never approach A2 at 8.5m or ceiling 11.5m)
+    if h > 5.4:
+        vu_des = min(vu_des, -1.2)
+
+    # Wall clearance check & gentle repulsion
+    min_wall, rep_n, rep_e = min_wall_clearance_and_repulsion(n, e, h, obstacles, margin=2.0)
+    vn_des += rep_n
+    ve_des += rep_e
+
+    # Speed safety cap (limit is 8.5 m/s; keep <= 5.8 m/s commanded, brake if actual > 6.3)
+    act_speed = math.sqrt(vn * vn + ve * ve + vu * vu)
+    cap = 4.8 if act_speed > 6.3 else 5.8
+    cmd_speed = math.sqrt(vn_des * vn_des + ve_des * ve_des + vu_des * vu_des)
+    if cmd_speed > cap:
+        scale = cap / cmd_speed
+        vn_des *= scale
+        ve_des *= scale
+        vu_des *= scale
+
+    return vn_des, ve_des, vu_des, min_wall
+
+
+def run_segment(
+    name, p0, p1, h_target, v_cruise, v_end, a_brake,
+    stop_fn, dt=0.25, max_steps=120, obstacles=None,
+):
+    ct_int = [0.0, 0.0]
+    z_int = [0.0]
+    print(f"=== SEGMENT {name}: {p0} -> {p1} H={h_target} ===")
+    for i in range(max_steps):
+        data, ac = get_aircraft_state()
+        if data.get("phase") != "flying" or data.get("verdict") is not None:
+            print(f"[STOP] phase={data.get('phase')} verdict={data.get('verdict')}")
+            return data, ac
+        t = data["sim_time"]
+        n, e, h = ac["north"], ac["east"], ac["height"]
+        vn, ve, vu = ac["velocity_north"], ac["velocity_east"], ac["velocity_up"]
+        spd = math.sqrt(vn * vn + ve * ve + vu * vu)
+        h_spd = math.hypot(vn, ve)
+        min_wall, _, _ = min_wall_clearance_and_repulsion(n, e, h, obstacles, margin=2.0)
+
+        if i % 2 == 0 or stop_fn(ac):
+            contacts = ac.get("contacts", [])
+            c_str = f" contacts={contacts}" if contacts else ""
+            print(
+                f"t={t:5.2f} pos=({n:6.2f},{e:6.2f},{h:4.2f}) "
+                f"vel=({vn:5.2f},{ve:5.2f},{vu:5.2f}) spd={spd:4.2f} "
+                f"wall={min_wall:4.2f} d_goal={ac['distance_to_goal']:5.2f}{c_str}",
+                flush=True,
+            )
+
+        if stop_fn(ac):
+            print(f"=== SEGMENT {name} COMPLETE at t={t:.2f} ===")
+            return data, ac
+
+        vn_c, ve_c, vu_c, _ = segment_velocity(
+            n, e, h, vn, ve, vu,
+            p0, p1, h_target,
+            v_cruise, v_end, a_brake,
+            ct_int, z_int, dt,
+            obstacles,
+        )
+        res = fly_velocity(vn_c, ve_c, vu_c, cmd_seconds=1.5, step_seconds=dt)
+        if res.get("events"):
+            print(f"[EVENTS at t={res.get('sim_time')}]: {res['events']}", flush=True)
+    return get_aircraft_state()
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--leg", type=int, required=True, choices=[1, 2, 3])
+    parser.add_argument("--dt", type=float, default=0.25)
+    args = parser.parse_args()
+    obstacles = load_obstacles()
+
+    if args.leg == 1:
+        # Leg 1a: (-24, 0) -> (-13.5, -9.0) at H=4.5
+        data, ac = get_aircraft_state()
+        p_start = (ac["north"], ac["east"])
+        run_segment(
+            "1a_south_approach",
+            p_start, (-13.5, -9.0), 4.5,
+            v_cruise=5.4, v_end=3.2, a_brake=2.0,
+            stop_fn=lambda a: (a["north"] >= -14.2 and abs(a["east"] - (-9.0)) <= 1.2)
+            or math.hypot(a["north"] - (-13.5), a["east"] - (-9.0)) <= 1.3,
+            dt=args.dt, max_steps=80, obstacles=obstacles,
+        )
+        # Leg 1b: (-13.5, -9.0) -> (0.0, -9.0) at H=4.5
+        run_segment(
+            "1b_south_corridor",
+            (-13.5, -9.0), (0.0, -9.0), 4.5,
+            v_cruise=5.0, v_end=1.4, a_brake=2.0,
+            stop_fn=lambda a: a["north"] >= -1.2 and abs(a["east"] - (-9.0)) <= 1.6,
+            dt=args.dt, max_steps=80, obstacles=obstacles,
+        )
+
+    elif args.leg == 2:
+        # Leg 2a: (0.0, -9.0) -> (0.0, +8.6) at H=4.5 (brake early for +1.35 East tailwind!)
+        run_segment(
+            "2a_middle_corridor",
+            (0.0, -9.0), (0.0, 8.6), 4.5,
+            v_cruise=5.0, v_end=1.2, a_brake=1.6,
+            stop_fn=lambda a: a["east"] >= 7.8 and abs(a["north"]) <= 1.5,
+            dt=args.dt, max_steps=100, obstacles=obstacles,
+        )
+        # Leg 2b: (0.0, +9.0) -> (+12.5, +9.0) at H=4.5 (clear North exit N > +11.5)
+        run_segment(
+            "2b_north_corridor",
+            (0.0, 9.0), (12.5, 9.0), 4.5,
+            v_cruise=5.4, v_end=4.5, a_brake=2.0,
+            stop_fn=lambda a: a["north"] >= 11.8,
+            dt=args.dt, max_steps=80, obstacles=obstacles,
+        )
+
+    elif args.leg == 3:
+        # Leg 3a: current -> (+24.0, 0.0) descending gently to H=2.0
+        data, ac = get_aircraft_state()
+        p_start = (ac["north"], ac["east"])
+        run_segment(
+            "3a_final_approach",
+            p_start, (24.0, 0.0), 2.0,
+            v_cruise=5.2, v_end=0.0, a_brake=1.6,
+            stop_fn=lambda a: math.hypot(a["north"] - 24.0, a["east"]) <= 1.1
+            and math.hypot(a["velocity_north"], a["velocity_east"]) <= 1.2,
+            dt=args.dt, max_steps=100, obstacles=obstacles,
+        )
+        # Leg 3b: Hover stabilize directly over (+24.0, 0.0) at H=1.5
+        stable_count = [0]
+
+        def hover_done(a):
+            d = math.hypot(a["north"] - 24.0, a["east"])
+            hs = math.hypot(a["velocity_north"], a["velocity_east"])
+            vs = abs(a["velocity_up"])
+            if d < 0.45 and hs < 0.25 and vs < 0.25 and abs(a["height"] - 1.5) < 0.35:
+                stable_count[0] += 1
+            else:
+                stable_count[0] = 0
+            return stable_count[0] >= 2
+
+        run_segment(
+            "3b_hover_stabilize",
+            (24.0, 0.0), (24.0, 0.0), 1.5,
+            v_cruise=2.0, v_end=0.0, a_brake=1.5,
+            stop_fn=hover_done,
+            dt=args.dt, max_steps=40, obstacles=obstacles,
+        )
+        # Leg 3c: Controlled descent to H=0.65 while holding (24.0, 0.0) against wind
+        run_segment(
+            "3c_controlled_descent",
+            (24.0, 0.0), (24.0, 0.0), 0.65,
+            v_cruise=1.5, v_end=0.0, a_brake=1.5,
+            stop_fn=lambda a: a["height"] <= 0.78
+            and math.hypot(a["north"] - 24.0, a["east"]) < 0.65
+            and math.hypot(a["velocity_north"], a["velocity_east"]) < 0.35,
+            dt=args.dt, max_steps=30, obstacles=obstacles,
+        )
+        # Leg 3d: Land command and step until arrived
+        print("=== SEGMENT 3d_touchdown ===")
+        res = fly_land(step_seconds=0.5)
+        print(f"land cmd result: {res}", flush=True)
+        for _ in range(30):
+            data, ac = get_aircraft_state()
+            print(
+                f"t={data['sim_time']:5.2f} state={ac['state']} arrived={ac['arrived']} "
+                f"pos=({ac['north']:.2f},{ac['east']:.2f},{ac['height']:.2f}) "
+                f"vel=({ac['velocity_north']:.2f},{ac['velocity_east']:.2f},{ac['velocity_up']:.2f}) "
+                f"d_goal={ac['distance_to_goal']:.2f}",
+                flush=True,
+            )
+            if ac["arrived"] or ac["state"] == "landed" or data.get("verdict") is not None:
+                break
+            step_sim(0.5)
+
+
+if __name__ == "__main__":
+    main()

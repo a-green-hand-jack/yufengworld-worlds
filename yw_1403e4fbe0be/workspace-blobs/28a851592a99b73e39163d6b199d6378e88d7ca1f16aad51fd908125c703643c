@@ -1,0 +1,23 @@
+#!/usr/bin/env python3
+"""Run authorized ht-role operations and preserve the flight's observed record."""
+import datetime
+import json
+import pathlib
+import subprocess
+import sys
+
+root = pathlib.Path(__file__).resolve().parent
+proc = subprocess.run(['ht-role', *sys.argv[1:]], capture_output=True, text=True)
+entry = {'utc': datetime.datetime.now(datetime.timezone.utc).isoformat(), 'args': sys.argv[1:], 'returncode': proc.returncode}
+try:
+    entry['response'] = json.loads(proc.stdout)
+except json.JSONDecodeError:
+    entry['stdout'] = proc.stdout
+if proc.stderr:
+    entry['stderr'] = proc.stderr
+with (root / 'records/flight.jsonl').open('a') as stream:
+    stream.write(json.dumps(entry, ensure_ascii=False) + '\n')
+print(proc.stdout, end='')
+if proc.stderr:
+    print(proc.stderr, file=sys.stderr, end='')
+sys.exit(proc.returncode)

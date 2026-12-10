@@ -1,0 +1,262 @@
+#!/usr/bin/env python3
+"""A1 lockstep switchback pilot. Call with scan, route, or land."""
+
+import argparse
+import json
+import math
+from pathlib import Path
+import subprocess
+
+import numpy as np
+
+
+AIRCRAFT = 'A1'
+HEIGHT = 2.65
+STEP = 0.60
+ARTIFACTS = Path('a1-flight')
+
+
+def role(*args):
+    result = subprocess.run(['ht-role', *map(str, args)], check=True,
+                            capture_output=True, text=True, timeout=35)
+    return json.loads(result.stdout)
+
+
+def record(kind, **data):
+    ARTIFACTS.mkdir(exist_ok=True)
+    entry = {'kind': kind, **data}
+    with (ARTIFACTS / 'flight.jsonl').open('a') as log:
+        log.write(json.dumps(entry, ensure_ascii=False) + '\n')
+    if kind != 'state':
+        print(json.dumps(entry, ensure_ascii=False), flush=True)
+
+
+def state():
+    report = role('aircraft')
+    aircraft = next(item for item in report['aircraft'] if item['aircraft'] == AIRCRAFT)
+    sample = {key: value for key, value in aircraft.items() if key not in ('contacts', 'obstacles')}
+    sample.update(sim_time=report['sim_time'], phase=report['phase'], verdict=report['verdict'])
+    record('state', **sample)
+    return sample
+
+
+def pos(sample):
+    return np.array([sample['north'], sample['east'], sample['height']])
+
+
+def vel(sample):
+    return np.array([sample['velocity_north'], sample['velocity_east'], sample['velocity_up']])
+
+
+def wrap(angle):
+    return (angle + 180) % 360 - 180
+
+
+def capped(vector, limit):
+    return vector * min(1, limit / max(1e-6, np.linalg.norm(vector)))
+
+
+class Pilot:
+    def __init__(self):
+        self.flight = role('flight')
+        if self.flight['clock'] != 'lockstep':
+            raise RuntimeError('This controller requires lockstep')
+        self.rules = self.flight['rules']
+        self.walls = self.flight['obstacles']
+        self.barriers = sorted(wall['north'] for wall in self.walls
+                               if wall['east'][0] < 0 < wall['east'][1]
+                               and self.flight['your_aircraft'][AIRCRAFT]['start'][0]
+                               < wall['north'][0]
+                               < self.flight['your_aircraft'][AIRCRAFT]['goal'][0])
+        if len(self.barriers) != 3 or self.flight['gates']:
+            raise RuntimeError('Unexpected flight geometry')
+        inner, outer = sorted({abs(wall['east'][0]) for wall in self.walls
+                               if wall['east'][0] in (-11.0, -5.4, 11.0)})
+        self.lane_east = (inner + outer) / 2
+        self.camera = self.flight['your_aircraft'][AIRCRAFT]['sensors']['camera']
+
+    def clearance(self, point):
+        return min(math.hypot(max(wall['north'][0] - point[0], 0, point[0] - wall['north'][1]),
+                              max(wall['east'][0] - point[1], 0, point[1] - wall['east'][1]))
+                   for wall in self.walls)
+
+    def guard(self, sample):
+        if sample['phase'] != 'flying' or sample['state'] != 'flying':
+            raise RuntimeError(f"A1 not airborne: {sample['phase']}, {sample['state']}")
+        if sample['sim_time'] >= self.rules['time_limit_s'] - 3.2:
+            raise RuntimeError('Reserved the last 3.2 s for landing')
+        if self.clearance(pos(sample)) < 0.95:
+            raise RuntimeError('Insufficient wall clearance')
+        if not 1.15 < sample['height'] < self.rules['height_limit_m'] - 0.8:
+            raise RuntimeError('Outside navigation altitude envelope')
+        if np.linalg.norm(vel(sample)) > self.rules['speed_limit_m_s'] - 0.55:
+            raise RuntimeError('Outside navigation speed envelope')
+
+    def velocity(self, vector, seconds=STEP):
+        return role('fly', AIRCRAFT, 'velocity', '--north', f'{vector[0]:.3f}',
+                    '--east', f'{vector[1]:.3f}', '--up', f'{vector[2]:.3f}',
+                    '--seconds', 2.4, '--step-seconds', seconds)
+
+    def go(self, north, east):
+        target = np.array([north, east, HEIGHT])
+        sample = state()
+        start = pos(sample)
+        for ratio in np.linspace(0, 1, 41):
+            if self.clearance(start + ratio * (target - start)) < 1.55:
+                raise RuntimeError(f'Unsafe nominal chord from {start} to {target}')
+        record('waypoint', target=target.tolist(), sim_time=sample['sim_time'])
+        delta = target[:2] - start[:2]
+        tangent = delta / max(np.linalg.norm(delta), 1e-6)
+        estimate, smooth_vel = start, vel(sample)
+        for _ in range(100):
+            self.guard(sample)
+            error = target - estimate
+            remaining = np.linalg.norm(error[:2])
+            if (np.linalg.norm(target[:2] - pos(sample)[:2]) <= 0.42
+                    and np.linalg.norm(vel(sample)[:2]) <= 0.48
+                    and abs(error[2]) <= 0.35 and abs(vel(sample)[2]) <= 0.4):
+                record('waypoint_reached', sim_time=sample['sim_time'], position=pos(sample).tolist(),
+                       clearance_m=round(self.clearance(pos(sample)), 2))
+                return sample
+            along = np.dot(error[:2], tangent)
+            lateral = error[:2] - along * tangent
+            along_speed = np.clip(1.65 * along, -3.8, 3.8)
+            along_speed = math.copysign(min(abs(along_speed), math.sqrt(3.3 * abs(along))), along_speed)
+            desired = tangent * along_speed + 1.65 * lateral
+            desired = capped(desired, 3.8 if remaining > 1.0 else 1.65)
+            horizontal = capped(desired + 0.24 * (desired - smooth_vel[:2]), 4.25)
+            vertical = np.clip(1.4 * error[2] - 0.22 * smooth_vel[2], -0.75, 0.75)
+            self.velocity(np.r_[horizontal, vertical])
+            previous = sample
+            sample = state()
+            elapsed = sample['sim_time'] - previous['sim_time']
+            if elapsed <= 0 and sample['phase'] == 'flying':
+                raise RuntimeError('Lockstep did not advance')
+            estimate = 0.18 * (estimate + elapsed * vel(previous)) + 0.82 * pos(sample)
+            smooth_vel = 0.28 * smooth_vel + 0.72 * vel(sample)
+        raise RuntimeError('Waypoint failed to converge')
+
+    def scan(self, index, side):
+        sample = state()
+        self.guard(sample)
+        front, end = self.barriers[index - 1]
+        back = end - 2.0
+        probe_east = side * (8.8 if index == 1 else self.lane_east)
+        heading = sample['heading_deg']
+        yaw = wrap(math.degrees(math.atan2(probe_east - sample['east'], back - sample['north'])) - heading)
+        if abs(yaw) > 84:
+            role('fly', AIRCRAFT, 'turn', '--heading', 0, '--yaw-rate', 110, '--step-seconds', 1.65)
+            sample = state()
+            self.guard(sample)
+            heading = sample['heading_deg']
+            yaw = wrap(math.degrees(math.atan2(probe_east - sample['east'], back - sample['north'])) - heading)
+        if abs(yaw) > 84:
+            raise RuntimeError('Camera cannot look along the probe')
+        label = f'{index}-{ "east" if side > 0 else "west" }'
+        depth_path = ARTIFACTS / f'{label}.npy'
+        rgb_path = ARTIFACTS / f'{label}.jpg'
+        image = role('camera', AIRCRAFT, '--pitch', 0, '--yaw', yaw,
+                     '--depth', depth_path, '--output', rgb_path)
+        depth = np.load(depth_path, allow_pickle=False)
+        if depth.shape != (self.camera['height'], self.camera['width']) or image['bytes'] < 500:
+            raise RuntimeError('Invalid synchronized camera capture')
+
+        intrinsic = np.array(self.camera['intrinsic_cv'])
+        yaw_rad = math.radians(heading + image['camera_yaw_deg'])
+        body_yaw = math.radians(heading)
+        mount = self.camera['mount_xyz']
+        camera_north = sample['north'] + math.cos(body_yaw) * mount[0]
+        camera_east = sample['east'] + math.sin(body_yaw) * mount[0]
+        row = round(intrinsic[1, 2])
+        forward = np.array([math.cos(yaw_rad), math.sin(yaw_rad)])
+        right = np.array([-math.sin(yaw_rad), math.cos(yaw_rad)])
+        north_component = []
+        for offset in np.linspace(-0.23 if index == 1 else -0.7, 0.23 if index == 1 else 0.7, 7):
+            ray = np.array([back - camera_north, probe_east + offset - camera_east])
+            ray_z = np.dot(ray, forward)
+            if ray_z <= 0:
+                raise RuntimeError('Probe lies behind the camera')
+            column = round(intrinsic[0, 2] + intrinsic[0, 0] * np.dot(ray, right) / ray_z)
+            if not 4 <= column < depth.shape[1] - 4:
+                raise RuntimeError('Probe lies outside the image')
+            patch = depth[row - 7:row + 8, column - 2:column + 3]
+            valid = patch[np.isfinite(patch) & (patch > 0)]
+            if len(valid) >= patch.size * 0.8:
+                north_component.append(camera_north + float(np.median(valid)) * ray[0] / ray_z)
+        blocked = sum(abs(hit - back) <= 0.65 for hit in north_component)
+        through = sum(hit >= end + 0.65 for hit in north_component)
+        classification = 'blind' if blocked >= 5 else 'open' if through >= 5 else 'unknown'
+        record('scan', stage=index, side='east' if side > 0 else 'west', label=classification,
+               sim_time=sample['sim_time'], position=pos(sample).tolist(), body_heading_deg=heading,
+               gimbal_yaw_deg=round(yaw, 2), entrance_north=front, expected_blind_face_north=back,
+               exit_north=end, measured_hit_north=[round(hit, 2) for hit in north_component],
+               rgb=str(rgb_path), depth=str(depth_path))
+        return classification
+
+    def select(self, index, first_side):
+        results = {}
+        for side in (first_side, -first_side):
+            if index > 1:
+                bay = (self.barriers[index - 2][1] + self.barriers[index - 1][0]) / 2
+                sample = state()
+                if math.hypot(sample['north'] - bay, sample['east'] - side * self.lane_east) > 0.45:
+                    self.go(bay, side * self.lane_east)
+            results[side] = self.scan(index, side)
+        if sorted(results.values()) != ['blind', 'open']:
+            raise RuntimeError(f'No unambiguous opening at barrier {index}: {results}')
+        return next(side for side, label in results.items() if label == 'open')
+
+    def route(self):
+        side = self.select(1, -1)
+        self.go(self.barriers[0][0] - 4.2, side * self.lane_east)
+        for index, (_, end) in enumerate(self.barriers, 1):
+            following = self.barriers[index][0] if index < len(self.barriers) else 54.5
+            self.go((end + following) / 2, side * self.lane_east)
+            record('barrier_crossed', stage=index, side='east' if side > 0 else 'west')
+            if index < len(self.barriers):
+                side = self.select(index + 1, side)
+                sample = state()
+                if abs(sample['east'] - side * self.lane_east) > 0.45:
+                    self.go((end + following) / 2, side * self.lane_east)
+        self.go(*self.flight['your_aircraft'][AIRCRAFT]['goal'])
+        record('ready_to_land', aircraft=AIRCRAFT)
+
+    def land(self):
+        sample = state()
+        if (sample['distance_to_goal'] > 0.55 or np.linalg.norm(vel(sample)) > 0.65
+                or sample['phase'] != 'flying' or not 1.4 < sample['height'] < 3.3):
+            raise RuntimeError('Landing conditions not met')
+        record('landing_command', sim_time=sample['sim_time'], position=pos(sample).tolist())
+        result = role('fly', AIRCRAFT, 'land', '--step-seconds', 0.8)
+        for _ in range(14):
+            record('landing_step', **result)
+            sample = state()
+            if sample['phase'] != 'flying' or sample['arrived']:
+                record('final_observation', **sample)
+                return
+            result = role('step', '--seconds', 0.3)
+        raise RuntimeError('Landing did not finish within the observation window')
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('mode', choices=['scan', 'route', 'land'])
+    mode = parser.parse_args().mode
+    pilot = Pilot()
+    try:
+        if mode == 'scan':
+            pilot.select(1, -1)
+        else:
+            getattr(pilot, mode)()
+    except (RuntimeError, subprocess.SubprocessError) as exc:
+        record('abort', error=str(exc))
+        if mode != 'scan':
+            try:
+                role('fly', AIRCRAFT, 'hover')
+            except subprocess.SubprocessError:
+                pass
+        raise
+
+
+if __name__ == '__main__':
+    main()

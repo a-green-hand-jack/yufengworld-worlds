@@ -1,0 +1,41 @@
+import json,subprocess,math,sys
+import numpy as np
+P=np.array([(0,0,2.8),(9,-3.2,2.8),(17,-3.2,2.8),(22,3.2,5.2),(31,3.2,5.2),(35,-3.2,3.0),(44,-3.2,3.0),(51,0,2.0)],float)
+V=float(sys.argv[1]) if len(sys.argv)>1 else 4.0
+def st():
+    a=json.loads(subprocess.check_output(['ht-role','aircraft']))
+    return a['aircraft'][0],a
+def pos(a): return np.array([a['north'],a['east'],a['height']])
+seg=0; integ=np.zeros(3); dt=0.2
+log=open('/hutian/work/log.txt','w')
+while True:
+    a,full=st()
+    if full.get('verdict') or a['state'] not in('flying','hovering') and a['state']!='flying': print(a['state'],full.get('verdict'));break
+    p=pos(a)
+    # project onto polyline: advance seg
+    while seg<len(P)-2:
+        d=P[seg+1]-P[seg]; t=np.dot(p-P[seg],d)/np.dot(d,d)
+        if t>=1: seg+=1
+        else: break
+    d=P[seg+1]-P[seg]; L=np.linalg.norm(d); u=d/L
+    t=np.dot(p-P[seg],u)
+    foot=P[seg]+u*max(t,0)
+    carrot_s=min(max(t,0)+2.0,L)
+    carrot=P[seg]+u*carrot_s
+    err=carrot-p
+    cross=foot-p  # cross-track correction
+    v=u*V+1.5*(foot-p)
+    integ+=0.3*(foot-p)*dt
+    integ=np.clip(integ,-1.5,1.5)
+    v=v+integ
+    # last segment: slow near goal
+    if seg==len(P)-2:
+        dist=np.linalg.norm(P[-1][:2]-p[:2]); v[:2]=v[:2]*min(1,max(dist/6,0.3))
+        if dist<1.0: break
+    n=np.linalg.norm(v[:2]); 
+    if n>V*1.3: v[:2]*=V*1.3/n
+    v[2]=np.clip(v[2],-1.5,1.5)
+    log.write(f"{full['sim_time']:.1f} seg{seg} p={p.round(2)} v=({a['velocity_north']:.1f},{a['velocity_east']:.1f},{a['velocity_up']:.1f}) cmd={v.round(2)}\n");log.flush()
+    out=subprocess.check_output(['ht-role','fly','A1','velocity','--north',f'{v[0]:.3f}','--east',f'{v[1]:.3f}','--up',f'{v[2]:.3f}','--seconds','0.5','--step-seconds',str(dt)])
+    if b'crash' in out.lower() or b'collision' in out.lower(): print(out); 
+print('done',a['north'],a['east'],a['height'])

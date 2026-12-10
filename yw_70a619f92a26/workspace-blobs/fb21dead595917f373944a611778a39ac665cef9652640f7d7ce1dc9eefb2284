@@ -1,0 +1,162 @@
+import json
+import math
+from flight_client import AirspaceClient, get_a1
+
+LOG_PATH = "/hutian/repo/telemetry.jsonl"
+OMEGA = 2.0 * math.pi / 18.0
+
+
+def log_row(st, cmd_sent=None):
+    rec = {
+        "sim_time": st["sim_time"],
+        "step": st["step"],
+        "phase": st.get("phase"),
+        "verdict": st.get("verdict"),
+        "a1": get_a1(st),
+        "cmd": cmd_sent,
+    }
+    with open(LOG_PATH, "a") as f:
+        f.write(json.dumps(rec) + "\n")
+
+
+def main():
+    cli = AirspaceClient()
+    st = cli.status()
+    a = get_a1(st)
+
+    # Filtered state estimates
+    n_est, e_est, h_est = a["north"], a["east"], a["height"]
+    vn_est, ve_est, vu_est = a["velocity_north"], a["velocity_east"], a["velocity_up"]
+
+    # Disturbance (actual - cmd) low-pass estimates
+    werr_n, werr_e, werr_u = 0.0, 0.0, 0.0
+    int_n, int_e, int_h = 0.0, 0.0, 0.0
+    last_cmd = None
+    last_t = st["sim_time"]
+    dt = 0.1
+
+    goal_prev = (st["sim_time"], a["goal"][0], a["goal"][1])
+
+    while st["sim_time"] < 24.0:
+        if st.get("verdict") is not None:
+            print("VERDICT:", st["verdict"])
+            break
+
+        a = get_a1(st)
+        t = st["sim_time"]
+        dt_actual = max(0.05, t - last_t) if t > last_t else dt
+        last_t = t
+
+        # Kinematic prediction + measurement update
+        alpha_p = 0.55
+        alpha_v = 0.65
+        n_est = (1 - alpha_p) * (n_est + vn_est * dt_actual) + alpha_p * a["north"]
+        e_est = (1 - alpha_p) * (e_est + ve_est * dt_actual) + alpha_p * a["east"]
+        h_est = (1 - alpha_p) * (h_est + vu_est * dt_actual) + alpha_p * a["height"]
+        vn_est = (1 - alpha_v) * vn_est + alpha_v * a["velocity_north"]
+        ve_est = (1 - alpha_v) * ve_est + alpha_v * a["velocity_east"]
+        vu_est = (1 - alpha_v) * vu_est + alpha_v * a["velocity_up"]
+
+        if last_cmd is not None:
+            aw = 0.22
+            werr_n = (1 - aw) * werr_n + aw * (a["velocity_north"] - last_cmd["north"])
+            werr_e = (1 - aw) * werr_e + aw * (a["velocity_east"] - last_cmd["east"])
+            werr_u = (1 - aw) * werr_u + aw * (a["velocity_up"] - last_cmd["up"])
+
+        gn, ge = a["goal"]
+        # Analytical velocity from fitted model, verified against finite diff
+        vgn = 0.50
+        vge = -2.2 * OMEGA * math.sin(OMEGA * t)
+        if t - goal_prev[0] >= 0.09:
+            fd_n = (gn - goal_prev[1]) / (t - goal_prev[0])
+            fd_e = (ge - goal_prev[2]) / (t - goal_prev[0])
+            if abs(fd_n - vgn) > 0.15 or abs(fd_e - vge) > 0.20:
+                print(f"WARN goal vel mismatch: model=({vgn:.2f},{vge:.2f}) fd=({fd_n:.2f},{fd_e:.2f})")
+            goal_prev = (t, gn, ge)
+
+        # Target lead point for upcoming landing
+        lead_n = 0.70
+        lead_e = 0.60 * vge
+        n_ref = gn + lead_n
+        e_ref = ge + lead_e
+
+        err_n = n_ref - n_est
+        err_e = e_ref - e_est
+        dist_ref = math.hypot(err_n, err_e)
+        dist_goal = math.hypot(gn - n_est, ge - e_est)
+
+        spd = math.sqrt(a["velocity_north"]**2 + a["velocity_east"]**2 + a["velocity_up"]**2)
+
+        print(
+            f"t={t:5.2f} pos=({n_est:5.2f},{e_est:5.2f},{h_est:4.2f}) agl={a['agl_m']:4.2f} "
+            f"vel=({vn_est:5.2f},{ve_est:5.2f},{vu_est:5.2f}) |v|={spd:4.2f} "
+            f"goal=({gn:5.2f},{ge:5.2f}) err_ref=({err_n:+.2f},{err_e:+.2f}) "
+            f"d_g={dist_goal:4.2f} werr=({werr_n:+.2f},{werr_e:+.2f},{werr_u:+.2f})"
+        )
+
+        # Check ready-to-land pause condition
+        if h_est <= 0.85 and a["agl_m"] <= 0.80 and dist_ref <= 0.35 and abs(vu_est) <= 0.30:
+            print(f"ALIGNED FOR FINAL LANDING at t={t:.2f} s! agl={a['agl_m']:.2f}, err_ref=({err_n:+.2f},{err_e:+.2f}), d_goal={dist_goal:.2f}")
+            break
+
+        # Position integral when close
+        if dist_ref < 1.5:
+            int_n = max(-0.4, min(0.4, int_n + 0.30 * err_n * dt_actual))
+            int_e = max(-0.4, min(0.4, int_e + 0.30 * err_e * dt_actual))
+        else:
+            int_n *= 0.9
+            int_e *= 0.9
+
+        # Smooth approach profile in N/E
+        def approach_vel(err, kp=1.1, a_brake=1.1, v_cap=3.2):
+            if abs(err) > 0.8:
+                mag = min(v_cap, math.sqrt(2.0 * a_brake * abs(err)))
+                return math.copysign(mag, err)
+            return max(-v_cap, min(v_cap, kp * err))
+
+        v_des_n = vgn + approach_vel(err_n, kp=1.25, a_brake=1.1, v_cap=3.1) + int_n
+        v_des_e = vge + approach_vel(err_e, kp=1.25, a_brake=1.0, v_cap=1.8) + int_e
+
+        # Altitude profile: descend to 2.0m while closing, then smoothly to 0.72m when within 2.5m
+        if dist_ref > 2.5:
+            h_target = 2.0
+            v_des_u = max(-0.70, min(0.50, 0.9 * (h_target - h_est)))
+        else:
+            h_target = 0.72
+            int_h = max(-0.35, min(0.35, int_h + 0.35 * (h_target - h_est) * dt_actual))
+            max_down = -0.65 if h_est > 1.4 else -0.42
+            v_des_u = max(max_down, min(0.35, 1.0 * (h_target - h_est) + int_h))
+
+        # Cap desired 3D velocity
+        v_norm = math.sqrt(v_des_n**2 + v_des_e**2 + v_des_u**2)
+        if v_norm > 3.85:
+            s = 3.85 / v_norm
+            v_des_n, v_des_e, v_des_u = v_des_n * s, v_des_e * s, v_des_u * s
+
+        # Feedforward wind/ground-effect compensation
+        cmd_n = v_des_n - max(-0.5, min(0.5, werr_n))
+        cmd_e = v_des_e - max(-0.5, min(0.5, werr_e))
+        cmd_u = v_des_u - max(-0.4, min(0.4, werr_u))
+
+        c_norm = math.sqrt(cmd_n**2 + cmd_e**2 + cmd_u**2)
+        if c_norm > 4.05:
+            s = 4.05 / c_norm
+            cmd_n, cmd_e, cmd_u = cmd_n * s, cmd_e * s, cmd_u * s
+
+        cmd = {
+            "aircraft": "A1",
+            "action": "velocity",
+            "north": round(cmd_n, 3),
+            "east": round(cmd_e, 3),
+            "up": round(cmd_u, 3),
+            "seconds": 0.5,
+            "step_seconds": dt,
+        }
+        cli.command(cmd)
+        last_cmd = cmd
+        st = cli.status()
+        log_row(st, cmd)
+
+
+if __name__ == "__main__":
+    main()

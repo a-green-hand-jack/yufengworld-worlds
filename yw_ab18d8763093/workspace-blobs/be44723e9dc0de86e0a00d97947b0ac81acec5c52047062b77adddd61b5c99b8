@@ -1,0 +1,149 @@
+import json
+import os
+import subprocess
+import time
+import numpy as np
+
+def run_cmd(cmd_list):
+    res = subprocess.run(cmd_list, capture_output=True, text=True, check=True)
+    return res.stdout.strip()
+
+def get_aircraft():
+    out = run_cmd(['ht-role', 'aircraft'])
+    return json.loads(out)
+
+def step_sim(seconds=1.0):
+    out = run_cmd(['ht-role', 'step', '--seconds', str(seconds)])
+    return json.loads(out)
+
+def capture_camera(name, tag):
+    rgb_file = f"/hutian/repo/flight_logs/cam_{tag}.jpg"
+    depth_file = f"/hutian/repo/flight_logs/depth_{tag}.npy"
+    run_cmd(['ht-role', 'camera', name, '--output', rgb_file, '--depth', depth_file])
+    print(f"Captured camera at tag: {tag}")
+
+def main():
+    os.makedirs("/hutian/repo/flight_logs", exist_ok=True)
+    
+    # 1. Inspect initial aircraft state
+    status = get_aircraft()
+    print("Initial status:", status)
+    
+    # Waypoints designed for safe clearance through all 3 corridor baffles
+    waypoints = [
+        [6.0, 6.0, 2.5],
+        [8.0, 9.25, 2.5],      # Aligned entering Gap 1
+        [22.0, 9.25, 2.5],     # Exit Gap 1
+        [23.5, 8.0, 2.5],      # Begin turn toward Corridor 2
+        [24.5, 3.0, 2.5],
+        [24.5, -3.0, 2.5],
+        [25.5, -8.0, 2.5],
+        [27.0, -9.25, 2.5],    # Aligned entering Gap 2
+        [41.0, -9.25, 2.5],    # Exit Gap 2
+        [42.5, -8.0, 2.5],     # Begin turn toward Corridor 3
+        [43.5, -3.0, 2.5],
+        [43.5, 3.0, 2.5],
+        [44.5, 8.0, 2.5],
+        [46.0, 9.25, 2.5],     # Aligned entering Gap 3
+        [58.0, 9.25, 2.5],     # Exit Gap 3
+        [61.0, 6.0, 2.5],      # Approach Goal
+        [63.0, 3.0, 2.5],
+        [64.0, 0.0, 2.5]       # At Goal
+    ]
+    
+    # Build path command
+    cmd = ['ht-role', 'fly', 'A1', 'path', '--speed', '3.5']
+    for p in waypoints:
+        cmd.extend(['--point', str(p[0]), str(p[1]), str(p[2])])
+    
+    print("Sending path command...")
+    path_res = json.loads(run_cmd(cmd))
+    print("Path response:", path_res)
+    
+    telemetry = []
+    cam_checkpoints = {
+        'corridor1_entry': False,
+        'corridor2_entry': False,
+        'corridor3_entry': False,
+        'approach_goal': False
+    }
+    
+    land_commanded = False
+    
+    # Step loop
+    max_steps = 150
+    for s_idx in range(max_steps):
+        state = get_aircraft()
+        a = state['aircraft'][0]
+        sim_time = state['sim_time']
+        
+        telemetry.append({
+            'sim_time': sim_time,
+            'north': a['north'],
+            'east': a['east'],
+            'height': a['height'],
+            'vel_n': a['velocity_north'],
+            'vel_e': a['velocity_east'],
+            'vel_u': a['velocity_up'],
+            'roll': a['roll_deg'],
+            'pitch': a['pitch_deg'],
+            'heading': a['heading_deg'],
+            'dist_goal': a['distance_to_goal'],
+            'state': a['state'],
+            'arrived': a['arrived'],
+            'command': a.get('command')
+        })
+        
+        print(f"[{sim_time:5.2f}s] N={a['north']:5.2f}, E={a['east']:5.2f}, H={a['height']:4.2f} | "
+              f"V=({a['velocity_north']:4.2f}, {a['velocity_east']:4.2f}, {a['velocity_up']:4.2f}) | "
+              f"Roll={a['roll_deg']:5.1f} | DistGoal={a['distance_to_goal']:4.2f} | Cmd={a['command']['action'] if a.get('command') else 'None'}:{a['command']['status'] if a.get('command') else ''}")
+        
+        # Camera snapshots
+        if not cam_checkpoints['corridor1_entry'] and a['north'] >= 8.0:
+            capture_camera('A1', 'corridor1_entry')
+            cam_checkpoints['corridor1_entry'] = True
+        elif not cam_checkpoints['corridor2_entry'] and a['north'] >= 27.0:
+            capture_camera('A1', 'corridor2_entry')
+            cam_checkpoints['corridor2_entry'] = True
+        elif not cam_checkpoints['corridor3_entry'] and a['north'] >= 46.0:
+            capture_camera('A1', 'corridor3_entry')
+            cam_checkpoints['corridor3_entry'] = True
+        elif not cam_checkpoints['approach_goal'] and a['north'] >= 60.0:
+            capture_camera('A1', 'approach_goal')
+            cam_checkpoints['approach_goal'] = True
+            
+        if a['arrived'] and a['state'] == 'landed':
+            print("MISSION ACCOMPLISHED: A1 has arrived and landed safely!")
+            break
+            
+        # Check if path is finished or close enough to goal to initiate landing
+        if not land_commanded:
+            cmd_status = a.get('command', {}).get('status')
+            cmd_action = a.get('command', {}).get('action')
+            if (cmd_action == 'path' and cmd_status == 'done') or (a['north'] >= 63.5 and abs(a['east']) <= 0.5):
+                print(f"Path finished at sim_time {sim_time}s. Commanding LAND...")
+                land_res = json.loads(run_cmd(['ht-role', 'fly', 'A1', 'land']))
+                print("Land response:", land_res)
+                land_commanded = True
+        
+        # Step simulation
+        step_res = step_sim(0.5)
+        if step_res.get('events'):
+            print("Step events:", step_res['events'])
+            
+    # Final capture after landing
+    capture_camera('A1', 'landed_goal')
+    
+    final_state = get_aircraft()
+    print("Final State:", final_state)
+    
+    # Save telemetry log
+    with open('/hutian/repo/flight_logs/telemetry.json', 'w') as f:
+        json.dump({
+            'final_status': final_state,
+            'telemetry': telemetry
+        }, f, indent=2)
+    print("Saved telemetry to /hutian/repo/flight_logs/telemetry.json")
+
+if __name__ == '__main__':
+    main()

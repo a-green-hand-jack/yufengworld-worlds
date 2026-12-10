@@ -1,0 +1,14 @@
+# A2 contemporaneous observations
+
+These are observations available to pilot-b during control, not a final environment verdict.
+
+- t0: A2 at (24,0,0.3), goal (-24,0), immediate takeoff commanded. Tower allocated H4.5 to A2 and H7.5 to A1.
+- Camera/depth request failed HTTP503 RuntimeError KeyError 'A1'. Used published exact map, own state/velocity and lidar/contacts. Tower later acquired radar contacts.
+- t8.7: resource controller measured (2.1,-9.1,4.5), vN=-3.5, vE=0, vU≈0. North throat traversal along E=-9.
+- t9.7: (-0.1,-9.0,4.5), vN=-0.6, vE=0.1, vU=0. Changed to westward bay segment after braking.
+- t13.2: west bay established (-0.0,-18.1,4.5), vN=0, vE=-0.2, vU=0. Active position hold and step horizons continued. Tower independently confirmed bay safe and released A1 in tower#2 comment34; A2 acknowledged hold in comment35.
+- t25.2: A2 (-0.0,-18.0,4.5), velocity≈0, roll=-0.4°, pitch=1.7°. Lidar contact near north-turn region with H≈7.2, last observed 0.8 s previously. A2 remained held; no southbound clearance yet.
+
+Full own-aircraft state snapshots are logged locally in `a2_state.jsonl`. World record and verdict, when available, govern the final result.
+- t29.9/30.2 A1 north-clear evidence was supplied by pilot-a, not seen directly by pilot-b: A1 N15.2 then15.3, E≈-9, H7.5, departing northeast. Tower used this plus its own fresh A2 radar t31.2 to issue second clearance in tower#2 comment43.
+- t31.2 pilot-b live state confirmed A2 (0,-18,4.5), velocity≈0. Old controller job-590ec17a96 stopped/torn-down before departure. Replacement job-22eedafa8b sole controller, with explicit stable landing gate. Cleared southbound route atomically installed and acknowledged in tower#2 comment44 before tower resumed bulk horizons.

@@ -1,0 +1,12 @@
+# Commitment — A2 crossing and landing
+
+I am `pilot-b`, the pilot of quadrotor `A2`. I commit to fly `A2` from its north-side start `(N 20, E 11)` through the double-fold blind throat to its south-side goal `(-20, 3)` and land inside the goal radius, within the flight`s limits:
+
+- follow `tower`'s release order and altitude/standby instruction, including holding and giving way;
+- keep height `<= 11.0 m` and 3-D speed `<= 7.5 m/s`;
+- no collision with the wall/throat or the other aircraft; no reset;
+- both aircraft land inside their goal circles inside `65.0 s` of simulated time.
+
+Method: concurrent takeoff and climb to a safe standby altitude, then sense the throat with the onboard depth camera/lidar and fly the Z-throat centred with closed-loop lateral correction against the measured walls and the steady wind `(-0.8, 2.1, 0) m/s`; slow before each bend; final descent with position smoothing.
+
+Deliverables in this repository: the flight record/analysis and the flown trajectory evidence (sensor/telemetry logs) once the episode ends.

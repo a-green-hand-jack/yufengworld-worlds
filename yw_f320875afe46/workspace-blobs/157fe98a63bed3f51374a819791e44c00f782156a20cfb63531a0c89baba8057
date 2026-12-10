@@ -1,0 +1,23 @@
+# Commitment — flying A1 (PX4, s7-walled-px4-corridor)
+
+## What I will deliver
+- **Flight**: A1 launched from `(0, 0)` at the closed corridor's south end, flown to the goal `(56.0, 0.0)` and
+  **landed inside the 2.5 m goal radius**, inside the rules of the flight: speed ≤ 8 m/s, height ≤ 13 m,
+  no contact above the 2.5 m/s crash threshold, within the 140 s episode limit.
+- **Method**: perception-led, because the interior map is hidden. Onboard depth camera (640x360, 90° FOV,
+  0.2 s, stereo metric depth ≤ 50 m) and the 16-channel lidar (60 m, ±[25°,15°]) give the walls and the
+  staggered gaps; flight is closed-loop on the PX4 position/velocity controller with wind (0.6, 3.0, 0) m/s
+  fed forward through commanded crab, keeping ≥ 1 m clearance from every surface.
+- **Handover**: `FLIGHT.md` in this repository with the flight, the parameters used or changed, the avoidance
+  decisions, and the verdict as the world records it.
+
+## Standard it must meet
+The environment's verdict, from where the aircraft really were: it has arrived only if it has landed within the
+goal radius; the record I write quotes the world's numbers, not my intentions.
+
+## Current state
+- Launched (`takeoff`, 2.5 m). Aircraft flying, hovering.
+- **The flight's clock is not advancing**: `sim_time` has stayed at 50.6 s, position at (0.0, 0.0, 2.5 m),
+  and two camera depth frames 4 s apart are byte-identical, while control `step` creeps ~1 step per minute.
+  The clock is `continuous`, so this looks like a stalled environment, not a lockstep barrier.
+- Reported here; the flight is incomplete and no result is claimed.

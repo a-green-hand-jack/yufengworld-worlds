@@ -1,0 +1,16 @@
+# A1 flight notes (pilot-a), scene s7-px4-gust-slalom-gauntlet
+
+What I saw myself during the flight (telemetry frame, noisy):
+- Corridor walls at east ~-7.1 / +6.7 (lidar), rear wall ~north -5, end wall ~north 70-71 (depth).
+- Baffles at north ~10, 24, 38, 52; gaps alternate left (east ~-7..-1.5) / right (east ~+1..+6.7).
+- Flown with `path` legs at 2.5 m/s, height 2.5 m: gap centres -4.4, +4.1, -4.2, +3.8; side clearances
+  in gaps stayed 2.2-3.2 m (lidar sectors 90/270), min obstacle distance never below 2.2 m.
+- t=39.5 s: at (48.3, 3.9) before gap 4; last leg `path (56.5,3.8) -> (66,0)` commanded at t=39.5.
+- From sim t=40.7 `ht-role step` stopped returning promptly (a 0.4 s step took minutes of wall time);
+  the rest of the leg and the landing were handed to job `job-84ad28fb9b` (tools/finish_job.py,
+  log in tools/final.log).
+
+Depth-map caveat: gimbal yaw only takes effect with sim time; map from depth is rotated a few degrees
+against lidar, so lidar sectors were used for lateral distances and depth for gap/baffle layout.
+
+The verdict is the environment's; see tools/final.log and the issue comment for what it reported.

@@ -1,0 +1,15 @@
+# Closed-Loop Navigation & Perception Log (`A1` — `s1-crosswind-choke-reversal`)
+
+## Scene & Sensor Observations (Observed In-Flight by `pilot-a`)
+
+- **Clock & Rules**: `lockstep` (`control_hz = 50`), `speed_limit_m_s = 7.6`, `height_limit_m = 8.5`, `time_limit_s = 72.0`, `goal = [42.0, 0.0]`, `goal_radius_m = 1.6`, `resets_left = 0`, nominal wind `[0.6, 3.0, 0.0]` m/s with gusts and noisy/biased onboard telemetry (`noisy_telemetry: true`).
+- **Reconstructed Corridor Geometry (from Stereo Depth Scans + 360° Lidar)**:
+  - Outer enclosure walls: South `North = -5.5 m`, North `North = +47.5 m`, West `East = -10.0 m`, East `East = +10.0 m` (`20.0 m` corridor width).
+  - **Baffle Wall 1**: `North = 9.0 .. 11.0 m`, `East = -10.0 .. +3.8 m` -> **Gap 1** on East (`East = +3.8 .. +10.0 m`, centerline `+6.9 m`).
+  - **Baffle Wall 2**: `North = 20.0 .. 22.0 m`, `East = -3.8 .. +10.0 m` -> **Gap 2** on West (`East = -10.0 .. -3.8 m`, centerline `-6.9 m`).
+  - **Baffle Wall 3**: `North = 31.0 .. 33.0 m`, `East = -10.0 .. +3.8 m` -> **Gap 3** on East (`East = +3.8 .. +10.0 m`, centerline `+6.9 m`).
+- **Telemetry Bias Compensation**:
+  - Live comparison against invariant wall distances (`dist_90 + dist_270 = 20.0 m`, chamber depth `14.5 m` in end chambers / `9.0 m` in middle chambers) observed onboard position telemetry bias/noise of approximately `ΔN ≈ +0.2..+0.4 m` and `ΔE ≈ -0.1..-0.5 m`.
+- **Closed-Loop Trajectory & Pre-Landing Stabilization (`sim_time = 0.0 -> 30.42 s`)**:
+  - Maintained `agl_m ≈ 2.0–2.2 m` (`<< 8.5 m` ceiling) and 3D groundspeed `≤ 3.4 m/s` (`<< 7.6 m/s` speed limit), with early downwind deceleration to prevent Eastward overshoot and minimum obstacle clearance `≥ 2.7 m` across all 3 gaps (`contacts = []`).
+  - At `sim_time = 30.42 s`, stabilized hover at `agl_m = 1.0 m`, `|v3d| = 0.06 m/s`, with cardinal lidar clearances `0°: 5.4 m`, `180°: 9.1 m`, `90°: 10.1 m`, `270°: 9.9 m` (wall-localized position `[42.10, -0.10] m`, `~0.14 m` from `[42.00, 0.00]`), ready for final `land` command.

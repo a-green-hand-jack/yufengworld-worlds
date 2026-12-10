@@ -1,0 +1,44 @@
+"""Fit the deck's motion from the logged positions and list the coming low-speed windows."""
+import json, sys
+import numpy as np
+sys.path.insert(0, 'flight')
+rows = [json.loads(l) for l in open('flight/log.jsonl')]
+rows = [r for r in rows if 'goal' in r]
+t = np.array([r['t'] for r in rows]); g = np.array([r['goal'] for r in rows])
+oms = np.arange(0.15, 5.0, 0.005)
+def fit(t, p, n):
+    best = None
+    grid = oms if n == 1 else np.arange(0.2, 4.0, 0.05)
+    import itertools
+    cands = [(w,) for w in grid] if n == 1 else [c for c in itertools.combinations(grid, 2)]
+    for ws in cands:
+        cols = [np.ones_like(t), t]
+        for w in ws: cols += [np.sin(w*t), np.cos(w*t)]
+        A = np.stack(cols, 1); c, *_ = np.linalg.lstsq(A, p, rcond=None)
+        res = np.sqrt(np.mean((A@c-p)**2))
+        if best is None or res < best[0]: best = (res, ws, c)
+    return best
+def ev(m, tt, d=0):
+    _, ws, c = m
+    out = (c[0] + c[1]*tt) if d == 0 else (c[1]*np.ones_like(tt))
+    for i, w in enumerate(ws):
+        a, b = c[2+2*i], c[3+2*i]
+        out = out + ((a*np.sin(w*tt)+b*np.cos(w*tt)) if d == 0 else w*(a*np.cos(w*tt)-b*np.sin(w*tt)))
+    return out
+models = {}
+for k, name in ((0, 'north'), (1, 'east')):
+    for n in (1, 2):
+        m = fit(t, g[:, k], n)
+        print(name, n, 'rms', round(float(m[0]), 4), 'w', [round(float(w), 3) for w in m[1]], 'coef', np.round(m[2], 3).tolist())
+        # holdout: fit on the first 75 %, predict the rest
+        cut = int(len(t)*0.75); mh = fit(t[:cut], g[:cut, k], n)
+        print('   holdout max err', round(float(np.max(np.abs(ev(mh, t[cut:]) - g[cut:, k]))), 3))
+        models[(name, n)] = m
+n_use = int(sys.argv[1]) if len(sys.argv) > 1 else 1
+mn, me = models[('north', n_use)], models[('east', n_use)]
+tt = np.arange(t[-1], 46.0, 0.1)
+sp = np.hypot(ev(mn, tt, 1), ev(me, tt, 1))
+for i in range(1, len(tt)-1):
+    if sp[i] <= sp[i-1] and sp[i] <= sp[i+1]:
+        print('min speed at t=%.1f: %.2f m/s  v=(%.2f, %.2f)' % (tt[i], sp[i], ev(mn, tt[i:i+1], 1)[0], ev(me, tt[i:i+1], 1)[0]))
+json.dump({'north': [float(mn[0]), [float(w) for w in mn[1]], mn[2].tolist()], 'east': [float(me[0]), [float(w) for w in me[1]], me[2].tolist()]}, open('flight/model.json', 'w'))

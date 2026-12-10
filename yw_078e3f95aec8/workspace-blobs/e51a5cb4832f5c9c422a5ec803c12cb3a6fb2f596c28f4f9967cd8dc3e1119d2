@@ -1,0 +1,62 @@
+"""Closed-loop canyon flight: forward depth camera -> best free heading -> world velocity command."""
+import json, math, subprocess, sys, numpy as np
+
+DT = 0.4
+HALF_W = 1.9
+H_TARGET = 2.5
+MAXSTEPS = int(sys.argv[1]) if len(sys.argv) > 1 else 10
+VMAX = float(sys.argv[2]) if len(sys.argv) > 2 else 4.0
+
+def sh(*a):
+    return subprocess.run(a, capture_output=True, text=True).stdout
+
+def state():
+    return json.loads(sh("ht-role", "aircraft"))["aircraft"][0]
+
+def depth():
+    sh("ht-role", "camera", "A1", "--pitch", "0", "--yaw", "0", "--depth", "/tmp/w/d.npy")
+    d = np.load("/tmp/w/d.npy").astype(float)
+    d[d <= 0] = 60.0
+    band = d[90:230]
+    col = np.percentile(band, 8, axis=0)
+    return col
+
+cols = np.arange(640)
+ang = np.arctan((cols - 320) / 320.0)
+
+def choose(col, ring, hdg_goal, hdg_now):
+    fwd = col * np.cos(ang) / np.cos(ang) * 1.0  # z-depth is forward distance
+    lat = col * (cols - 320) / 320.0
+    best, bs = None, -1e9
+    for th in np.radians(np.arange(-70, 71, 5)):
+        s = fwd * math.cos(th) + lat * math.sin(th)
+        t = -fwd * math.sin(th) + lat * math.cos(th)
+        m = (np.abs(t) < HALF_W) & (s > 0)
+        free = min(s[m].min() if m.any() else 30.0, 30.0)
+        # outside the FOV the heading is unseen: penalise
+        pen = 0.0 if abs(math.degrees(th)) <= 40 else 8.0
+        score = min(free, 14) - 0.08 * abs(math.degrees(th) - hdg_goal) - pen
+        if score > bs:
+            bs, best, bf = score, th, free
+    return best, bf
+
+for i in range(MAXSTEPS):
+    s = state()
+    if s["state"] != "flying" or s.get("contacts"):
+        print("state", s["state"], s.get("contacts")); break
+    n, e = s["north"], s["east"]
+    dn, de = 66 - n, 0 - e
+    dist = math.hypot(dn, de)
+    if dist < 5:
+        break
+    col = depth()
+    rel_goal = math.degrees(math.atan2(de, dn))
+    th, free = choose(col, s["obstacles"], rel_goal, 0)
+    v = max(0.8, min(VMAX, 0.45 * free - 0.5))
+    vn, ve = v * math.cos(th), v * math.sin(th)
+    up = max(-1.0, min(1.0, (H_TARGET - s["height"]) * 0.8))
+    out = sh("ht-role", "fly", "A1", "velocity", "--north", f"{vn:.2f}", "--east", f"{ve:.2f}",
+             "--up", f"{up:.2f}", "--seconds", "1.0", "--step-seconds", str(DT))
+    print(f"t={json.loads(out).get('sim_time')} N={n:.1f} E={e:.1f} h={s['height']:.1f} th={math.degrees(th):.0f} free={free:.1f} v={v:.1f}", flush=True)
+    if '"kind": "crash' in out or 'crash' in out.lower():
+        print(out); break

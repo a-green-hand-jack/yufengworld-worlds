@@ -1,0 +1,18 @@
+"""In-process wrapper around the ht-role CLI (avoids interpreter start-up per call)."""
+import sys, io, json, contextlib
+from hutian.repo_graph.worker_cli import main as _main
+
+
+def ht(*args):
+    buf = io.StringIO()
+    sys.argv = ['ht-role', *[str(a) for a in args]]
+    with contextlib.redirect_stdout(buf):
+        try:
+            _main()
+        except SystemExit:
+            pass
+    out = buf.getvalue().strip()
+    try:
+        return json.loads(out)
+    except Exception:
+        return out

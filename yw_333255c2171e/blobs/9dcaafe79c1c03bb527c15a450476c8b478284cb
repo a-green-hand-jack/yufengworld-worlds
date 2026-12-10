@@ -1,0 +1,30 @@
+"""Advance the authorized landing and archive only the environment's returned result."""
+import json
+import pathlib
+import subprocess
+
+root = pathlib.Path(__file__).resolve().parent
+
+def capture(args, filename):
+    result = subprocess.run(args, text=True, capture_output=True)
+    (root / 'records' / filename).write_text(result.stdout)
+    print(result.stdout, flush=True)
+    if result.returncode:
+        print(result.stderr, flush=True)
+        return None
+    return json.loads(result.stdout)
+
+action = capture(['ht-role', 'step', '--seconds', '3'], 'final-action.json')
+state = capture(['ht-role', 'aircraft'], 'final-state.json')
+if state:
+    final = {'phase': state.get('phase'), 'sim_time': state.get('sim_time'), 'verdict': state.get('verdict'), 'aircraft': [{k: a.get(k) for k in ('aircraft','state','arrived','north','east','height','distance_to_goal','velocity_north','velocity_east','velocity_up','contacts')} for a in state.get('aircraft',[])]}
+    note = '\n\n## 着陆后环境返回\n\n以下内容来自环境最终状态 `records/final-state.json`，事件原文见 `records/final-action.json`。位置与速度字段仍为返回的有噪遥测；成功与否只按 verdict/arrived 判定。\n\n```json\n' + json.dumps(final,ensure_ascii=False,indent=2) + '\n```\n'
+    summary = root / 'FLIGHT_SUMMARY.md'
+    summary.write_text(summary.read_text().replace('最终判定将在完成着陆时追加；此版本不宣称已经成功着陆。', '实际返回值见下方“着陆后环境返回”。') + note)
+    subprocess.run(['git','add','FLIGHT_SUMMARY.md','records','finalize_flight.py'],check=True)
+    subprocess.run(['git','commit','-m','Archive environment landing record and final verdict'],check=True)
+    subprocess.run(['git','push','origin','HEAD:main'],check=True)
+    body = '已完成三段走廊导航与着陆操作，记录及抗风总结已推送：FLIGHT_SUMMARY.md、records/final-action.json、records/final-state.json。环境返回：' + json.dumps(final, ensure_ascii=False)
+    subprocess.run(['forge','issue','comment','2','-b',body],check=True)
+    if all(a.get('arrived') for a in state.get('aircraft',[])) and state.get('aircraft'):
+        subprocess.run(['forge','issue','close','2'],check=True)

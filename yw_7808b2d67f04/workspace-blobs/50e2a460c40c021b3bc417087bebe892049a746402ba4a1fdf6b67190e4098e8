@@ -1,0 +1,572 @@
+#!/usr/bin/env python3
+"""
+Closed-loop 3D spline trajectory & disturbance-compensated lockstep flight controller
+for pilot-a (quadrotor A1) in quad_banked_slalom_gates.
+"""
+
+import argparse
+import json
+import math
+import subprocess
+import sys
+import time
+from pathlib import Path
+import numpy as np
+
+
+def wrap_deg(angle_deg: float) -> float:
+    return ((angle_deg + 180.0) % 360.0) - 180.0
+
+
+def hdg_vec(deg: float) -> np.ndarray:
+    r = math.radians(deg)
+    return np.array([math.cos(r), math.sin(r), 0.0], dtype=float)
+
+
+def build_reference_trajectory(gates: list, goal_ne: list):
+    """
+    Build a C^1/C^2-smooth dense 3D reference polyline with exact gate centers
+    and straight normal alignment tubes [p - L_pre*n, p, p + L_post*n] through G1..G4.
+    Returns:
+      traj_pts: (M, 3) positions [N, E, H]
+      traj_tan: (M, 3) unit tangents
+      traj_curv: (M, 3) d(tan)/ds curvature vectors for acceleration feedforward
+      traj_s: (M,) cumulative arc length
+      traj_vmax: (M,) desired nominal speed profile (m/s)
+      gate_s: list of arc-length s values at each gate center
+    """
+    L_pre = 2.2
+    L_post = 1.8
+
+    wps = []
+    # Start right above takeoff zone at [0.0, 0.0, 2.4]
+    wps.append((np.array([0.0, 0.0, 2.4], dtype=float), np.array([1.0, -0.15, 0.05], dtype=float)))
+
+    for g in gates:
+        p = np.array(g["position"], dtype=float)
+        n = hdg_vec(g["heading_deg"])
+        wps.append((p - L_pre * n, n))
+        wps.append((p, n))
+        wps.append((p + L_post * n, n))
+
+    # Smooth descent approach to goal [73.0, 0.0] (slightly upwind target offset handled in landing phase)
+    goal_n, goal_e = float(goal_ne[0]), float(goal_ne[1])
+    wps.append((np.array([68.5, 0.6, 2.6], dtype=float), np.array([1.0, -0.18, -0.28], dtype=float)))
+    wps.append((np.array([goal_n, goal_e, 1.2], dtype=float), np.array([1.0, 0.0, 0.0], dtype=float)))
+
+    pts_list = []
+    for i in range(len(wps) - 1):
+        p0, d0 = wps[i]
+        p1, d1 = wps[i + 1]
+        dist = float(np.linalg.norm(p1 - p0))
+        # Use scale 1.0 on straight gate segments so speed/curvature along gate normal is exact linear!
+        d0_u = d0 / np.linalg.norm(d0)
+        d1_u = d1 / np.linalg.norm(d1)
+        chord_u = (p1 - p0) / max(dist, 1e-6)
+        is_straight_gate = (np.dot(d0_u, d1_u) > 0.999 and np.dot(d0_u, chord_u) > 0.999)
+        scale = 1.0 if is_straight_gate else 0.85
+        m0 = d0_u * (scale * dist)
+        m1 = d1_u * (scale * dist)
+
+        n_sub = max(30, int(dist / 0.02))
+        t = np.linspace(0.0, 1.0, n_sub, endpoint=False)[:, None]
+        h00 = 2 * t**3 - 3 * t**2 + 1
+        h10 = t**3 - 2 * t**2 + t
+        h01 = -2 * t**3 + 3 * t**2
+        h11 = t**3 - t**2
+        seg = h00 * p0 + h10 * m0 + h01 * p1 + h11 * m1
+        pts_list.append(seg)
+
+    pts_list.append(wps[-1][0][None, :])
+    traj_pts = np.vstack(pts_list)
+
+    diffs = np.diff(traj_pts, axis=0)
+    ds = np.linalg.norm(diffs, axis=1)
+    # Remove any near-duplicate points
+    keep = np.concatenate([[True], ds > 1e-5])
+    traj_pts = traj_pts[keep]
+    diffs = np.diff(traj_pts, axis=0)
+    ds = np.linalg.norm(diffs, axis=1)
+    traj_s = np.concatenate([[0.0], np.cumsum(ds)])
+
+    # Unit tangents via central differences wrt arc length
+    traj_tan = np.gradient(traj_pts, traj_s, axis=0)
+    tan_norm = np.linalg.norm(traj_tan, axis=1, keepdims=True)
+    traj_tan = traj_tan / np.maximum(tan_norm, 1e-6)
+
+    # Curvature vector d(tan)/ds
+    traj_curv = np.gradient(traj_tan, traj_s, axis=0)
+
+    # Find exact arc-length s of each gate center
+    gate_s = []
+    for g in gates:
+        gp = np.array(g["position"], dtype=float)
+        idx = int(np.argmin(np.linalg.norm(traj_pts - gp, axis=1)))
+        gate_s.append(float(traj_s[idx]))
+
+    # Smooth speed profile:
+    # Base cruise 3.8 m/s; dip smoothly to 2.5 m/s through gates for ultra-high precision;
+    # decelerate smoothly over the final 6 m into hover at goal.
+    total_s = float(traj_s[-1])
+    traj_vmax = np.full_like(traj_s, 3.8)
+    for gs in gate_s:
+        # Gaussian dip around each gate center (sigma = 2.2 m)
+        dip = 1.3 * np.exp(-0.5 * ((traj_s - gs) / 2.2) ** 2)
+        traj_vmax = np.minimum(traj_vmax, 3.8 - dip)
+
+    # Smooth start ramp and end braking ramp: v <= sqrt(2 * a_brake * (total_s - s))
+    end_ramp = np.sqrt(np.maximum(0.0, 2.0 * 1.1 * (total_s - traj_s))) + 0.25
+    start_ramp = np.minimum(3.8, 1.4 + 1.2 * traj_s)
+    traj_vmax = np.minimum(traj_vmax, np.minimum(start_ramp, end_ramp))
+    traj_vmax[-1] = 0.0
+
+    return traj_pts, traj_tan, traj_curv, traj_s, traj_vmax, gate_s
+
+
+class SlalomFlightController:
+    def __init__(self, flight_cfg: dict):
+        self.flight_cfg = flight_cfg
+        self.gates = flight_cfg["gates"]
+        self.obstacles = flight_cfg["obstacles"]
+        self.wind = np.array(flight_cfg.get("wind", [0.0, 0.0, 0.0]), dtype=float)
+        ac_cfg = flight_cfg["your_aircraft"]["A1"]
+        self.goal_ne = ac_cfg["goal"]
+        self.rules = flight_cfg["rules"]
+
+        (
+            self.traj_pts,
+            self.traj_tan,
+            self.traj_curv,
+            self.traj_s,
+            self.traj_vmax,
+            self.gate_s,
+        ) = build_reference_trajectory(self.gates, self.goal_ne)
+
+        self.s_progress = 0.0
+        self.int_err = np.zeros(3, dtype=float)
+        # Empirical inner-loop velocity lag & wind drag feedforward coefficient
+        self.tau_v = 0.26
+        self.k_wind_ff = 0.08  # measured at t=0.9s: -0.08 * [-1.4, 2.8, 0] = [+0.112, -0.224, 0]
+
+        # Gains (overdamped outer loop)
+        self.kp_pos = np.array([1.65, 1.75, 1.80], dtype=float)
+        self.ki_pos = np.array([0.38, 0.42, 0.35], dtype=float)
+        self.int_limit = np.array([0.85, 0.95, 0.65], dtype=float)
+        self.kp_yaw = 2.4
+        self.max_yaw_rate = 75.0  # deg/s
+        self.max_cmd_speed = 5.6  # well below 8.0 m/s speed_limit_m_s
+
+        self.mode = "CLIMB"  # CLIMB -> TRACK -> DESCEND_ALIGN -> LAND
+        self.hover_hold_time = 0.0
+
+    def query_spline(self, s_val: float):
+        s_clamped = float(np.clip(s_val, 0.0, self.traj_s[-1]))
+        idx = int(np.searchsorted(self.traj_s, s_clamped))
+        if idx <= 0:
+            return self.traj_pts[0], self.traj_tan[0], self.traj_curv[0], float(self.traj_vmax[0])
+        if idx >= len(self.traj_s):
+            return self.traj_pts[-1], self.traj_tan[-1], self.traj_curv[-1], float(self.traj_vmax[-1])
+        s0, s1 = self.traj_s[idx - 1], self.traj_s[idx]
+        w = (s_clamped - s0) / max(s1 - s0, 1e-8)
+        p = (1.0 - w) * self.traj_pts[idx - 1] + w * self.traj_pts[idx]
+        t = (1.0 - w) * self.traj_tan[idx - 1] + w * self.traj_tan[idx]
+        t_norm = np.linalg.norm(t)
+        if t_norm > 1e-8:
+            t = t / t_norm
+        c = (1.0 - w) * self.traj_curv[idx - 1] + w * self.traj_curv[idx]
+        vm = float((1.0 - w) * self.traj_vmax[idx - 1] + w * self.traj_vmax[idx])
+        return p, t, c, vm
+
+    def world_to_stick(self, v_world: np.ndarray, hdg_deg: float, target_hdg_deg: float):
+        # Clamp 3D world velocity magnitude safely
+        spd = float(np.linalg.norm(v_world))
+        if spd > self.max_cmd_speed:
+            v_world = v_world * (self.max_cmd_speed / spd)
+
+        psi = math.radians(hdg_deg)
+        v_fwd = float(v_world[0] * math.cos(psi) + v_world[1] * math.sin(psi))
+        v_right = float(-v_world[0] * math.sin(psi) + v_world[1] * math.cos(psi))
+        v_up = float(np.clip(v_world[2], -2.2, 2.8))
+
+        yaw_err = wrap_deg(target_hdg_deg - hdg_deg)
+        yaw_rate = float(np.clip(self.kp_yaw * yaw_err, -self.max_yaw_rate, self.max_yaw_rate))
+        return {
+            "action": "stick",
+            "forward": round(v_fwd, 3),
+            "right": round(v_right, 3),
+            "up": round(v_up, 3),
+            "yaw_rate": round(yaw_rate, 2),
+        }
+
+    def step_control(self, pos: np.ndarray, vel: np.ndarray, hdg_deg: float, dt: float):
+        """
+        Compute next control action given current state (pos=[N,E,H], vel=[vN,vE,vU], hdg_deg).
+        """
+        # Phase 1: Initial vertical climb to [0.0, 0.0, 2.3] before accelerating down corridor
+        if self.mode == "CLIMB":
+            p_target = np.array([0.0, 0.0, 2.4], dtype=float)
+            err = p_target - pos
+            self.int_err = np.clip(self.int_err + err * dt, -1.5, 1.5)
+            v_ff = -self.k_wind_ff * (self.wind - np.array([0.0, 0.0, 1.2]))
+            v_cmd = np.array([0.0, 0.0, 0.0]) + self.kp_pos * err + self.ki_pos * self.int_err + v_ff
+            v_cmd[2] = float(np.clip(1.8 * err[2] + 0.3, -1.0, 2.2))
+            if pos[2] >= 2.15 and abs(pos[1]) < 0.45:
+                self.mode = "TRACK"
+                self.s_progress = 0.0
+            return self.world_to_stick(v_cmd, hdg_deg, -8.5)
+
+        # Phase 2: 3D Spline Tracking through G1 -> G2 -> G3 -> G4 -> [73.0, 0.0, 1.2]
+        if self.mode == "TRACK":
+            # Project current position onto local spline window [s_progress - 0.5, s_progress + 2.5]
+            s_min = max(0.0, self.s_progress - 0.5)
+            s_max = min(float(self.traj_s[-1]), self.s_progress + 2.5)
+            i0 = max(0, int(np.searchsorted(self.traj_s, s_min)) - 1)
+            i1 = min(len(self.traj_s), int(np.searchsorted(self.traj_s, s_max)) + 2)
+            sub_pts = self.traj_pts[i0:i1]
+            dists = np.linalg.norm(sub_pts - pos, axis=1)
+            best_local = int(np.argmin(dists))
+            s_proj = float(self.traj_s[i0 + best_local])
+            # Monotonic-ish progress (never jump backward more than 0.2m)
+            self.s_progress = max(self.s_progress - 0.1, s_proj)
+
+            # Lookahead carrot slightly ahead for smooth tangent & curvature anticipation
+            p_now, tan_now, curv_now, v_nom = self.query_spline(self.s_progress)
+
+            # Gate Entry Safety Invariant: check if we are within [-2.0m, +0.2m] upstream of any gate
+            speed_scale = 1.0
+            for gs, g in zip(self.gate_s, self.gates):
+                ds_gate = gs - self.s_progress
+                if -0.2 <= ds_gate <= 2.2:
+                    gp = np.array(g["position"], dtype=float)
+                    gh = math.radians(g["heading_deg"])
+                    rx, ry = -math.sin(gh), math.cos(gh)
+                    rel = pos - gp
+                    e_lat = abs(rel[0] * rx + rel[1] * ry)
+                    e_vert = abs(rel[2])
+                    cross_err = math.hypot(e_lat, e_vert)
+                    # If off-center > 0.25m while approaching gate, smoothly throttle forward speed to center first!
+                    if cross_err > 0.22 and ds_gate > 0.25:
+                        speed_scale = min(speed_scale, max(0.15, 1.0 - (cross_err - 0.22) / 0.35))
+
+            v_along = v_nom * speed_scale
+            # Advance virtual reference target by small lookahead (0.18s)
+            s_ref = min(float(self.traj_s[-1]), self.s_progress + v_along * 0.18)
+            p_ref, tan_ref, curv_ref, _ = self.query_spline(s_ref)
+
+            v_ref = tan_ref * v_along
+            # Centripetal acceleration feedforward: a_ref = v^2 * d(tan)/ds
+            a_ref = curv_ref * (v_along ** 2)
+
+            err = p_ref - pos
+            self.int_err = np.clip(self.int_err + err * dt, -2.0, 2.0)
+            i_term = np.clip(self.ki_pos * self.int_err, -self.int_limit, self.int_limit)
+
+            # Wind relative drag feedforward
+            v_ff_wind = -self.k_wind_ff * (self.wind - v_ref)
+
+            v_cmd = v_ref + self.tau_v * a_ref + self.kp_pos * err + i_term + v_ff_wind
+
+            # Target heading aligns smoothly with horizontal spline tangent
+            target_hdg = math.degrees(math.atan2(tan_ref[1], tan_ref[0]))
+
+            # Transition to precision landing descent once near end of spline
+            goal_dist_ne = math.hypot(pos[0] - self.goal_ne[0], pos[1] - self.goal_ne[1])
+            if self.s_progress >= float(self.traj_s[-1]) - 0.8 and goal_dist_ne < 1.2:
+                self.mode = "DESCEND_ALIGN"
+                self.hover_hold_time = 0.0
+
+            return self.world_to_stick(v_cmd, hdg_deg, target_hdg)
+
+        # Phase 3: Precision stabilize & descend to 0.45m right over goal [73.0, -0.08]
+        if self.mode == "DESCEND_ALIGN":
+            # Aim 0.08m upwind in East (-0.08) and +0.04m in North (73.04) to pre-compensate final 0.45m touchdown
+            p_goal = np.array([float(self.goal_ne[0]) + 0.04, float(self.goal_ne[1]) - 0.08, 0.42], dtype=float)
+            err = p_goal - pos
+            self.int_err = np.clip(self.int_err + err * dt, -2.0, 2.0)
+            i_term = np.clip(self.ki_pos * self.int_err, -self.int_limit, self.int_limit)
+            v_ff_wind = -self.k_wind_ff * self.wind
+
+            v_cmd = self.kp_pos * err + i_term + v_ff_wind
+            # Limit descent rate smoothly so vertical speed stays gentle (~ -0.55 m/s max)
+            v_cmd[2] = float(np.clip(1.3 * err[2], -0.60, 0.80))
+            # Limit horizontal correction speed near ground
+            v_h = math.hypot(v_cmd[0], v_cmd[1])
+            if v_h > 1.5:
+                v_cmd[0] *= 1.5 / v_h
+                v_cmd[1] *= 1.5 / v_h
+
+            horiz_err = math.hypot(pos[0] - self.goal_ne[0], pos[1] - self.goal_ne[1])
+            horiz_spd = math.hypot(vel[0], vel[1])
+            if pos[2] <= 0.52 and horiz_err < 0.45 and horiz_spd < 0.45 and abs(vel[2]) < 0.8:
+                self.hover_hold_time += dt
+                if self.hover_hold_time >= 0.30:
+                    self.mode = "LAND"
+                    return {"action": "land"}
+            else:
+                self.hover_hold_time = 0.0
+
+            return self.world_to_stick(v_cmd, hdg_deg, 0.0)
+
+        # Phase 4: Touchdown via onboard land command
+        return {"action": "land"}
+
+
+def check_clearances(pt: np.ndarray, obstacles: list, gates: list):
+    min_obs = 999.0
+    for o in obstacles:
+        dn = max(o["north"][0] - pt[0], 0.0, pt[0] - o["north"][1])
+        de = max(o["east"][0] - pt[1], 0.0, pt[1] - o["east"][1])
+        dz = max(o["bottom"] - pt[2], 0.0, pt[2] - o["top"])
+        min_obs = min(min_obs, math.sqrt(dn * dn + de * de + dz * dz))
+
+    min_gate = 999.0
+    for g in gates:
+        c = np.array(g["position"], dtype=float)
+        gh = math.radians(g["heading_deg"])
+        nx, ny = math.cos(gh), math.sin(gh)
+        rx, ry = -math.sin(gh), math.cos(gh)
+        rel = pt - c
+        xn = rel[0] * nx + rel[1] * ny
+        yr = rel[0] * rx + rel[1] * ry
+        zu = rel[2]
+        bars = [
+            ([-0.20, 0.20], [-3.5, -1.20], [-1.55, 1.55]),
+            ([-0.20, 0.20], [1.20, 3.50], [-1.55, 1.55]),
+            ([-0.20, 0.20], [-1.65, 1.65], [1.10, 1.55]),
+            ([-0.20, 0.20], [-1.65, 1.65], [-1.55, -1.10]),
+        ]
+        for bx, by, bz in bars:
+            dx = max(bx[0] - xn, 0.0, xn - bx[1])
+            dy = max(by[0] - yr, 0.0, yr - by[1])
+            dz = max(bz[0] - zu, 0.0, zu - bz[1])
+            min_gate = min(min_gate, math.sqrt(dx * dx + dy * dy + dz * dz))
+    return min_obs, min_gate
+
+
+def run_selftest():
+    flight_cfg = json.loads(subprocess.check_output(["ht-role", "flight"]))
+    ctrl = SlalomFlightController(flight_cfg)
+
+    # Start from current live state at t = 0.9s:
+    t = 0.9
+    pos = np.array([-0.1, 0.1, 1.7], dtype=float)
+    vel = np.array([0.0, 0.0, 2.0], dtype=float)
+    hdg = 358.1
+    dt_ctrl = 0.15
+    sub_dt = 0.01
+
+    wind = np.array(flight_cfg["wind"], dtype=float)
+    max_spd = 0.0
+    max_h = 0.0
+    min_obs_all = 999.0
+    min_gate_all = 999.0
+    gate_passes = {}
+
+    while t < 95.0:
+        # Simulate 0.1m / 0.1m/s telemetry quantization!
+        pos_q = np.round(pos, 1)
+        vel_q = np.round(vel, 1)
+        hdg_q = round(hdg % 360.0, 1)
+
+        cmd = ctrl.step_control(pos_q, vel_q, hdg_q, dt_ctrl)
+
+        for _ in range(int(round(dt_ctrl / sub_dt))):
+            t += sub_dt
+            # Add unsteady synthetic gust on top of steady wind to stress-test controller!
+            gust = np.array([0.5 * math.sin(2.0 * t), 0.7 * math.cos(1.7 * t), 0.25 * math.sin(2.5 * t)])
+            w_now = wind + gust
+
+            if cmd["action"] == "stick":
+                psi = math.radians(hdg)
+                vn_des = cmd["forward"] * math.cos(psi) - cmd["right"] * math.sin(psi)
+                ve_des = cmd["forward"] * math.sin(psi) + cmd["right"] * math.cos(psi)
+                vu_des = cmd["up"]
+                v_des = np.array([vn_des, ve_des, vu_des])
+                # Inner loop lag (tau = 0.30s) + wind drag steady-state bias (0.09 * (w_now - vel))
+                acc = (v_des - vel) / 0.30 + 0.09 * (w_now - vel) / 0.30
+                vel = vel + acc * sub_dt
+                hdg = (hdg + cmd["yaw_rate"] * sub_dt) % 360.0
+            elif cmd["action"] == "land":
+                v_des = np.array([0.0, 0.0, -0.55])
+                acc = (v_des - vel) / 0.30 + 0.09 * (w_now - vel) / 0.30
+                vel = vel + acc * sub_dt
+
+            pos = pos + vel * sub_dt
+            spd = float(np.linalg.norm(vel))
+            max_spd = max(max_spd, spd)
+            max_h = max(max_h, float(pos[2]))
+            mo, mg = check_clearances(pos, flight_cfg["obstacles"], flight_cfg["gates"])
+            min_obs_all = min(min_obs_all, mo)
+            min_gate_all = min(min_gate_all, mg)
+
+            # Record gate plane crossings
+            for g in flight_cfg["gates"]:
+                gname = g["name"]
+                gp = np.array(g["position"], dtype=float)
+                gh = math.radians(g["heading_deg"])
+                nx, ny = math.cos(gh), math.sin(gh)
+                rx, ry = -math.sin(gh), math.cos(gh)
+                rel = pos - gp
+                xn = rel[0] * nx + rel[1] * ny
+                if abs(xn) < 0.04 and gname not in gate_passes:
+                    yr = rel[0] * rx + rel[1] * ry
+                    zu = rel[2]
+                    vn_gate = vel[0] * nx + vel[1] * ny
+                    hdg_err = wrap_deg(hdg - g["heading_deg"])
+                    gate_passes[gname] = {
+                        "t": round(t, 2),
+                        "lat_err_m": round(float(yr), 3),
+                        "vert_err_m": round(float(zu), 3),
+                        "normal_speed_m_s": round(float(vn_gate), 2),
+                        "hdg_err_deg": round(float(hdg_err), 1),
+                    }
+
+            if pos[2] <= 0.0 and cmd["action"] == "land":
+                pos[2] = 0.0
+                break
+        if pos[2] <= 0.0 and cmd["action"] == "land":
+            break
+
+    goal_err = math.hypot(pos[0] - 73.0, pos[1] - 0.0)
+    touchdown_spd = float(np.linalg.norm(vel))
+    print(f"=== SELFTEST COMPLETE at t={t:.2f}s (limit 105.0s) ===")
+    print(f"Gates passed ({len(gate_passes)}/4):")
+    for k, v in gate_passes.items():
+        print(f"  {k}: {v}")
+    print(f"Max 3D speed:       {max_spd:.2f} m/s (limit 8.0 m/s)")
+    print(f"Max height:         {max_h:.2f} m (limit 9.5 m)")
+    print(f"Min wall/baffle d:  {min_obs_all:.3f} m")
+    print(f"Min gate-frame d:   {min_gate_all:.3f} m")
+    print(f"Landing pos:        N={pos[0]:.3f}, E={pos[1]:.3f}, goal_err={goal_err:.3f} m (limit 1.8 m)")
+    print(f"Touchdown 3D speed: {touchdown_spd:.2f} m/s (limit 2.5 m/s)")
+
+
+def run_live(log_path: str, dt_step: float = 0.15):
+    flight_cfg = json.loads(subprocess.check_output(["ht-role", "flight"]))
+    ctrl = SlalomFlightController(flight_cfg)
+
+    log_f = Path(log_path).open("a", encoding="utf-8")
+    step_count = 0
+    gate_crossed = set()
+
+    while True:
+        ac_resp = json.loads(subprocess.check_output(["ht-role", "aircraft"]))
+        phase = ac_resp.get("phase")
+        sim_time = float(ac_resp.get("sim_time", 0.0))
+        verdict = ac_resp.get("verdict")
+        a1 = ac_resp["aircraft"][0]
+
+        pos = np.array([float(a1["north"]), float(a1["east"]), float(a1["height"])], dtype=float)
+        vel = np.array(
+            [float(a1["velocity_north"]), float(a1["velocity_east"]), float(a1["velocity_up"])],
+            dtype=float,
+        )
+        hdg = float(a1["heading_deg"])
+        state = a1.get("state")
+        arrived = bool(a1.get("arrived", False))
+        contacts = a1.get("contacts", [])
+
+        # Check gate crossings from observed telemetry
+        for g in flight_cfg["gates"]:
+            gn = g["name"]
+            if gn not in gate_crossed:
+                gp = np.array(g["position"], dtype=float)
+                gh = math.radians(g["heading_deg"])
+                nx, ny = math.cos(gh), math.sin(gh)
+                rx, ry = -math.sin(gh), math.cos(gh)
+                rel = pos - gp
+                xn = rel[0] * nx + rel[1] * ny
+                yr = rel[0] * rx + rel[1] * ry
+                zu = rel[2]
+                if abs(xn) < 0.55 and abs(yr) < 1.15 and abs(zu) < 1.05:
+                    gate_crossed.add(gn)
+                    print(
+                        f"[GATE {gn}] t={sim_time:.2f}s pos={np.round(pos,2).tolist()} "
+                        f"local(xn={xn:.2f}, lat={yr:.2f}, vert={zu:.2f}) hdg={wrap_deg(hdg):.1f}deg",
+                        flush=True,
+                    )
+
+        if phase != "flying" or verdict is not None or arrived:
+            rec = {
+                "sim_time": sim_time,
+                "phase": phase,
+                "state": state,
+                "arrived": arrived,
+                "pos": pos.tolist(),
+                "vel": vel.tolist(),
+                "hdg": hdg,
+                "contacts": contacts,
+                "verdict": verdict,
+                "event": "terminal",
+            }
+            log_f.write(json.dumps(rec) + "\n")
+            log_f.flush()
+            print(f"[DONE] t={sim_time:.2f}s phase={phase} arrived={arrived} state={state} pos={pos.tolist()} verdict={verdict}", flush=True)
+            break
+
+        if state == "landed" and sim_time < 0.2:
+            cmd_args = ["ht-role", "fly", "A1", "takeoff", "--step-seconds", str(dt_step)]
+            cmd_info = {"action": "takeoff"}
+        else:
+            cmd_info = ctrl.step_control(pos, vel, hdg, dt_step)
+            if cmd_info["action"] == "stick":
+                cmd_args = [
+                    "ht-role", "fly", "A1", "stick",
+                    "--forward", str(cmd_info["forward"]),
+                    "--right", str(cmd_info["right"]),
+                    "--up", str(cmd_info["up"]),
+                    "--yaw-rate", str(cmd_info["yaw_rate"]),
+                    "--seconds", "0.8",
+                    "--step-seconds", str(dt_step),
+                ]
+            else:
+                cmd_args = [
+                    "ht-role", "fly", "A1", "land",
+                    "--step-seconds", "0.25",
+                ]
+
+        fly_out_raw = subprocess.check_output(cmd_args)
+        fly_out = json.loads(fly_out_raw)
+
+        rec = {
+            "sim_time": sim_time,
+            "mode": ctrl.mode,
+            "s": round(ctrl.s_progress, 2),
+            "pos": pos.tolist(),
+            "vel": vel.tolist(),
+            "speed_3d": round(float(np.linalg.norm(vel)), 3),
+            "hdg": hdg,
+            "battery": a1.get("battery_percent"),
+            "contacts": contacts,
+            "cmd": cmd_info,
+            "fly_resp": fly_out,
+        }
+        log_f.write(json.dumps(rec) + "\n")
+        log_f.flush()
+
+        step_count += 1
+        if step_count % 10 == 0 or fly_out.get("events"):
+            print(
+                f"[t={fly_out.get('sim_time', sim_time):.2f}s] mode={ctrl.mode} s={ctrl.s_progress:.1f}m "
+                f"pos=({pos[0]:.1f},{pos[1]:.1f},{pos[2]:.1f}) spd={np.linalg.norm(vel):.2f}m/s "
+                f"hdg={wrap_deg(hdg):.1f}deg events={fly_out.get('events')}",
+                flush=True,
+            )
+        if fly_out.get("phase") and fly_out.get("phase") != "flying":
+            # Fetch final aircraft snapshot on next iteration and exit cleanly
+            continue
+
+    log_f.close()
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--selftest", action="store_true")
+    parser.add_argument("--live", action="store_true")
+    parser.add_argument("--log", default="/hutian/repo/flight_log.jsonl")
+    parser.add_argument("--dt", type=float, default=0.15)
+    args = parser.parse_args()
+    if args.selftest:
+        run_selftest()
+    elif args.live:
+        run_live(args.log, args.dt)

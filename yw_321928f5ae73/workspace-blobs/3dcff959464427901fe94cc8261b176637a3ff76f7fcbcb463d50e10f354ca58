@@ -1,0 +1,314 @@
+#!/usr/bin/env python3
+"""ATC Radar Monitor & Lockstep Coordinator for `tower` (s6-layered-bend-radar-atc)."""
+
+import argparse
+import json
+import math
+import subprocess
+import sys
+import time
+from pathlib import Path
+from typing import Any, Dict, List, Optional
+
+
+LOG_PATH = Path("/hutian/repo/radar_log.jsonl")
+STATE_PATH = Path("/hutian/repo/radar_state.json")
+
+
+def run_json(cmd: List[str]) -> Dict[str, Any]:
+    out = subprocess.check_output(cmd, text=True)
+    for line in reversed([ln.strip() for ln in out.splitlines() if ln.strip()]):
+        if line.startswith("{") and line.endswith("}"):
+            return json.loads(line)
+    return json.loads(out)
+
+
+def post_radio_comment(issue_num: int, body: str) -> None:
+    subprocess.run(
+        ["forge", "issue", "comment", str(issue_num), "-R", "world/tower", "-b", body],
+        check=True,
+        text=True,
+    )
+
+
+def parse_track(t: Dict[str, Any]) -> Dict[str, Any]:
+    ac_id = (
+        t.get("aircraft")
+        or t.get("id")
+        or t.get("callsign")
+        or t.get("name")
+        or "UNKNOWN"
+    )
+    if "position" in t and isinstance(t["position"], (list, tuple)) and len(t["position"]) >= 3:
+        north, east, height = float(t["position"][0]), float(t["position"][1]), float(t["position"][2])
+    else:
+        north = float(t.get("north", 0.0))
+        east = float(t.get("east", 0.0))
+        height = float(t.get("height", t.get("altitude", t.get("z", 0.0))))
+
+    if "speed" in t and t["speed"] is not None:
+        speed = float(t["speed"])
+    elif "velocity" in t and isinstance(t["velocity"], (list, tuple)):
+        v = [float(x) for x in t["velocity"]]
+        speed = math.sqrt(sum(x * x for x in v))
+    else:
+        speed = 0.0
+
+    heading = t.get("heading", t.get("bearing", None))
+    if heading is not None:
+        heading = float(heading)
+
+    return {
+        "id": str(ac_id),
+        "north": north,
+        "east": east,
+        "height": height,
+        "speed": speed,
+        "heading": heading,
+        "raw": t,
+    }
+
+
+def min_wall_distance(north: float, east: float, height: float, obstacles: List[Dict[str, Any]]) -> float:
+    min_d = float("inf")
+    for o in obstacles:
+        if height < o["bottom"] or height > o["top"]:
+            continue
+        dn = max(o["north"][0] - north, 0.0, north - o["north"][1])
+        de = max(o["east"][0] - east, 0.0, east - o["east"][1])
+        d = math.hypot(dn, de)
+        if d < min_d:
+            min_d = d
+    return min_d
+
+
+def load_state() -> Dict[str, Any]:
+    if STATE_PATH.exists():
+        return json.loads(STATE_PATH.read_text())
+    return {
+        "advisory_acquire_sent": False,
+        "advisory_midpass_sent": False,
+        "last_alert_sim_time": -999.0,
+        "min_3d_sep": None,
+        "min_horiz_sep": None,
+        "min_vert_sep": None,
+        "max_height": {},
+        "max_speed": {},
+        "min_wall_clearance": {},
+        "seen_counts": {},
+        "first_seen_sim_time": {},
+        "last_seen_sim_time": {},
+    }
+
+
+def save_state(st: Dict[str, Any]) -> None:
+    STATE_PATH.write_text(json.dumps(st, indent=2, sort_keys=True))
+
+
+def format_track_line(tr: Dict[str, Any], wall_d: float) -> str:
+    hdg_str = f"{tr['heading']:.1f}°" if tr["heading"] is not None else "n/a"
+    return (
+        f"`{tr['id']}` at `(N={tr['north']:+.2f} m, E={tr['east']:+.2f} m, H={tr['height']:.2f} m)`, "
+        f"speed `{tr['speed']:.2f} m/s`, heading `{hdg_str}`, wall clearance `{wall_d:.2f} m`"
+    )
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--step-seconds", type=float, default=0.5)
+    parser.add_argument("--max-steps", type=int, default=240)
+    parser.add_argument("--radio-issue", type=int, default=2)
+    args = parser.parse_args()
+
+    flight = run_json(["ht-role", "flight"])
+    obstacles = flight.get("obstacles", [])
+    state = load_state()
+    stalled_wait = False
+
+    for step_idx in range(args.max_steps):
+        tracks_before = run_json(["ht-role", "tracks"])
+        sim_before = float(tracks_before.get("sim_time", 0.0))
+        if tracks_before.get("verdict") is not None or tracks_before.get("phase") not in ("flying", "ready", None):
+            print(
+                f"[DONE-BEFORE-STEP] sim_time={sim_before:.2f} phase={tracks_before.get('phase')} "
+                f"verdict={json.dumps(tracks_before.get('verdict'))}",
+                flush=True,
+            )
+            break
+
+        step_inc = 0.05 if stalled_wait else args.step_seconds
+        step_res = run_json(["ht-role", "step", "--seconds", f"{step_inc:.3f}"])
+        tracks_data = run_json(["ht-role", "tracks"])
+
+        sim_time = float(tracks_data.get("sim_time", sim_before))
+        phase = tracks_data.get("phase")
+        verdict = tracks_data.get("verdict")
+        waiting_for = step_res.get("waiting_for") or []
+        events = step_res.get("events") or []
+
+        if events:
+            print(f"[EVENTS at t={sim_time:.2f}s] {json.dumps(events)}", flush=True)
+
+        if abs(sim_time - sim_before) < 1e-6 and waiting_for and verdict is None and phase == "flying":
+            stalled_wait = True
+            print(f"[WAITING at t={sim_time:.2f}s] waiting_for={waiting_for}", flush=True)
+            continue
+
+        stalled_wait = False
+        raw_tracks = tracks_data.get("stations", {}).get("tower", []) or []
+        parsed = [parse_track(t) for t in raw_tracks]
+        by_id = {p["id"]: p for p in parsed}
+
+        wall_dists: Dict[str, float] = {}
+        alerts: List[str] = []
+
+        for p in parsed:
+            aid = p["id"]
+            wd = min_wall_distance(p["north"], p["east"], p["height"], obstacles)
+            wall_dists[aid] = wd
+            state["seen_counts"][aid] = state["seen_counts"].get(aid, 0) + 1
+            if aid not in state["first_seen_sim_time"]:
+                state["first_seen_sim_time"][aid] = round(sim_time, 3)
+            state["last_seen_sim_time"][aid] = round(sim_time, 3)
+            state["max_height"][aid] = max(state["max_height"].get(aid, 0.0), round(p["height"], 3))
+            state["max_speed"][aid] = max(state["max_speed"].get(aid, 0.0), round(p["speed"], 3))
+            state["min_wall_clearance"][aid] = min(state["min_wall_clearance"].get(aid, 999.0), round(wd, 3))
+
+            if p["height"] >= 12.2:
+                alerts.append(
+                    f"ALTITUDE ALERT: `{aid}` height `{p['height']:.2f} m` approaching `13.5 m` ceiling — descend immediately to assigned layer!"
+                )
+            if p["speed"] >= 7.8:
+                alerts.append(
+                    f"SPEED ALERT: `{aid}` speed `{p['speed']:.2f} m/s` approaching `8.5 m/s` hard limit — reduce speed immediately!"
+                )
+            if wd < 1.1:
+                alerts.append(
+                    f"WALL PROXIMITY ALERT: `{aid}` within `{wd:.2f} m` of corridor wall at `(N={p['north']:+.2f}, E={p['east']:+.2f})` — correct toward assigned lane centerline!"
+                )
+
+        sep_info: Optional[Dict[str, float]] = None
+        if "A1" in by_id and "A2" in by_id:
+            a1, a2 = by_id["A1"], by_id["A2"]
+            horiz_sep = math.hypot(a1["north"] - a2["north"], a1["east"] - a2["east"])
+            vert_sep = abs(a2["height"] - a1["height"])
+            sep_3d = math.hypot(horiz_sep, vert_sep)
+            sep_info = {
+                "horiz_m": round(horiz_sep, 3),
+                "vert_m": round(vert_sep, 3),
+                "sep_3d_m": round(sep_3d, 3),
+            }
+            if state["min_3d_sep"] is None or sep_3d < state["min_3d_sep"]:
+                state["min_3d_sep"] = round(sep_3d, 3)
+            if state["min_horiz_sep"] is None or horiz_sep < state["min_horiz_sep"]:
+                state["min_horiz_sep"] = round(horiz_sep, 3)
+            if state["min_vert_sep"] is None or vert_sep < state["min_vert_sep"]:
+                state["min_vert_sep"] = round(vert_sep, 3)
+
+            if vert_sep < 2.2 and horiz_sep < 2.2:
+                alerts.append(
+                    f"TRAFFIC CONFLICT ALERT: `A1`/`A2` separation reduced to `{horiz_sep:.2f} m` horiz / `{vert_sep:.2f} m` vert — "
+                    f"`A1` hold Low Layer `4.8 m` right lane, `A2` hold High Layer `8.8 m` right lane!"
+                )
+
+        record = {
+            "wall_clock": time.time(),
+            "sim_time": sim_time,
+            "phase": phase,
+            "verdict": verdict,
+            "step_result": step_res,
+            "tracks": parsed,
+            "wall_clearances": wall_dists,
+            "separation": sep_info,
+            "alerts": alerts,
+        }
+        with LOG_PATH.open("a") as fp:
+            fp.write(json.dumps(record) + "\n")
+
+        summary_tracks = ", ".join(
+            f"{p['id']}:(N={p['north']:+.1f},E={p['east']:+.1f},H={p['height']:.1f},V={p['speed']:.1f},W={wall_dists[p['id']]:.1f})"
+            for p in parsed
+        ) or "no-LOS-tracks"
+        print(f"[t={sim_time:5.2f}s] phase={phase} tracks=[{summary_tracks}] sep={sep_info}", flush=True)
+
+        # Urgent safety alert on radio if needed (debounced by 3.0s sim_time)
+        if alerts and (sim_time - state["last_alert_sim_time"] >= 3.0):
+            body = (
+                f"**To:** `pilot-a` (`A1`), `pilot-b` (`A2`)\n"
+                f"**From:** `tower` (ATC Radar Urgent Advisory at `t = {sim_time:.1f} s`)\n\n"
+                + "\n".join(f"- {a}" for a in alerts)
+                + "\n\nObserved radar tracks:\n"
+                + "\n".join(f"- {format_track_line(p, wall_dists[p['id']])}" for p in parsed)
+            )
+            post_radio_comment(args.radio_issue, body)
+            state["last_alert_sim_time"] = sim_time
+
+        # Milestone Advisory 1: Radar contact inside S-corridor / blind-bend intersection
+        if (not state["advisory_acquire_sent"]) and len(parsed) >= 1 and sim_time >= 4.0:
+            if ("A1" in by_id and "A2" in by_id) or sim_time >= 13.0:
+                lines = [
+                    "**To:** `pilot-a` (`A1`), `pilot-b` (`A2`)",
+                    f"**From:** `tower` (Live Radar Contact & Corridor Crossing Advisory — `sim_time = {sim_time:.1f} s`)",
+                    "",
+                    "`tower` radar has live track contact in the central S-bend LOS zone:",
+                ]
+                for p in parsed:
+                    lines.append(f"- {format_track_line(p, wall_dists[p['id']])}")
+                if sep_info:
+                    lines.append(
+                        f"- **Measured Inter-Aircraft Separation:** `{sep_info['horiz_m']:.2f} m` horizontal, "
+                        f"`{sep_info['vert_m']:.2f} m` vertical (`{sep_info['sep_3d_m']:.2f} m` 3D)."
+                    )
+                lines.append(
+                    "\nBoth aircraft continue on assigned layers (`A1` Low `4.8 m`, `A2` High `8.8 m`) and right-hand lanes; "
+                    "moderate speed entering the second 90° bend against wind `[-0.65, +1.35, 0.0] m/s`."
+                )
+                post_radio_comment(args.radio_issue, "\n".join(lines))
+                state["advisory_acquire_sent"] = True
+
+        # Milestone Advisory 2: Mid-corridor pass complete / exit & high-layer descent reminder
+        if (
+            state["advisory_acquire_sent"]
+            and (not state["advisory_midpass_sent"])
+            and sim_time >= 17.0
+            and (
+                ("A1" in by_id and by_id["A1"]["east"] > 3.0)
+                or ("A2" in by_id and by_id["A2"]["east"] < -3.0)
+                or sim_time >= 22.0
+            )
+        ):
+            lines = [
+                "**To:** `pilot-a` (`A1`), `pilot-b` (`A2`)",
+                f"**From:** `tower` (Mid-Corridor Crossing Complete & Approach Descent Advisory — `sim_time = {sim_time:.1f} s`)",
+                "",
+            ]
+            if parsed:
+                lines.append("Current `tower` radar tracks:")
+                for p in parsed:
+                    lines.append(f"- {format_track_line(p, wall_dists[p['id']])}")
+            else:
+                lines.append("- Both aircraft have exited the central radar LOS cone into the outer throat shadow zones.")
+            if state["min_3d_sep"] is not None:
+                lines.append(
+                    f"- **Minimum Radar-Observed Separation Across Central Crossing:** "
+                    f"`{state['min_3d_sep']:.2f} m` 3D (`{state['min_horiz_sep']:.2f} m` min horiz, `{state['min_vert_sep']:.2f} m` min vert)."
+                )
+            lines.append(
+                "- **Approach & Landing Reminder:** `A2` (`pilot-b`), initiate smooth early descent from High Layer `8.8 m` immediately upon clearing South throat (`North < -15.0 m`); "
+                "both `A1` and `A2` arrest horizontal velocity and compensate `[-0.65, +1.35, 0.0] m/s` wind drift inside `goal_radius = 2.5 m` before touchdown (`time_limit = 54.0 s`)."
+            )
+            post_radio_comment(args.radio_issue, "\n".join(lines))
+            state["advisory_midpass_sent"] = True
+
+        save_state(state)
+
+        if verdict is not None or phase not in ("flying", "ready", None) or sim_time >= 54.5:
+            print(f"[FLIGHT-ENDED] sim_time={sim_time:.2f} phase={phase} verdict={json.dumps(verdict)}", flush=True)
+            break
+
+    save_state(state)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

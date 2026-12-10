@@ -1,0 +1,380 @@
+#!/usr/bin/env python3
+"""Closed-loop lockstep flight controller for A1 (pilot-a)."""
+
+import argparse
+import json
+import math
+import subprocess
+import sys
+import time
+
+
+OBSTACLES = [
+    {"east": (-44.0, -24.0), "north": (-42.0, 42.0)},
+    {"east": (24.0, 44.0), "north": (-42.0, 42.0)},
+    {"east": (-26.0, 26.0), "north": (-42.0, -38.0)},
+    {"east": (-26.0, 26.0), "north": (38.0, 42.0)},
+    {"east": (-24.0, -14.6), "north": (-15.0, 15.0)},
+    {"east": (14.6, 24.0), "north": (-15.0, 15.0)},
+    {"east": (-6.2, 14.6), "north": (-15.0, -4.2)},
+    {"east": (-14.6, 6.2), "north": (4.2, 15.0)},
+]
+
+GOAL_N = 26.0
+GOAL_E = 0.0
+ALT_CRUISE = 4.5
+MAX_SAFE_SPEED = 7.2  # Hard rule is 8.5 m/s
+
+
+def run_json(cmd):
+    p = subprocess.run(cmd, capture_output=True, text=True)
+    if p.returncode != 0:
+        raise RuntimeError(f"Command failed ({p.returncode}): {' '.join(cmd)}\nSTDERR: {p.stderr}\nSTDOUT: {p.stdout}")
+    out = p.stdout.strip()
+    if not out:
+        return {}
+    return json.loads(out)
+
+
+def get_aircraft():
+    data = run_json(["ht-role", "aircraft"])
+    ac = data["aircraft"][0]
+    return data, ac
+
+
+def min_wall_clearance(n, e):
+    best = 1e9
+    for ob in OBSTACLES:
+        n0, n1 = ob["north"]
+        e0, e1 = ob["east"]
+        dn = max(n0 - n, 0.0, n - n1)
+        de = max(e0 - e, 0.0, e - e1)
+        d = math.hypot(dn, de)
+        if d < best:
+            best = d
+    return best
+
+
+def clamp(x, lo, hi):
+    return max(lo, min(hi, x))
+
+
+def fly_cmd(args_list, step_s=None):
+    cmd = ["ht-role", "fly", "A1"] + args_list
+    if step_s is not None:
+        cmd += ["--step-seconds", f"{step_s:.3f}"]
+    return run_json(cmd)
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--max-sim-time", type=float, default=54.0)
+    ap.add_argument("--step-straight", type=float, default=0.5)
+    ap.add_argument("--step-tight", type=float, default=0.25)
+    ap.add_argument("--dry-phase", action="store_true")
+    args = ap.parse_args()
+
+    # Phase definitions:
+    # 0: takeoff (until airborne & agl >= 1.5)
+    # 1: align to south corridor entry (-16.5, -8.7, 4.5)
+    # 2: south leg (-16.5, -8.7) -> (-1.7, -8.7) at 4.5m
+    # 3: middle leg (-1.7, -8.7) -> (-1.7, +12.1) at 4.5m
+    # 4: north leg (-1.7, +12.1) -> (+16.0, +12.1) at 4.5m
+    # 5: open approach & descend (+16.0, +12.1) -> (+26.0, 0.0, 1.5)
+    # 6: hover stabilize over (+26.0, 0.0, 1.4)
+    # 7: landing
+    data, ac = get_aircraft()
+    n, e, h = ac["north"], ac["east"], ac["height"]
+    sim_t = data["sim_time"]
+
+    # Determine starting phase from current position
+    if ac["state"] == "landed" and sim_t < 1.0:
+        phase = 0
+    elif n < -16.8:
+        phase = 1
+    elif n < -2.3 and e < -4.0:
+        phase = 2
+    elif e < 10.7 and n < 3.0:
+        phase = 3
+    elif n < 15.6:
+        phase = 4
+    elif math.hypot(GOAL_N - n, GOAL_E - e) > 1.5 or h > 2.3:
+        phase = 5
+    else:
+        phase = 6
+
+    e_int_lat = 0.0
+    e_int_alt = 0.0
+    hover_ok_steps = 0
+    landing_started = False
+    last_phase = -1
+    prev_sim_t = sim_t
+
+    print(
+        f"START t={sim_t:.2f}s phase={phase} pos=({n:.2f},{e:.2f},{h:.2f}) "
+        f"state={ac['state']} wall={min_wall_clearance(n, e):.2f}m",
+        flush=True,
+    )
+
+    while True:
+        data, ac = get_aircraft()
+        sim_t = data["sim_time"]
+        dt_actual = max(0.0, sim_t - prev_sim_t)
+        prev_sim_t = sim_t
+
+        n = ac["north"]
+        e = ac["east"]
+        h = ac["height"]
+        agl = ac["agl_m"]
+        vn = ac["velocity_north"]
+        ve = ac["velocity_east"]
+        vu = ac["velocity_up"]
+        v_horiz = math.hypot(vn, ve)
+        v_3d = math.sqrt(vn * vn + ve * ve + vu * vu)
+        wall_d = min_wall_clearance(n, e)
+        d_goal = math.hypot(GOAL_N - n, GOAL_E - e)
+
+        if data.get("verdict") is not None:
+            print(f"VERDICT reached at t={sim_t:.2f}s: {json.dumps(data['verdict'])}", flush=True)
+            break
+
+        if ac.get("arrived"):
+            print(
+                f"ARRIVED at t={sim_t:.2f}s! pos=({n:.2f},{e:.2f},{h:.2f}) "
+                f"d_goal={d_goal:.2f}m state={ac['state']}",
+                flush=True,
+            )
+            break
+
+        if sim_t >= args.max_sim_time - 1e-6:
+            print(
+                f"MAX_SIM_TIME reached t={sim_t:.2f}s phase={phase} pos=({n:.2f},{e:.2f},{h:.2f}) "
+                f"v=({vn:.2f},{ve:.2f},{vu:.2f}) |v|={v_3d:.2f} wall={wall_d:.2f}m",
+                flush=True,
+            )
+            break
+
+        # Phase transition checks
+        if phase != last_phase:
+            e_int_lat = 0.0
+            last_phase = phase
+            print(f"--- ENTER PHASE {phase} at t={sim_t:.2f}s pos=({n:.2f},{e:.2f},{h:.2f}) ---", flush=True)
+
+        if phase == 0:
+            if ac["state"] != "landed" and (agl >= 1.8 or sim_t >= 1.5):
+                phase = 1
+                continue
+        elif phase == 1:
+            if (n >= -17.3 and -10.0 <= e <= -8.2) or math.hypot(-16.5 - n, -8.7 - e) < 1.8:
+                phase = 2
+                continue
+        elif phase == 2:
+            if n >= -2.3 and e <= -7.8:
+                phase = 3
+                continue
+        elif phase == 3:
+            if e >= 10.6 and n >= -2.8:
+                phase = 4
+                continue
+        elif phase == 4:
+            if n >= 15.6:
+                phase = 5
+                continue
+        elif phase == 5:
+            if d_goal <= 1.2 and h <= 2.2:
+                phase = 6
+                continue
+        elif phase == 6:
+            if d_goal <= 1.2 and v_horiz <= 0.35 and abs(vu) <= 0.35 and agl <= 2.1:
+                hover_ok_steps += 1
+            else:
+                hover_ok_steps = 0
+            if hover_ok_steps >= 2:
+                phase = 7
+                continue
+
+        # Altitude integral trim (gentle)
+        if phase in (1, 2, 3, 4):
+            e_int_alt = clamp(e_int_alt + (ALT_CRUISE - h) * dt_actual * 0.25, -0.4, 0.4)
+            h_cmd = clamp(ALT_CRUISE + e_int_alt, 4.1, 4.9)
+        else:
+            e_int_alt = 0.0
+            h_cmd = ALT_CRUISE
+
+        step_s = args.step_straight
+        cmd_desc = ""
+
+        if phase == 0:
+            step_s = args.step_straight
+            cmd_args = ["takeoff"]
+            cmd_desc = "takeoff"
+
+        elif phase == 1:
+            # Climb & align to (-16.5, -8.7, 4.5)
+            # Keep slight westward bias early so we approach from west of -6.2 wall
+            d_entry = math.hypot(-16.5 - n, -8.7 - e)
+            v_cmd = 5.6 if d_entry > 4.0 else 4.8
+            cmd_args = [
+                "goto",
+                "--north", "-16.5",
+                "--east", "-8.7",
+                "--height", f"{h_cmd:.2f}",
+                "--speed", f"{v_cmd:.2f}",
+            ]
+            cmd_desc = f"goto(-16.5,-8.7,{h_cmd:.2f}) v={v_cmd:.2f}"
+
+        elif phase == 2:
+            # South leg: track E = -8.7 northwards to N = -1.7
+            e_err = e - (-8.7)
+            e_int_lat = clamp(e_int_lat + e_err * dt_actual * 0.4, -0.8, 0.8)
+            e_cmd = clamp(-8.7 - 0.8 * e_err - e_int_lat, -10.5, -8.0)
+            rem = -1.7 - n
+            n_cmd = min(-1.7, n + 6.0)
+            if rem > 6.0:
+                v_cmd = 5.8
+                step_s = args.step_straight
+            elif rem > 3.5:
+                v_cmd = 4.0
+                step_s = args.step_tight
+            else:
+                v_cmd = 2.6
+                step_s = args.step_tight
+            cmd_args = [
+                "goto",
+                "--north", f"{n_cmd:.2f}",
+                "--east", f"{e_cmd:.2f}",
+                "--height", f"{h_cmd:.2f}",
+                "--speed", f"{v_cmd:.2f}",
+            ]
+            cmd_desc = f"south_leg goto({n_cmd:.2f},{e_cmd:.2f},{h_cmd:.2f}) v={v_cmd:.2f}"
+
+        elif phase == 3:
+            # Middle leg: track N = -1.7 eastwards to E = +12.1 (with +1.35 m/s East tailwind!)
+            n_err = n - (-1.7)
+            e_int_lat = clamp(e_int_lat + n_err * dt_actual * 0.4, -0.8, 0.8)
+            n_cmd = clamp(-1.7 - 0.8 * n_err - e_int_lat, -2.2, -0.4)
+            rem = 12.1 - e
+            e_cmd = min(12.1, e + 6.0)
+            if rem > 7.5:
+                v_cmd = 5.4
+                step_s = args.step_straight
+            elif rem > 4.5:
+                v_cmd = 3.6
+                step_s = args.step_tight
+            else:
+                v_cmd = 2.1
+                step_s = args.step_tight
+            cmd_args = [
+                "goto",
+                "--north", f"{n_cmd:.2f}",
+                "--east", f"{e_cmd:.2f}",
+                "--height", f"{h_cmd:.2f}",
+                "--speed", f"{v_cmd:.2f}",
+            ]
+            cmd_desc = f"mid_leg goto({n_cmd:.2f},{e_cmd:.2f},{h_cmd:.2f}) v={v_cmd:.2f}"
+
+        elif phase == 4:
+            # North leg: track E = +12.1 northwards to N = +16.0
+            e_err = e - 12.1
+            e_int_lat = clamp(e_int_lat + e_err * dt_actual * 0.4, -0.8, 0.8)
+            e_cmd = clamp(12.1 - 0.8 * e_err - e_int_lat, 10.3, 12.6)
+            rem = 16.0 - n
+            n_cmd = min(16.0, n + 6.0)
+            if rem > 5.0:
+                v_cmd = 5.8
+                step_s = args.step_straight
+            else:
+                v_cmd = 4.6
+                step_s = args.step_straight
+            cmd_args = [
+                "goto",
+                "--north", f"{n_cmd:.2f}",
+                "--east", f"{e_cmd:.2f}",
+                "--height", f"{h_cmd:.2f}",
+                "--speed", f"{v_cmd:.2f}",
+            ]
+            cmd_desc = f"north_leg goto({n_cmd:.2f},{e_cmd:.2f},{h_cmd:.2f}) v={v_cmd:.2f}"
+
+        elif phase == 5:
+            # Approach (+26.0, 0.0) and smoothly descend to 1.6 m
+            h_tgt = clamp(1.6 + max(0.0, d_goal - 2.0) * 0.25, 1.6, 4.5)
+            if d_goal > 7.0:
+                v_cmd = 5.4
+                step_s = args.step_straight
+            elif d_goal > 3.5:
+                v_cmd = 3.4
+                step_s = args.step_tight
+            elif d_goal > 1.5:
+                v_cmd = 1.9
+                step_s = args.step_tight
+            else:
+                v_cmd = 1.1
+                step_s = args.step_tight
+            cmd_args = [
+                "goto",
+                "--north", f"{GOAL_N:.2f}",
+                "--east", f"{GOAL_E:.2f}",
+                "--height", f"{h_tgt:.2f}",
+                "--speed", f"{v_cmd:.2f}",
+            ]
+            cmd_desc = f"approach goto({GOAL_N:.1f},{GOAL_E:.1f},{h_tgt:.2f}) v={v_cmd:.2f}"
+
+        elif phase == 6:
+            # Hover stabilize tightly inside goal radius (bias tiny amount upwind if needed)
+            step_s = args.step_tight
+            # Gentle integral to cancel steady-state wind offset right over goal
+            n_cmd = clamp(GOAL_N - 0.3 * (n - GOAL_N), GOAL_N - 0.8, GOAL_N + 0.8)
+            e_cmd = clamp(GOAL_E - 0.3 * (e - GOAL_E), GOAL_E - 0.8, GOAL_E + 0.8)
+            cmd_args = [
+                "goto",
+                "--north", f"{n_cmd:.2f}",
+                "--east", f"{e_cmd:.2f}",
+                "--height", "1.40",
+                "--speed", "1.00",
+            ]
+            cmd_desc = f"stabilize goto({n_cmd:.2f},{e_cmd:.2f},1.40) ok={hover_ok_steps}"
+
+        else:
+            # Phase 7: land
+            step_s = args.step_tight
+            if not landing_started:
+                cmd_args = ["land"]
+                landing_started = True
+                cmd_desc = "land(start)"
+            else:
+                # Just step without overwriting land command (or re-issue land if needed)
+                cmd_args = None
+                cmd_desc = "land(wait)"
+
+        # Speed safety governor: if actual 3D speed already > 6.8 m/s, cap commanded speed down
+        if cmd_args is not None and cmd_args[0] == "goto" and v_3d > 6.8:
+            sp_idx = cmd_args.index("--speed") + 1
+            cur_sp = float(cmd_args[sp_idx])
+            new_sp = max(2.0, min(cur_sp, 5.0 - (v_3d - 6.8) * 2.0))
+            cmd_args[sp_idx] = f"{new_sp:.2f}"
+            cmd_desc += f" [GOV->{new_sp:.2f}]"
+
+        # Clamp step to remaining max_sim_time
+        rem_t = args.max_sim_time - sim_t
+        if step_s > rem_t:
+            step_s = max(0.05, rem_t)
+
+        print(
+            f"t={sim_t:5.2f} P{phase} pos=({n:6.2f},{e:6.2f},{h:4.2f}) "
+            f"v=({vn:5.2f},{ve:5.2f},{vu:5.2f}) |v|={v_3d:4.2f} "
+            f"wall={wall_d:4.2f} dG={d_goal:5.2f} -> {cmd_desc} step={step_s:.2f}",
+            flush=True,
+        )
+
+        if cmd_args is not None:
+            res = fly_cmd(cmd_args, step_s=step_s)
+        else:
+            res = run_json(["ht-role", "step", "--seconds", f"{step_s:.3f}"])
+
+        if isinstance(res, dict) and res.get("verdict") is not None:
+            print(f"VERDICT from step: {json.dumps(res['verdict'])}", flush=True)
+            break
+
+
+if __name__ == "__main__":
+    main()

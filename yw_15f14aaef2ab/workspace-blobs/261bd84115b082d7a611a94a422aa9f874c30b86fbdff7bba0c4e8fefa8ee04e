@@ -1,0 +1,282 @@
+#!/usr/bin/env python3
+"""
+YuFengWorld Flight Controller for Quadrotor A1
+Task: 全封闭走廊交错挡墙与低净空横梁门洞三维视觉避障着陆
+Mode: privileged (lockstep)
+"""
+
+import os
+import sys
+import json
+import time
+import math
+import struct
+import urllib.request
+import urllib.error
+import numpy as np
+
+AIRSPACE_URL = "http://172.17.0.1:39997/r/airspace"
+TOKEN = os.environ.get("HT_RESOURCE_TOKEN", "")
+
+def api_request(path, body=None):
+    url = AIRSPACE_URL.rstrip("/") + path
+    headers = {
+        "Authorization": f"Bearer {TOKEN}",
+        "Content-Type": "application/json"
+    }
+    data = json.dumps(body).encode() if body is not None else None
+    req = urllib.request.Request(url, data=data, headers=headers)
+    with urllib.request.urlopen(req, timeout=30) as resp:
+        content_type = resp.headers.get_content_type()
+        raw = resp.read()
+        headers_dict = {k.lower(): v for k, v in resp.headers.items()}
+        return raw, content_type, headers_dict
+
+def get_status():
+    raw, _, _ = api_request("/member/status")
+    return json.loads(raw.decode("utf-8"))
+
+def send_command(aircraft, action, **kwargs):
+    payload = {"aircraft": aircraft, "action": action}
+    payload.update(kwargs)
+    raw, _, _ = api_request("/member/command", payload)
+    return json.loads(raw.decode("utf-8"))
+
+def step_sim(seconds=0.2):
+    raw, _, _ = api_request("/member/step", {"seconds": seconds})
+    return json.loads(raw.decode("utf-8"))
+
+def set_gimbal(aircraft, pitch_deg=0.0, yaw_deg=0.0):
+    payload = {"aircraft": aircraft, "pitch_deg": pitch_deg, "yaw_deg": yaw_deg}
+    raw, _, _ = api_request("/member/gimbal", payload)
+    return json.loads(raw.decode("utf-8"))
+
+def capture_camera(aircraft, jpg_path=None, depth_path=None):
+    res = {}
+    if jpg_path:
+        raw, kind, _ = api_request(f"/member/camera/{aircraft}.jpg")
+        with open(jpg_path, "wb") as f:
+            f.write(raw)
+        res["jpg"] = jpg_path
+    if depth_path:
+        raw, kind, headers = api_request(f"/member/camera/{aircraft}.depth")
+        width = int(headers.get("x-depth-width", "640"))
+        height = int(headers.get("x-depth-height", "360"))
+        # Parse float32 array
+        depth_arr = np.frombuffer(raw, dtype=np.float32).reshape((height, width))
+        if depth_path.endswith(".npy"):
+            np.save(depth_path, depth_arr)
+        else:
+            with open(depth_path, "wb") as f:
+                f.write(raw)
+        res["depth_arr"] = depth_arr
+        res["depth_path"] = depth_path
+    return res
+
+def analyze_perception(depth_arr, status_aircraft, stage_name):
+    """
+    Analyze depth map and onboard lidar/obstacle readings.
+    """
+    valid = depth_arr[(depth_arr > 0) & (depth_arr < 40)]
+    min_d = float(np.min(valid)) if len(valid) > 0 else -1.0
+    med_d = float(np.median(valid)) if len(valid) > 0 else -1.0
+    
+    # Analyze central column / corridor aperture
+    h, w = depth_arr.shape
+    center_roi = depth_arr[h//3:2*h//3, w//3:2*w//3]
+    valid_roi = center_roi[(center_roi > 0) & (center_roi < 40)]
+    center_d = float(np.median(valid_roi)) if len(valid_roi) > 0 else -1.0
+    
+    obs = status_aircraft.get("obstacles", [])
+    min_obs_dist = 999.0
+    min_obs_bearing = 0.0
+    for o in obs:
+        if o["distance"] < min_obs_dist:
+            min_obs_dist = o["distance"]
+            min_obs_bearing = o["bearing_deg"]
+            
+    print(f"[{stage_name}] Depth FOV: min={min_d:.2f}m, med={med_d:.2f}m, center={center_d:.2f}m | Closest Lidar Obs: dist={min_obs_dist:.2f}m @ {min_obs_bearing:.0f}deg")
+    return {
+        "stage": stage_name,
+        "min_depth_m": min_d,
+        "center_depth_m": center_d,
+        "min_lidar_m": min_obs_dist,
+        "min_lidar_bearing_deg": min_obs_bearing
+    }
+
+def main():
+    print("=" * 60)
+    print("Starting YuFengWorld Autonomous Flight Mission")
+    print("Corridor with Staggered Baffle Walls and Low Clearance Beam")
+    print("=" * 60)
+    
+    os.makedirs("/hutian/repo/perception", exist_ok=True)
+    
+    status = get_status()
+    a1 = status["aircraft"][0]
+    print(f"Initial State: sim_time={status['sim_time']:.2f}s, pos=({a1['north']:.2f}, {a1['east']:.2f}, {a1['height']:.2f}), state={a1['state']}")
+    
+    # 3D Waypoints carefully designed for:
+    # 1. West wall at east=[-43, -9], East wall at east=[9, 43] (Corridor width 18m, east in [-9, 9])
+    # 2. Slalom 1 at north=[12, 14], east=[-9, 3] -> Gap is east=[3, 9], center east=6.0
+    # 3. Portal at north=[25.1, 26.9], east=[-6, -1], beam bottom=3.8m -> Portal center east=-3.5, height=1.8m
+    # 4. Slalom 2 at north=[38, 40], east=[-9, 3] -> Gap is east=[3, 9], center east=6.0
+    # 5. Goal at north=52.0, east=0.0
+    waypoints = [
+        {"name": "Approach Gap 1",       "north": 6.0,  "east": 3.0,  "height": 2.0, "speed": 2.5},
+        {"name": "Pre-enter Gap 1",      "north": 10.0, "east": 5.5,  "height": 2.0, "speed": 2.5},
+        {"name": "Traverse Gap 1 Center","north": 13.0, "east": 6.0,  "height": 2.0, "speed": 2.5},
+        {"name": "Post-exit Gap 1",      "north": 16.0, "east": 5.0,  "height": 2.0, "speed": 2.5},
+        {"name": "Align to Low Portal",  "north": 20.0, "east": -2.0, "height": 1.8, "speed": 2.5},
+        {"name": "Pre-enter Beam Portal","north": 23.0, "east": -3.5, "height": 1.8, "speed": 2.2},
+        {"name": "Under Beam Traverse",  "north": 26.0, "east": -3.5, "height": 1.8, "speed": 2.0},
+        {"name": "Post-exit Beam Portal","north": 29.0, "east": -3.5, "height": 1.8, "speed": 2.2},
+        {"name": "Transition to Gap 2",  "north": 33.0, "east": 2.0,  "height": 2.0, "speed": 2.5},
+        {"name": "Pre-enter Gap 2",      "north": 36.0, "east": 5.0,  "height": 2.0, "speed": 2.5},
+        {"name": "Traverse Gap 2 Center","north": 39.0, "east": 6.0,  "height": 2.0, "speed": 2.5},
+        {"name": "Post-exit Gap 2",      "north": 43.0, "east": 4.0,  "height": 2.0, "speed": 2.5},
+        {"name": "Approach Landing Zone","north": 48.0, "east": 1.5,  "height": 1.8, "speed": 2.5},
+        {"name": "Above Goal",           "north": 52.0, "east": 0.0,  "height": 1.2, "speed": 2.0},
+    ]
+    
+    trajectory_log = []
+    perception_log = []
+    
+    # Set camera gimbal straight ahead for forward obstacle detection
+    set_gimbal("A1", pitch_deg=0.0, yaw_deg=0.0)
+    
+    for idx, wp in enumerate(waypoints):
+        print(f"\n--- [Waypoint {idx+1}/{len(waypoints)}] {wp['name']} -> N={wp['north']:.1f}, E={wp['east']:.1f}, H={wp['height']:.1f} ---")
+        
+        # Capture perception at key checkpoints
+        if idx in (1, 5, 7, 10, 13):
+            jpg_file = f"/hutian/repo/perception/step_{idx+1}_{wp['name'].replace(' ', '_')}.jpg"
+            npy_file = f"/hutian/repo/perception/step_{idx+1}_{wp['name'].replace(' ', '_')}.npy"
+            cam_res = capture_camera("A1", jpg_path=jpg_file, depth_path=npy_file)
+            p_info = analyze_perception(cam_res["depth_arr"], a1, wp["name"])
+            perception_log.append(p_info)
+        
+        # Send goto command
+        cmd_res = send_command("A1", "goto", north=wp["north"], east=wp["east"], height=wp["height"], speed=wp["speed"])
+        
+        # Advance simulation step-by-step until waypoint reached
+        target_n, target_e, target_h = wp["north"], wp["east"], wp["height"]
+        reached = False
+        step_count = 0
+        max_steps = 60 # max 12 seconds per waypoint segment
+        
+        while not reached and step_count < max_steps:
+            step_res = step_sim(seconds=0.2)
+            step_count += 1
+            
+            status = get_status()
+            a1 = status["aircraft"][0]
+            sim_time = status["sim_time"]
+            
+            # Compute distance to current waypoint
+            dn = a1["north"] - target_n
+            de = a1["east"] - target_e
+            dh = a1["height"] - target_h
+            dist = math.sqrt(dn*dn + de*de + dh*dh)
+            speed = math.sqrt(a1["velocity_north"]**2 + a1["velocity_east"]**2 + a1["velocity_up"]**2)
+            
+            # Check for early completion event from server
+            events = step_res.get("events", [])
+            for ev in events:
+                if ev.get("kind") == "command" and "finished goto" in ev.get("text", ""):
+                    reached = True
+                    break
+                    
+            if dist < 0.35:
+                reached = True
+                
+            trajectory_log.append({
+                "sim_time": sim_time,
+                "north": a1["north"],
+                "east": a1["east"],
+                "height": a1["height"],
+                "speed": speed,
+                "v_north": a1["velocity_north"],
+                "v_east": a1["velocity_east"],
+                "v_up": a1["velocity_up"],
+                "roll": a1["roll_deg"],
+                "pitch": a1["pitch_deg"],
+                "heading": a1["heading_deg"],
+                "battery": a1["battery_percent"],
+                "dist_to_goal": a1["distance_to_goal"]
+            })
+            
+            # Enforce limits check
+            assert speed < 7.0, f"Speed violation: {speed:.2f} m/s"
+            assert a1["height"] < 8.5, f"Height violation: {a1['height']:.2f} m"
+            assert len(a1.get("contacts", [])) == 0, f"Collision detected: {a1.get('contacts')}"
+            
+        print(f"  Reached {wp['name']} at sim_time={status['sim_time']:.2f}s: pos=({a1['north']:.2f}, {a1['east']:.2f}, {a1['height']:.2f}), dist_err={dist:.2f}m")
+
+    # Final Arrival & Landing
+    print("\n" + "=" * 60)
+    print("Reached Goal Vicinity. Initiating Precision Landing...")
+    print(f"Pre-landing Pos: N={a1['north']:.2f}, E={a1['east']:.2f}, H={a1['height']:.2f}, Dist to Goal: {a1['distance_to_goal']:.2f}m")
+    print("=" * 60)
+    
+    # Save pre-landing camera view
+    cam_res = capture_camera("A1", jpg_path="/hutian/repo/perception/final_landing_approach.jpg",
+                             depth_path="/hutian/repo/perception/final_landing_approach.npy")
+    analyze_perception(cam_res["depth_arr"], a1, "Final Landing Approach")
+    
+    # Command Land
+    send_command("A1", "land")
+    
+    landing_steps = 0
+    while a1["state"] != "landed" and landing_steps < 50:
+        step_res = step_sim(seconds=0.2)
+        landing_steps += 1
+        status = get_status()
+        a1 = status["aircraft"][0]
+        trajectory_log.append({
+            "sim_time": status["sim_time"],
+            "north": a1["north"],
+            "east": a1["east"],
+            "height": a1["height"],
+            "speed": math.sqrt(a1["velocity_north"]**2 + a1["velocity_east"]**2 + a1["velocity_up"]**2),
+            "v_north": a1["velocity_north"],
+            "v_east": a1["velocity_east"],
+            "v_up": a1["velocity_up"],
+            "roll": a1["roll_deg"],
+            "pitch": a1["pitch_deg"],
+            "heading": a1["heading_deg"],
+            "battery": a1["battery_percent"],
+            "dist_to_goal": a1["distance_to_goal"]
+        })
+        print(f"  Landing: sim_time={status['sim_time']:.2f}s, agl={a1['agl_m']:.2f}m, state={a1['state']}, arrived={a1['arrived']}")
+        if a1["arrived"] and a1["state"] == "landed":
+            break
+            
+    final_status = get_status()
+    final_a1 = final_status["aircraft"][0]
+    verdict = final_status.get("verdict")
+    phase = final_status.get("phase")
+    
+    print("\n" + "=" * 60)
+    print("FLIGHT EXECUTION COMPLETED")
+    print(f"Final Sim Time: {final_status['sim_time']:.2f} s")
+    print(f"Final Position: North={final_a1['north']:.2f} m, East={final_a1['east']:.2f} m, Height={final_a1['height']:.2f} m")
+    print(f"Distance to Goal: {final_a1['distance_to_goal']:.2f} m (Goal radius: 2.2 m)")
+    print(f"State: {final_a1['state']}, Arrived: {final_a1['arrived']}")
+    print(f"Contacts: {final_a1['contacts']}")
+    print(f"Phase: {phase}, Verdict: {verdict}")
+    print("=" * 60)
+    
+    # Save flight telemetry JSON
+    with open("/hutian/repo/flight_telemetry.json", "w", encoding="utf-8") as f:
+        json.dump({
+            "final_status": final_status,
+            "perception_log": perception_log,
+            "trajectory_samples": len(trajectory_log),
+            "trajectory": trajectory_log[::2] # downsampled log
+        }, f, indent=2, ensure_ascii=False)
+        
+    print("Telemetry saved to /hutian/repo/flight_telemetry.json")
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,5 @@
+from hutian import definition
+entry=next(e for e in definition.installed() if e.name=='yufeng')
+definition.bind(entry.load())
+from hutian.repo_graph.worker_cli import main
+main()

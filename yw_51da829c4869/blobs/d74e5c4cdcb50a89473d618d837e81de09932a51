@@ -1,0 +1,14 @@
+"""Project only acquired metric camera depth into local world coordinates."""
+import sys,json,numpy as np
+from pathlib import Path
+p=Path(sys.argv[1]); s=json.loads(p.with_suffix('.json').read_text()); a=s['aircraft'][0]; d=np.load(p.with_suffix('.npy'))
+r,pit,y=np.deg2rad([a['roll_deg'],a['pitch_deg'],a['heading_deg']]); f=np.array([np.cos(y)*np.cos(pit),np.sin(y)*np.cos(pit),np.sin(pit)]); right=np.array([np.sin(r)*np.sin(pit)*np.cos(y)-np.cos(r)*np.sin(y),np.sin(r)*np.sin(pit)*np.sin(y)+np.cos(r)*np.cos(y),-np.sin(r)*np.cos(pit)]); R=np.stack([f,right,np.cross(f,right)],axis=1)
+gp,gy=np.deg2rad([a['camera_pitch_deg'],a['camera_yaw_deg']]); gf=np.array([np.cos(gy)*np.cos(gp),np.sin(gy)*np.cos(gp),np.sin(gp)]); gr=np.array([-np.sin(gy),np.cos(gy),0]); G=np.stack([gf,gr,np.cross(gf,gr)],axis=1)
+v,u=np.mgrid[0:360:3,0:640:3]; z=d[::3,::3]; local=np.stack([z,z*(u-320)/320,-z*(v-180)/320],axis=-1); pts=(local@G.T+np.array([.25,0,-.05]))@R.T+np.array([a['north'],a['east'],a['height']]); pts=pts[(z>0)&(pts[:,:,2]>1)&(pts[:,:,2]<6)]
+print('state',s['sim_time'],[a[k] for k in ['north','east','height','roll_deg','pitch_deg','heading_deg']])
+for axis,name in [(0,'N'),(1,'E')]:
+ hist,bins=np.histogram(pts[:,axis],bins=np.arange(-10,60,.25)); top=np.argsort(hist)[-12:][::-1]; print(name,[(round(float(bins[i]+.125),2),int(hist[i])) for i in top])
+for n in np.arange(6,40,1):
+ q=pts[(pts[:,0]>n-.25)&(pts[:,0]<n+.75)]
+ if len(q)>80: print('slab N',n, 'E quantiles',np.round(np.quantile(q[:,1],[0,.05,.5,.95,1]),2).tolist(),'count',len(q))
+np.save(p.with_name(p.stem+'-points.npy'),pts)

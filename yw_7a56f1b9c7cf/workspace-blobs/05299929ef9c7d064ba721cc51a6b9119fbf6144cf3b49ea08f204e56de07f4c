@@ -1,0 +1,7 @@
+import sys, time
+from scan import state
+n = int(sys.argv[1]) if len(sys.argv) > 1 else 1
+for k in range(n):
+    d, a = state()
+    print('%.1f %s N%.1f E%.1f H%.1f hd%.0f v(%.1f,%.1f) %s | %s' % (d['sim_time'], a['state'], a['north'], a['east'], a['height'], a['heading_deg'], a['velocity_north'], a['velocity_east'], (a['command'] or {}).get('status'), ' '.join('%d:%.0f' % (o['bearing_deg'], o['distance']) for o in a['obstacles'])), d.get('verdict') or '')
+    if k < n - 1: time.sleep(float(sys.argv[2]) if len(sys.argv) > 2 else 1.0)

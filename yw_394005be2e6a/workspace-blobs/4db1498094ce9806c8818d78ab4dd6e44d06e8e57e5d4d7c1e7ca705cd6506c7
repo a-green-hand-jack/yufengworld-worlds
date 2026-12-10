@@ -1,0 +1,265 @@
+import os
+import sys
+import json
+import time
+import math
+import urllib.request
+import numpy as np
+
+OBSTACLES = [
+    {'name': 'West boundary wall', 'east': [-36.8, -6.8], 'north': [-7.0, 74.0], 'bottom': 0.0, 'top': 16.0},
+    {'name': 'East boundary wall', 'east': [6.8, 36.8], 'north': [-7.0, 74.0], 'bottom': 0.0, 'top': 16.0},
+    {'name': 'South boundary wall', 'east': [-6.8, 6.8], 'north': [-7.0, -5.0], 'bottom': 0.0, 'top': 16.0},
+    {'name': 'North boundary wall', 'east': [-6.8, 6.8], 'north': [72.0, 74.0], 'bottom': 0.0, 'top': 16.0},
+    {'name': 'Wall 1 (Baffle 1)', 'east': [-1.2, 6.8], 'north': [11.0, 13.0], 'bottom': 0.0, 'top': 16.0},
+    {'name': 'Wall 2 (Baffle 2)', 'east': [-6.8, 1.2], 'north': [25.0, 27.0], 'bottom': 0.0, 'top': 16.0},
+    {'name': 'Wall 3 (Baffle 3)', 'east': [-1.2, 6.8], 'north': [39.0, 41.0], 'bottom': 0.0, 'top': 16.0},
+    {'name': 'Wall 4 (Baffle 4)', 'east': [-6.8, 1.2], 'north': [53.0, 55.0], 'bottom': 0.0, 'top': 16.0}
+]
+
+WAYPOINTS = [
+    [10.0, -4.0, 2.0],
+    [12.0, -4.0, 2.0],  # Gap 1 (Wall 1)
+    [14.0, -4.0, 2.0],
+    [15.0, -4.0, 2.0],
+    [17.0, -3.0, 2.0],
+    [19.0, -1.0, 2.0],
+    [21.0, 1.0, 2.0],
+    [23.0, 3.0, 2.0],
+    [24.0, 4.0, 2.0],
+    [26.0, 4.0, 2.0],  # Gap 2 (Wall 2)
+    [28.0, 4.0, 2.0],
+    [29.0, 4.0, 2.0],
+    [31.0, 3.0, 2.0],
+    [33.0, 1.0, 2.0],
+    [35.0, -1.0, 2.0],
+    [37.0, -3.0, 2.0],
+    [38.0, -4.0, 2.0],
+    [40.0, -4.0, 2.0],  # Gap 3 (Wall 3)
+    [42.0, -4.0, 2.0],
+    [43.0, -4.0, 2.0],
+    [45.0, -3.0, 2.0],
+    [47.0, -1.0, 2.0],
+    [49.0, 1.0, 2.0],
+    [51.0, 3.0, 2.0],
+    [52.0, 4.0, 2.0],
+    [54.0, 4.0, 2.0],  # Gap 4 (Wall 4)
+    [56.0, 4.0, 2.0],
+    [57.0, 4.0, 2.0],
+    [59.0, 3.0, 2.0],
+    [61.0, 2.0, 2.0],
+    [63.0, 1.0, 2.0],
+    [65.0, 0.0, 2.0],
+    [66.0, 0.0, 2.0]   # Goal waypoint
+]
+
+def calc_min_clearance(north, east):
+    min_dist = 1e9
+    closest = None
+    for ob in OBSTACLES:
+        n_min, n_max = ob['north']
+        e_min, e_max = ob['east']
+        dn = max(0.0, n_min - north, north - n_max)
+        de = max(0.0, e_min - east, east - e_max)
+        if dn == 0 and de == 0:
+            # Inside obstacle!
+            dist = -min(north - n_min, n_max - north, east - e_min, e_max - east)
+        else:
+            dist = math.hypot(dn, de)
+        if dist < min_dist:
+            min_dist = dist
+            closest = ob['name']
+    return min_dist, closest
+
+class AirspaceClient:
+    def __init__(self, base_url='http://172.17.0.1:32801/r/airspace'):
+        self.base_url = base_url.rstrip('/')
+        self.token = os.environ.get('HT_RESOURCE_TOKEN', '')
+        self.opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+    def ask(self, path, body=None):
+        url = self.base_url + path
+        headers = {
+            'Authorization': 'Bearer ' + self.token,
+            'Content-Type': 'application/json'
+        }
+        data = None if body is None else json.dumps(body).encode()
+        req = urllib.request.Request(url, data=data, headers=headers)
+        with self.opener.open(req, timeout=30) as resp:
+            content_type = resp.headers.get_content_type()
+            raw = resp.read()
+            if 'json' in content_type:
+                return json.loads(raw.decode('utf-8', 'replace'))
+            return raw
+
+    def status(self):
+        return self.ask('/member/status')
+
+    def command(self, body):
+        return self.ask('/member/command', body)
+
+    def step(self, seconds=1.0):
+        return self.ask('/member/step', {'seconds': seconds})
+
+    def save_camera(self, aircraft, output_path):
+        raw = self.ask(f'/member/camera/{aircraft}.jpg')
+        with open(output_path, 'wb') as f:
+            f.write(raw)
+
+def main():
+    os.makedirs('/hutian/repo/flight_logs', exist_ok=True)
+    client = AirspaceClient()
+
+    st = client.status()
+    a1 = st['aircraft'][0]
+    print(f"Starting flight execution from sim_time={st['sim_time']:.2f}s, pos=({a1['north']:.2f}, {a1['east']:.2f}, {a1['height']:.2f}m)")
+
+    # Send the path command
+    path_cmd = {
+        'aircraft': 'A1',
+        'action': 'path',
+        'points': WAYPOINTS,
+        'speed': 2.5
+    }
+    resp = client.command(path_cmd)
+    print("Sent path command:", resp)
+
+    trajectory = []
+    min_overall_clearance = 1e9
+    min_clearance_point = None
+    max_observed_speed = 0.0
+    max_observed_height = 0.0
+
+    camera_saved_stages = set()
+
+    step_dt = 0.5  # advance in 0.5s chunks
+    flying = True
+    landing_initiated = False
+
+    while flying:
+        step_res = client.step(step_dt)
+        st = client.status()
+        sim_time = st['sim_time']
+        a1 = st['aircraft'][0]
+
+        n = a1['north']
+        e = a1['east']
+        h = a1['height']
+        vn = a1['velocity_north']
+        ve = a1['velocity_east']
+        vup = a1['velocity_up']
+        speed = math.sqrt(vn*vn + ve*ve + vup*vup)
+        h_speed = math.hypot(vn, ve)
+        dist_to_goal = a1['distance_to_goal']
+        contacts = a1['contacts']
+        state = a1['state']
+        arrived = a1['arrived']
+        verdict = st.get('verdict')
+
+        clearance, closest_ob = calc_min_clearance(n, e)
+        if clearance < min_overall_clearance:
+            min_overall_clearance = clearance
+            min_clearance_point = (sim_time, n, e, h, closest_ob, clearance)
+
+        if speed > max_observed_speed:
+            max_observed_speed = speed
+        if h > max_observed_height:
+            max_observed_height = h
+
+        record = {
+            'sim_time': sim_time,
+            'north': n,
+            'east': e,
+            'height': h,
+            'vn': vn,
+            've': ve,
+            'vup': vup,
+            'speed': speed,
+            'roll': a1['roll_deg'],
+            'pitch': a1['pitch_deg'],
+            'heading': a1['heading_deg'],
+            'dist_to_goal': dist_to_goal,
+            'clearance': clearance,
+            'closest_ob': closest_ob,
+            'contacts': contacts,
+            'state': state,
+            'arrived': arrived,
+            'command': a1.get('command')
+        }
+        trajectory.append(record)
+
+        print(f"t={sim_time:5.2f}s | N={n:5.2f} E={e:5.2f} H={h:4.2f}m | Spd={speed:4.2f}m/s | Clr={clearance:4.2f}m ({closest_ob[:12]}) | DistGoal={dist_to_goal:4.2f}m | State={state}")
+
+        if contacts:
+            print(f"CRITICAL WARNING: Contact detected at t={sim_time}: {contacts}")
+
+        # Capture camera snapshots at key checkpoints
+        if n >= 12.0 and 'gap1' not in camera_saved_stages:
+            client.save_camera('A1', '/hutian/repo/flight_logs/snap_gap1.jpg')
+            camera_saved_stages.add('gap1')
+            print("--> Saved camera snapshot at Gap 1")
+        elif n >= 26.0 and 'gap2' not in camera_saved_stages:
+            client.save_camera('A1', '/hutian/repo/flight_logs/snap_gap2.jpg')
+            camera_saved_stages.add('gap2')
+            print("--> Saved camera snapshot at Gap 2")
+        elif n >= 40.0 and 'gap3' not in camera_saved_stages:
+            client.save_camera('A1', '/hutian/repo/flight_logs/snap_gap3.jpg')
+            camera_saved_stages.add('gap3')
+            print("--> Saved camera snapshot at Gap 3")
+        elif n >= 54.0 and 'gap4' not in camera_saved_stages:
+            client.save_camera('A1', '/hutian/repo/flight_logs/snap_gap4.jpg')
+            camera_saved_stages.add('gap4')
+            print("--> Saved camera snapshot at Gap 4")
+        elif dist_to_goal <= 1.5 and 'goal_approach' not in camera_saved_stages:
+            client.save_camera('A1', '/hutian/repo/flight_logs/snap_goal_approach.jpg')
+            camera_saved_stages.add('goal_approach')
+            print("--> Saved camera snapshot approaching goal")
+
+        # Check for path completion or arrival near goal
+        cmd_status = a1.get('command', {}).get('status')
+        if not landing_initiated:
+            if (dist_to_goal <= 1.0 and h_speed <= 0.8) or cmd_status == 'done':
+                print(f"Goal reached (dist={dist_to_goal:.2f}m, h_speed={h_speed:.2f}m/s, cmd_status={cmd_status}). Initiating landing...")
+                land_resp = client.command({'aircraft': 'A1', 'action': 'land'})
+                print("Sent land command:", land_resp)
+                landing_initiated = True
+
+        if landing_initiated:
+            if state == 'landed' or arrived or verdict is not None:
+                print(f"Landing completed! state={state}, arrived={arrived}, verdict={verdict}")
+                flying = False
+
+        if sim_time > 120.0:
+            print("Approaching time limit! Aborting loop.")
+            flying = False
+
+    # Save trajectory log
+    with open('/hutian/repo/flight_logs/trajectory.json', 'w') as f:
+        json.dump(trajectory, f, indent=2)
+
+    # Save camera at final landed position
+    try:
+        client.save_camera('A1', '/hutian/repo/flight_logs/snap_landed.jpg')
+        print("--> Saved camera snapshot after landing")
+    except Exception as e:
+        print("Could not save final photo:", e)
+
+    final_st = client.status()
+    final_a1 = final_st['aircraft'][0]
+    final_verdict = final_st.get('verdict')
+
+    print("\n" + "="*50)
+    print("FLIGHT EXECUTION REPORT")
+    print("="*50)
+    print(f"Final Sim Time: {final_st['sim_time']:.2f} s (Limit: 125.0 s)")
+    print(f"Final Position: North={final_a1['north']:.3f} m, East={final_a1['east']:.3f} m, Height={final_a1['height']:.3f} m")
+    print(f"Goal Distance:  {final_a1['distance_to_goal']:.3f} m (Goal radius: 2.6 m)")
+    print(f"State:          {final_a1['state']}, Arrived: {final_a1['arrived']}")
+    print(f"Max Speed:      {max_observed_speed:.2f} m/s (Limit: 7.0 m/s)")
+    print(f"Max Height:     {max_observed_height:.2f} m (Limit: 11.0 m)")
+    print(f"Min Clearance:  {min_overall_clearance:.2f} m (at t={min_clearance_point[0]:.2f}s near {min_clearance_point[4]})")
+    print(f"Verdict:        {final_verdict}")
+    print("="*50)
+
+if __name__ == '__main__':
+    main()

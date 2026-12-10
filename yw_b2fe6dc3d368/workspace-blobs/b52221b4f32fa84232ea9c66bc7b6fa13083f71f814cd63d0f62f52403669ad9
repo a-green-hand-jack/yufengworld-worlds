@@ -1,0 +1,205 @@
+#!/usr/bin/env python3
+"""Closed-loop onboard perception & crosswind control suite for A1 (PX4 lockstep)."""
+
+import json
+import math
+import os
+import struct
+import time
+import urllib.error
+import urllib.request
+from pathlib import Path
+import numpy as np
+
+
+LOG_PATH = Path("/hutian/repo/telemetry_log.jsonl")
+SCRATCH_DIR = Path("/hutian/.home/.gemini/antigravity-acp/brain/9243e8c1-950d-45d1-872d-894319764a06/scratch")
+
+
+class AirspaceClient:
+    def __init__(self):
+        ctx_path = os.environ.get("HT_ROLE_CONTEXT")
+        if not ctx_path:
+            raise RuntimeError("HT_ROLE_CONTEXT not set")
+        ctx = json.loads(Path(ctx_path).read_text())
+        res = [r for r in ctx.get("resources", []) if r.get("id") == "airspace"]
+        if res:
+            self.base_url = res[0]["url"].rstrip("/")
+        else:
+            # Fallback via subprocess once
+            import subprocess
+            self.base_url = subprocess.check_output(["ht-resource", "url", "airspace"], text=True).strip().rstrip("/")
+        self.token = os.environ.get("HT_RESOURCE_TOKEN", "")
+        self.opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+    def request_raw(self, path: str, body=None, timeout: float = 60.0):
+        data = None if body is None else json.dumps(body).encode("utf-8")
+        req = urllib.request.Request(
+            self.base_url + path,
+            data=data,
+            headers={
+                "Authorization": f"Bearer {self.token}",
+                "Content-Type": "application/json",
+            },
+        )
+        with self.opener.open(req, timeout=timeout) as resp:
+            headers = {k.lower(): v for k, v in resp.headers.items()}
+            return resp.read(), resp.headers.get_content_type(), headers
+
+    def request_json(self, path: str, body=None):
+        raw, _, _ = self.request_raw(path, body)
+        return json.loads(raw)
+
+    def status(self):
+        return self.request_json("/member/status")
+
+    def brief(self):
+        return self.request_json("/member/brief")
+
+    def get_params(self, name="A1"):
+        return self.request_json(f"/member/params/{name}")
+
+    def set_params(self, updates: dict, name="A1"):
+        return self.request_json("/member/params", {"aircraft": name, "params": updates})
+
+    def gimbal(self, pitch_deg: float = 0.0, yaw_deg: float = 0.0, name="A1"):
+        return self.request_json("/member/gimbal", {
+            "aircraft": name,
+            "pitch_deg": float(pitch_deg),
+            "yaw_deg": float(yaw_deg),
+        })
+
+    def depth(self, name="A1") -> np.ndarray:
+        raw, _, headers = self.request_raw(f"/member/camera/{name}.depth")
+        w = int(headers.get("x-depth-width", "640"))
+        h = int(headers.get("x-depth-height", "360"))
+        return np.frombuffer(raw, dtype="<f4").reshape((h, w)).copy()
+
+    def save_jpg(self, out_path: Path, name="A1"):
+        raw, _, _ = self.request_raw(f"/member/camera/{name}.jpg")
+        out_path.write_bytes(raw)
+
+    def command(self, action: str, name="A1", **kwargs):
+        body = {"aircraft": name, "action": action}
+        body.update({k: v for k, v in kwargs.items() if v is not None})
+        return self.request_json("/member/command", body)
+
+    def step(self, seconds: float):
+        return self.request_json("/member/step", {"seconds": float(seconds)})
+
+
+def rot_x(a):
+    c, s = math.cos(a), math.sin(a)
+    return np.array([[1.0, 0.0, 0.0], [0.0, c, -s], [0.0, s, c]])
+
+
+def rot_y(a):
+    c, s = math.cos(a), math.sin(a)
+    return np.array([[c, 0.0, s], [0.0, 1.0, 0.0], [-s, 0.0, c]])
+
+
+def rot_z(a):
+    c, s = math.cos(a), math.sin(a)
+    return np.array([[c, -s, 0.0], [s, c, 0.0], [0.0, 0.0, 1.0]])
+
+
+def depth_to_ned_rel(depth: np.ndarray, ac: dict, stride: int = 2) -> np.ndarray:
+    """Project stereo depth map (H=360, W=640) to gravity-aligned relative (dN, dE, dU) in metres
+    from aircraft CoM.
+
+    Conventions verified at t=0:
+    - Body frame in NED: +X forward, +Y right, +Z down (with roll right-wing-down +, pitch nose-up +, heading clockwise from North +).
+    - Gimbal angles: pitch_deg (+up, -down; -90 straight down), yaw_deg (+right, -left).
+    - Camera CV frame: +Z_c optical axis, +X_c right in image, +Y_c down in image.
+    - Camera mount_xyz in body [forward, right, up] = [0.25, 0.0, -0.05] -> in body FRD = [0.25, 0.0, +0.05].
+    """
+    d = depth[::stride, ::stride]
+    u = np.arange(0, depth.shape[1], stride)[None, :]
+    v = np.arange(0, depth.shape[0], stride)[:, None]
+    valid = (d > 0.2) & (d < 49.5)
+    if not np.any(valid):
+        return np.zeros((0, 3), dtype=np.float32)
+
+    zc = d[valid]
+    xc = ((u - 320.0) / 320.0 * d)[valid]
+    yc = ((v - 180.0) / 320.0 * d)[valid]
+
+    # CV [xc (right), yc (down), zc (forward)] -> camera FRD [zc, xc, yc]
+    pts_cam_frd = np.stack([zc, xc, yc], axis=0)  # (3, M)
+
+    # Gimbal rotation into body FRD:
+    # gimbal pitch_deg is +nose_up (same sign as FRD pitch around +Y_right!)
+    # gimbal yaw_deg is +clockwise/right (same sign as FRD yaw around +Z_down!)
+    gp = math.radians(float(ac.get("camera_pitch_deg", 0.0)))
+    gy = math.radians(float(ac.get("camera_yaw_deg", 0.0)))
+    R_b_g = rot_z(gy) @ rot_y(gp)
+    mount_frd = np.array([[0.25], [0.0], [0.05]])
+    pts_body_frd = R_b_g @ pts_cam_frd + mount_frd
+
+    # Body FRD -> World NED using roll, pitch, heading
+    roll = math.radians(float(ac.get("roll_deg", 0.0)))
+    pitch = math.radians(float(ac.get("pitch_deg", 0.0)))
+    yaw = math.radians(float(ac.get("heading_deg", 0.0)))
+    R_ned_b = rot_z(yaw) @ rot_y(pitch) @ rot_x(roll)
+    pts_ned = R_ned_b @ pts_body_frd  # [dN, dE, dD]
+
+    dN = pts_ned[0]
+    dE = pts_ned[1]
+    dU = -pts_ned[2]
+    return np.stack([dN, dE, dU], axis=-1)
+
+
+def estimate_true_east_from_walls(pts_rel: np.ndarray, ac: dict):
+    """Estimate aircraft true East position using enclosed corridor outer walls at East = -7.5 and +7.5."""
+    h_ref = ac.get("agl_m") if ac.get("agl_m") is not None else ac.get("height", 0.0)
+    up_abs = h_ref + pts_rel[:, 2]
+    # Use points well above ground (0.8m..6.5m) and within reasonable forward range (2m..18m)
+    mask = (up_abs > 0.8) & (up_abs < 6.5) & (pts_rel[:, 0] > 2.0) & (pts_rel[:, 0] < 18.0)
+    sub = pts_rel[mask]
+    ests = []
+    if len(sub) > 50:
+        # Check East outer wall (+7.5) and West outer wall (-7.5)
+        # Expected dE to East wall is ~(7.5 - ac['east']), to West wall is ~(-7.5 - ac['east'])
+        e_ekf = float(ac["east"])
+        east_wall_pts = sub[np.abs(sub[:, 1] - (7.5 - e_ekf)) < 1.2]
+        if len(east_wall_pts) >= 40:
+            dE_east = float(np.percentile(east_wall_pts[:, 1], 75))
+            ests.append(7.5 - dE_east)
+        west_wall_pts = sub[np.abs(sub[:, 1] - (-7.5 - e_ekf)) < 1.2]
+        if len(west_wall_pts) >= 40:
+            dE_west = float(np.percentile(west_wall_pts[:, 1], 25))
+            ests.append(-7.5 - dE_west)
+    # Also check lidar 90 deg (East) and 270 deg (West) obstacle distances when clear of baffles
+    if ests:
+        return float(np.mean(ests))
+    return None
+
+
+def log_step(sim_time: float, step_idx: int, ac: dict, extra: dict = None):
+    row = {
+        "sim_time": round(float(sim_time), 3),
+        "step": int(step_idx),
+        "state": ac.get("state"),
+        "N": ac.get("north"),
+        "E": ac.get("east"),
+        "H": ac.get("height"),
+        "agl": ac.get("agl_m"),
+        "clr_dn": ac.get("clearance_down_m"),
+        "clr_up": ac.get("clearance_up_m"),
+        "vN": ac.get("velocity_north"),
+        "vE": ac.get("velocity_east"),
+        "vU": ac.get("velocity_up"),
+        "roll": ac.get("roll_deg"),
+        "pitch": ac.get("pitch_deg"),
+        "hdg": ac.get("heading_deg"),
+        "sf": ac.get("specific_force_body"),
+        "bat": ac.get("battery_percent"),
+        "dist_goal": ac.get("distance_to_goal"),
+        "arrived": ac.get("arrived"),
+        "contacts": ac.get("contacts"),
+        "obstacles": ac.get("obstacles"),
+    }
+    if extra:
+        row.update(extra)
+    with LOG_PATH.open("a", encoding="utf-8") as f:
+        f.write(json.dumps(row, ensure_ascii=False) + "\n")

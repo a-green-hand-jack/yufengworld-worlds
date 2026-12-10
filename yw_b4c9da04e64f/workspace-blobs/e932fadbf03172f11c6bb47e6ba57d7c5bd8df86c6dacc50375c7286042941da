@@ -1,0 +1,56 @@
+import numpy as np, json, subprocess, math, sys
+
+def sh(*a): return subprocess.run(['ht-role',*a],capture_output=True,text=True)
+def ac(): return json.loads(sh('aircraft').stdout)
+
+ALT=2.5
+def wrap(a): return (a+180)%360-180
+
+def choose(obs, goal_b, alt=ALT):
+    best=None
+    for dth in range(-70,71,5):
+        th=goal_b+dth
+        clr=99.0; near=99.0
+        for o in obs:
+            if o['rises_to'] < alt-0.4:  # we can pass over
+                continue
+            db=wrap(o['bearing_deg']-th)
+            if abs(db)>=65: continue
+            d=o['distance']
+            perp=d*math.sin(math.radians(abs(db)))
+            fwd=d*math.cos(math.radians(db))
+            if fwd<0: continue
+            if perp<clr: clr=perp
+            if fwd<near: near=fwd
+        score=clr - 0.03*abs(dth)
+        if best is None or score>best[0]: best=(score,th,clr,near)
+    return best
+
+def run(cycles,vmax=1.8,dt=0.6):
+    for k in range(cycles):
+        a=ac(); x=a['aircraft'][0]
+        if a.get('verdict'): print('VERDICT',a['verdict']); return
+        gn,ge=x['goal']; dn=gn-x['north']; de=ge-x['east']; dist=math.hypot(dn,de)
+        goal_b=math.degrees(math.atan2(de,dn))
+        sc,th,clr,near=choose(x['obstacles'],goal_b)
+        spd=min(vmax, max(0.5, 0.55*(clr-0.9)/1.0))
+        if near<3.0: spd=min(spd, max(0.3,0.6*(near-1.0)))
+        if dist<8: spd=min(spd, 0.8+0.12*dist)
+        vn=spd*math.cos(math.radians(th)); ve=spd*math.sin(math.radians(th))
+        h=x['height'] if x['height'] is not None else x['agl_m']
+        vz=float(np.clip(1.2*(ALT-h),-0.7,0.7))
+        r=sh('fly','A1','velocity','--north',f'{vn:.2f}','--east',f'{ve:.2f}','--up',f'{vz:.2f}',
+             '--seconds',str(dt),'--step-seconds',str(dt))
+        try: e=json.loads(r.stdout)
+        except Exception: print('ERR',r.stdout[:300]); return
+        a2=ac(); y=a2['aircraft'][0]
+        print(f"k{k} sim{a2['sim_time']:.1f} N{y['north']:.2f} E{y['east']:.2f} h{y['height']:.2f} hdg{y['heading_deg']:.0f} "
+              f"th{th:.0f} clr{clr:.2f} near{near:.1f} spd{spd:.2f} d{dist:.1f} {y['state']} c{len(y.get('contacts',[]))}",flush=True)
+        for ev in e.get('events',[]): print('  EVT',ev)
+        if dist<3.0:
+            print('REACHED'); sh('fly','A1','land','--step-seconds','5')
+            a3=ac(); z=a3['aircraft'][0]
+            print('land',z['state'],round(z['north'],2),round(z['east'],2),round(z['distance_to_goal'],2),a3.get('verdict')); return
+        if y['state'] in ('landed','crashed'): return
+
+if __name__=='__main__': run(int(sys.argv[1]) if len(sys.argv)>1 else 4, float(sys.argv[2]) if len(sys.argv)>2 else 1.8)

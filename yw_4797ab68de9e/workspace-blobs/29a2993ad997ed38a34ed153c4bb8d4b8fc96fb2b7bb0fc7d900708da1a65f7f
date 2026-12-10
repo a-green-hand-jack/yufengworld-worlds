@@ -1,0 +1,25 @@
+"""Controlled landing and immediate preservation of the environment response."""
+from flight_io import *
+s=status(); a=s['aircraft'][0]
+assert s['sim_time']<48, 'Insufficient reserved landing time'
+assert a['distance_to_goal']<1.2, 'Reposition before landing'
+assert np.hypot(a['velocity_north'],a['velocity_east'])<.8, 'Settle horizontal velocity first'
+summary=ROOT/'FLIGHT_SUMMARY.md'
+with summary.open('a') as f:
+ f.write(f'\n着陆前观测：t={s["sim_time"]} s，位置 ({a["north"]},{a["east"]},{a["height"]})，目标距离 {a["distance_to_goal"]} m；已下达着陆指令。最终结果仍由下列环境响应决定。\n')
+command('land')
+while s['phase']=='flying':
+ result=step(.2)
+ with (LOG/'landing_events.jsonl').open('a') as f: f.write(json.dumps(result,ensure_ascii=False)+'\n')
+ (LOG/'last_environment_response.json').write_text(json.dumps(result,ensure_ascii=False,indent=2))
+ s=status(); (LOG/'landing_status.json').write_text(json.dumps(s,ensure_ascii=False,indent=2))
+ a=s['aircraft'][0]
+ with (LOG/'landing_telemetry.jsonl').open('a') as f: f.write(json.dumps(s,ensure_ascii=False)+'\n')
+ print(json.dumps(s,ensure_ascii=False),flush=True)
+ if s.get('verdict') or s['phase']!='flying':
+  (LOG/'verdict.json').write_text(json.dumps(s,ensure_ascii=False,indent=2))
+  with summary.open('a') as f:
+   f.write('\n环境最终记录：`flight_log/verdict.json`；着陆推进事件：`flight_log/landing_events.jsonl`。\n\n```json\n'+json.dumps(s,ensure_ascii=False,indent=2)+'\n```\n')
+  break
+ if s['sim_time']>54:
+  print('HUTIAN_WAKE: landing has not completed by t=54',flush=True)

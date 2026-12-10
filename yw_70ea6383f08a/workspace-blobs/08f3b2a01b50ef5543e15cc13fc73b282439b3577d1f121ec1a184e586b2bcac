@@ -1,0 +1,23 @@
+import subprocess,json
+from pathlib import Path
+r=subprocess.run(['ht-role','step','--seconds','8'],capture_output=True,text=True)
+Path('flight/final-step.json').write_text(r.stdout)
+s=subprocess.run(['ht-role','aircraft'],capture_output=True,text=True)
+Path('flight/final-aircraft.json').write_text(s.stdout)
+with open('FLIGHT_SUMMARY.md','a') as f:
+ f.write('\n### 最终推进后收到的环境记录\n\n以下为环境返回原文，区别于上述飞行中观测。\n\n```json\n'+r.stdout.strip()+'\n```\n\n```json\n'+s.stdout.strip()+'\n```\n')
+try:
+ state=json.loads(s.stdout)
+ craft=state.get('aircraft',[{}])[0]
+ report=Path('FLIGHT_SUMMARY.md')
+ content=report.read_text().replace('当前尚未获得最终裁定，不能认定任务成功。着陆后以', '最终结果见下方环境原始返回；以').replace('最终化程序将把收到的结果追加于此。','最终化程序已将收到的结果追加于此。')
+ report.write_text(content)
+ if craft.get('arrived'):
+  body='环境着陆观测：'+json.dumps({'phase':state.get('phase'),'sim_time':state.get('sim_time'),'verdict':state.get('verdict'),'arrived':craft.get('arrived'),'state':craft.get('state'),'north':craft.get('north'),'east':craft.get('east'),'distance_to_goal':craft.get('distance_to_goal')},ensure_ascii=False)+'。记录见 flight/final-step.json、flight/final-aircraft.json；飞行时观测与事后环境返回分别记入 FLIGHT_SUMMARY.md。'
+  subprocess.run(['forge','issue','comment','2','-b',body],capture_output=True,text=True)
+  subprocess.run(['forge','issue','close','2'],capture_output=True,text=True)
+except Exception as exc:
+ print('Final record parse:',str(exc),flush=True)
+for cmd in [['git','add','FLIGHT_SUMMARY.md','flight'],['git','commit','-m','Record A1 landing observation and environment verdict'],['git','push','origin','main']]:
+ p=subprocess.run(cmd,capture_output=True,text=True);print(p.stdout,p.stderr,flush=True)
+print(r.stdout,s.stdout,flush=True)

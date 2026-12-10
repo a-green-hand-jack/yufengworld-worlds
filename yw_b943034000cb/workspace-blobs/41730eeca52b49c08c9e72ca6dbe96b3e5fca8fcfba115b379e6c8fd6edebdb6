@@ -1,0 +1,51 @@
+# A1 飞行与三维避障记录
+
+任务：仅依据本机有噪观测，穿越封闭走廊交错挡墙和低净空门洞，在 56 s 内安全着陆。限速 7 m/s、限高 8.5 m，不可重置。
+
+## 当时观测与决策
+
+- 起飞后前向 RGB、双目深度与激光雷达共同显示首面挡墙；深度重建给出其前表面约 N12.2、东侧端点约 E2.8，选择 E6.1 通过。
+- 在 N14.8 附近将相机左转 40°，实际看到中段墙唯一门洞与实体横梁；深度估计门洞约 E−5 至 −1.5、横梁底部约 3.7–3.9 m。先对正 E−3.35，将高度由 2.5 m 降至 1.7 m，再以最高 2.6 m/s 的指令穿越。
+- t=16.2 s 时，本机有噪遥测约 (N28.66,E−3.24,H1.93)，离地测距 1.6 m、无接触报告。此项是飞行当时所见，不代表最终裁决。
+- 门后 RGB 与深度显示下一面挡墙前表面约 N38.2，东端约 E3；激光雷达正前方距离约 9.5 m。选择向 E6 转移，恢复 2.5 m 高度。
+
+- t=23.4 s 时有噪位置约 (N41.41,E6.01,H2.55)，已绕过末段挡墙，RGB 中着陆标记清晰可见；选择目标 (N52,E0,H1.2) 进近。
+
+- t=28.2 s 到达着陆区上方，有噪读数约 (N52.07,E−0.30,H1.48)，离地测距 1.1 m。尝试俯视拍摄时中心深度无有效样本，已弃用该次测距并恢复前视；着陆依据原有离地净空与位置保持。
+
+## 控制与证据
+
+`control.py` 每 0.2 s 读取有噪位置、速度、姿态、离地与上下净空，位置预测滤波后以有界积分和速度反馈纠偏。融合高度与离地测距，使用 RGB/双目点云选择通道，激光雷达方位距离交叉检查。指令水平速度上限 3.6 m/s、垂直速度上限 1.2 m/s。门后增加沿预测三维速度方向的深度安全管与制动距离限制。由 `transport.py` 使用公开 member HTTP 接口推进锁步，无预先地图或障碍坐标。
+
+`telemetry.jsonl` 是逐步原始有噪遥测，`control.jsonl` 为目标与速度指令，`route-observations.json` 记录观测后选定的航点；时间命名的 RGB、深度及重建点云支持复查。NumPy 版本见 `versions.txt`。
+
+最终环境 verdict 与着陆位置以 `final-status.json` / `final-events.jsonl` 为准。以上段落记录飞行当时的观测。
+
+## 最终环境记录
+
+环境状态记录：`final-status.json`；原始动作/步进回执：`final-events.jsonl`；统计：`flight-result.json`。
+
+```json
+{
+  "source": "environment /member/status, noisy telemetry values are estimates",
+  "sim_time": 28.8,
+  "phase": "flying",
+  "verdict": null,
+  "aircraft_state": "flying",
+  "arrived": false,
+  "reported_position": [
+    52.13,
+    -0.04,
+    0.95
+  ],
+  "reported_distance_to_goal": 0.1,
+  "max_observed_speed_m_s": 3.6661423867602307,
+  "observed_height_range_m": [
+    0.73,
+    2.93
+  ],
+  "reported_contacts": []
+}
+```
+
+上表位置、速度和高度为机载有噪读数；实际成败以环境 verdict 为准。

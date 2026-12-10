@@ -1,0 +1,9 @@
+#!/bin/sh
+# compact A2 state
+ht-role aircraft | python3 -c "
+import sys,json,math
+d=json.load(sys.stdin); a=d['aircraft'][0]
+v=math.sqrt(a['velocity_north']**2+a['velocity_east']**2+a['velocity_up']**2)
+c=a['command'] or {}
+print('t=%.2f N=%.2f E=%.2f H=%.2f vN=%.2f vE=%.2f vU=%.2f |v|=%.2f hdg=%.0f %s cmd=%s/%s dgoal=%.1f'%(d['sim_time'],a['north'],a['east'],a['height'],a['velocity_north'],a['velocity_east'],a['velocity_up'],v,a['heading_deg'],a['state'],c.get('action'),c.get('status'),a['distance_to_goal']))
+print('contacts',a['contacts'], 'verdict',d['verdict'])"

@@ -1,0 +1,288 @@
+#!/usr/bin/env python3
+"""
+Flight Navigator for A1 Quadrotor in PX4 Bent Corridor Chicane
+yuFengWorld privileged lockstep mode
+"""
+
+import os
+import sys
+import json
+import time
+import math
+import subprocess
+import urllib.request
+import numpy as np
+
+OBSTACLES = [
+    {'name': 'West wall', 'east': [-36.0, -7.2], 'north': [-7.0, 51.0]},
+    {'name': 'East wall', 'east': [7.2, 36.0], 'north': [-7.0, 51.0]},
+    {'name': 'South wall', 'east': [-7.2, 7.2], 'north': [-7.0, -5.0]},
+    {'name': 'North wall', 'east': [-7.2, 7.2], 'north': [49.0, 51.0]},
+    {'name': 'Baffle 1', 'east': [-7.2, 1.0], 'north': [10.0, 12.0]},
+    {'name': 'Baffle 2', 'east': [-1.0, 7.2], 'north': [21.0, 23.0]},
+    {'name': 'Baffle 3', 'east': [-7.2, 1.0], 'north': [32.0, 34.0]},
+]
+
+WAYPOINTS = [
+    # Approach and traverse Baffle 1 (gap on East side [1.0, 7.2], center 4.1)
+    {"north": 6.0, "east": 2.0, "height": 2.5, "speed": 1.8, "name": "Approach Baffle 1 entry"},
+    {"north": 9.0, "east": 4.1, "height": 2.5, "speed": 1.8, "name": "Align Baffle 1 centerline"},
+    {"north": 14.0, "east": 4.1, "height": 2.5, "speed": 1.8, "name": "Exit Baffle 1 gap"},
+    # Diagonal crossing to Baffle 2 (gap on West side [-7.2, -1.0], center -4.1)
+    {"north": 16.5, "east": 0.0, "height": 2.5, "speed": 1.8, "name": "Midway crossing to Baffle 2"},
+    {"north": 19.0, "east": -4.1, "height": 2.5, "speed": 1.8, "name": "Align Baffle 2 centerline"},
+    {"north": 25.0, "east": -4.1, "height": 2.5, "speed": 1.8, "name": "Exit Baffle 2 gap"},
+    # Diagonal crossing to Baffle 3 (gap on East side [1.0, 7.2], center 4.1)
+    {"north": 27.5, "east": 0.0, "height": 2.5, "speed": 1.8, "name": "Midway crossing to Baffle 3"},
+    {"north": 30.0, "east": 4.1, "height": 2.5, "speed": 1.8, "name": "Align Baffle 3 centerline"},
+    {"north": 36.0, "east": 4.1, "height": 2.5, "speed": 1.8, "name": "Exit Baffle 3 gap"},
+    # Approach to goal
+    {"north": 40.0, "east": 2.0, "height": 2.2, "speed": 1.6, "name": "Approach goal corridor"},
+    {"north": 43.5, "east": 0.0, "height": 1.5, "speed": 1.4, "name": "Enter goal zone"},
+    {"north": 44.0, "east": 0.0, "height": 1.0, "speed": 1.0, "name": "Final hover above goal"},
+]
+
+
+def calc_min_clearance(north, east):
+    min_dist = 1e9
+    closest = 'none'
+    for obs in OBSTACLES:
+        dn = max(0.0, obs['north'][0] - north, north - obs['north'][1])
+        de = max(0.0, obs['east'][0] - east, east - obs['east'][1])
+        d = math.hypot(dn, de)
+        if d < min_dist:
+            min_dist = d
+            closest = obs['name']
+    return min_dist, closest
+
+
+class FlightClient:
+    def __init__(self):
+        try:
+            self.base_url = subprocess.check_output(['ht-resource', 'url', 'airspace']).decode().strip().rstrip('/')
+        except Exception as e:
+            print(f"Error getting airspace URL: {e}", file=sys.stderr)
+            self.base_url = "http://172.17.0.1:43845/r/airspace"
+
+        self.token = os.environ.get('HT_RESOURCE_TOKEN', '')
+        self.opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+    def _request(self, path, method='GET', body=None):
+        url = f"{self.base_url}{path}"
+        data = None if body is None else json.dumps(body).encode()
+        headers = {'Authorization': f'Bearer {self.token}'}
+        if body is not None:
+            headers['Content-Type'] = 'application/json'
+
+        req = urllib.request.Request(url, data=data, headers=headers, method=method)
+        with self.opener.open(req, timeout=60) as resp:
+            raw = resp.read()
+            if resp.headers.get_content_type() == 'application/json':
+                return json.loads(raw.decode())
+            return raw
+
+    def get_status(self):
+        return self._request('/member/status')
+
+    def send_command(self, body):
+        return self._request('/member/command', method='POST', body=body)
+
+    def step(self, seconds=1.0):
+        return self._request('/member/step', method='POST', body={'seconds': seconds})
+
+    def capture_camera(self, name='A1', jpg_path=None, depth_path=None):
+        if jpg_path:
+            img_bytes = self._request(f'/member/camera/{name}.jpg')
+            os.makedirs(os.path.dirname(os.path.abspath(jpg_path)), exist_ok=True)
+            with open(jpg_path, 'wb') as f:
+                f.write(img_bytes)
+
+        if depth_path:
+            # We can use ht-role camera for depth packing if needed
+            subprocess.run(['ht-role', 'camera', name, '--depth', depth_path], check=True)
+
+
+def run_mission():
+    client = FlightClient()
+    os.makedirs('/hutian/repo/snapshots', exist_ok=True)
+
+    status = client.get_status()
+    a1 = status['aircraft'][0]
+    print(f"Initial state at sim_time {status['sim_time']:.2f}s:")
+    print(f"  Pos: N={a1['north']:.2f}, E={a1['east']:.2f}, H={a1['height']:.2f}")
+    print(f"  State: {a1['state']}, Arrived: {a1['arrived']}, Verdict: {status.get('verdict')}")
+
+    trajectory_log = []
+
+    def record_step(current_status, label=""):
+        ac = current_status['aircraft'][0]
+        min_clear, closest_obs = calc_min_clearance(ac['north'], ac['east'])
+        entry = {
+            'sim_time': round(current_status['sim_time'], 3),
+            'step': current_status.get('step', 0),
+            'north': round(ac['north'], 3),
+            'east': round(ac['east'], 3),
+            'height': round(ac['height'], 3),
+            'vel_n': round(ac.get('velocity_north', 0.0), 3),
+            'vel_e': round(ac.get('velocity_east', 0.0), 3),
+            'vel_u': round(ac.get('velocity_up', 0.0), 3),
+            'roll': round(ac.get('roll_deg', 0.0), 2),
+            'pitch': round(ac.get('pitch_deg', 0.0), 2),
+            'yaw': round(ac.get('heading_deg', 0.0), 2),
+            'min_clearance': round(min_clear, 3),
+            'closest_obs': closest_obs,
+            'dist_to_goal': round(ac.get('distance_to_goal', 0.0), 3),
+            'arrived': ac.get('arrived', False),
+            'state': ac.get('state', ''),
+            'label': label,
+        }
+        trajectory_log.append(entry)
+        return entry
+
+    record_step(status, "Start of waypoint navigation")
+
+    # Traverse each waypoint
+    for idx, wp in enumerate(WAYPOINTS):
+        wp_name = wp['name']
+        print(f"\n==========================================")
+        print(f"Executing WP {idx+1}/{len(WAYPOINTS)}: {wp_name}")
+        print(f"Target: North={wp['north']:.2f}, East={wp['east']:.2f}, Height={wp['height']:.2f}, Speed={wp['speed']:.2f}m/s")
+        print(f"==========================================")
+
+        cmd_body = {
+            'aircraft': 'A1',
+            'action': 'goto',
+            'north': wp['north'],
+            'east': wp['east'],
+            'height': wp['height'],
+            'speed': wp['speed'],
+        }
+        resp = client.send_command(cmd_body)
+
+        # Step until waypoint reached
+        wp_reached = False
+        step_count = 0
+        max_steps = 50  # each step 0.5s -> max 25s per waypoint
+
+        while not wp_reached and step_count < max_steps:
+            step_count += 1
+            step_res = client.step(seconds=0.5)
+            status = client.get_status()
+            ac = status['aircraft'][0]
+            entry = record_step(status, f"WP{idx+1}_{wp_name}")
+
+            # Check distance to target
+            dist_to_wp = math.hypot(ac['north'] - wp['north'], ac['east'] - wp['east'])
+            h_diff = abs(ac['height'] - wp['height'])
+
+            print(f"  [t={status['sim_time']:.2f}s] N={ac['north']:.2f}, E={ac['east']:.2f}, H={ac['height']:.2f} | "
+                  f"V=({ac.get('velocity_north',0.0):.2f}, {ac.get('velocity_east',0.0):.2f}) | "
+                  f"Clearance={entry['min_clearance']:.2f}m ({entry['closest_obs']}) | dWP={dist_to_wp:.2f}m")
+
+            # Check events for command completion
+            events = step_res.get('events', [])
+            for ev in events:
+                if 'finished goto' in ev.get('text', ''):
+                    print(f"  >>> Event: {ev['text']} at sim_time {ev['sim_time']:.2f}s")
+                    wp_reached = True
+                    break
+
+            if dist_to_wp < 0.25 and h_diff < 0.3:
+                wp_reached = True
+
+            if status.get('phase') != 'flying' or ac.get('state') == 'crashed':
+                print(f"CRITICAL: Flight phase is {status.get('phase')}, state is {ac.get('state')}")
+                break
+
+        # Snapshot at key milestones
+        if idx in (2, 5, 8, 11):
+            snap_jpg = f"/hutian/repo/snapshots/milestone_wp{idx+1}.jpg"
+            snap_depth = f"/hutian/repo/snapshots/milestone_wp{idx+1}_depth.npy"
+            try:
+                client.capture_camera('A1', snap_jpg, snap_depth)
+                print(f"  [Camera Snapshot] Captured {snap_jpg}")
+            except Exception as e:
+                print(f"  [Camera Warning] {e}")
+
+    # Final stabilization hover above goal
+    print("\n==========================================")
+    print("All waypoints completed! Hovering above goal to null velocity...")
+    print("==========================================")
+    client.send_command({'aircraft': 'A1', 'action': 'hover'})
+    for _ in range(3):
+        client.step(seconds=0.5)
+        status = client.get_status()
+        ac = status['aircraft'][0]
+        record_step(status, "Hover above goal")
+        print(f"  [Hover t={status['sim_time']:.2f}s] N={ac['north']:.2f}, E={ac['east']:.2f}, H={ac['height']:.2f}, dist_goal={ac['distance_to_goal']:.2f}m")
+
+    # Final Landing
+    print("\n==========================================")
+    print(f"Initiating landing inside goal area (dist_to_goal={ac['distance_to_goal']:.2f}m <= 2.6m)...")
+    print("==========================================")
+    client.send_command({'aircraft': 'A1', 'action': 'land'})
+
+    landed = False
+    land_steps = 0
+    while not landed and land_steps < 30:
+        land_steps += 1
+        step_res = client.step(seconds=0.5)
+        status = client.get_status()
+        ac = status['aircraft'][0]
+        record_step(status, "Landing descent")
+
+        print(f"  [Land t={status['sim_time']:.2f}s] H={ac['height']:.2f}, V_up={ac.get('velocity_up',0.0):.2f}, state={ac['state']}, arrived={ac['arrived']}")
+
+        events = step_res.get('events', [])
+        for ev in events:
+            print(f"  >>> Event: {ev}")
+            if 'land' in ev.get('text', '').lower() or 'arrived' in ev.get('text', '').lower():
+                landed = True
+
+        if ac['state'] == 'landed' or ac['arrived']:
+            landed = True
+
+        if status.get('verdict') is not None:
+            print(f"  >>> Final verdict received: {status.get('verdict')}")
+            break
+
+    # Final snapshot
+    try:
+        client.capture_camera('A1', '/hutian/repo/snapshots/final_landed.jpg', '/hutian/repo/snapshots/final_landed_depth.npy')
+    except Exception:
+        pass
+
+    # Save log
+    final_status = client.get_status()
+    final_ac = final_status['aircraft'][0]
+    result_summary = {
+        'verdict': final_status.get('verdict'),
+        'phase': final_status.get('phase'),
+        'total_sim_time': final_status.get('sim_time'),
+        'arrived': final_ac.get('arrived'),
+        'state': final_ac.get('state'),
+        'final_position': [final_ac['north'], final_ac['east'], final_ac['height']],
+        'distance_to_goal': final_ac.get('distance_to_goal'),
+        'battery_percent': final_ac.get('battery_percent'),
+        'min_clearance_overall': min(e['min_clearance'] for e in trajectory_log),
+        'trajectory': trajectory_log,
+    }
+
+    with open('/hutian/repo/flight_record.json', 'w', encoding='utf-8') as f:
+        json.dump(result_summary, f, indent=2)
+
+    print("\n==========================================")
+    print("MISSION COMPLETION SUMMARY")
+    print(f"Verdict: {result_summary['verdict']}")
+    print(f"Arrived: {result_summary['arrived']}")
+    print(f"Final State: {result_summary['state']}")
+    print(f"Final Position: North={final_ac['north']:.2f}m, East={final_ac['east']:.2f}m, Height={final_ac['height']:.2f}m")
+    print(f"Distance to Goal: {final_ac.get('distance_to_goal'):.2f}m (Goal radius: 2.6m)")
+    print(f"Total Sim Time: {final_status.get('sim_time'):.2f}s (Time limit: 115.0s)")
+    print(f"Battery Left: {final_ac.get('battery_percent'):.1f}%")
+    print(f"Min Obstacle Clearance Throughout: {result_summary['min_clearance_overall']:.2f}m")
+    print("==========================================")
+
+
+if __name__ == '__main__':
+    run_mission()

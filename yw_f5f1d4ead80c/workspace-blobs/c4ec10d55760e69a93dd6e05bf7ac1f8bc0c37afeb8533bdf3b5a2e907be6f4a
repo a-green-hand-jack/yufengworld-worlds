@@ -1,0 +1,242 @@
+#!/usr/bin/env python3
+"""Main online closed-loop perception & navigation program for A1 in s2-blind-pocket-switchback."""
+
+from __future__ import annotations
+
+import argparse
+import dataclasses
+import json
+import math
+import time
+from pathlib import Path
+from typing import Dict, List, Optional, Tuple
+
+import numpy as np
+
+from controller import (
+    ClosedLoopController,
+    get_aircraft_state,
+    send_land,
+    send_stick,
+    send_takeoff,
+)
+from perception import (
+    CorridorMapper,
+    OpeningAssessment,
+    capture_depth,
+    reset_gimbal,
+)
+
+
+REPO_DIR = Path("/hutian/repo")
+LOG_DIR = REPO_DIR / "logs"
+CAM_TMP_DIR = Path("/tmp/a1_cam")
+TELEMETRY_LOG = LOG_DIR / "flight_telemetry.jsonl"
+STATE_JSON = LOG_DIR / "mission_state.json"
+MAP_NPZ = LOG_DIR / "corridor_map.npz"
+
+
+def save_persistent_state(
+    mapper: CorridorMapper,
+    ctrl: ClosedLoopController,
+    mission_meta: dict,
+) -> None:
+    LOG_DIR.mkdir(parents=True, exist_ok=True)
+    np.savez_compressed(
+        MAP_NPZ,
+        hit_counts=mapper.hit_counts,
+        free_counts=mapper.free_counts,
+        known_ew_walls=np.array(mapper.known_ew_walls, dtype=np.float64),
+    )
+    payload = {
+        "mapper": {
+            "bias_n": mapper.bias_n,
+            "bias_e": mapper.bias_e,
+            "bias_h": mapper.bias_h,
+            "body_stabilized_gimbal": mapper.body_stabilized_gimbal,
+            "gimbal_mode_calibrated": mapper.gimbal_mode_calibrated,
+            "assessments": {
+                str(k): dataclasses.asdict(v) for k, v in mapper.assessments.items()
+            },
+        },
+        "controller": {
+            "filt_n": ctrl.filt_n,
+            "filt_e": ctrl.filt_e,
+            "filt_h": ctrl.filt_h,
+            "filt_vn": ctrl.filt_vn,
+            "filt_ve": ctrl.filt_ve,
+            "filt_vu": ctrl.filt_vu,
+            "prev_sim_time": ctrl.prev_sim_time,
+            "wind_comp_n": ctrl.wind_comp_n,
+            "wind_comp_e": ctrl.wind_comp_e,
+            "prev_cmd_vn": ctrl.prev_cmd_vn,
+            "prev_cmd_ve": ctrl.prev_cmd_ve,
+        },
+        "mission": mission_meta,
+    }
+    STATE_JSON.write_text(json.dumps(payload, indent=2, ensure_ascii=False))
+
+
+def load_persistent_state() -> Tuple[CorridorMapper, ClosedLoopController, dict]:
+    mapper = CorridorMapper()
+    ctrl = ClosedLoopController()
+    mission_meta = {
+        "stage": "TAKEOFF",
+        "current_barrier": 1,
+        "barrier_fronts": [10.0],
+        "opening_sides": {},
+        "opening_centers_e": {},
+        "transverse_centers_n": {},
+        "step_count": 0,
+    }
+    if STATE_JSON.exists() and MAP_NPZ.exists():
+        payload = json.loads(STATE_JSON.read_text())
+        mp = payload["mapper"]
+        mapper.bias_n = mp["bias_n"]
+        mapper.bias_e = mp["bias_e"]
+        mapper.bias_h = mp["bias_h"]
+        mapper.body_stabilized_gimbal = mp["body_stabilized_gimbal"]
+        mapper.gimbal_mode_calibrated = mp["gimbal_mode_calibrated"]
+        for k, v in mp.get("assessments", {}).items():
+            mapper.assessments[int(k)] = OpeningAssessment(**v)
+
+        npz = np.load(MAP_NPZ)
+        mapper.hit_counts = npz["hit_counts"]
+        mapper.free_counts = npz["free_counts"]
+        mapper.known_ew_walls = [float(x) for x in npz["known_ew_walls"]]
+
+        cp = payload["controller"]
+        ctrl.filt_n = cp["filt_n"]
+        ctrl.filt_e = cp["filt_e"]
+        ctrl.filt_h = cp["filt_h"]
+        ctrl.filt_vn = cp["filt_vn"]
+        ctrl.filt_ve = cp["filt_ve"]
+        ctrl.filt_vu = cp["filt_vu"]
+        ctrl.prev_sim_time = cp["prev_sim_time"]
+        ctrl.wind_comp_n = cp["wind_comp_n"]
+        ctrl.wind_comp_e = cp["wind_comp_e"]
+        ctrl.prev_cmd_vn = cp["prev_cmd_vn"]
+        ctrl.prev_cmd_ve = cp["prev_cmd_ve"]
+
+        mission_meta.update(payload.get("mission", {}))
+    return mapper, ctrl, mission_meta
+
+
+def perform_stereo_scan(
+    aircraft: str,
+    yaws_deg: List[float],
+    pitch_deg: float = 0.0,
+) -> List[Tuple[float, float, np.ndarray]]:
+    CAM_TMP_DIR.mkdir(parents=True, exist_ok=True)
+    scans: List[Tuple[float, float, np.ndarray]] = []
+    for idx, yaw in enumerate(yaws_deg):
+        d_path = CAM_TMP_DIR / f"scan_{idx}_{int(round(yaw))}.npy"
+        depth = capture_depth(aircraft, pitch_deg=pitch_deg, yaw_deg=yaw, depth_path=d_path)
+        scans.append((pitch_deg, yaw, depth))
+    reset_gimbal(aircraft, pitch_deg=0.0, yaw_deg=0.0)
+    return scans
+
+
+def append_log(entry: dict) -> None:
+    LOG_DIR.mkdir(parents=True, exist_ok=True)
+    with TELEMETRY_LOG.open("a", encoding="utf-8") as f:
+        f.write(json.dumps(entry, ensure_ascii=False) + "\n")
+
+
+def run_calibrate_takeoff() -> None:
+    """Phase 0/1: Initialize start bias, scan Barrier 1, take off to cruise altitude, calibrate gimbal & wind."""
+    mapper, ctrl, meta = load_persistent_state()
+    world, tel = get_aircraft_state("A1")
+    sim_time = float(world["sim_time"])
+
+    if sim_time == 0.0 and meta["step_count"] == 0:
+        mapper.init_bias_at_start(tel)
+        scans = perform_stereo_scan("A1", [-90.0, -45.0, -28.0, 0.0, 28.0, 45.0, 90.0], pitch_deg=0.0)
+        pos, _ = mapper.integrate_scan(scans, tel, update_slam=True)
+        ctrl.update_state(sim_time, pos, tel)
+        b1_front = mapper.find_next_barrier_front(0.0) or 10.0
+        assess1 = mapper.classify_barrier_openings(1, b1_front)
+        e_open1 = mapper.measure_opening_center_e(b1_front, assess1.chosen_side)
+        assess1.opening_center_e = e_open1
+        meta["barrier_fronts"] = [round(b1_front, 2)]
+        meta["opening_sides"]["1"] = assess1.chosen_side
+        meta["opening_centers_e"]["1"] = round(e_open1, 2)
+        print(f"[t={sim_time:.2f}s] Initial SLAM bias=({mapper.bias_n:.3f}, {mapper.bias_e:.3f}, {mapper.bias_h:.3f})")
+        print(f"[t={sim_time:.2f}s] Barrier 1 @ N={b1_front:.2f}m -> {assess1.chosen_side.upper()} opening (E={e_open1:.2f}m), "
+              f"left_bw={assess1.left_backwall_n}, right_bw={assess1.right_backwall_n}")
+
+    # Step 1: Takeoff impulse (1.2s) then closed-loop climb + gimbal tilt check (0.8s)
+    resp = send_takeoff("A1", step_seconds=1.2)
+    world, tel = get_aircraft_state("A1")
+    sim_time = float(world["sim_time"])
+    scans = perform_stereo_scan("A1", [-90.0, 0.0, 90.0], pitch_deg=0.0)
+    pos, _ = mapper.integrate_scan(scans, tel, update_slam=True)
+    fpos = ctrl.update_state(sim_time, pos, tel)
+    meta["step_count"] += 1
+    append_log({
+        "sim_time": sim_time,
+        "stage": "TAKEOFF",
+        "raw_pos": [tel["north"], tel["east"], tel["height"]],
+        "raw_vel": [tel["velocity_north"], tel["velocity_east"], tel["velocity_up"]],
+        "attitude": [tel["roll_deg"], tel["pitch_deg"], tel["heading_deg"]],
+        "slam_pos": [round(x, 3) for x in pos],
+        "filt_pos": [round(x, 3) for x in fpos],
+        "bias": [round(mapper.bias_n, 3), round(mapper.bias_e, 3), round(mapper.bias_h, 3)],
+        "cmd": "takeoff(1.2s)",
+    })
+    print(f"[t={sim_time:.2f}s] After takeoff 1.2s: slam_pos=({pos[0]:.2f}, {pos[1]:.2f}, {pos[2]:.2f}), "
+          f"vel=({tel['velocity_north']:.2f}, {tel['velocity_east']:.2f}, {tel['velocity_up']:.2f}), "
+          f"att=({tel['roll_deg']:.1f}, {tel['pitch_deg']:.1f}, {tel['heading_deg']:.1f})")
+
+    # Step 2: Command stick climb + initial move toward Opening 1 entry (6.5, e_open1) for 0.8s to calibrate tilt & wind
+    e_open1 = float(meta["opening_centers_e"].get("1", 8.0))
+    fwd, right, up, yr, diag = ctrl.compute_velocity_command(
+        target_n=3.5,
+        target_e=0.5 * e_open1,
+        target_h=ctrl.cruise_height_m,
+        tel=tel,
+        target_heading_deg=0.0,
+        speed_limit=3.2,
+    )
+    send_stick("A1", fwd, right, up, yr, cmd_seconds=1.5, step_seconds=0.8)
+    world, tel = get_aircraft_state("A1")
+    sim_time = float(world["sim_time"])
+
+    # Capture downward-pitched front frame while tilted to calibrate gimbal stabilization mode
+    CAM_TMP_DIR.mkdir(parents=True, exist_ok=True)
+    d_floor = capture_depth("A1", pitch_deg=-18.0, yaw_deg=0.0, depth_path=CAM_TMP_DIR / "calib_floor.npy")
+    pos_pre = mapper.corrected_pose(tel)
+    mapper.maybe_calibrate_gimbal_mode(d_floor, pos_pre, tel, cam_pitch_deg=-18.0)
+
+    scans = perform_stereo_scan("A1", [-90.0, 0.0, 90.0], pitch_deg=0.0)
+    pos, _ = mapper.integrate_scan(scans, tel, update_slam=True)
+    fpos = ctrl.update_state(sim_time, pos, tel)
+    meta["stage"] = "APPROACH_B1"
+    meta["step_count"] += 1
+    append_log({
+        "sim_time": sim_time,
+        "stage": "CALIBRATE_CLIMB",
+        "raw_pos": [tel["north"], tel["east"], tel["height"]],
+        "raw_vel": [tel["velocity_north"], tel["velocity_east"], tel["velocity_up"]],
+        "attitude": [tel["roll_deg"], tel["pitch_deg"], tel["heading_deg"]],
+        "slam_pos": [round(x, 3) for x in pos],
+        "filt_pos": [round(x, 3) for x in fpos],
+        "bias": [round(mapper.bias_n, 3), round(mapper.bias_e, 3), round(mapper.bias_h, 3)],
+        "gimbal_calibrated": mapper.gimbal_mode_calibrated,
+        "body_stabilized_gimbal": mapper.body_stabilized_gimbal,
+        "diag": diag,
+    })
+    save_persistent_state(mapper, ctrl, meta)
+    print(f"[t={sim_time:.2f}s] After stick 0.8s: slam_pos=({pos[0]:.2f}, {pos[1]:.2f}, {pos[2]:.2f}), "
+          f"vel=({tel['velocity_north']:.2f}, {tel['velocity_east']:.2f}, {tel['velocity_up']:.2f}), "
+          f"att=({tel['roll_deg']:.1f}, {tel['pitch_deg']:.1f}, {tel['heading_deg']:.1f}), "
+          f"gimbal_calib={mapper.gimbal_mode_calibrated} (horizon_stab={mapper.body_stabilized_gimbal}), "
+          f"wind_comp=({ctrl.wind_comp_n:.2f}, {ctrl.wind_comp_e:.2f})")
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser()
+    parser.add_argument("action", choices=["calibrate"])
+    args = parser.parse_args()
+    if args.action == "calibrate":
+        run_calibrate_takeoff()

@@ -1,0 +1,121 @@
+#!/usr/bin/env python3
+"""Direct HTTP client and telemetry logger for YuFengWorld airspace resource."""
+
+import json
+import os
+import subprocess
+import time
+import urllib.error
+import urllib.request
+from pathlib import Path
+import numpy as np
+
+
+class AirspaceClient:
+    """Fast HTTP client for lockstep flight control, stereo depth, RGB, and logging."""
+
+    def __init__(self, aircraft: str = "A1", log_path: str = "/hutian/repo/logs/flight_trace.jsonl"):
+        self.aircraft = aircraft
+        self.base_url = self._discover_url().rstrip("/")
+        self.token = os.environ.get("HT_RESOURCE_TOKEN", "")
+        self.opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        self.log_path = Path(log_path)
+        self.log_path.parent.mkdir(parents=True, exist_ok=True)
+
+    @staticmethod
+    def _discover_url() -> str:
+        ctx_path = os.environ.get("HT_ROLE_CONTEXT")
+        if ctx_path and Path(ctx_path).exists():
+            ctx = json.loads(Path(ctx_path).read_text())
+            for item in ctx.get("resources", []):
+                if item.get("id") == "airspace" and item.get("url"):
+                    return item["url"]
+        out = subprocess.check_output(["ht-resource", "url", "airspace"]).decode().strip()
+        return out
+
+    def _request_raw(self, path: str, body: dict | None = None, timeout: float = 30.0):
+        data = None if body is None else json.dumps(body).encode("utf-8")
+        req = urllib.request.Request(
+            self.base_url + path,
+            data=data,
+            headers={
+                "Authorization": f"Bearer {self.token}",
+                "Content-Type": "application/json",
+            },
+        )
+        try:
+            with self.opener.open(req, timeout=timeout) as resp:
+                headers = {k.lower(): v for k in resp.headers.keys() for v in [resp.headers[k]]}
+                return resp.read(), resp.headers.get_content_type(), headers
+        except urllib.error.HTTPError as err:
+            msg = err.read().decode("utf-8", "replace")
+            raise RuntimeError(f"HTTP {err.code} on {path}: {msg}") from None
+
+    def get_brief(self) -> dict:
+        raw, _, _ = self._request_raw("/member/brief")
+        return json.loads(raw)
+
+    def get_status(self) -> dict:
+        raw, _, _ = self._request_raw("/member/status")
+        return json.loads(raw)
+
+    def get_aircraft(self) -> tuple[dict, dict]:
+        st = self.get_status()
+        for row in st.get("aircraft", []):
+            if row.get("aircraft") == self.aircraft:
+                return row, st
+        raise KeyError(f"Aircraft {self.aircraft} not found in status")
+
+    def set_gimbal(self, pitch_deg: float | None = None, yaw_deg: float | None = None) -> dict:
+        payload = {"aircraft": self.aircraft}
+        if pitch_deg is not None:
+            payload["pitch_deg"] = float(pitch_deg)
+        if yaw_deg is not None:
+            payload["yaw_deg"] = float(yaw_deg)
+        raw, _, _ = self._request_raw("/member/gimbal", payload)
+        return json.loads(raw)
+
+    def get_depth(self, pitch_deg: float | None = None, yaw_deg: float | None = None) -> np.ndarray:
+        if pitch_deg is not None or yaw_deg is not None:
+            self.set_gimbal(pitch_deg=pitch_deg, yaw_deg=yaw_deg)
+        raw, _, headers = self._request_raw(f"/member/camera/{self.aircraft}.depth")
+        w = int(headers.get("x-depth-width", "640"))
+        h = int(headers.get("x-depth-height", "360"))
+        return np.frombuffer(raw, dtype="<f4").reshape((h, w)).copy()
+
+    def get_rgb_bytes(self, pitch_deg: float | None = None, yaw_deg: float | None = None) -> bytes:
+        if pitch_deg is not None or yaw_deg is not None:
+            self.set_gimbal(pitch_deg=pitch_deg, yaw_deg=yaw_deg)
+        raw, _, _ = self._request_raw(f"/member/camera/{self.aircraft}.jpg")
+        return raw
+
+    def command(self, action: str, **kwargs) -> dict:
+        body = {"aircraft": self.aircraft, "action": action}
+        body.update({k: v for k, v in kwargs.items() if v is not None})
+        raw, _, _ = self._request_raw("/member/command", body)
+        res = json.loads(raw)
+        self.log_event("command", {"body": body, "response": res})
+        return res
+
+    def step(self, seconds: float = 0.2) -> dict:
+        raw, _, _ = self._request_raw("/member/step", {"seconds": float(seconds)})
+        res = json.loads(raw)
+        ac, full = self.get_aircraft()
+        self.log_event(
+            "step",
+            {
+                "dt_req": float(seconds),
+                "step_res": res,
+                "sim_time": full.get("sim_time"),
+                "step": full.get("step"),
+                "phase": full.get("phase"),
+                "verdict": full.get("verdict"),
+                "aircraft": ac,
+            },
+        )
+        return full
+
+    def log_event(self, kind: str, payload: dict) -> None:
+        record = {"wall_time": time.time(), "kind": kind, **payload}
+        with self.log_path.open("a", encoding="utf-8") as f:
+            f.write(json.dumps(record, ensure_ascii=False) + "\n")

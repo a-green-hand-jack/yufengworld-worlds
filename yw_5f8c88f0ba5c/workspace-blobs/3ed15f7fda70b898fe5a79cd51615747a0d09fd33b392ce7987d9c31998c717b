@@ -1,0 +1,40 @@
+import subprocess,json,time,math
+import numpy as np
+from pathlib import Path
+ROOT=Path('/hutian/repo')
+def cli(*a):
+ p=subprocess.run(['ht-role',*map(str,a)],capture_output=True,text=True)
+ return json.loads(p.stdout) if p.returncode==0 else {'error':p.stderr}
+f=open(ROOT/'flight.jsonl','a',buffering=1)
+pos=None
+while True:
+ s=cli('aircraft'); f.write(json.dumps(s)+'\n')
+ if s.get('phase')!='flying': break
+ a=s['aircraft'][0]; t=s['sim_time']
+ if t>64 or a.get('arrived'):
+  cli('fly','A1','land'); break
+ p=np.array([a['north'],a['east'],a['height']]); pos=p if pos is None else .7*p+.3*pos
+ cli('camera','A1','--pitch',0,'--yaw',0,'--depth',ROOT/'online.npy')
+ try: d=np.load(ROOT/'online.npy')
+ except Exception: continue
+ # Horizontal stereo strips reject isolated invalid measurements.
+ vals=[]
+ for x in range(30,611,20):
+  v=d[145:195,x-9:x+10]; v=v[v>.3]
+  vals.append(np.percentile(v,35) if len(v)>30 else 0)
+ head=math.radians(a['heading_deg'])
+ angles=np.arctan((np.arange(30,611,20)-320)/320)+head
+ goal=math.atan2(-pos[1],53.5-pos[0])
+ scores=np.minimum(vals,14)-3*np.abs(np.arctan2(np.sin(angles-goal),np.cos(angles-goal)))
+ j=int(np.argmax(scores)); angle=angles[j]; clearance=vals[j]
+ speed=min(4.8,max(0,(clearance-2.2)*1.2))
+ vn=speed*math.cos(angle); ve=speed*math.sin(angle)
+ # Position and velocity feedback also supplies bounded crosswind correction.
+ vn+=np.clip((vn-a['velocity_north'])*.15,-.4,.4)
+ ve+=np.clip((ve-a['velocity_east'])*.15,-.4,.4)
+ up=np.clip((3-pos[2])*1.1,-1,1)
+ if a['distance_to_goal']<1.6:
+  cli('fly','A1','land'); break
+ c=cli('fly','A1','velocity','--north',vn,'--east',ve,'--up',up,'--seconds',1.5)
+ f.write(json.dumps({'time':t,'depth_ranges':list(map(float,vals)),'selected_heading':math.degrees(angle),'command':c})+'\n')
+f.close()

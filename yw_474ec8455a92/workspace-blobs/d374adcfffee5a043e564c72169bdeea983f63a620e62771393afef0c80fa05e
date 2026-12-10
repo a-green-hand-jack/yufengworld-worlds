@@ -1,0 +1,41 @@
+import json
+import math
+import time
+
+from survey import request, status
+
+
+def record(message):
+    print(message, flush=True)
+    with open('FLIGHT_LOG.md', 'a', encoding='utf-8') as journal:
+        journal.write('\n' + message + '\n')
+
+
+def main():
+    stable_since = None
+    landing = False
+    while True:
+        report = status()
+        now = report['sim_time']
+        aircraft = report['aircraft'][0]
+        if report['verdict'] is not None:
+            record('环境裁决：`' + json.dumps(report['verdict'], ensure_ascii=False) + '`')
+            return
+        horizontal = math.hypot(aircraft['velocity_north'], aircraft['velocity_east'])
+        distance = math.hypot(aircraft['north']-40, aircraft['east'])
+        if not landing:
+            stable = distance < 0.8 and horizontal < 0.38 and abs(aircraft['velocity_up']) < 0.38
+            stable_since = (now if stable_since is None else stable_since) if stable else None
+            if stable_since is not None and now-stable_since >= 0.55:
+                record(f'{now:.1f} s 实测 N{aircraft["north"]:.2f}/E{aircraft["east"]:+.2f}，高 {aircraft["height"]:.2f} m，水平速度 {horizontal:.2f} m/s；持续稳定后下达 `land`。')
+                response, _ = request('command', {'aircraft': 'A1', 'action': 'land'})
+                record('降落指令响应：`' + response.decode() + '`')
+                landing = True
+        if aircraft['arrived']:
+            record(f'{now:.1f} s 遥测 `arrived=true`。')
+            return
+        time.sleep(0.12)
+
+
+if __name__ == '__main__':
+    main()

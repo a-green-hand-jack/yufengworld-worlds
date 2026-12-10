@@ -1,0 +1,552 @@
+#!/usr/bin/env python3
+"""Online 3D-projected perception, occupancy mapping, A* planning, and closed-loop flight controller for A1."""
+
+import heapq
+import json
+import math
+import subprocess
+import sys
+from pathlib import Path
+import numpy as np
+
+
+# Camera intrinsics & body mount from `ht-role flight`
+FX = 320.0
+FY = 320.0
+CX = 320.0
+CY = 180.0
+MOUNT_XYZ = np.array([0.25, 0.0, -0.05], dtype=np.float64)
+
+
+def rot_x(a):
+    c, s = math.cos(a), math.sin(a)
+    return np.array([[1.0, 0.0, 0.0], [0.0, c, -s], [0.0, s, c]], dtype=np.float64)
+
+
+def rot_y(a):
+    c, s = math.cos(a), math.sin(a)
+    return np.array([[c, 0.0, s], [0.0, 1.0, 0.0], [-s, 0.0, c]], dtype=np.float64)
+
+
+def rot_z(a):
+    c, s = math.cos(a), math.sin(a)
+    return np.array([[c, -s, 0.0], [s, c, 0.0], [0.0, 0.0, 1.0]], dtype=np.float64)
+
+
+def run_cmd(args):
+    res = subprocess.run(args, capture_output=True, text=True, check=True)
+    return res.stdout.strip()
+
+
+def get_aircraft_state():
+    out = run_cmd(["ht-role", "aircraft"])
+    data = json.loads(out)
+    ac = data["aircraft"][0]
+    return data, ac
+
+
+def capture_depth(yaw_deg, pitch_deg=5.0, out_path="/tmp/depth_tmp.npy"):
+    run_cmd([
+        "ht-role", "camera", "A1",
+        "--pitch", f"{pitch_deg:.1f}",
+        "--yaw", f"{yaw_deg:.1f}",
+        "--depth", out_path,
+    ])
+    return np.load(out_path)
+
+
+def fly_goto(north, east, height, speed, step_seconds=None):
+    cmd = [
+        "ht-role", "fly", "A1", "goto",
+        "--north", f"{north:.2f}",
+        "--east", f"{east:.2f}",
+        "--height", f"{height:.2f}",
+        "--speed", f"{speed:.2f}",
+    ]
+    if step_seconds is not None:
+        cmd += ["--step-seconds", f"{step_seconds:.2f}"]
+    out = run_cmd(cmd)
+    return json.loads(out)
+
+
+def fly_land(step_seconds=None):
+    cmd = ["ht-role", "fly", "A1", "land"]
+    if step_seconds is not None:
+        cmd += ["--step-seconds", f"{step_seconds:.2f}"]
+    out = run_cmd(cmd)
+    return json.loads(out)
+
+
+def fly_hover(step_seconds=None):
+    cmd = ["ht-role", "fly", "A1", "hover"]
+    if step_seconds is not None:
+        cmd += ["--step-seconds", f"{step_seconds:.2f}"]
+    out = run_cmd(cmd)
+    return json.loads(out)
+
+
+def step_sim(seconds):
+    out = run_cmd(["ht-role", "step", "--seconds", f"{seconds:.2f}"])
+    return json.loads(out)
+
+
+class OccupancyGrid2D:
+    """2D North-East log-odds occupancy grid updated from 3D-projected stereo depth."""
+
+    def __init__(self, n_min=-12.0, n_max=66.0, e_min=-20.0, e_max=20.0, res=0.5):
+        self.n_min = n_min
+        self.n_max = n_max
+        self.e_min = e_min
+        self.e_max = e_max
+        self.res = res
+        self.nn = int(round((n_max - n_min) / res))
+        self.ne = int(round((e_max - e_min) / res))
+        self.logodds = np.zeros((self.nn, self.ne), dtype=np.float32)
+
+    def world_to_idx(self, north, east):
+        ni = int(math.floor((north - self.n_min) / self.res))
+        ei = int(math.floor((east - self.e_min) / self.res))
+        return ni, ei
+
+    def idx_to_world(self, ni, ei):
+        north = self.n_min + (ni + 0.5) * self.res
+        east = self.e_min + (ei + 0.5) * self.res
+        return north, east
+
+    def in_bounds(self, ni, ei):
+        return 0 <= ni < self.nn and 0 <= ei < self.ne
+
+    def decay(self, factor=0.97):
+        self.logodds *= factor
+
+    def update_from_depth(self, depth, ac, cam_yaw_deg, cam_pitch_deg=5.0):
+        """
+        Project stereo metric Z-depth into exact 3D world NEU coordinates using full
+        body attitude (heading, pitch, roll) and camera gimbal (yaw, pitch).
+        Filter strictly by world height (1.3m <= U <= 12.0m) to eliminate ground hits
+        at ANY roll/pitch angle, then bin by 2-degree horizontal world azimuth.
+        """
+        pos = np.array([ac["north"], ac["east"], ac["height"]], dtype=np.float64)
+        hdg = math.radians(ac["heading_deg"])
+        pit = math.radians(ac["pitch_deg"])
+        rol = math.radians(ac["roll_deg"])
+        cyaw = math.radians(cam_yaw_deg)
+        cpit = math.radians(cam_pitch_deg)
+
+        # Verified against flight telemetry: R_b2w = Rz(hdg) @ Ry(-pit) @ Rx(-rol)
+        R_b2w = rot_z(hdg) @ rot_y(-pit) @ rot_x(-rol)
+        R_c2w = R_b2w @ rot_z(cyaw) @ rot_y(-cpit)
+        cam_pos = pos + R_b2w @ MOUNT_XYZ
+
+        # Stride-4 pixel grid (90x160 = 14,400 points) for fast vectorized 3D projection
+        v, u = np.mgrid[4:356:4, 4:636:4]
+        z = depth[v, u]
+        valid = (z > 0.5) & (z < 48.0)
+        if not np.any(valid):
+            return 0
+        u = u[valid].astype(np.float64)
+        v = v[valid].astype(np.float64)
+        z = z[valid].astype(np.float64)
+
+        pts_cam = np.stack([z, (u - CX) / FX * z, -(v - CY) / FY * z], axis=0)
+        pts_world = cam_pos[:, None] + R_c2w @ pts_cam
+
+        # Keep only obstacle-height points (strictly above ground, below ceiling)
+        obs_mask = (pts_world[2] >= 1.3) & (pts_world[2] <= 12.0)
+        if not np.any(obs_mask):
+            return 0
+
+        dn = pts_world[0, obs_mask] - cam_pos[0]
+        de = pts_world[1, obs_mask] - cam_pos[1]
+        r = np.hypot(dn, de)
+        good_r = (r >= 0.6) & (r <= 46.0)
+        dn, de, r = dn[good_r], de[good_r], r[good_r]
+        if r.size == 0:
+            return 0
+
+        # Bin by 2-degree horizontal world azimuth
+        az_deg = np.degrees(np.arctan2(de, dn))
+        az_bins = np.floor((az_deg + 180.0) / 2.0).astype(int) % 180
+
+        max_map_dist = 36.0
+        n_rays = 0
+        for b in np.unique(az_bins):
+            sel = (az_bins == b)
+            cnt = int(np.sum(sel))
+            if cnt < 12:
+                continue
+            r_vals = r[sel]
+            # Robust 25th percentile: rejects noise outliers while conservatively picking closer wall at edges
+            r_hit = float(np.percentile(r_vals, 25))
+            ang = math.radians((b + 0.5) * 2.0 - 180.0)
+            ux, uy = math.cos(ang), math.sin(ang)
+
+            # Carve free space along ray up to r_hit - 0.8m
+            carve_dist = min(r_hit - 0.8, max_map_dist)
+            if carve_dist > 0.5:
+                n_steps = int(carve_dist / (self.res * 0.7))
+                if n_steps > 0:
+                    ds = np.linspace(0.4, carve_dist, n_steps)
+                    nis = np.floor((cam_pos[0] + ds * ux - self.n_min) / self.res).astype(int)
+                    eis = np.floor((cam_pos[1] + ds * uy - self.e_min) / self.res).astype(int)
+                    ok = (nis >= 0) & (nis < self.nn) & (eis >= 0) & (eis < self.ne)
+                    self.logodds[nis[ok], eis[ok]] -= 0.35
+
+            if r_hit <= max_map_dist:
+                w_occ = 2.0 if r_hit < 18.0 else 1.2
+                for offset in (0.0, 0.4):
+                    ni, ei = self.world_to_idx(cam_pos[0] + (r_hit + offset) * ux,
+                                               cam_pos[1] + (r_hit + offset) * uy)
+                    if self.in_bounds(ni, ei):
+                        self.logodds[ni, ei] += w_occ
+                n_rays += 1
+
+        np.clip(self.logodds, -6.0, 10.0, out=self.logodds)
+        return n_rays
+
+    def update_from_lidar_free_circle(self, ac):
+        """Carve guaranteed obstacle-free disk around aircraft using min lidar distance."""
+        obs = ac.get("obstacles", [])
+        if not obs:
+            return
+        min_d = min(o["distance"] for o in obs)
+        safe_r = max(0.0, min_d - 1.5)
+        if safe_r < 0.5:
+            return
+        n0, e0 = ac["north"], ac["east"]
+        rad_cells = int(math.ceil(safe_r / self.res))
+        ni0, ei0 = self.world_to_idx(n0, e0)
+        for dni in range(-rad_cells, rad_cells + 1):
+            for dei in range(-rad_cells, rad_cells + 1):
+                ni, ei = ni0 + dni, ei0 + dei
+                if not self.in_bounds(ni, ei):
+                    continue
+                wn, we = self.idx_to_world(ni, ei)
+                if math.hypot(wn - n0, we - e0) <= safe_r:
+                    self.logodds[ni, ei] = min(self.logodds[ni, ei], -1.0)
+
+    def get_obstacle_mask(self, occ_thresh=1.2):
+        return self.logodds >= occ_thresh
+
+    def compute_clearance_map(self, occ_thresh=1.2):
+        """Multi-source Dijkstra clearance distance (m) from occupied cells."""
+        occ = self.get_obstacle_mask(occ_thresh)
+        dist = np.full((self.nn, self.ne), 50.0, dtype=np.float32)
+        pq = []
+        occ_ys, occ_xs = np.where(occ)
+        for ni, ei in zip(occ_ys.tolist(), occ_xs.tolist()):
+            dist[ni, ei] = 0.0
+            pq.append((0.0, ni, ei))
+        heapq.heapify(pq)
+
+        neighbors = [
+            (-1, 0, self.res), (1, 0, self.res),
+            (0, -1, self.res), (0, 1, self.res),
+            (-1, -1, self.res * 1.4142), (-1, 1, self.res * 1.4142),
+            (1, -1, self.res * 1.4142), (1, 1, self.res * 1.4142),
+        ]
+        max_expand = 10.0
+        while pq:
+            d, ni, ei = heapq.heappop(pq)
+            if d > dist[ni, ei] + 1e-4 or d >= max_expand:
+                continue
+            for dni, dei, step_d in neighbors:
+                n2, e2 = ni + dni, ei + dei
+                if 0 <= n2 < self.nn and 0 <= e2 < self.ne:
+                    nd = d + step_d
+                    if nd < dist[n2, e2]:
+                        dist[n2, e2] = nd
+                        heapq.heappush(pq, (nd, n2, e2))
+        return dist
+
+    def plan_path(self, start_ne, goal_ne, hard_clearance=2.5):
+        """Clearance-maximizing A* from start_ne to goal_ne."""
+        clearance = self.compute_clearance_map()
+        s_ni, s_ei = self.world_to_idx(*start_ne)
+        g_ni, g_ei = self.world_to_idx(*goal_ne)
+        s_ni = max(0, min(self.nn - 1, s_ni))
+        s_ei = max(0, min(self.ne - 1, s_ei))
+        g_ni = max(0, min(self.nn - 1, g_ni))
+        g_ei = max(0, min(self.ne - 1, g_ei))
+
+        eff_hard = min(hard_clearance, max(1.2, float(clearance[s_ni, s_ei]) - 0.2))
+        for thresh in (eff_hard, 1.8, 1.3):
+            path = self._astar(s_ni, s_ei, g_ni, g_ei, clearance, thresh)
+            if path is not None:
+                return path, clearance, thresh
+        return None, clearance, eff_hard
+
+    def _astar(self, s_ni, s_ei, g_ni, g_ei, clearance, hard_thresh):
+        g_cost = np.full((self.nn, self.ne), np.inf, dtype=np.float32)
+        g_cost[s_ni, s_ei] = 0.0
+        parent = {}
+
+        def h(ni, ei):
+            return math.hypot(ni - g_ni, ei - g_ei) * self.res
+
+        pq = [(h(s_ni, s_ei), 0.0, s_ni, s_ei)]
+        neighbors = [
+            (-1, 0, self.res), (1, 0, self.res),
+            (0, -1, self.res), (0, 1, self.res),
+            (-1, -1, self.res * 1.4142), (-1, 1, self.res * 1.4142),
+            (1, -1, self.res * 1.4142), (1, 1, self.res * 1.4142),
+        ]
+
+        while pq:
+            f, g, ni, ei = heapq.heappop(pq)
+            if g > g_cost[ni, ei] + 1e-4:
+                continue
+            if ni == g_ni and ei == g_ei:
+                pts = []
+                cur = (ni, ei)
+                while cur in parent:
+                    pts.append(self.idx_to_world(*cur))
+                    cur = parent[cur]
+                pts.append(self.idx_to_world(s_ni, s_ei))
+                pts.reverse()
+                return pts
+
+            for dni, dei, step_d in neighbors:
+                n2, e2 = ni + dni, ei + dei
+                if not (0 <= n2 < self.nn and 0 <= e2 < self.ne):
+                    continue
+                clr = float(clearance[n2, e2])
+                if clr < hard_thresh and not (n2 == s_ni and e2 == s_ei):
+                    continue
+
+                pen = 1.0
+                if clr < 6.5:
+                    pen += 6.0 * ((6.5 - clr) / 6.5) ** 2
+                if clr < 4.0:
+                    pen += 25.0 * ((4.0 - clr) / 4.0) ** 3
+                if self.logodds[n2, e2] >= -0.2:
+                    pen += 0.25
+
+                ng = g + step_d * pen
+                if ng < g_cost[n2, e2]:
+                    g_cost[n2, e2] = ng
+                    parent[(n2, e2)] = (ni, ei)
+                    heapq.heappush(pq, (ng + h(n2, e2), ng, n2, e2))
+        return None
+
+    def pick_lookahead(self, pos_ne, path, clearance, max_dist=7.0, min_clr=2.5):
+        """Furthest line-of-sight safe point along `path` within `max_dist` metres."""
+        if not path:
+            return pos_ne
+        best = path[min(len(path) - 1, 2)]
+        for pt in path[1:]:
+            d = math.hypot(pt[0] - pos_ne[0], pt[1] - pos_ne[1])
+            if d > max_dist:
+                break
+            steps = max(2, int(d / (self.res * 0.5)))
+            ok = True
+            for k in range(1, steps + 1):
+                t = k / steps
+                n = pos_ne[0] + t * (pt[0] - pos_ne[0])
+                e = pos_ne[1] + t * (pt[1] - pos_ne[1])
+                ni, ei = self.world_to_idx(n, e)
+                if not self.in_bounds(ni, ei) or clearance[ni, ei] < min_clr:
+                    ok = False
+                    break
+            if ok:
+                best = pt
+        return best
+
+    def render_ascii(self, ac_ne, goal_ne, path=None, lookahead=None):
+        path_set = set()
+        if path:
+            for pn, pe in path:
+                path_set.add((int(round(pn)), int(round(pe))))
+        la_cell = (int(round(lookahead[0])), int(round(lookahead[1]))) if lookahead else None
+        ac_cell = (int(round(ac_ne[0])), int(round(ac_ne[1])))
+        g_cell = (int(round(goal_ne[0])), int(round(goal_ne[1])))
+
+        lines = []
+        e_lo, e_hi = -16, 17
+        n_lo, n_hi = -10, 62
+        lines.append("East:  " + "".join(f"{abs(e)%10}" for e in range(e_lo, e_hi)))
+        for n in range(n_hi, n_lo - 1, -2):
+            row = []
+            for e in range(e_lo, e_hi):
+                ni, ei = self.world_to_idx(n, e)
+                ch = " "
+                if self.in_bounds(ni, ei):
+                    sub = self.logodds[max(0, ni-1):min(self.nn, ni+2), max(0, ei-1):min(self.ne, ei+2)]
+                    if sub.max() >= 1.2:
+                        ch = "#"
+                    elif sub.min() <= -0.5:
+                        ch = "."
+                if (n, e) in path_set or (n+1, e) in path_set:
+                    ch = "*"
+                if la_cell and abs(n - la_cell[0]) <= 1 and e == la_cell[1]:
+                    ch = "L"
+                if abs(n - g_cell[0]) <= 1 and e == g_cell[1]:
+                    ch = "G"
+                if abs(n - ac_cell[0]) <= 1 and e == ac_cell[1]:
+                    ch = "A"
+                row.append(ch)
+            lines.append(f"N={n:3d} |{''.join(row)}|")
+        return "\n".join(lines)
+
+
+def lidar_safety_adjust(ac, target_ne, cruise_speed):
+    """360-degree reactive safety shield from lidar `obstacles`."""
+    obs = ac.get("obstacles", [])
+    if not obs:
+        return target_ne, cruise_speed, 50.0
+
+    min_d = min(o["distance"] for o in obs)
+    n0, e0 = ac["north"], ac["east"]
+    dn = target_ne[0] - n0
+    de = target_ne[1] - e0
+    dist_t = math.hypot(dn, de)
+    if dist_t < 0.05:
+        return target_ne, cruise_speed, min_d
+
+    rep_n, rep_e = 0.0, 0.0
+    for o in obs:
+        d = o["distance"]
+        if d < 3.5:
+            ang = math.radians(o["bearing_deg"])
+            strength = ((3.5 - d) / 3.5) ** 2 * 3.0
+            rep_n -= math.cos(ang) * strength
+            rep_e -= math.sin(ang) * strength
+
+    adj_n = target_ne[0] + rep_n
+    adj_e = target_ne[1] + rep_e
+
+    speed = cruise_speed
+    if min_d < 3.0:
+        speed = min(speed, 1.5)
+    elif min_d < 4.5:
+        speed = min(speed, 2.4)
+    return (adj_n, adj_e), speed, min_d
+
+
+def scan_front(grid, ac):
+    """Capture 3 forward-hemisphere depth scans (-60, 0, +60 deg) at +5 deg camera pitch."""
+    grid.decay(0.97)
+    total_rays = 0
+    for yaw in (-60.0, 0.0, 60.0):
+        d = capture_depth(yaw_deg=yaw, pitch_deg=5.0)
+        total_rays += grid.update_from_depth(d, ac, cam_yaw_deg=yaw, cam_pitch_deg=5.0)
+    grid.update_from_lidar_free_circle(ac)
+    return total_rays
+
+
+def main():
+    max_steps = int(sys.argv[1]) if len(sys.argv) > 1 else 100
+    cruise_height = 4.0
+    cruise_speed = 3.2
+    dt_step = 0.6
+
+    grid = OccupancyGrid2D()
+    log_path = Path("/hutian/repo/data/flight_log.jsonl")
+    log_path.parent.mkdir(parents=True, exist_ok=True)
+    grid_path = Path("/hutian/repo/data/grid_logodds.npy")
+    if grid_path.exists() and "--fresh" not in sys.argv:
+        grid.logodds = np.load(grid_path)
+
+    data, ac = get_aircraft_state()
+    goal = (float(ac["goal"][0]), float(ac["goal"][1]))
+    print(f"[INIT] sim_time={data['sim_time']:.2f} pos=({ac['north']:.2f}, {ac['east']:.2f}, {ac['height']:.2f}) goal={goal}", flush=True)
+
+    for step_idx in range(max_steps):
+        data, ac = get_aircraft_state()
+        if data.get("verdict") is not None or ac.get("arrived"):
+            print(f"[END] phase={data.get('phase')} verdict={data.get('verdict')} arrived={ac.get('arrived')}", flush=True)
+            break
+
+        pos_ne = (ac["north"], ac["east"])
+        dist_goal = math.hypot(goal[0] - pos_ne[0], goal[1] - pos_ne[1])
+        reported_dist = ac.get("distance_to_goal", dist_goal)
+        speed_now = math.hypot(ac["velocity_north"], ac["velocity_east"])
+
+        # 1. Perceive and update map (skip heavy decay if heavily banked and few rays)
+        n_rays = scan_front(grid, ac)
+        np.save(grid_path, grid.logodds)
+
+        # 2. Check if we are stably over the goal and ready to land
+        if dist_goal < 1.2 and reported_dist < 1.5:
+            if speed_now > 0.6 or ac["height"] > 1.8:
+                print(f"[APPROACH] Over goal, stabilizing/descending: pos=({pos_ne[0]:.2f},{pos_ne[1]:.2f},{ac['height']:.2f}) d={dist_goal:.2f} v={speed_now:.2f}", flush=True)
+                fly_goto(goal[0], goal[1], 1.5, 1.0, step_seconds=0.8)
+                continue
+            print(f"[LAND] Initiating landing at pos=({pos_ne[0]:.2f},{pos_ne[1]:.2f},{ac['height']:.2f}) d_goal={dist_goal:.2f}(rep {reported_dist:.2f}) v={speed_now:.2f}", flush=True)
+            res = fly_land(step_seconds=1.5)
+            print(f"  [LANDING] {res}", flush=True)
+            for _ in range(12):
+                data, ac = get_aircraft_state()
+                print(f"  [LANDING CHECK] t={data['sim_time']:.2f} state={ac['state']} h={ac['height']:.2f} agl={ac['agl_m']:.2f} arrived={ac['arrived']} verdict={data.get('verdict')}", flush=True)
+                if data.get("verdict") is not None or ac.get("arrived") or ac["state"] == "landed":
+                    break
+                step_sim(1.0)
+            break
+
+        # 3. Plan safe clearance-maximizing path
+        path, clearance, used_thresh = grid.plan_path(pos_ne, goal, hard_clearance=2.5)
+        if path is None:
+            print("[WARN] No path found! Hovering and rescanning.", flush=True)
+            fly_hover(step_seconds=0.5)
+            continue
+
+        # 4. Pick lookahead target
+        if dist_goal < 6.0:
+            lookahead = goal
+            cmd_speed = max(0.8, min(2.2, dist_goal * 0.45))
+        else:
+            lookahead = grid.pick_lookahead(pos_ne, path, clearance, max_dist=7.0, min_clr=min(2.5, used_thresh))
+            ni, ei = grid.world_to_idx(*pos_ne)
+            local_clr = float(clearance[ni, ei]) if grid.in_bounds(ni, ei) else 5.0
+            cmd_speed = cruise_speed if local_clr >= 3.5 else 2.2
+
+        # 5. Apply 360-deg lidar safety shield
+        safe_target, safe_speed, min_lidar = lidar_safety_adjust(ac, lookahead, cmd_speed)
+
+        rec = {
+            "step_idx": step_idx,
+            "sim_time": data["sim_time"],
+            "north": ac["north"],
+            "east": ac["east"],
+            "height": ac["height"],
+            "heading": ac["heading_deg"],
+            "roll": ac["roll_deg"],
+            "pitch": ac["pitch_deg"],
+            "vn": ac["velocity_north"],
+            "ve": ac["velocity_east"],
+            "vu": ac["velocity_up"],
+            "dist_goal_calc": round(dist_goal, 2),
+            "dist_goal_rep": reported_dist,
+            "min_lidar": round(min_lidar, 2),
+            "n_rays": n_rays,
+            "lookahead": [round(lookahead[0], 2), round(lookahead[1], 2)],
+            "safe_target": [round(safe_target[0], 2), round(safe_target[1], 2)],
+            "cmd_speed": round(safe_speed, 2),
+            "contacts": ac["contacts"],
+            "battery": ac["battery_percent"],
+        }
+        with open(log_path, "a") as f:
+            f.write(json.dumps(rec) + "\n")
+
+        print(
+            f"[STEP {step_idx:02d}] t={data['sim_time']:5.2f} "
+            f"pos=({ac['north']:5.2f},{ac['east']:6.2f},{ac['height']:4.2f}) "
+            f"hdg={ac['heading_deg']:5.1f} r/p=({ac['roll_deg']:5.1f},{ac['pitch_deg']:5.1f}) "
+            f"v=({ac['velocity_north']:5.2f},{ac['velocity_east']:5.2f}) "
+            f"d={dist_goal:5.2f} ldr={min_lidar:4.1f} rays={n_rays:3d} "
+            f"-> wp=({safe_target[0]:5.2f},{safe_target[1]:6.2f}) @{safe_speed:.1f}",
+            flush=True,
+        )
+        if step_idx % 8 == 0 or step_idx == max_steps - 1:
+            print(grid.render_ascii(pos_ne, goal, path=path, lookahead=safe_target), flush=True)
+
+        res = fly_goto(safe_target[0], safe_target[1], cruise_height, safe_speed, step_seconds=dt_step)
+        if res.get("events"):
+            print(f"  [EVENTS] {res['events']}", flush=True)
+        if res.get("phase") not in ("flying", None) and res.get("verdict") is not None:
+            print(f"  [VERDICT] {res}", flush=True)
+            break
+
+
+if __name__ == "__main__":
+    main()

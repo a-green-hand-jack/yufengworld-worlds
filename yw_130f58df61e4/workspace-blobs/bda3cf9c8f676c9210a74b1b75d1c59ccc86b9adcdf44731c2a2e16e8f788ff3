@@ -1,0 +1,185 @@
+#!/usr/bin/env python3
+"""Controlled low-altitude descent & lead-alignment controller for A1 over moving pontoon."""
+
+import json
+import math
+import os
+import subprocess
+import urllib.request
+from pathlib import Path
+
+
+def get_airspace_client():
+    base = subprocess.check_output(["ht-resource", "url", "airspace"], text=True).strip()
+    token = os.environ["HT_RESOURCE_TOKEN"]
+    return base, token
+
+
+def fetch_status(base: str, token: str) -> dict:
+    req = urllib.request.Request(
+        f"{base}/member/status",
+        headers={"Authorization": f"Bearer {token}"},
+    )
+    with urllib.request.urlopen(req, timeout=15) as resp:
+        return json.loads(resp.read().decode("utf-8"))
+
+
+def send_velocity_and_step(vn: float, ve: float, vu: float, hold_s: float, step_s: float) -> dict:
+    cmd = [
+        "ht-role",
+        "fly",
+        "A1",
+        "velocity",
+        "--north",
+        f"{vn:.3f}",
+        "--east",
+        f"{ve:.3f}",
+        "--up",
+        f"{vu:.3f}",
+        "--seconds",
+        f"{hold_s:.2f}",
+        "--step-seconds",
+        f"{step_s:.2f}",
+    ]
+    out = subprocess.check_output(cmd, text=True)
+    return json.loads(out)
+
+
+def estimate_goal_velocity(history: list[tuple[float, float, float]]) -> tuple[float, float]:
+    if len(history) < 2:
+        return 0.5, 0.7
+    t_now, gn_now, ge_now = history[-1]
+    ref = history[0]
+    for item in reversed(history[:-1]):
+        ref = item
+        if t_now - item[0] >= 0.39:
+            break
+    dt = t_now - ref[0]
+    if dt < 1e-6:
+        return 0.5, 0.7
+    return (gn_now - ref[1]) / dt, (ge_now - ref[2]) / dt
+
+
+def main():
+    base, token = get_airspace_client()
+    log_path = Path("/hutian/repo/flight_log.jsonl")
+
+    # Seed recent goal history from log
+    history: list[tuple[float, float, float]] = []
+    if log_path.exists():
+        for line in log_path.read_text(encoding="utf-8").splitlines()[-10:]:
+            rec = json.loads(line)
+            history.append((rec["sim_time"], rec["goal"][0], rec["goal"][1]))
+
+    dt = 0.2
+    h_target = 0.55
+    lead_s_north = 1.1   # Lead +0.55m north of pontoon center so land() drops onto center
+    lead_s_east = 0.5    # Slight east lead (east velocity drops toward 0 near t=18s)
+    v_bias = [0.0, 0.0, 0.0]
+    last_cmd = None
+    ready_count = 0
+
+    with log_path.open("a", encoding="utf-8") as logf:
+        for step_idx in range(40):
+            status = fetch_status(base, token)
+            sim_time = status["sim_time"]
+            phase = status["phase"]
+            ac = status["aircraft"][0]
+
+            n, e, h = ac["north"], ac["east"], ac["height"]
+            agl = ac["agl_m"]
+            vn, ve, vu = ac["velocity_north"], ac["velocity_east"], ac["velocity_up"]
+            gn, ge = ac["goal"]
+            speed_3d = math.sqrt(vn * vn + ve * ve + vu * vu)
+
+            if not history or sim_time > history[-1][0] + 1e-6:
+                history.append((sim_time, gn, ge))
+
+            vgn, vge = estimate_goal_velocity(history)
+            target_n = gn + lead_s_north * vgn
+            target_e = ge + lead_s_east * vge
+            en = target_n - n
+            ee = target_e - e
+            err_lead = math.hypot(en, ee)
+            dist_goal = math.hypot(gn - n, ge - e)
+
+            if last_cmd is not None:
+                alpha = 0.25
+                v_bias[0] = max(-0.5, min(0.5, (1 - alpha) * v_bias[0] + alpha * (vn - last_cmd[0])))
+                v_bias[1] = max(-0.5, min(0.5, (1 - alpha) * v_bias[1] + alpha * (ve - last_cmd[1])))
+                # Stronger integral tracking on vertical to smoothly overcome ground_effect=0.5
+                v_bias[2] = max(-0.6, min(0.6, (1 - alpha) * v_bias[2] + alpha * (vu - last_cmd[2])))
+
+            rec = {
+                "sim_time": sim_time,
+                "phase": phase,
+                "north": n,
+                "east": e,
+                "height": h,
+                "agl_m": agl,
+                "goal": [gn, ge],
+                "target_lead": [round(target_n, 3), round(target_e, 3)],
+                "v_actual": [vn, ve, vu],
+                "v_goal_est": [round(vgn, 3), round(vge, 3)],
+                "dist_goal": round(dist_goal, 3),
+                "err_lead": round(err_lead, 3),
+                "v_bias": [round(x, 3) for x in v_bias],
+                "state": ac["state"],
+                "arrived": ac["arrived"],
+                "contacts": ac["contacts"],
+            }
+            logf.write(json.dumps(rec) + "\n")
+            logf.flush()
+
+            print(
+                f"t={sim_time:5.2f} pos=({n:5.2f},{e:5.2f},{h:4.2f}) agl={agl:4.2f} "
+                f"goal=({gn:6.2f},{ge:6.3f}) vg=({vgn:+.2f},{vge:+.2f}) "
+                f"dgoal={dist_goal:.2f} elead={err_lead:.2f} v=({vn:+.1f},{ve:+.1f},{vu:+.1f}) "
+                f"bias=({v_bias[0]:+.2f},{v_bias[1]:+.2f},{v_bias[2]:+.2f}) state={ac['state']}",
+                flush=True,
+            )
+
+            if phase != "flying" or ac["arrived"] or ac["state"] != "flying":
+                print(f"Stopping: phase={phase}, arrived={ac['arrived']}, state={ac['state']}", flush=True)
+                break
+
+            if h <= 0.62 and err_lead <= 0.30 and abs(vu) <= 0.45:
+                ready_count += 1
+                if ready_count >= 1:
+                    print(
+                        f"READY FOR LAND at t={sim_time:.2f}s! h={h:.2f}m, agl={agl:.2f}m, "
+                        f"dgoal={dist_goal:.2f}m, elead={err_lead:.2f}m",
+                        flush=True,
+                    )
+                    break
+            else:
+                ready_count = 0
+
+            # Gentle proportional velocity tracking with ground-effect compensation
+            kp_xy = 1.4
+            vn_des = vgn + kp_xy * en
+            ve_des = vge + kp_xy * ee
+            # Cap horizontal speed gently during low-altitude descent
+            vh = math.hypot(vn_des, ve_des)
+            if vh > 1.8:
+                vn_des *= 1.8 / vh
+                ve_des *= 1.8 / vh
+
+            # Smooth downward speed, max -0.40 m/s
+            vu_des = max(-0.40, min(0.30, 0.9 * (h_target - h)))
+
+            vn_cmd = vn_des - 0.7 * v_bias[0]
+            ve_cmd = ve_des - 0.7 * v_bias[1]
+            vu_cmd = max(-0.70, min(0.40, vu_des - 0.8 * v_bias[2]))
+
+            last_cmd = (vn_cmd, ve_cmd, vu_cmd)
+            res = send_velocity_and_step(vn_cmd, ve_cmd, vu_cmd, hold_s=1.0, step_s=dt)
+            if res.get("events"):
+                print(f"EVENTS at t={res.get('sim_time')}: {res['events']}", flush=True)
+            if res.get("phase") != "flying":
+                print(f"Phase changed: {res}", flush=True)
+                break
+
+
+if __name__ == "__main__":
+    main()

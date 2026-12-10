@@ -1,0 +1,40 @@
+"""B1 bounded lockstep position feedback; stops at each requested final stage."""
+import json, math, subprocess, sys
+from pathlib import Path
+
+def call(*args):
+    p=subprocess.run(['ht-role',*map(str,args)],capture_output=True,text=True)
+    if p.returncode: raise RuntimeError(p.stdout+p.stderr)
+    return json.loads(p.stdout)
+
+def record(d):
+    with Path('flight_records/b1-telemetry.jsonl').open('a') as f:
+        f.write(json.dumps(d)+'\n')
+    a=d['aircraft'][0]
+    print(json.dumps({'t':d['sim_time'],'phase':d['phase'],'verdict':d['verdict'],**{k:a.get(k) for k in ['north','east','height','velocity_north','velocity_east','velocity_up','state','command','contacts']}}),flush=True)
+    return a
+
+flight=call('flight')
+Path('flight_records/b1-flight.json').write_text(json.dumps(flight,indent=2)+'\n')
+points=json.loads(sys.argv[1])
+for n,e,h in points:
+    print('TARGET',n,e,h,flush=True)
+    call('fly','B1','goto','--north',n,'--east',e,'--height',h,'--speed',3)
+    for i in range(160):
+        step=call('step','--seconds',0.5)
+        print('STEP',json.dumps(step),flush=True)
+        d=call('aircraft'); a=record(d)
+        if d['phase']!='flying':
+            print('HUTIAN_WAKE: environment verdict '+json.dumps(d),flush=True); sys.exit(0)
+        x,y,z=a['north'],a['east'],a['height']
+        clearance=min(math.hypot(max(o['north'][0]-x,0,x-o['north'][1]),max(o['east'][0]-y,0,y-o['east'][1])) for o in flight['obstacles'])
+        speed=math.sqrt(sum(a[k]**2 for k in ['velocity_north','velocity_east','velocity_up']))
+        if clearance<1.0 or z>10.5 or speed>7.0:
+            call('fly','B1','hover')
+            print('HUTIAN_WAKE: guard hold '+json.dumps({'clearance':clearance,'speed':speed,'height':z,'state':a}),flush=True);sys.exit(2)
+        if math.dist((x,y,z),(n,e,h))<0.65 and speed<0.9:
+            print('REACHED',n,e,h,'clearance',clearance,flush=True); break
+    else:
+        call('fly','B1','hover');raise RuntimeError('stage did not settle')
+call('fly','B1','hover')
+print('HUTIAN_WAKE: B1 stage complete; holding for traffic clearance',flush=True)

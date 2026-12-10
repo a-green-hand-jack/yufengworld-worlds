@@ -1,0 +1,402 @@
+"""Online 2D occupancy grid, Euclidean clearance transform, and A* corridor planner.
+
+Builds a live obstacle & free-space map strictly from onboard 3D depth perception
+(zero prior obstacle map), enforces >= 2.6 m hard clearance and >= 4.5 m preferred
+corridor-centerline clearance, routes around wide blocking pillars through observed
+passable gaps, and steers the camera gimbal actively toward upcoming turns/frontiers.
+"""
+
+from __future__ import annotations
+
+import heapq
+import math
+from typing import Any
+
+import numpy as np
+
+UNKNOWN = 0
+FREE = 1
+OCCUPIED = 2
+
+
+class OnlineOccupancyGrid:
+    """Incremental 2D horizontal occupancy grid over (North, East)."""
+
+    def __init__(
+        self,
+        north_min: float = -12.0,
+        north_max: float = 64.0,
+        east_min: float = -16.0,
+        east_max: float = 16.0,
+        res_m: float = 0.5,
+        hit_threshold: int = 3,
+    ) -> None:
+        self.north_min = north_min
+        self.north_max = north_max
+        self.east_min = east_min
+        self.east_max = east_max
+        self.res_m = res_m
+        self.hit_threshold = hit_threshold
+
+        self.n_rows = int(round((north_max - north_min) / res_m)) + 1
+        self.n_cols = int(round((east_max - east_min) / res_m)) + 1
+
+        self.grid = np.full((self.n_rows, self.n_cols), UNKNOWN, dtype=np.uint8)
+        self.hit_counts = np.zeros((self.n_rows, self.n_cols), dtype=np.int32)
+
+        rows_idx, cols_idx = np.meshgrid(
+            np.arange(self.n_rows, dtype=np.float64),
+            np.arange(self.n_cols, dtype=np.float64),
+            indexing="ij",
+        )
+        self.cell_north = self.north_min + rows_idx * self.res_m
+        self.cell_east = self.east_min + cols_idx * self.res_m
+
+    def world_to_rc(self, north: float, east: float) -> tuple[int, int]:
+        r = int(round((north - self.north_min) / self.res_m))
+        c = int(round((east - self.east_min) / self.res_m))
+        r = max(0, min(self.n_rows - 1, r))
+        c = max(0, min(self.n_cols - 1, c))
+        return r, c
+
+    def rc_to_world(self, r: int, c: int) -> tuple[float, float]:
+        return (
+            self.north_min + r * self.res_m,
+            self.east_min + c * self.res_m,
+        )
+
+    def in_bounds(self, r: int, c: int) -> bool:
+        return 0 <= r < self.n_rows and 0 <= c < self.n_cols
+
+    def update_from_perception(
+        self,
+        perc: dict[str, Any],
+        drone_north: float,
+        drone_east: float,
+    ) -> None:
+        """Integrate horizontal free-space rays and 3D obstacle surface hits."""
+        # 1. Mark immediate drone footprint (radius 1.2m) as FREE unless OCCUPIED
+        d_drone = np.hypot(
+            self.cell_north - drone_north, self.cell_east - drone_east
+        )
+        near_mask = (d_drone <= 1.2) & (self.grid != OCCUPIED)
+        self.grid[near_mask] = FREE
+
+        # 2. Vectorized raycasting for horizontal free-space rays
+        end_n = perc["ray_end_north"]
+        end_e = perc["ray_end_east"]
+        if len(end_n) > 0:
+            cn = float(perc["cam_north"])
+            ce = float(perc["cam_east"])
+            dn = end_n - cn
+            de = end_e - ce
+            lengths = np.hypot(dn, de)
+            max_len = float(np.max(lengths))
+            if max_len > 0.25:
+                step_m = self.res_m * 0.7
+                n_steps = int(math.ceil(max_len / step_m)) + 1
+                dists = np.linspace(0.25, max_len, n_steps, dtype=np.float64)[:, None]
+                unit_n = (dn / np.maximum(lengths, 1e-6))[None, :]
+                unit_e = (de / np.maximum(lengths, 1e-6))[None, :]
+
+                valid_step = dists <= lengths[None, :]
+                pts_n = (cn + dists * unit_n)[valid_step]
+                pts_e = (ce + dists * unit_e)[valid_step]
+
+                rs = np.rint((pts_n - self.north_min) / self.res_m).astype(np.int32)
+                cs = np.rint((pts_e - self.east_min) / self.res_m).astype(np.int32)
+                ib = (
+                    (rs >= 0)
+                    & (rs < self.n_rows)
+                    & (cs >= 0)
+                    & (cs < self.n_cols)
+                )
+                rs, cs = rs[ib], cs[ib]
+                not_occ = self.grid[rs, cs] != OCCUPIED
+                self.grid[rs[not_occ], cs[not_occ]] = FREE
+
+        # 3. Accumulate 3D obstacle surface hits
+        obs_n = perc["obs_north"]
+        obs_e = perc["obs_east"]
+        if len(obs_n) > 0:
+            rs = np.rint((obs_n - self.north_min) / self.res_m).astype(np.int32)
+            cs = np.rint((obs_e - self.east_min) / self.res_m).astype(np.int32)
+            ib = (
+                (rs >= 0)
+                & (rs < self.n_rows)
+                & (cs >= 0)
+                & (cs < self.n_cols)
+            )
+            np.add.at(self.hit_counts, (rs[ib], cs[ib]), 1)
+            newly_occ = self.hit_counts >= self.hit_threshold
+            self.grid[newly_occ] = OCCUPIED
+
+    def compute_clearance_map(self) -> np.ndarray:
+        """Compute exact 2D Euclidean distance (m) to nearest OCCUPIED cell."""
+        occ_r, occ_c = np.where(self.grid == OCCUPIED)
+        if len(occ_r) == 0:
+            return np.full((self.n_rows, self.n_cols), 50.0, dtype=np.float64)
+
+        occ_n = self.north_min + occ_r.astype(np.float64) * self.res_m
+        occ_e = self.east_min + occ_c.astype(np.float64) * self.res_m
+
+        # Chunked exact nearest-obstacle distance to keep peak memory tiny
+        flat_n = self.cell_north.reshape(-1)
+        flat_e = self.cell_east.reshape(-1)
+        min_d2 = np.full(flat_n.shape, 2500.0, dtype=np.float64)
+        chunk = 256
+        for i in range(0, len(occ_n), chunk):
+            dn = flat_n[:, None] - occ_n[None, i : i + chunk]
+            de = flat_e[:, None] - occ_e[None, i : i + chunk]
+            d2 = np.min(dn * dn + de * de, axis=1)
+            min_d2 = np.minimum(min_d2, d2)
+
+        return np.sqrt(min_d2).reshape(self.n_rows, self.n_cols)
+
+    def render_ascii(
+        self,
+        trail_ne: list[tuple[float, float]],
+        start_ne: tuple[float, float] = (0.0, 0.0),
+        goal_ne: tuple[float, float] = (52.0, 0.0),
+        row_step: int = 2,
+        col_step: int = 1,
+    ) -> str:
+        """Render an ASCII top-down map (North upward, East rightward)."""
+        canvas = {}
+        for r in range(0, self.n_rows, row_step):
+            for c in range(0, self.n_cols, col_step):
+                patch = self.grid[r : r + row_step, c : c + col_step]
+                if np.any(patch == OCCUPIED):
+                    ch = "#"
+                elif np.any(patch == FREE):
+                    ch = "."
+                else:
+                    ch = " "
+                canvas[(r // row_step, c // col_step)] = ch
+
+        for n, e in trail_ne:
+            r, c = self.world_to_rc(n, e)
+            key = (r // row_step, c // col_step)
+            if canvas.get(key) != "#":
+                canvas[key] = "*"
+
+        sr, sc = self.world_to_rc(*start_ne)
+        gr, gc = self.world_to_rc(*goal_ne)
+        canvas[(sr // row_step, sc // col_step)] = "S"
+        canvas[(gr // row_step, gc // col_step)] = "G"
+
+        max_rr = (self.n_rows - 1) // row_step
+        max_cc = (self.n_cols - 1) // col_step
+        lines = ["North (m) | East: -16m ... 0m ... +16m  (#=wall/pillar, .=observed free, *=A1 path)"]
+        for rr in range(max_rr, -1, -1):
+            n_val = self.north_min + rr * row_step * self.res_m
+            row_str = "".join(canvas[(rr, cc)] for cc in range(max_cc + 1))
+            lines.append(f"{n_val:7.1f}   | {row_str}")
+        return "\n".join(lines)
+
+
+class ClearanceAStarPlanner:
+    """Clearance-weighted 8-connected A* planner with active gimbal lookahead."""
+
+    def __init__(
+        self,
+        hard_margin_m: float = 2.6,
+        preferred_margin_m: float = 4.5,
+        unknown_penalty: float = 3.4,
+        clearance_weight: float = 7.5,
+    ) -> None:
+        self.hard_margin_m = hard_margin_m
+        self.preferred_margin_m = preferred_margin_m
+        self.unknown_penalty = unknown_penalty
+        self.clearance_weight = clearance_weight
+
+    def plan(
+        self,
+        occ_grid: OnlineOccupancyGrid,
+        start_ne: tuple[float, float],
+        goal_ne: tuple[float, float],
+    ) -> tuple[list[tuple[float, float]], np.ndarray]:
+        """Plan minimum-cost collision-free path from start_ne to goal_ne."""
+        clearance = occ_grid.compute_clearance_map()
+        sr, sc = occ_grid.world_to_rc(*start_ne)
+        gr, gc = occ_grid.world_to_rc(*goal_ne)
+
+        eff_hard = min(self.hard_margin_m, max(1.0, float(clearance[sr, sc]) - 0.2))
+
+        n_rows, n_cols = occ_grid.n_rows, occ_grid.n_cols
+        g_cost = np.full((n_rows, n_cols), np.inf, dtype=np.float64)
+        parent_r = np.full((n_rows, n_cols), -1, dtype=np.int32)
+        parent_c = np.full((n_rows, n_cols), -1, dtype=np.int32)
+
+        g_cost[sr, sc] = 0.0
+        res = occ_grid.res_m
+
+        def heuristic(r: int, c: int) -> float:
+            return math.hypot(r - gr, c - gc) * res
+
+        pq: list[tuple[float, int, int]] = [(heuristic(sr, sc), sr, sc)]
+        neighbors = [
+            (-1, 0, 1.0),
+            (1, 0, 1.0),
+            (0, -1, 1.0),
+            (0, 1, 1.0),
+            (-1, -1, math.sqrt(2.0)),
+            (-1, 1, math.sqrt(2.0)),
+            (1, -1, math.sqrt(2.0)),
+            (1, 1, math.sqrt(2.0)),
+        ]
+
+        span = max(0.2, self.preferred_margin_m - eff_hard)
+        grid_arr = occ_grid.grid
+
+        while pq:
+            f, r, c = heapq.heappop(pq)
+            if (r, c) == (gr, gc):
+                break
+            if f > g_cost[r, c] + heuristic(r, c) + 1e-6:
+                continue
+
+            base_g = g_cost[r, c]
+            for dr, dc, step_mult in neighbors:
+                nr, nc = r + dr, c + dc
+                if not (0 <= nr < n_rows and 0 <= nc < n_cols):
+                    continue
+                if grid_arr[nr, nc] == OCCUPIED:
+                    continue
+                cl = float(clearance[nr, nc])
+                if cl < eff_hard and (nr, nc) != (gr, gc):
+                    continue
+
+                state_mult = 1.0 if grid_arr[nr, nc] == FREE else self.unknown_penalty
+                repulse = 0.0
+                if cl < self.preferred_margin_m:
+                    ratio = (self.preferred_margin_m - max(cl, eff_hard)) / span
+                    repulse = self.clearance_weight * (ratio * ratio)
+
+                step_cost = (step_mult * res) * (state_mult + repulse)
+                tentative_g = base_g + step_cost
+                if tentative_g < g_cost[nr, nc]:
+                    g_cost[nr, nc] = tentative_g
+                    parent_r[nr, nc] = r
+                    parent_c[nr, nc] = c
+                    heapq.heappush(pq, (tentative_g + heuristic(nr, nc), nr, nc))
+
+        if not np.isfinite(g_cost[gr, gc]):
+            # Fallback: pick reachable FREE cell closest to goal
+            free_r, free_c = np.where(np.isfinite(g_cost) & (grid_arr == FREE))
+            if len(free_r) == 0:
+                return [start_ne], clearance
+            d_goal = np.hypot(free_r - gr, free_c - gc)
+            best_idx = int(np.argmin(d_goal))
+            cr, cc = int(free_r[best_idx]), int(free_c[best_idx])
+        else:
+            cr, cc = gr, gc
+
+        path_ne: list[tuple[float, float]] = []
+        while cr != -1 and cc != -1:
+            path_ne.append(occ_grid.rc_to_world(cr, cc))
+            pr, pc = int(parent_r[cr, cc]), int(parent_c[cr, cc])
+            cr, cc = pr, pc
+        path_ne.reverse()
+        return path_ne, clearance
+
+    def select_waypoint_and_gimbal(
+        self,
+        occ_grid: OnlineOccupancyGrid,
+        clearance: np.ndarray,
+        path_ne: list[tuple[float, float]],
+        drone_north: float,
+        drone_east: float,
+        heading_deg: float,
+        scan_phase: int = 0,
+        max_lookahead_m: float = 6.0,
+        min_segment_clearance_m: float = 3.4,
+    ) -> dict[str, Any]:
+        """Select a safe observed-FREE target waypoint and active gimbal yaw."""
+        if len(path_ne) <= 1:
+            return {
+                "target_north": drone_north,
+                "target_east": drone_east,
+                "cam_yaw_deg": float([-35.0, 0.0, 35.0][scan_phase % 3]),
+                "free_horizon_m": 0.0,
+                "need_scan": True,
+            }
+
+        # Measure cumulative arc length along A* path and track observed-FREE horizon
+        cum_dist = [0.0]
+        free_horizon_m = 0.0
+        still_free = True
+        for i in range(1, len(path_ne)):
+            seg = math.hypot(
+                path_ne[i][0] - path_ne[i - 1][0],
+                path_ne[i][1] - path_ne[i - 1][1],
+            )
+            cum_dist.append(cum_dist[-1] + seg)
+            r, c = occ_grid.world_to_rc(*path_ne[i])
+            if still_free and occ_grid.grid[r, c] == FREE:
+                free_horizon_m = cum_dist[-1]
+            else:
+                still_free = False
+
+        # Choose farthest FREE point within max_lookahead_m whose straight chord
+        # from drone has >= min_segment_clearance_m AND deviates <= 1.1m from A* path
+        best_idx = 0
+        for i in range(1, len(path_ne)):
+            if cum_dist[i] > max_lookahead_m:
+                break
+            tr, tc = occ_grid.world_to_rc(*path_ne[i])
+            if occ_grid.grid[tr, tc] != FREE:
+                break
+
+            tn, te = path_ne[i]
+            chord_len = math.hypot(tn - drone_north, te - drone_east)
+            # Prevent cutting sharp turns: chord should not shortcut path arc too aggressively
+            if cum_dist[i] - chord_len > 0.75:
+                break
+
+            n_samples = max(3, int(math.ceil(chord_len / 0.25)) + 1)
+            chord_ok = True
+            for k in range(1, n_samples):
+                alpha = k / (n_samples - 1)
+                sn = drone_north + alpha * (tn - drone_north)
+                se = drone_east + alpha * (te - drone_east)
+                sr, sc = occ_grid.world_to_rc(sn, se)
+                if occ_grid.grid[sr, sc] != FREE:
+                    chord_ok = False
+                    break
+                if float(clearance[sr, sc]) < min_segment_clearance_m:
+                    chord_ok = False
+                    break
+            if chord_ok:
+                best_idx = i
+
+        target_n, target_e = path_ne[best_idx]
+
+        # Active camera gimbal steering: look ~13m ahead along A* path toward next turn/frontier
+        look_dist = min(cum_dist[-1], max(11.0, free_horizon_m + 3.0))
+        look_n, look_e = path_ne[-1]
+        for i, d in enumerate(cum_dist):
+            if d >= look_dist:
+                look_n, look_e = path_ne[i]
+                break
+
+        world_bearing_deg = math.degrees(
+            math.atan2(look_e - drone_east, look_n - drone_north)
+        )
+        rel_yaw = (world_bearing_deg - heading_deg + 180.0) % 360.0 - 180.0
+
+        need_scan = free_horizon_m < 3.0 and cum_dist[-1] > 4.0
+        if need_scan:
+            sweep_offset = [-35.0, 0.0, 35.0][scan_phase % 3]
+            rel_yaw = rel_yaw + sweep_offset
+
+        cam_yaw_deg = max(-75.0, min(75.0, rel_yaw))
+
+        return {
+            "target_north": round(float(target_n), 3),
+            "target_east": round(float(target_e), 3),
+            "cam_yaw_deg": round(float(cam_yaw_deg), 1),
+            "free_horizon_m": round(float(free_horizon_m), 2),
+            "need_scan": need_scan,
+            "target_path_dist_m": round(float(cum_dist[best_idx]), 2),
+        }

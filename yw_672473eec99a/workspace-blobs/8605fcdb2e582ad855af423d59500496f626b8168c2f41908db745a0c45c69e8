@@ -1,0 +1,105 @@
+"""Direct HTTP client for the YuFengWorld airspace resource in lockstep mode."""
+
+from __future__ import annotations
+
+import json
+import os
+import urllib.error
+import urllib.request
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+
+
+class AirspaceClient:
+    """Fast local HTTP client talking to the world airspace gateway."""
+
+    def __init__(self, timeout_s: float = 30.0) -> None:
+        self.base_url = self._resolve_url().rstrip("/")
+        self._token = os.environ.get("HT_RESOURCE_TOKEN", "")
+        self.timeout_s = timeout_s
+        self._opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+    @staticmethod
+    def _resolve_url() -> str:
+        ctx_path = os.environ.get("HT_ROLE_CONTEXT")
+        if ctx_path and Path(ctx_path).exists():
+            ctx = json.loads(Path(ctx_path).read_text(encoding="utf-8"))
+            for item in ctx.get("resources", []):
+                if item.get("id") == "airspace" and item.get("url"):
+                    return str(item["url"])
+            res_map = ctx.get("resources_by_id") or {}
+            if "airspace" in res_map and res_map["airspace"].get("url"):
+                return str(res_map["airspace"]["url"])
+        # Fallback to ht-resource CLI
+        import subprocess
+        out = subprocess.check_output(["ht-resource", "url", "airspace"], text=True).strip()
+        if not out:
+            raise RuntimeError("Could not resolve airspace URL")
+        return out
+
+    def _request_raw(self, path: str, body: dict[str, Any] | None = None) -> tuple[bytes, str, dict[str, str]]:
+        data = None if body is None else json.dumps(body).encode("utf-8")
+        req = urllib.request.Request(
+            self.base_url + path,
+            data=data,
+            headers={
+                "Authorization": "Bearer " + self._token,
+                "Content-Type": "application/json",
+            },
+        )
+        try:
+            with self._opener.open(req, timeout=self.timeout_s) as resp:
+                headers = {k.lower(): v for k, v in resp.headers.items()}
+                return resp.read(), resp.headers.get_content_type(), headers
+        except urllib.error.HTTPError as err:
+            msg = err.read().decode("utf-8", "replace")
+            raise RuntimeError(f"Airspace HTTP {err.code} on {path}: {msg}") from None
+
+    def brief(self) -> dict[str, Any]:
+        raw, _, _ = self._request_raw("/member/brief")
+        return json.loads(raw)
+
+    def status(self, aircraft: str = "A1") -> dict[str, Any]:
+        raw, _, _ = self._request_raw("/member/status")
+        data = json.loads(raw)
+        for row in data.get("aircraft", []):
+            if row.get("aircraft") == aircraft:
+                data["me"] = row
+                break
+        return data
+
+    def set_gimbal(self, aircraft: str = "A1", pitch_deg: float = 0.0, yaw_deg: float = 0.0) -> dict[str, Any]:
+        raw, _, _ = self._request_raw(
+            "/member/gimbal",
+            {"aircraft": aircraft, "pitch_deg": float(pitch_deg), "yaw_deg": float(yaw_deg)},
+        )
+        return json.loads(raw)
+
+    def get_depth(self, aircraft: str = "A1") -> np.ndarray:
+        raw, content_type, headers = self._request_raw(f"/member/camera/{aircraft}.depth")
+        if content_type != "application/octet-stream":
+            raise RuntimeError(f"Unexpected depth content_type: {content_type}")
+        width = int(headers.get("x-depth-width", "640"))
+        height = int(headers.get("x-depth-height", "360"))
+        arr = np.frombuffer(raw, dtype="<f4").reshape((height, width)).copy()
+        return arr
+
+    def get_jpeg(self, aircraft: str = "A1") -> bytes:
+        raw, content_type, _ = self._request_raw(f"/member/camera/{aircraft}.jpg")
+        if content_type != "image/jpeg":
+            raise RuntimeError(f"Unexpected jpeg content_type: {content_type}")
+        return raw
+
+    def command(self, aircraft: str = "A1", action: str = "hover", **kwargs: Any) -> dict[str, Any]:
+        payload: dict[str, Any] = {"aircraft": aircraft, "action": action}
+        for k, v in kwargs.items():
+            if v is not None:
+                payload[k] = v
+        raw, _, _ = self._request_raw("/member/command", payload)
+        return json.loads(raw)
+
+    def step(self, seconds: float) -> dict[str, Any]:
+        raw, _, _ = self._request_raw("/member/step", {"seconds": float(seconds)})
+        return json.loads(raw)

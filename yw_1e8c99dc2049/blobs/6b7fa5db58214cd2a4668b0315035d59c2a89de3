@@ -1,0 +1,231 @@
+#!/usr/bin/env python3
+import json
+import math
+import subprocess
+import sys
+import numpy as np
+
+SCRATCH = "/hutian/.home/.gemini/antigravity-acp/brain/7305351d-bc3e-4199-8624-7006d88b230c/scratch"
+LOG_PATH = "/hutian/repo/flight_log_a1.jsonl"
+
+def run_json(cmd):
+    p = subprocess.run(cmd, capture_output=True, text=True, check=True)
+    return json.loads(p.stdout)
+
+def get_obs_map(ac):
+    return {round(o["bearing_deg"]) % 360: o["distance"] for o in ac.get("obstacles", [])}
+
+def capture_depth_summary(sim_time):
+    npy_path = f"{SCRATCH}/depth_t{int(round(sim_time*10)):03d}.npy"
+    jpg_path = f"{SCRATCH}/cam_t{int(round(sim_time*10)):03d}.jpg"
+    try:
+        subprocess.run(
+            ["ht-role", "camera", "A1", "--output", jpg_path, "--depth", npy_path],
+            capture_output=True, text=True, check=True
+        )
+        d = np.load(npy_path)
+        # Check center band rows 160..200 across left/center/right
+        band = d[160:200, :]
+        def med_valid(arr):
+            v = arr[(arr > 0.3) & (arr < 49.5)]
+            return round(float(np.median(v)), 2) if v.size > 0 else None
+        return {
+            "left_depth_m": med_valid(band[:, 120:240]),
+            "center_depth_m": med_valid(band[:, 280:360]),
+            "right_depth_m": med_valid(band[:, 400:520]),
+        }
+    except Exception as e:
+        return {"error": str(e)}
+
+def estimate_true_pos(ac):
+    tel_n = ac["north"]
+    tel_e = ac["east"]
+    pitch = abs(ac.get("pitch_deg", 0.0))
+    roll = abs(ac.get("roll_deg", 0.0))
+    obs = get_obs_map(ac)
+    true_n, true_e = tel_n, tel_e
+    src_n, src_e = "telemetry", "telemetry"
+
+    # Only trust horizontal lidar rays when tilt isn't extreme (< 15 deg)
+    if pitch < 15.0 and roll < 15.0:
+        # North estimate from perimeter walls (South=-32, North=+32)
+        if tel_n < -8.0 and 180 in obs:
+            cand_n = -32.0 + obs[180]
+            if abs(cand_n - tel_n) < 2.5:
+                true_n, src_n = cand_n, "lidar_S_wall"
+        elif tel_n > 8.0 and 0 in obs:
+            cand_n = 32.0 - obs[0]
+            if abs(cand_n - tel_n) < 2.5:
+                true_n, src_n = cand_n, "lidar_N_wall"
+
+        # East estimate
+        if abs(tel_n) > 7.5:
+            cands = []
+            if 90 in obs and abs((16.0 - obs[90]) - tel_e) < 2.5:
+                cands.append(16.0 - obs[90])
+            if 270 in obs and abs((-16.0 + obs[270]) - tel_e) < 2.5:
+                cands.append(-16.0 + obs[270])
+            if cands:
+                true_e = sum(cands) / len(cands)
+                src_e = "lidar_bay_walls"
+        elif -5.5 <= tel_n <= 5.5 and 90 in obs:
+            # Inside East throat lane: East inner wall is at +5.0
+            cand_e = 5.0 - obs[90]
+            if abs(cand_e - tel_e) < 2.5:
+                true_e, src_e = cand_e, "lidar_throat_E_wall"
+
+    return true_n, true_e, tel_n - true_n, tel_e - true_e, src_n, src_e
+
+def main():
+    # Update path at t=3.0s to clean East=3.0 centerline and Goal=[22.0, 0.0]
+    bias_n_est = 0.0
+    bias_e_est = 0.0
+    posted_throat_clear = False
+    landing_started = False
+    mode = "init_transit"
+
+    with open(LOG_PATH, "a") as logf:
+        # First log current t=3.0 state + depth
+        st = run_json(["ht-role", "aircraft"])
+        sim_t = st["sim_time"]
+        ac = st["aircraft"][0]
+        depth_info = capture_depth_summary(sim_t)
+        tn, te, bn, be, sn, se = estimate_true_pos(ac)
+        bias_n_est, bias_e_est = bn, be
+        rec = {
+            "sim_time": sim_t, "north": ac["north"], "east": ac["east"], "height": ac["height"],
+            "true_north": round(tn, 3), "true_east": round(te, 3), "src": [sn, se],
+            "vn": ac["velocity_north"], "ve": ac["velocity_east"], "vu": ac["velocity_up"],
+            "state": ac["state"], "arrived": ac["arrived"], "contacts": ac.get("contacts", []),
+            "obstacles": ac.get("obstacles", []), "depth": depth_info, "note": "t=3.0 snapshot"
+        }
+        logf.write(json.dumps(rec) + "\n")
+        logf.flush()
+        print(f"[t={sim_t:4.1f}] true=({tn:6.2f},{te:5.2f}) tel=({ac['north']:6.2f},{ac['east']:5.2f}) h={ac['height']:4.2f} contacts={len(ac.get('contacts',[]))} depth={depth_info}")
+
+        # Issue clean East=3.0 path command and step 1.0s
+        e_lane = round(3.0 + bias_e_est, 2)
+        g_n = round(22.0 + bias_n_est, 2)
+        g_e = round(0.0 + bias_e_est, 2)
+        step_res = run_json([
+            "ht-role", "fly", "A1", "path",
+            "--point", "-9.0", str(e_lane), "3.2",
+            "--point", "-2.0", str(e_lane), "3.2",
+            "--point", "8.5", str(e_lane), "3.2",
+            "--point", "17.5", str(round(1.5 + bias_e_est, 2)), "2.8",
+            "--point", str(g_n), str(g_e), "1.8",
+            "--speed", "6.2", "--step-seconds", "1.0"
+        ])
+        mode = "transit_path"
+
+        for _ in range(42):
+            st = run_json(["ht-role", "aircraft"])
+            sim_t = st["sim_time"]
+            phase = st.get("phase")
+            verdict = st.get("verdict")
+            ac = st["aircraft"][0]
+            tn, te, bn, be, sn, se = estimate_true_pos(ac)
+            if sn != "telemetry":
+                bias_n_est = 0.6 * bias_n_est + 0.4 * bn
+            if se != "telemetry":
+                bias_e_est = 0.6 * bias_e_est + 0.4 * be
+
+            depth_info = None
+            if round(sim_t) in (5, 7, 10, 13):
+                depth_info = capture_depth_summary(sim_t)
+
+            spd_h = math.hypot(ac["velocity_north"], ac["velocity_east"])
+            dist_goal_true = math.hypot(22.0 - tn, 0.0 - te)
+
+            rec = {
+                "sim_time": sim_t, "phase": phase, "verdict": verdict,
+                "north": ac["north"], "east": ac["east"], "height": ac["height"], "agl_m": ac["agl_m"],
+                "true_north": round(tn, 3), "true_east": round(te, 3),
+                "bias_est": [round(bias_n_est, 3), round(bias_e_est, 3)], "src": [sn, se],
+                "vn": ac["velocity_north"], "ve": ac["velocity_east"], "vu": ac["velocity_up"],
+                "state": ac["state"], "arrived": ac["arrived"], "contacts": ac.get("contacts", []),
+                "obstacles": ac.get("obstacles", []), "depth": depth_info, "mode": mode
+            }
+            logf.write(json.dumps(rec) + "\n")
+            logf.flush()
+            print(f"[t={sim_t:4.1f}] phase={phase} state={ac['state']} arrived={ac['arrived']} true=({tn:6.2f},{te:5.2f}) tel=({ac['north']:6.2f},{ac['east']:5.2f}) h={ac['height']:4.2f} spd={spd_h:4.2f} d_goal={dist_goal_true:5.2f} contacts={ac.get('contacts',[])}")
+
+            if phase != "flying" or verdict is not None or sim_t >= 40.0:
+                print("Flight ended! phase=", phase, "verdict=", verdict)
+                break
+
+            # Broadcast throat clearance to pilot-b once true_north > 7.2
+            if not posted_throat_clear and tn > 7.2:
+                posted_throat_clear = True
+                msg = (
+                    f"**Live Throat Clearance Update (`sim_time = {sim_t:.1f} s`)**: "
+                    f"`A1` has exited the central throat northbound via East Lane "
+                    f"(calibrated `true_north = {tn:.2f} m, true_east = {te:.2f} m`, telemetry `({ac['north']:.2f}, {ac['east']:.2f})`, `height = {ac['height']:.2f} m`). "
+                    f"Central throat is clear for `B1` West-Lane transit."
+                )
+                subprocess.run(
+                    ["forge", "issue", "comment", "2", "-R", "world/pilot-b", "-b", msg],
+                    capture_output=True, text=True
+                )
+
+            # Closed-loop control decisions:
+            if ac["arrived"] or (landing_started and ac["state"] == "landed"):
+                mode = "arrived_wait_peer"
+                subprocess.run(["ht-role", "step", "--seconds", "1.0"], capture_output=True, text=True)
+                continue
+
+            if landing_started:
+                # Monitor landing drift; if still > 0.8m AGL and drifted > 1.3m from true goal, abort to goto re-center, else keep landing
+                if ac["agl_m"] > 0.9 and dist_goal_true > 1.35:
+                    landing_started = False
+                    mode = "recenter_goto"
+                    g_n = round(22.0 + bias_n_est, 2)
+                    g_e = round(0.0 + bias_e_est, 2)
+                    run_json([
+                        "ht-role", "fly", "A1", "goto",
+                        "--north", str(g_n), "--east", str(g_e), "--height", "1.4",
+                        "--speed", "2.5", "--step-seconds", "1.0"
+                    ])
+                else:
+                    subprocess.run(["ht-role", "step", "--seconds", "1.0"], capture_output=True, text=True)
+                continue
+
+            # Mid-throat East lane centering guard (-5.0 <= tn <= 5.5)
+            if -5.0 <= tn <= 5.5 and abs(te - 3.0) > 0.55:
+                e_corr = round(3.0 + bias_e_est, 2)
+                g_n = round(22.0 + bias_n_est, 2)
+                g_e = round(0.0 + bias_e_est, 2)
+                mode = "throat_lane_correction"
+                run_json([
+                    "ht-role", "fly", "A1", "path",
+                    "--point", str(round(max(tn + 4.0, 8.5), 2)), str(e_corr), "3.2",
+                    "--point", "17.5", str(round(1.5 + bias_e_est, 2)), "2.8",
+                    "--point", str(g_n), str(g_e), "1.8",
+                    "--speed", "6.0", "--step-seconds", "1.0"
+                ])
+                continue
+
+            # Final approach precision closed-loop goto when tn >= 15.5
+            if tn >= 15.5:
+                if dist_goal_true <= 0.85 and spd_h <= 1.35:
+                    landing_started = True
+                    mode = "landing"
+                    run_json(["ht-role", "fly", "A1", "land", "--step-seconds", "1.0"])
+                else:
+                    mode = "final_approach_goto"
+                    g_n = round(22.0 + bias_n_est, 2)
+                    g_e = round(0.0 + bias_e_est, 2)
+                    spd = "3.8" if dist_goal_true > 2.5 else "2.2"
+                    h_tgt = "1.8" if dist_goal_true > 2.0 else "1.4"
+                    run_json([
+                        "ht-role", "fly", "A1", "goto",
+                        "--north", str(g_n), "--east", str(g_e), "--height", h_tgt,
+                        "--speed", spd, "--step-seconds", "1.0"
+                    ])
+                continue
+
+            # Otherwise advance 1.0s along transit path
+            subprocess.run(["ht-role", "step", "--seconds", "1.0"], capture_output=True, text=True)
+
+if __name__ == "__main__":
+    main()

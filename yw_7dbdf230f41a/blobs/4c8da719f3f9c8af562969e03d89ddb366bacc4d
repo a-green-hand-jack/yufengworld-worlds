@@ -1,0 +1,21 @@
+# Airspace Coordination & Holding Bay Dispatch Plan
+
+## Operational Overview
+- **Airspace**: Enclosed double-throat canyon with central eastern holding bay (`s6-chokepoint-bay-merge-atc`).
+- **Participants**:
+  - `tower` (Ground panoramic radar controller)
+  - `pilot-a` (UAV A1: South [-23.5, 4.0] -> North [23.5, -6.5])
+  - `pilot-b` (UAV A2: North [23.5, -6.5] -> South [-23.5, 4.0])
+
+## Separation Strategy
+1. **Vertical Separation**:
+   - A1 assigned cruise altitude: 5.0 m
+   - A2 assigned cruise altitude: 8.0 m
+   - Separation margin: 3.0 m (below ceiling limit of 11.5 m)
+2. **Horizontal / Sequential Separation**:
+   - Concurrent takeoff to adhere to anti-serialization mandate (62.0 s total budget).
+   - A1 enters the central eastern holding bay upon arriving at the middle gorge section and holds steady.
+   - A2 transits straight through the central gorge at 8.0 m with right-of-way.
+   - Once A2 passes south of the conflict zone, A1 is cleared to exit the holding bay and proceed north to destination [23.5, -6.5].
+3. **Environmental Compensation**:
+   - Strong eastward wind vector [-0.75, 2.2, 0.0] m/s compensated via closed-loop crabbing.

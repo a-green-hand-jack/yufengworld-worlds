@@ -1,0 +1,108 @@
+import json
+import math
+import sys
+import time
+from yufengworld.role_cli import _ask
+
+def main():
+    print("Starting B1 flight controller...")
+    step_dt = 0.5
+    step_count = 0
+
+    while True:
+        status_raw = _ask('/member/status')[0]
+        status = json.loads(status_raw)
+        sim_time = status.get('sim_time', 0.0)
+        phase = status.get('phase', 'flying')
+        verdict = status.get('verdict')
+
+        b1 = status['aircraft'][0]
+        pos_n = b1['north']
+        pos_e = b1['east']
+        pos_h = b1['height']
+        vel_n = b1['velocity_north']
+        vel_e = b1['velocity_east']
+        vel_u = b1['velocity_up']
+        state = b1['state']
+        arrived = b1['arrived']
+        dist_goal = b1['distance_to_goal']
+
+        contacts = b1.get('contacts', [])
+        contact_str = "None"
+        if contacts:
+            c = contacts[0]
+            contact_str = f"N={c['north']:.1f}, E={c['east']:.1f}, H={c['height']:.1f}, dist={c['distance']:.1f}"
+
+        print(f"[t={sim_time:.2f}s] B1: N={pos_n:.2f}, E={pos_e:.2f}, H={pos_h:.2f} | Vel: [{vel_n:.2f}, {vel_e:.2f}, {vel_u:.2f}] | State: {state} | Contact: {contact_str} | DistGoal={dist_goal:.2f}m")
+
+        if verdict is not None:
+            print(f"Flight ended! Verdict: {verdict}")
+            break
+
+        if phase != 'flying':
+            print(f"Flight phase is {phase}, ending controller loop.")
+            break
+
+        dist_horiz_to_goal = math.hypot(pos_n - (-23.0), pos_e - 0.0)
+
+        if arrived or (state == 'landed' and dist_horiz_to_goal <= 1.8):
+            print(f"[t={sim_time:.2f}s] B1 landed safely within goal radius (dist={dist_horiz_to_goal:.2f}m). Waiting for flight verdict...")
+            try:
+                step_res_raw = _ask('/member/step', {'seconds': 1.0})[0]
+            except Exception as e:
+                print(f"Step returned: {e}")
+                break
+            continue
+
+        # Control logic based on position along the corridor
+        if pos_n > -14.0:
+            # Phase 1: Cruise high layer (8.5m) and lateral offset East = 1.2m
+            target_h = 8.5
+            nominal_e = 1.2
+            # Proportional correction against East wind drift
+            cmd_e = nominal_e - 0.8 * (pos_e - nominal_e)
+            cmd_e = max(0.5, min(1.8, cmd_e))
+            cmd_n = -20.0
+            cmd_spd = 4.5
+            cmd = {'aircraft': 'B1', 'action': 'goto', 'north': cmd_n, 'east': cmd_e, 'height': target_h, 'speed': cmd_spd}
+            _ask('/member/command', cmd)
+
+        elif pos_n > -20.5:
+            # Phase 2: Past A1, transition lateral back towards center 0.0m and descend to 2.5m
+            prog = (-14.0 - pos_n) / 6.5  # 0 to 1
+            target_h = max(2.5, 8.5 - prog * 6.0)
+            nominal_e = 1.2 * (1.0 - prog)
+            cmd_e = nominal_e - 0.8 * (pos_e - nominal_e)
+            cmd_e = max(-0.5, min(1.2, cmd_e))
+            cmd_n = -23.0
+            cmd_spd = 3.5
+            cmd = {'aircraft': 'B1', 'action': 'goto', 'north': cmd_n, 'east': cmd_e, 'height': target_h, 'speed': cmd_spd}
+            _ask('/member/command', cmd)
+
+        else:
+            # Phase 3: Final approach and precision landing on [-23.0, 0.0]
+            if dist_horiz_to_goal > 0.6 or pos_h > 1.0:
+                cmd_e = 0.0 - 0.8 * pos_e
+                cmd_e = max(-0.4, min(0.4, cmd_e))
+                cmd_n = -23.0 - 0.5 * (pos_n - (-23.0))
+                cmd_n = max(-23.4, min(-22.6, cmd_n))
+                target_h = max(0.4, min(1.2, pos_h - 0.5))
+                cmd = {'aircraft': 'B1', 'action': 'goto', 'north': cmd_n, 'east': cmd_e, 'height': target_h, 'speed': 1.5}
+                _ask('/member/command', cmd)
+            else:
+                # Close enough and low enough: issue land
+                if b1.get('command', {}).get('action') != 'land':
+                    print(f"[t={sim_time:.2f}s] In landing zone (dist={dist_horiz_to_goal:.2f}m, H={pos_h:.2f}m), issuing land command...")
+                    _ask('/member/command', {'aircraft': 'B1', 'action': 'land'})
+
+        # Advance lockstep
+        try:
+            step_res_raw = _ask('/member/step', {'seconds': step_dt})[0]
+            step_res = json.loads(step_res_raw)
+        except Exception as e:
+            print(f"Step exception: {e}")
+            break
+        step_count += 1
+
+if __name__ == '__main__':
+    main()

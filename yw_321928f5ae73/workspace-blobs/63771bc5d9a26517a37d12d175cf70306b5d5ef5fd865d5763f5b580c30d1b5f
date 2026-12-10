@@ -1,0 +1,78 @@
+"""Closed-loop corridor geometry & guidance helper for A1 (pilot-a)."""
+
+from __future__ import annotations
+import math
+from typing import Sequence
+
+OBSTACLES = [
+    {"bottom": 0.0, "east": [-44.0, -24.0], "north": [-42.0, 42.0], "top": 20.0},
+    {"bottom": 0.0, "east": [24.0, 44.0], "north": [-42.0, 42.0], "top": 20.0},
+    {"bottom": 0.0, "east": [-26.0, 26.0], "north": [-42.0, -38.0], "top": 20.0},
+    {"bottom": 0.0, "east": [-26.0, 26.0], "north": [38.0, 42.0], "top": 20.0},
+    {"bottom": 0.0, "east": [-24.0, -14.6], "north": [-15.0, 15.0], "top": 20.0},
+    {"bottom": 0.0, "east": [14.6, 24.0], "north": [-15.0, 15.0], "top": 20.0},
+    {"bottom": 0.0, "east": [-6.2, 14.6], "north": [-15.0, -4.2], "top": 20.0},
+    {"bottom": 0.0, "east": [-14.6, 6.2], "north": [4.2, 15.0], "top": 20.0},
+]
+
+
+def min_wall_clearance_2d(north: float, east: float) -> float:
+    """Exact 2D Euclidean distance from (north, east) to nearest obstacle box."""
+    best = float("inf")
+    for obs in OBSTACLES:
+        n0, n1 = obs["north"]
+        e0, e1 = obs["east"]
+        dn = max(n0 - north, 0.0, north - n1)
+        de = max(e0 - east, 0.0, east - e1)
+        if dn == 0.0 and de == 0.0:
+            # Inside obstacle: return negative penetration depth
+            pen = min(north - n0, n1 - north, east - e0, e1 - east)
+            return -pen
+        best = min(best, math.hypot(dn, de))
+    return best
+
+
+def default_northbound_waypoints(
+    cruise_height: float,
+    south_east: float = -8.8,
+    mid_north: float = -1.9,
+    north_east: float = 11.6,
+) -> list[tuple[str, float, float, float, float, float]]:
+    """Return (label, north, east, height, max_speed, accept_radius) waypoints for A1.
+
+    Right-hand traffic northbound:
+      - South throat [-15.0, -4.2] x [-14.6, -6.2]: East lane (east ~ -8.8, 2.6m from -6.2 wall)
+      - Mid corridor [-4.2, +4.2] x [-14.6, +14.6]: South lane (north ~ -1.9, 2.3m from -4.2 wall)
+      - North throat [+4.2, +15.0] x [+6.2, +14.6]: East lane (east ~ +11.6, 3.0m from +14.6 wall)
+    """
+    return [
+        ("climb_align", -16.5, south_east, cruise_height, 5.5, 1.8),
+        ("bend1_entry", -5.8, south_east, cruise_height, 4.2, 1.4),
+        ("bend1_apex", mid_north, south_east, cruise_height, 3.0, 1.1),
+        ("bend2_approach", mid_north, 8.0, cruise_height, 5.4, 1.6),
+        ("bend2_apex", mid_north, north_east, cruise_height, 2.8, 1.1),
+        ("north_exit", 16.5, north_east, cruise_height, 5.5, 1.8),
+        ("descent_gate", 22.5, 4.0, 3.2, 4.5, 1.6),
+        ("goal_hover", 26.0, 0.0, 1.6, 2.6, 0.65),
+    ]
+
+
+def verify_polyline_clearance(waypoints: Sequence[tuple[str, float, float, float, float, float]]) -> float:
+    pts = [(-26.0, 0.0)] + [(w[1], w[2]) for w in waypoints]
+    worst = float("inf")
+    for (n0, e0), (n1, e1) in zip(pts, pts[1:]):
+        steps = max(10, int(math.hypot(n1 - n0, e1 - e0) * 10))
+        for i in range(steps + 1):
+            t = i / steps
+            n = n0 + t * (n1 - n0)
+            e = e0 + t * (e1 - e0)
+            c = min_wall_clearance_2d(n, e)
+            worst = min(worst, c)
+    return worst
+
+
+if __name__ == "__main__":
+    wps = default_northbound_waypoints(5.0)
+    print("Min polyline wall clearance (m):", round(verify_polyline_clearance(wps), 3))
+    for wp in wps:
+        print(wp[0], wp[1:4], "clearance=", round(min_wall_clearance_2d(wp[1], wp[2]), 3))

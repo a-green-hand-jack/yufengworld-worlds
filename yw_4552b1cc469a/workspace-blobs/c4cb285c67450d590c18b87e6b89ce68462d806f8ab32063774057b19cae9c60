@@ -1,0 +1,33 @@
+import os,json,time,urllib.request,subprocess,io,math
+import numpy as np
+from PIL import Image
+base=subprocess.check_output(['ht-resource','url','airspace'],text=True).strip()
+op=urllib.request.build_opener(urllib.request.ProxyHandler({}))
+def req(p,b=None):
+ r=op.open(urllib.request.Request(base+p,data=None if b is None else json.dumps(b).encode(),headers={'Authorization':'Bearer '+os.environ['HT_RESOURCE_TOKEN'],'Content-Type':'application/json'}),timeout=2)
+ return r.read()
+def cmd(**kw): return req('/member/command',dict(aircraft='A1',**kw))
+last=None;target=None;passed=0
+f=open('/hutian/repo/flight.jsonl','a',buffering=1)
+while True:
+ s=json.loads(req('/member/status'));f.write(json.dumps(s)+'\n'); a=s['aircraft'][0]
+ if s.get('verdict') or s['phase']!='flying': print(s,flush=True);break
+ n,e,h=a['north'],a['east'],a['height']
+ if target and n>target[0]+.7: passed+=1;target=None
+ if target is None and passed<3:
+  rgb=np.array(Image.open(io.BytesIO(req('/member/camera/A1.jpg'))))
+  d=np.frombuffer(req('/member/camera/A1.depth'),dtype='<f4').reshape(360,640)
+  m=(rgb[:,:,0]>160)&(rgb[:,:,1]>65)&(rgb[:,:,1]<185)&(rgb[:,:,2]<90)&(d>1)
+  ys,xs=np.where(m)
+  if len(xs)>10:
+   z=d[ys,xs];near=np.percentile(z,15);v=z<near+1.5;ys=ys[v];xs=xs[v];z=z[v]
+   dist=float(np.median(z));cx=(xs.min()+xs.max())/2;cy=(ys.min()+ys.max())/2
+   yaw=math.radians(a['heading_deg']);pitch=math.radians(a['pitch_deg']);right=(cx-320)*dist/320;up=-(cy-180)*dist/320
+   target=[n+dist*math.cos(yaw)-right*math.sin(yaw)+.25,e+dist*math.sin(yaw)+right*math.cos(yaw),h+up+dist*math.sin(pitch)-.05]
+   print('TARGET',target,flush=True)
+ if target:
+  cmd(action='goto',north=target[0]+1.2,east=target[1],height=target[2],speed=5)
+ elif passed>=3:
+  if abs(n-54)<1.0 and abs(e)<1:cmd(action='land')
+  else:cmd(action='goto',north=54,east=0,height=1.5,speed=5)
+ time.sleep(.12)

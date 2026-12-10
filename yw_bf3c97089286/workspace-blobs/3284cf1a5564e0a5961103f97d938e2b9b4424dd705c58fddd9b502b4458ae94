@@ -1,0 +1,298 @@
+#!/usr/bin/env python3
+"""Closed-loop lockstep flight controller for pilot-b (aircraft A2)."""
+
+import json
+import math
+import subprocess
+import sys
+import time
+
+# Exact obstacles from `ht-role flight` (all bottom=0.0, top=20.0)
+OBSTACLES = [
+    {"north": (-42.0, 42.0), "east": (-44.0, -24.0)},
+    {"north": (-42.0, 42.0), "east": (24.0, 44.0)},
+    {"north": (-42.0, -38.0), "east": (-26.0, 26.0)},
+    {"north": (38.0, 42.0), "east": (-26.0, 26.0)},
+    {"north": (-15.0, 15.0), "east": (-24.0, -14.6)},
+    {"north": (-15.0, 15.0), "east": (14.6, 24.0)},
+    {"north": (-15.0, -4.2), "east": (-6.2, 14.6)},
+    {"north": (4.2, 15.0), "east": (-14.6, 6.2)},
+]
+
+GOAL_N = -26.0
+GOAL_E = 0.0
+ALT_LAYER = 9.0
+STEP_S = 0.5
+
+# Waypoints following tower ATC clearance (North, East, Height, cruise_speed, switch_dist, bend_slow)
+WAYPOINTS = [
+    # 0: Climb & align outside North corridor entrance
+    {"name": "entry_align", "n": 16.5, "e": 8.7, "h": ALT_LAYER, "speed": 6.2, "switch": 2.0, "slow_near": False, "min_h": 8.2},
+    # 1: North leg -> Bend 1 (do not cut inner corner (4.2, 6.2))
+    {"name": "bend1_nw", "n": 1.7, "e": 8.7, "h": ALT_LAYER, "speed": 6.0, "switch": 1.15, "slow_near": True, "min_h": 8.0},
+    # 2: Middle leg -> Bend 2 (2.5m off West wall -14.6)
+    {"name": "bend2_sw", "n": 1.7, "e": -12.1, "h": ALT_LAYER, "speed": 6.2, "switch": 1.15, "slow_near": True, "min_h": 8.0},
+    # 3: South leg -> South corridor exit
+    {"name": "south_exit", "n": -15.5, "e": -12.1, "h": ALT_LAYER, "speed": 6.2, "switch": 1.8, "slow_near": False, "min_h": 0.0},
+    # 4: Open-zone smooth descent to hover point above goal
+    {"name": "goal_approach", "n": GOAL_N, "e": GOAL_E, "h": 2.0, "speed": 5.5, "switch": 2.0, "slow_near": True, "min_h": 0.0},
+]
+
+
+def min_wall_clearance(n: float, e: float) -> float:
+    best = 999.0
+    for obs in OBSTACLES:
+        n0, n1 = obs["north"]
+        e0, e1 = obs["east"]
+        dn = max(n0 - n, 0.0, n - n1)
+        de = max(e0 - e, 0.0, e - e1)
+        d = math.hypot(dn, de)
+        if d < best:
+            best = d
+    return best
+
+
+def run_cmd(args: list[str]) -> dict:
+    p = subprocess.run(args, capture_output=True, text=True)
+    out = p.stdout.strip()
+    err = p.stderr.strip()
+    if p.returncode != 0:
+        print(f"[CMD ERROR] {' '.join(args)} rc={p.returncode}\nstdout={out}\nstderr={err}", flush=True)
+        sys.exit(2)
+    try:
+        return json.loads(out) if out else {}
+    except json.JSONDecodeError:
+        return {"raw": out}
+
+
+def get_aircraft() -> tuple[dict, dict]:
+    data = run_cmd(["ht-role", "aircraft"])
+    ac = data["aircraft"][0]
+    return data, ac
+
+
+def project_carrot(n: float, e: float, p0: tuple[float, float], p1: tuple[float, float], lookahead: float) -> tuple[float, float]:
+    """Pure-pursuit carrot along segment p0 -> p1."""
+    dn = p1[0] - p0[0]
+    de = p1[1] - p0[1]
+    seg_len = math.hypot(dn, de)
+    if seg_len < 1e-6:
+        return p1
+    un, ue = dn / seg_len, de / seg_len
+    s = (n - p0[0]) * un + (e - p0[1]) * ue
+    s_clamped = max(0.0, min(seg_len, s + lookahead))
+    return (p0[0] + s_clamped * un, p0[1] + s_clamped * ue)
+
+
+def clamp_safe_corridor(cn: float, ce: float, wp_idx: int) -> tuple[float, float]:
+    """Ensure carrot point always respects corridor walls with >= 2.2m margin."""
+    if wp_idx == 1:
+        # North leg: E in [8.4, 9.2]
+        ce = max(8.4, min(9.2, ce))
+    elif wp_idx == 2:
+        # Middle leg: N in [1.3, 2.0]
+        cn = max(1.3, min(2.0, cn))
+    elif wp_idx == 3:
+        # South leg: E in [-12.4, -11.8]
+        ce = max(-12.4, min(-11.8, ce))
+    return cn, ce
+
+
+def fly_step(fly_args: list[str], step_s: float = STEP_S) -> dict:
+    cmd = ["ht-role", "fly", "A2"] + fly_args + ["--step-seconds", f"{step_s:.2f}"]
+    return run_cmd(cmd)
+
+
+def main():
+    max_steps = int(sys.argv[1]) if len(sys.argv) > 1 else 200
+    pause_on_wake = ("--no-wake-pause" not in sys.argv)
+
+    state_data, ac = get_aircraft()
+    print(f"[INIT] t={state_data.get('sim_time')} state={ac['state']} pos=({ac['north']:.2f},{ac['east']:.2f},{ac['height']:.2f})", flush=True)
+
+    # Determine starting waypoint index if resuming mid-flight
+    wp_idx = 0
+    if ac["state"] != "landed" and ac["height"] > 1.0:
+        n0, e0 = ac["north"], ac["east"]
+        if n0 < -15.2:
+            wp_idx = 4
+        elif e0 < -10.5 and n0 < 3.0:
+            wp_idx = 3
+        elif n0 < 3.0 and e0 < 7.5:
+            wp_idx = 2
+        elif n0 < 16.0:
+            wp_idx = 1
+
+    prev_wp = (ac["north"], ac["east"])
+    if wp_idx > 0:
+        prev_wp = (WAYPOINTS[wp_idx - 1]["n"], WAYPOINTS[wp_idx - 1]["e"])
+
+    hover_trim_n = 0.0
+    hover_trim_e = 0.0
+    landing_started = False
+    stabilizing = False
+
+    for step_num in range(max_steps):
+        state_data, ac = get_aircraft()
+        sim_t = state_data.get("sim_time", 0.0)
+        verdict = state_data.get("verdict")
+        phase = state_data.get("phase")
+        n, e, h = ac["north"], ac["east"], ac["height"]
+        vn, ve, vu = ac["velocity_north"], ac["velocity_east"], ac["velocity_up"]
+        spd_h = math.hypot(vn, ve)
+        spd_3d = math.hypot(spd_h, vu)
+        clr = min_wall_clearance(n, e)
+        dist_goal = math.hypot(n - GOAL_N, e - GOAL_E)
+        contacts = ac.get("contacts", [])
+
+        print(
+            f"[t={sim_t:5.2f}s] st={ac['state']:8s} wp={wp_idx} pos=({n:6.2f},{e:6.2f},{h:5.2f}) "
+            f"v=({vn:5.2f},{ve:5.2f},{vu:5.2f}) |v|={spd_3d:4.2f} clr={clr:4.2f} dG={dist_goal:5.2f} "
+            f"contacts={len(contacts)}",
+            flush=True,
+        )
+
+        if verdict is not None or phase == "ended":
+            print(f"[DONE] phase={phase} verdict={verdict}", flush=True)
+            break
+
+        if ac.get("arrived"):
+            print(f"[ARRIVED] A2 arrived at t={sim_t:.2f}s! Advancing lockstep so A1/tower can finish.", flush=True)
+            res = run_cmd(["ht-role", "step", "--seconds", "2.0"])
+            if res.get("verdict") is not None:
+                print(f"[DONE] verdict={res.get('verdict')}", flush=True)
+                break
+            continue
+
+        # Check contacts for separation warning
+        for c in contacts:
+            c_dist = c.get("distance", 99.0)
+            if c_dist < 4.0:
+                print(f"[CONTACT WARN] {c}", flush=True)
+
+        # Phase 1: Takeoff from ground
+        if ac["state"] == "landed" and not landing_started:
+            res = fly_step(["takeoff"], STEP_S)
+            if pause_on_wake and res.get("woke") and res.get("woke") not in ("step", "horizon", "timeout", None):
+                print(f"[WAKE] {json.dumps(res)}", flush=True)
+                sys.exit(10)
+            continue
+
+        # Initial climb clearance right after liftoff
+        if wp_idx == 0 and h < 1.3 and sim_t < 2.5:
+            res = fly_step(["goto", "--north", f"{n:.2f}", "--east", f"{e:.2f}", "--height", "3.5", "--speed", "4.0"], STEP_S)
+            if pause_on_wake and res.get("woke") and res.get("woke") not in ("step", "horizon", "timeout", None):
+                print(f"[WAKE] {json.dumps(res)}", flush=True)
+                sys.exit(10)
+            continue
+
+        # Phase 2: Waypoint transit
+        if not stabilizing and not landing_started and wp_idx < len(WAYPOINTS):
+            wp = WAYPOINTS[wp_idx]
+            dist_wp = math.hypot(n - wp["n"], e - wp["e"])
+
+            # Advance waypoint if reached (and minimum height met)
+            if dist_wp <= wp["switch"] and h >= wp["min_h"]:
+                print(f"[WP REACHED] {wp['name']} at t={sim_t:.2f}s pos=({n:.2f},{e:.2f},{h:.2f})", flush=True)
+                prev_wp = (wp["n"], wp["e"])
+                wp_idx += 1
+                if wp_idx >= len(WAYPOINTS):
+                    stabilizing = True
+                    continue
+                wp = WAYPOINTS[wp_idx]
+                dist_wp = math.hypot(n - wp["n"], e - wp["e"])
+
+            # Compute lookahead carrot along current leg
+            if wp_idx == 0:
+                cn, ce = wp["n"], wp["e"]
+            else:
+                cn, ce = project_carrot(n, e, prev_wp, (wp["n"], wp["e"]), lookahead=4.5)
+                cn, ce = clamp_safe_corridor(cn, ce, wp_idx)
+
+            # Speed scheduling: slow cleanly before 90-deg bends and goal approach
+            cmd_speed = wp["speed"]
+            if wp["slow_near"]:
+                if dist_wp < 2.8:
+                    cmd_speed = min(cmd_speed, 3.6)
+                elif dist_wp < 5.0:
+                    cmd_speed = min(cmd_speed, 4.6)
+
+            # Hard safety cap against 8.5 m/s limit
+            if spd_3d > 7.0:
+                cmd_speed = min(cmd_speed, 4.5)
+            elif spd_3d > 6.5:
+                cmd_speed = min(cmd_speed, 5.5)
+
+            # Target height
+            cmd_h = wp["h"]
+            if wp_idx == 4:
+                # Smooth linear descent profile along south open zone
+                frac = max(0.0, min(1.0, dist_goal / 16.0))
+                cmd_h = 2.0 + 7.0 * frac
+                cmd_h = max(2.0, min(ALT_LAYER, cmd_h))
+                cn, ce = GOAL_N, GOAL_E
+
+            # Hard ceiling safety clamp
+            cmd_h = min(cmd_h, 10.5)
+
+            res = fly_step(
+                ["goto", "--north", f"{cn:.2f}", "--east", f"{ce:.2f}", "--height", f"{cmd_h:.2f}", "--speed", f"{cmd_speed:.2f}"],
+                STEP_S,
+            )
+            if pause_on_wake and res.get("woke") and res.get("woke") not in ("step", "horizon", "timeout", None):
+                print(f"[WAKE] {json.dumps(res)}", flush=True)
+                sys.exit(10)
+            continue
+
+        # Phase 3: Hover stabilization over goal before landing
+        if stabilizing and not landing_started:
+            # Integral trim to cancel any residual steady wind offset
+            err_n = GOAL_N - n
+            err_e = GOAL_E - e
+            hover_trim_n = max(-0.8, min(0.8, hover_trim_n + 0.18 * err_n))
+            hover_trim_e = max(-0.8, min(0.8, hover_trim_e + 0.18 * err_e))
+
+            ready_normal = (dist_goal <= 0.85 and spd_h <= 0.35 and abs(vu) <= 0.45 and h <= 2.3)
+            ready_urgent = (sim_t >= 45.0 and dist_goal <= 1.8 and spd_h <= 0.6 and h <= 3.0)
+
+            if ready_normal or ready_urgent:
+                print(
+                    f"[LANDING] Stabilized at t={sim_t:.2f}s dist={dist_goal:.2f}m spd_h={spd_h:.2f}m/s h={h:.2f}m -> issuing land",
+                    flush=True,
+                )
+                landing_started = True
+                res = fly_step(["land"], STEP_S)
+            else:
+                tgt_h = 1.6 if dist_goal < 1.8 else 2.2
+                res = fly_step(
+                    [
+                        "goto",
+                        "--north", f"{GOAL_N + hover_trim_n:.2f}",
+                        "--east", f"{GOAL_E + hover_trim_e:.2f}",
+                        "--height", f"{tgt_h:.2f}",
+                        "--speed", "2.20",
+                    ],
+                    STEP_S,
+                )
+            if pause_on_wake and res.get("woke") and res.get("woke") not in ("step", "horizon", "timeout", None):
+                print(f"[WAKE] {json.dumps(res)}", flush=True)
+                sys.exit(10)
+            continue
+
+        # Phase 4: Landing in progress
+        if landing_started:
+            # If drifting out of goal radius while descending, re-stabilize!
+            if dist_goal > 1.7 and h > 0.7:
+                print(f"[LAND ABORT->STABILIZE] drifted to dist={dist_goal:.2f}m at h={h:.2f}m", flush=True)
+                landing_started = False
+                stabilizing = True
+                continue
+            res = fly_step(["land"], STEP_S)
+            if pause_on_wake and res.get("woke") and res.get("woke") not in ("step", "horizon", "timeout", None):
+                print(f"[WAKE] {json.dumps(res)}", flush=True)
+                sys.exit(10)
+            continue
+
+
+if __name__ == "__main__":
+    main()

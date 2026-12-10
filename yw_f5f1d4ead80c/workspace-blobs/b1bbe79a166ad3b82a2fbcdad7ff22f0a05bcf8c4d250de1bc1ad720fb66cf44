@@ -1,0 +1,97 @@
+{
+  "mapper": {
+    "bias_n": 1.1641,
+    "bias_e": -0.1934,
+    "bias_h": 0.1305,
+    "body_stabilized_gimbal": false,
+    "gimbal_mode_calibrated": true,
+    "known_ew_walls": [
+      10.0,
+      14.5,
+      23.75,
+      28.25
+    ],
+    "assessments": {
+      "1": {
+        "barrier_index": 1,
+        "barrier_front_n": 10.0,
+        "left_penetration_n": 13.5,
+        "right_penetration_n": 25.0,
+        "left_backwall_n": 14.0,
+        "right_backwall_n": null,
+        "left_backwall_hits": 685,
+        "right_backwall_hits": 5,
+        "chosen_side": "right",
+        "opening_center_e": 8.25,
+        "confidence": 1.0
+      },
+      "2": {
+        "barrier_index": 2,
+        "barrier_front_n": 16.0,
+        "left_penetration_n": 18.5,
+        "right_penetration_n": 29.5,
+        "left_backwall_n": 19.0,
+        "right_backwall_n": null,
+        "left_backwall_hits": 118,
+        "right_backwall_hits": 1,
+        "chosen_side": "right",
+        "opening_center_e": 8.25,
+        "confidence": 1.0
+      },
+      "3": {
+        "barrier_index": 3,
+        "barrier_front_n": 23.0,
+        "left_penetration_n": 23.0,
+        "right_penetration_n": 27.0,
+        "left_backwall_n": 24.5,
+        "right_backwall_n": 27.5,
+        "left_backwall_hits": 88,
+        "right_backwall_hits": 43908,
+        "chosen_side": "left",
+        "opening_center_e": -8.25,
+        "confidence": 1.0
+      }
+    }
+  },
+  "controller": {
+    "filt_n": 19.49497611718776,
+    "filt_e": -8.291480132524525,
+    "filt_h": 2.400000000013111,
+    "filt_vn": 0.03968578567013846,
+    "filt_ve": -0.005180466314545447,
+    "filt_vu": 0.2165572055001723,
+    "prev_sim_time": 17.6,
+    "wind_comp_n": 0.015339828561635587,
+    "wind_comp_e": 0.017412060428690795,
+    "prev_cmd_vn": -0.009885788184935681,
+    "prev_cmd_ve": 0.045315497697696334
+  },
+  "mission": {
+    "stage": "TRANSVERSE_23",
+    "barrier_fronts": {
+      "1": 10.0,
+      "2": 16.0,
+      "3": 23.0
+    },
+    "barrier_norths": {
+      "1": 10.0,
+      "2": 16.0
+    },
+    "opening_sides": {
+      "1": "right",
+      "2": "right",
+      "3": "left"
+    },
+    "opening_centers_e": {
+      "1": 8.25,
+      "2": 8.25,
+      "3": -8.25
+    },
+    "transverse_centers_n": {
+      "12": 13.0,
+      "23": 19.5
+    },
+    "step_count": 37,
+    "current_barrier": 1
+  }
+}

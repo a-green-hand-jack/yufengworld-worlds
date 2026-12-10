@@ -1,0 +1,291 @@
+#!/usr/bin/env python3
+"""Closed-loop lockstep flight controller for B1 (pilot-b) in s5-walled-vortex-crossing.
+
+Coordinated plan (Right-Hand + Wind-Aware Altitude Split):
+- A1 (pilot-a, Northbound): Upper-East lane (E ~ +1.6 m, H ~ 8.5 m)
+- B1 (pilot-b, Southbound): Lower-West lane (E ~ -1.8 m, H ~ 3.8 m)
+
+Includes:
+- Closed-loop crosswind/altitude compensation
+- Real-time radar separation monitoring & dynamic contingency hold if A1 is unexpectedly low/west
+- Speed-limit guard (< 7.5 m/s) and throat wall clearance guard (|E| < 4.0 m)
+- Smooth precision landing inside goal radius (2.0 m around (-22.0, 0.0))
+"""
+
+import json
+import math
+import subprocess
+import sys
+import time
+
+
+GOAL_N = -22.0
+GOAL_E = 0.0
+
+LANE_E = -1.8
+CRUISE_H = 3.8
+BASE_SPEED = 5.0
+STEP_S = 0.5
+
+
+def run_json(cmd):
+    p = subprocess.run(cmd, capture_output=True, text=True)
+    out = p.stdout.strip()
+    if p.returncode != 0:
+        raise RuntimeError(f"Command failed ({p.returncode}): {' '.join(cmd)}\nstdout: {out}\nstderr: {p.stderr}")
+    return json.loads(out)
+
+
+def get_aircraft_state():
+    data = run_json(["ht-role", "aircraft"])
+    ac = data["aircraft"][0]
+    return data, ac
+
+
+def fly_cmd(args, step_s=STEP_S):
+    cmd = ["ht-role", "fly", "B1"] + args
+    if step_s is not None:
+        cmd += ["--step-seconds", str(step_s)]
+    return run_json(cmd)
+
+
+def step_only(step_s=STEP_S):
+    return run_json(["ht-role", "step", "--seconds", str(step_s)])
+
+
+def clamp(v, lo, hi):
+    return max(lo, min(hi, v))
+
+
+def main():
+    log_path = "/tmp/b1_flight_log.jsonl"
+    log_f = open(log_path, "a", encoding="utf-8")
+
+    # Integral crosswind trim for East position
+    e_err_int = 0.0
+    h_err_int = 0.0
+    min_3d_sep = 999.0
+    min_xy_sep = 999.0
+    max_speed = 0.0
+    max_height = 0.0
+    landing_started = False
+    phase = "CLIMB_ALIGN"
+
+    print("Starting B1 closed-loop controller...", flush=True)
+
+    for iter_idx in range(160):
+        data, ac = get_aircraft_state()
+        t = data["sim_time"]
+        verdict = data.get("verdict")
+        world_phase = data.get("phase")
+
+        n = ac["north"]
+        e = ac["east"]
+        h = ac["height"]
+        agl = ac["agl_m"]
+        vn = ac["velocity_north"]
+        ve = ac["velocity_east"]
+        vu = ac["velocity_up"]
+        spd = math.sqrt(vn * vn + ve * ve + vu * vu)
+        hspd = math.sqrt(vn * vn + ve * ve)
+        arrived = ac.get("arrived", False)
+        state = ac.get("state")
+        dist_goal = math.hypot(n - GOAL_N, e - GOAL_E)
+
+        max_speed = max(max_speed, spd)
+        max_height = max(max_height, h)
+
+        # Parse contact-1 (A1)
+        c1 = None
+        for c in ac.get("contacts", []):
+            if c.get("contact") == "contact-1":
+                c1 = c
+                break
+
+        d_xy = d_z = d_3d = None
+        if c1 is not None:
+            d_xy = math.hypot(n - c1["north"], e - c1["east"])
+            d_z = abs(h - c1["height"])
+            d_3d = math.hypot(d_xy, d_z)
+            min_xy_sep = min(min_xy_sep, d_xy)
+            min_3d_sep = min(min_3d_sep, d_3d)
+
+        rec = {
+            "t": t,
+            "phase": phase,
+            "state": state,
+            "arrived": arrived,
+            "n": round(n, 3),
+            "e": round(e, 3),
+            "h": round(h, 3),
+            "agl": round(agl, 3),
+            "vn": round(vn, 3),
+            "ve": round(ve, 3),
+            "vu": round(vu, 3),
+            "spd": round(spd, 3),
+            "dist_goal": round(dist_goal, 3),
+            "a1": None if c1 is None else {
+                "n": round(c1["north"], 2),
+                "e": round(c1["east"], 2),
+                "h": round(c1["height"], 2),
+                "d3d": round(d_3d, 2),
+            },
+            "verdict": verdict,
+        }
+        log_f.write(json.dumps(rec) + "\n")
+        log_f.flush()
+
+        a1_str = "none" if c1 is None else f"A1=({c1['north']:+.1f},{c1['east']:+.1f},{c1['height']:.1f}) d3d={d_3d:.1f}"
+        print(
+            f"t={t:5.2f} [{phase:11s}] pos=({n:+6.2f},{e:+5.2f},{h:4.2f}) "
+            f"vel=({vn:+5.2f},{ve:+5.2f},{vu:+4.2f}) spd={spd:4.2f} dgoal={dist_goal:5.2f} {a1_str}",
+            flush=True,
+        )
+
+        if verdict is not None or world_phase not in ("flying", "running", None):
+            print(f"Flight ended! phase={world_phase} verdict={json.dumps(verdict)}", flush=True)
+            break
+
+        if arrived:
+            print(f"B1 ARRIVED at t={t:.2f}s! min_3d_sep={min_3d_sep:.2f}m max_spd={max_speed:.2f}m/s max_h={max_height:.2f}m", flush=True)
+            break
+
+        # Speed limit guard: keep well below 7.5 m/s
+        cmd_speed = BASE_SPEED
+        if spd > 5.8:
+            cmd_speed = 4.2
+        elif spd > 5.3:
+            cmd_speed = 4.7
+
+        # Dynamic radar safety check before entering throat
+        need_hold = False
+        if c1 is not None and n > 8.0:
+            # Only hold if A1 is unexpectedly LOW (< 5.8 m) AND NOT on East side (e < +0.5 m) AND near/in throat (n > -14 and n < +8.5)
+            if c1["height"] < 5.8 and c1["east"] < 0.5 and -14.0 < c1["north"] < 8.5:
+                need_hold = True
+
+        # State transitions
+        if phase == "CLIMB_ALIGN":
+            # Wait until airborne and reasonably aligned west before diving into throat
+            if h >= 2.2 and n < 13.0 and e < -0.9:
+                phase = "THROAT"
+            elif h >= 2.8 and n < 10.5:
+                phase = "THROAT"
+        elif phase == "THROAT":
+            if n <= -9.0:
+                phase = "APPROACH"
+        elif phase == "APPROACH":
+            if dist_goal <= 1.0 and hspd <= 1.0 and agl <= 3.0:
+                phase = "LAND"
+
+        # Execute command for current phase
+        if state == "landed" and not landing_started:
+            res = fly_cmd(["takeoff"], step_s=STEP_S)
+        elif need_hold:
+            # Hold safely north of dividing wall, well west/clear
+            res = fly_cmd([
+                "goto",
+                "--north", "11.0",
+                "--east", "-2.5",
+                "--height", str(CRUISE_H),
+                "--speed", "4.0",
+            ], step_s=STEP_S)
+        elif phase == "CLIMB_ALIGN":
+            # Fly smoothly to throat entrance (N=+9.0, E=-1.8, H=3.8)
+            # Bias east target slightly west if drifting east from crosswind
+            e_err = LANE_E - e
+            e_err_int = clamp(e_err_int + e_err * STEP_S, -1.5, 1.5)
+            e_cmd = clamp(LANE_E + 0.35 * e_err + 0.15 * e_err_int, -2.6, -1.2)
+
+            # Ensure we get west BEFORE crossing N=+8.5!
+            if e > -1.0 and n < 12.5:
+                tgt_n = 11.0
+                spd_use = 4.2
+            else:
+                tgt_n = 7.0
+                spd_use = cmd_speed
+
+            h_err = CRUISE_H - h
+            h_cmd = clamp(CRUISE_H + 0.25 * h_err, 3.0, 4.6)
+
+            res = fly_cmd([
+                "goto",
+                "--north", f"{tgt_n:.2f}",
+                "--east", f"{e_cmd:.2f}",
+                "--height", f"{h_cmd:.2f}",
+                "--speed", f"{spd_use:.2f}",
+            ], step_s=STEP_S)
+        elif phase == "THROAT":
+            # Track centerline of Lower-West lane E=-1.8 m, H=3.8 m through throat N=+7 -> -9
+            e_err = LANE_E - e
+            e_err_int = clamp(e_err_int + e_err * STEP_S, -1.5, 1.5)
+            e_cmd = clamp(LANE_E + 0.45 * e_err + 0.20 * e_err_int, -2.5, -1.1)
+
+            h_err = CRUISE_H - h
+            h_err_int = clamp(h_err_int + h_err * STEP_S, -1.0, 1.0)
+            h_cmd = clamp(CRUISE_H + 0.25 * h_err + 0.10 * h_err_int, 2.8, 4.6)
+
+            # Lookahead south so aircraft maintains cruise speed through throat
+            tgt_n = max(-11.0, n - 8.0)
+            res = fly_cmd([
+                "goto",
+                "--north", f"{tgt_n:.2f}",
+                "--east", f"{e_cmd:.2f}",
+                "--height", f"{h_cmd:.2f}",
+                "--speed", f"{cmd_speed:.2f}",
+            ], step_s=STEP_S)
+        elif phase == "APPROACH":
+            # Converge to goal (-22.0, 0.0) and smoothly step altitude down for quick landing
+            if dist_goal > 6.0:
+                tgt_h = 3.0
+                spd_use = min(cmd_speed, 5.0)
+            elif dist_goal > 2.5:
+                tgt_h = 2.0
+                spd_use = min(cmd_speed, 3.5)
+            else:
+                tgt_h = 1.6
+                spd_use = 2.0
+
+            # Active lateral bias toward GOAL_E=0.0 against Eastward crosswind
+            e_err = GOAL_E - e
+            e_err_int = clamp(e_err_int + e_err * STEP_S, -1.2, 1.2)
+            e_cmd = clamp(GOAL_E + 0.30 * e_err + 0.15 * e_err_int, -1.2, 1.2)
+
+            res = fly_cmd([
+                "goto",
+                "--north", f"{GOAL_N:.2f}",
+                "--east", f"{e_cmd:.2f}",
+                "--height", f"{tgt_h:.2f}",
+                "--speed", f"{spd_use:.2f}",
+            ], step_s=STEP_S)
+        elif phase == "LAND":
+            if not landing_started:
+                landing_started = True
+                res = fly_cmd(["land"], step_s=STEP_S)
+            else:
+                # If wind pushes us outside 1.3m while still above 0.8m, nudge back before landing
+                if dist_goal > 1.3 and agl > 0.8:
+                    landing_started = False
+                    res = fly_cmd([
+                        "goto",
+                        "--north", f"{GOAL_N:.2f}",
+                        "--east", f"{GOAL_E:.2f}",
+                        "--height", f"{max(1.0, agl):.2f}",
+                        "--speed", "1.5",
+                    ], step_s=STEP_S)
+                else:
+                    res = step_only(STEP_S)
+
+        # If step returned early at same sim_time due to wake event, step again to advance
+        if res.get("sim_time", t) <= t + 1e-6:
+            events = res.get("events", [])
+            if any(ev.get("kind") in ("ended", "verdict", "crash", "arrived") for ev in events):
+                continue
+            step_only(STEP_S)
+
+    log_f.close()
+    print(f"Summary: min_3d_sep={min_3d_sep:.2f}m, min_xy_sep={min_xy_sep:.2f}m, max_speed={max_speed:.2f}m/s, max_height={max_height:.2f}m", flush=True)
+
+
+if __name__ == "__main__":
+    main()

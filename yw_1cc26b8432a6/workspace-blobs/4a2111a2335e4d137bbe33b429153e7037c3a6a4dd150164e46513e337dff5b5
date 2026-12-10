@@ -1,0 +1,340 @@
+import numpy as np
+
+FX, FY, CX, CY = 320.0, 320.0, 320.0, 180.0
+H_IMG, W_IMG = 360, 640
+_U, _V = np.meshgrid(np.arange(W_IMG, dtype=np.float32), np.arange(H_IMG, dtype=np.float32))
+_UX = (_U - CX) / FX
+_VY = -(_V - CY) / FY  # +up in camera frame
+
+
+def prior_up_normal(roll_deg: float, pitch_deg: float, cam_pitch_deg: float) -> np.ndarray:
+    """World UP vector expressed in camera (forward, right, up) frame."""
+    p = np.deg2rad(pitch_deg + cam_pitch_deg)
+    r = np.deg2rad(roll_deg)
+    n = np.array([np.sin(p), -np.cos(p) * np.sin(r), np.cos(p) * np.cos(r)], dtype=np.float64)
+    return n / np.linalg.norm(n)
+
+
+def level_depth_cloud(
+    d: np.ndarray,
+    state: dict,
+    cam_pitch_deg: float,
+    prev_e_cam: float | None = None,
+    bias_h: float = 0.0,
+    bias_e: float = 0.0,
+):
+    """
+    Convert metric depth image d (360x640) into world-aligned, height-referenced point cloud:
+      dN: horizontal north offset from camera (m)
+      dE: horizontal east offset from camera (m)
+      pu: true height above ground (m)
+    """
+    valid = (d > 0.25) & (d < 49.0)
+    cf = d.astype(np.float64)
+    cr = cf * _UX
+    cu = cf * _VY
+
+    roll_deg = float(state.get("roll_deg", 0.0))
+    pitch_deg = float(state.get("pitch_deg", 0.0))
+    h_telem = float(state.get("height", state.get("agl_m", 0.0)))
+    heading_deg = float(state.get("heading_deg", 0.0))
+    if heading_deg > 180.0:
+        heading_deg -= 360.0
+
+    n0 = prior_up_normal(roll_deg, pitch_deg, cam_pitch_deg)
+    cam_h = max(h_telem - bias_h, 0.05)
+    n = n0.copy()
+    ground_ok = False
+
+    # Refine ground normal and cam_h from floor points using telemetry prior
+    pu0 = cf * n0[0] + cr * n0[1] + cu * n0[2] + cam_h
+    mg = valid & (d > 0.8) & (d < 14.0) & (np.abs(pu0) < 0.45)
+    if mg.sum() >= 400:
+        f_g, r_g, u_g = cf[mg], cr[mg], cu[mg]
+        if np.std(f_g) > 0.35 and np.std(r_g) > 0.35:
+            mask = np.ones(len(f_g), dtype=bool)
+            for thresh in (0.15, 0.06):
+                if mask.sum() < 200:
+                    break
+                A = np.column_stack([f_g[mask], r_g[mask], np.ones(mask.sum())])
+                coef, *_ = np.linalg.lstsq(A, u_g[mask], rcond=None)
+                resid = np.abs(u_g - (coef[0] * f_g + coef[1] * r_g + coef[2]))
+                mask = resid < thresh
+            if mask.sum() >= 200:
+                A = np.column_stack([f_g[mask], r_g[mask], np.ones(mask.sum())])
+                coef, *_ = np.linalg.lstsq(A, u_g[mask], rcond=None)
+                n_fit = np.array([-coef[0], -coef[1], 1.0], dtype=np.float64)
+                norm_fit = np.linalg.norm(n_fit)
+                n_fit /= norm_fit
+                h_fit = -coef[2] / norm_fit
+                ang_err = np.rad2deg(np.arccos(np.clip(np.dot(n_fit, n0), -1.0, 1.0)))
+                if ang_err < 7.0 and abs(h_fit - cam_h) < 0.8 and h_fit >= 0.02:
+                    n = n_fit
+                    cam_h = float(h_fit)
+                    ground_ok = True
+
+    # Build orthonormal horizontal basis (f_h, r_h, n)
+    f_h = np.array([1.0, 0.0, 0.0]) - n[0] * n
+    f_h /= np.linalg.norm(f_h)
+    r_h = np.cross(n, f_h)
+    r_h /= np.linalg.norm(r_h)
+
+    pf = cf * f_h[0] + cr * f_h[1] + cu * f_h[2]
+    pr = cf * r_h[0] + cr * r_h[1] + cu * r_h[2]
+    pu = cf * n[0] + cr * n[1] + cu * n[2] + cam_h
+
+    # Estimate yaw & true E_cam from left/right corridor walls (E = -6.5 and E = +6.5)
+    e_prior = prev_e_cam if prev_e_cam is not None else (float(state.get("east", 0.0)) - bias_e)
+    # Approximate gimbal yaw coupling when camera pitches while rolled
+    yaw_prior_deg = heading_deg + np.sin(np.deg2rad(roll_deg)) * cam_pitch_deg
+    yaw_rad = np.deg2rad(yaw_prior_deg)
+
+    dE_p = pf * np.sin(yaw_rad) + pr * np.cos(yaw_rad)
+    m_band = valid & (pf > 2.2) & (pf < 12.5) & (pu > 0.5) & (pu < 6.0)
+    mL = m_band & (np.abs((dE_p + e_prior) - (-6.5)) < 1.2)
+    mR = m_band & (np.abs((dE_p + e_prior) - (6.5)) < 1.2)
+
+    yaws = []
+    walls_ok = False
+    for mW in (mL, mR):
+        if mW.sum() >= 250 and np.std(pf[mW]) > 0.7:
+            p1 = np.polyfit(pf[mW], pr[mW], 1)
+            res = np.abs(pr[mW] - (p1[0] * pf[mW] + p1[1]))
+            inlier = res < 0.15
+            if inlier.sum() >= 180 and np.std(pf[mW][inlier]) > 0.55:
+                p2 = np.polyfit(pf[mW][inlier], pr[mW][inlier], 1)
+                y_est = -np.arctan(p2[0])
+                if abs(np.rad2deg(y_est - yaw_rad)) < 12.0:
+                    yaws.append(y_est)
+    if yaws:
+        yaw_rad = float(np.mean(yaws))
+        walls_ok = True
+
+    dN = pf * np.cos(yaw_rad) - pr * np.sin(yaw_rad)
+    dE = pf * np.sin(yaw_rad) + pr * np.cos(yaw_rad)
+
+    e_ests = []
+    if mL.sum() >= 200:
+        e_ests.append(-6.50 - float(np.median(dE[mL])))
+    if mR.sum() >= 200:
+        e_ests.append(6.50 - float(np.median(dE[mR])))
+    e_cam = float(np.mean(e_ests)) if e_ests else e_prior
+    if e_ests:
+        walls_ok = True
+
+    width_est = None
+    if mL.sum() >= 200 and mR.sum() >= 200:
+        width_est = float(np.median(dE[mR]) - np.median(dE[mL]))
+
+    info = {
+        "cam_h": cam_h,
+        "yaw_deg": float(np.rad2deg(yaw_rad)),
+        "e_cam": e_cam,
+        "ground_ok": ground_ok,
+        "walls_ok": walls_ok,
+        "width_est": width_est,
+    }
+    return valid, dN, dE, pu, info
+
+
+def detect_gate(valid, dN, dE, pu, info, max_wall_dist=18.0, min_wall_dist=1.3):
+    """
+    Detect the nearest partition wall ahead and the gate opening (between bottom & top bars).
+    """
+    cam_h = info["cam_h"]
+    e_cam = info["e_cam"]
+    e_world = e_cam + dE
+
+    m_int = valid & (dN > min_wall_dist) & (dN < max_wall_dist) & (pu > 0.4) & (pu < 8.2) & (np.abs(e_world) < 5.9)
+    if m_int.sum() < 1200:
+        return None
+
+    bins = np.arange(min_wall_dist, max_wall_dist + 0.25, 0.25)
+    hist, edges = np.histogram(dN[m_int], bins=bins)
+    hist_s = np.convolve(hist, [0.25, 0.5, 0.25], mode="same")
+    peak_thresh = max(800.0, 0.15 * hist_s.max())
+    peaks = np.where(hist_s >= peak_thresh)[0]
+    if len(peaks) == 0:
+        return None
+
+    first_idx = peaks[0]
+    end_idx = first_idx
+    while end_idx + 1 < len(hist_s) and hist_s[end_idx + 1] >= 0.4 * peak_thresh and (end_idx - first_idx) < 8:
+        end_idx += 1
+    best_bin = first_idx + int(np.argmax(hist_s[first_idx:end_idx + 1]))
+    dN_peak = 0.5 * (edges[best_bin] + edges[best_bin + 1])
+
+    m_wall = m_int & (np.abs(dN - dN_peak) < 0.7)
+    if m_wall.sum() < 800:
+        return None
+    dN_wall = float(np.median(dN[m_wall]))
+
+    # Project rays onto plane dN = dN_wall
+    m_ray = valid & (dN > 0.5)
+    scale = np.zeros_like(dN)
+    scale[m_ray] = dN_wall / dN[m_ray]
+    e_proj = dE * scale
+    e_proj_w = e_cam + e_proj
+    h_proj = cam_h + (pu - cam_h) * scale
+
+    is_deep = m_ray & (dN > dN_wall + 2.2)
+
+    # 1) Find horizontal gap in the partition wall (world E in [-5.8, +5.8])
+    e_bins = np.arange(-5.8, 5.85, 0.1)
+    deep_frac = np.zeros(len(e_bins) - 1)
+    counts = np.zeros(len(e_bins) - 1)
+    m_vband = m_ray & (h_proj > 0.35) & (h_proj < 8.2) & (e_proj_w >= -5.8) & (e_proj_w <= 5.8)
+    e_idx = np.floor((e_proj_w[m_vband] - (-5.8)) / 0.1).astype(np.int32)
+    e_idx = np.clip(e_idx, 0, len(deep_frac) - 1)
+    deep_v = is_deep[m_vband]
+    np.add.at(counts, e_idx, 1)
+    np.add.at(deep_frac, e_idx, deep_v.astype(np.float64))
+    valid_e = counts >= 10
+    deep_frac[valid_e] /= counts[valid_e]
+
+    open_e = valid_e & (deep_frac > 0.20)
+    runs = []
+    i = 0
+    while i < len(open_e):
+        if open_e[i]:
+            j = i
+            while j < len(open_e) and open_e[j]:
+                j += 1
+            width_m = (j - i) * 0.1
+            if width_m >= 1.0:
+                runs.append((i, j, width_m))
+            i = j
+        else:
+            i += 1
+    if not runs:
+        return {"wall_only": True, "dN_wall": dN_wall}
+
+    runs.sort(key=lambda r: abs(r[2] - 2.2))
+    ri, rj, _ = runs[0]
+    e_left_w = e_bins[ri]
+    e_right_w = e_bins[rj]
+    e_mid_w = 0.5 * (e_left_w + e_right_w)
+    e_half = 0.5 * (e_right_w - e_left_w)
+
+    # 2) Vertical profile in middle 55% of gate column (strictly ignoring floor h < 0.40m)
+    m_col = m_ray & (np.abs(e_proj_w - e_mid_w) < max(0.35, 0.55 * e_half)) & (h_proj >= 0.40) & (h_proj <= 8.5)
+    h_bins = np.arange(0.40, 8.55, 0.05)
+    n_hb = len(h_bins) - 1
+    h_state = np.zeros(n_hb, dtype=np.int32)  # 0=no data, 1=BAR, 2=OPEN
+    h_med_dN = np.full(n_hb, np.nan)
+    h_pts = h_proj[m_col]
+    dN_pts = dN[m_col]
+    for k in range(n_hb):
+        mk = (h_pts >= h_bins[k]) & (h_pts < h_bins[k + 1])
+        if mk.sum() >= 5:
+            med = float(np.median(dN_pts[mk]))
+            h_med_dN[k] = med
+            if dN_wall - 0.5 <= med <= dN_wall + 1.8:
+                h_state[k] = 1
+            elif med > dN_wall + 2.2:
+                h_state[k] = 2
+
+    bar_runs = []
+    k = 0
+    while k < n_hb:
+        if h_state[k] == 1:
+            k2 = k
+            while k2 < n_hb and h_state[k2] == 1:
+                k2 += 1
+            thick = (k2 - k) * 0.05
+            if 0.15 <= thick <= 0.90:
+                bar_dN = float(np.nanmedian(h_med_dN[k:k2]))
+                bar_runs.append((float(h_bins[k]), float(h_bins[k2]), bar_dN))
+            k = k2
+        else:
+            k += 1
+
+    best_pair = None
+    for a in range(len(bar_runs)):
+        for b in range(a + 1, len(bar_runs)):
+            h_lo = bar_runs[a][1]
+            h_hi = bar_runs[b][0]
+            gap = h_hi - h_lo
+            if 1.3 <= gap <= 3.3:
+                k_lo = int(round((h_lo - 0.40) / 0.05))
+                k_hi = int(round((h_hi - 0.40) / 0.05))
+                seg = h_state[max(0, k_lo):min(n_hb, k_hi)]
+                if len(seg) > 0 and (seg == 2).mean() > 0.7:
+                    best_pair = (bar_runs[a], bar_runs[b])
+                    break
+        if best_pair is not None:
+            break
+
+    if best_pair is not None:
+        b_bot, b_top = best_pair
+        dN_gate = 0.5 * (b_bot[2] + b_top[2])
+        s_bar = dN_gate / dN_wall
+        h_open_lo = cam_h + (b_bot[1] - cam_h) * s_bar
+        h_open_hi = cam_h + (b_top[0] - cam_h) * s_bar
+        h_center = 0.5 * (h_open_lo + h_open_hi)
+        h_height = h_open_hi - h_open_lo
+        bars_found = 2
+    else:
+        dN_gate = dN_wall + 0.55
+        bars_found = len(bar_runs)
+        h_center = None
+        h_open_lo = None
+        h_open_hi = None
+        h_height = None
+
+    # Refine horizontal edges inside vertical opening
+    if h_center is not None:
+        m_inside_h = (
+            m_ray
+            & (h_proj > b_bot[1] + 0.15)
+            & (h_proj < b_top[0] - 0.15)
+            & (e_proj_w >= e_left_w - 0.8)
+            & (e_proj_w <= e_right_w + 0.8)
+        )
+        e_fine = np.arange(e_left_w - 0.6, e_right_w + 0.65, 0.05)
+        open_f = np.zeros(len(e_fine) - 1, dtype=bool)
+        ef_pts = e_proj_w[m_inside_h]
+        dN_ef = dN[m_inside_h]
+        for k in range(len(open_f)):
+            mk = (ef_pts >= e_fine[k]) & (ef_pts < e_fine[k + 1])
+            if mk.sum() >= 5 and np.median(dN_ef[mk]) > dN_wall + 2.2:
+                open_f[k] = True
+        idx_open = np.where(open_f)[0]
+        if len(idx_open) >= 10:
+            e_l_proj = float(e_fine[idx_open[0]])
+            e_r_proj = float(e_fine[idx_open[-1] + 1])
+            wall_thick = 1.1
+            s_back = (dN_wall + wall_thick) / dN_wall
+            e_mid_raw = 0.5 * (e_l_proj + e_r_proj)
+            if e_cam > e_mid_raw + 0.15:
+                e_right_true = e_r_proj
+                e_left_true = e_cam + (e_l_proj - e_cam) * s_back
+            elif e_cam < e_mid_raw - 0.15:
+                e_left_true = e_l_proj
+                e_right_true = e_cam + (e_r_proj - e_cam) * s_back
+            else:
+                e_left_true = e_l_proj
+                e_right_true = e_r_proj
+            e_center_w = 0.5 * (e_left_true + e_right_true)
+            e_width = e_right_true - e_left_true
+        else:
+            e_center_w = e_mid_w
+            e_width = e_right_w - e_left_w
+    else:
+        e_center_w = e_mid_w
+        e_width = e_right_w - e_left_w
+
+    return {
+        "wall_only": False,
+        "dN_wall": dN_wall,
+        "dN_gate": float(dN_gate),
+        "e_center_w": float(e_center_w),
+        "dE_gate": float(e_center_w - e_cam),
+        "e_width": float(e_width),
+        "h_center": float(h_center) if h_center is not None else None,
+        "h_height": float(h_height) if h_height is not None else None,
+        "h_open_lo": float(h_open_lo) if h_open_lo is not None else None,
+        "h_open_hi": float(h_open_hi) if h_open_hi is not None else None,
+        "bars_found": bars_found,
+        "bar_runs": bar_runs,
+    }

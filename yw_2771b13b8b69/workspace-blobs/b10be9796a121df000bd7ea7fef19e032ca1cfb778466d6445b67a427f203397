@@ -1,0 +1,40 @@
+"""Project a depth frame into world N/E/H and print gap analysis.
+usage: depthmap.py depth.npy north east height heading_deg cam_pitch_deg [cam_yaw_deg]"""
+import sys
+import numpy as np
+
+d = np.load(sys.argv[1])
+n0, e0, h0, hdg, cp = map(float, sys.argv[2:7])
+cy = float(sys.argv[7]) if len(sys.argv) > 7 else 0.0
+H, W = d.shape
+u, v = np.meshgrid(np.arange(W), np.arange(H))
+z = d
+x = (u - 320.0) / 320.0 * z   # right
+y = (v - 180.0) / 320.0 * z   # down
+# camera frame -> body-level frame (forward, right, up), pitch up positive
+p = np.radians(cp)
+fwd = z * np.cos(p) + (-y) * np.sin(p) * 1.0
+up = -y * np.cos(p) + z * np.sin(p) * (1.0)
+# careful: pitch up rotates forward axis upward: fwd' = z cos p - (-y) sin p ... use proper rotation
+fwd = z * np.cos(p) - (-y) * np.sin(p)
+up = z * np.sin(p) + (-y) * np.cos(p)
+right = x
+a = np.radians(hdg + cy)
+fwd += 0.25
+N = n0 + fwd * np.cos(a) - right * np.sin(a)
+E = e0 + fwd * np.sin(a) + right * np.cos(a)
+Hh = h0 + up - 0.05
+ok = z > 0.05
+np.savez('/tmp/pts.npz', N=N[ok], E=E[ok], H=Hh[ok])
+N, E, Hh = N[ok], E[ok], Hh[ok]
+print('pts', N.size, 'N range', N.min().round(1), N.max().round(1), 'E', E.min().round(1), E.max().round(1), 'H', Hh.min().round(1), Hh.max().round(1))
+# top-down ascii for height band
+for lo, hi in ((0.8, 2.0), (2.0, 3.5), (3.5, 6.0)):
+    m = (Hh > lo) & (Hh < hi)
+    print(f'--- top-down band H {lo}-{hi}: rows=N (far at top), cols=E -10..10 step 0.5')
+    nmin, nmax = np.floor(n0), np.floor(n0) + 40
+    g, _, _ = np.histogram2d(N[m], E[m], bins=[np.arange(nmin, nmax + 1, 1.0), np.arange(-10, 10.5, 0.5)])
+    for i in range(g.shape[0] - 1, -1, -1):
+        if g[i].sum() == 0:
+            continue
+        print(f'{nmin+i:5.0f} ' + ''.join('#' if c > 30 else ('+' if c > 5 else '.') for c in g[i]))

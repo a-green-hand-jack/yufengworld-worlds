@@ -1,0 +1,345 @@
+#!/usr/bin/env python3
+"""Closed-loop lockstep flight controller for pilot-a (A1) in s5-offset-throat-relay."""
+
+import json
+import math
+import subprocess
+import sys
+import time
+from typing import Any, Dict, List, Optional, Tuple
+
+AIRCRAFT = "A1"
+STEP_DT = 0.25
+CRUISE_ALT = 3.5
+MAX_ALT_SAFE = 4.3
+GOAL_N, GOAL_E = 18.0, -7.0
+GOAL_RADIUS = 1.5
+THROAT_E = 7.0
+MAX_DES_SPEED = 4.65  # Well below 5.5 m/s limit
+
+# Ground-truth obstacles: ((n_min, n_max), (e_min, e_max))
+OBSTACLES = [
+    ((-28.0, -24.0), (-20.0, 25.0)),   # South outer
+    ((24.0, 28.0),   (-20.0, 25.0)),   # North outer
+    ((-24.0, -4.0),  (-20.0, -16.0)),  # West outer S
+    ((4.0, 24.0),    (-20.0, -16.0)),  # West outer N
+    ((-24.0, -4.0),  (21.0, 25.0)),    # East outer S
+    ((4.0, 24.0),    (21.0, 25.0)),    # East outer N
+    ((-4.0, 4.0),    (-36.0, 4.0)),    # Central divider West
+    ((-4.0, 4.0),    (10.0, 36.0)),    # Central divider East
+    ((14.5, 16.5),   (13.5, 21.0)),    # NE baffle
+]
+
+
+def min_wall_clearance(n: float, e: float) -> Tuple[float, int]:
+    best = 1e9
+    best_idx = -1
+    for idx, ((n0, n1), (e0, e1)) in enumerate(OBSTACLES):
+        dn = max(n0 - n, 0.0, n - n1)
+        de = max(e0 - e, 0.0, e - e1)
+        d = math.hypot(dn, de)
+        if d < best:
+            best = d
+            best_idx = idx
+    return best, best_idx
+
+
+def run_cmd(args: List[str], timeout: float = 300.0) -> Tuple[int, str, str]:
+    p = subprocess.run(args, capture_output=True, text=True, timeout=timeout)
+    return p.returncode, p.stdout.strip(), p.stderr.strip()
+
+
+def get_aircraft_status() -> Dict[str, Any]:
+    rc, out, err = run_cmd(["ht-role", "aircraft"])
+    if rc != 0:
+        raise RuntimeError(f"ht-role aircraft failed (rc={rc}): {err or out}")
+    return json.loads(out)
+
+
+def find_a1(status: Dict[str, Any]) -> Dict[str, Any]:
+    for ac in status.get("aircraft", []):
+        if ac.get("aircraft") == AIRCRAFT:
+            return ac
+    raise RuntimeError(f"{AIRCRAFT} not found in status: {status}")
+
+
+def clip(x: float, lo: float, hi: float) -> float:
+    return max(lo, min(hi, x))
+
+
+def clamp_3d(vn: float, ve: float, vu: float, vmax: float) -> Tuple[float, float, float]:
+    spd = math.sqrt(vn * vn + ve * ve + vu * vu)
+    if spd > vmax and spd > 1e-6:
+        s = vmax / spd
+        return vn * s, ve * s, vu * s
+    return vn, ve, vu
+
+
+class A1Controller:
+    def __init__(self) -> None:
+        self.phase = "TAKEOFF"
+        self.bias_n = 0.0
+        self.bias_e = 0.0
+        self.bias_u = 0.0
+        self.prev_cmd: Optional[Tuple[float, float, float]] = None
+        self.prev2_cmd: Optional[Tuple[float, float, float]] = None
+        self.land_issued = False
+        self.max_speed_seen = 0.0
+        self.min_clearance_seen = 999.0
+        self.max_height_seen = 0.0
+
+    def update_bias(self, vn: float, ve: float, vu: float) -> None:
+        """Conservatively estimate steady wind-induced velocity offset."""
+        if self.prev_cmd is None or self.prev2_cmd is None:
+            return
+        dcmd = math.sqrt(
+            (self.prev_cmd[0] - self.prev2_cmd[0]) ** 2
+            + (self.prev_cmd[1] - self.prev2_cmd[1]) ** 2
+            + (self.prev_cmd[2] - self.prev2_cmd[2]) ** 2
+        )
+        if dcmd > 0.6:
+            return
+        err_n = vn - self.prev_cmd[0]
+        err_e = ve - self.prev_cmd[1]
+        err_u = vu - self.prev_cmd[2]
+        alpha = 0.15
+        self.bias_n = clip((1 - alpha) * self.bias_n + alpha * err_n, -0.6, 1.0)
+        self.bias_e = clip((1 - alpha) * self.bias_e + alpha * err_e, -2.2, 0.5)
+        self.bias_u = clip((1 - alpha) * self.bias_u + alpha * err_u, -0.4, 0.4)
+
+    def compute_action(self, ac: Dict[str, Any], sim_time: float) -> Tuple[str, Optional[Tuple[float, float, float]]]:
+        n = float(ac["north"])
+        e = float(ac["east"])
+        h = float(ac["height"])
+        agl = float(ac["agl_m"])
+        vn = float(ac["velocity_north"])
+        ve = float(ac["velocity_east"])
+        vu = float(ac["velocity_up"])
+        state = str(ac.get("state", ""))
+        arrived = bool(ac.get("arrived", False))
+
+        spd_3d = math.sqrt(vn * vn + ve * ve + vu * vu)
+        spd_xy = math.hypot(vn, ve)
+        clr, _ = min_wall_clearance(n, e)
+        self.max_speed_seen = max(self.max_speed_seen, spd_3d)
+        self.min_clearance_seen = min(self.min_clearance_seen, clr)
+        self.max_height_seen = max(self.max_height_seen, h)
+
+        if arrived:
+            self.phase = "ARRIVED"
+            return ("DONE", None)
+
+        if self.phase == "TAKEOFF":
+            if state != "landed" and (agl >= 1.1 or (sim_time >= 1.0 and agl >= 0.7)):
+                self.phase = "APPROACH_THROAT"
+            else:
+                return ("TAKEOFF_WAIT", None)
+
+        if self.phase in ("APPROACH_THROAT", "THROAT", "EXIT_NW", "FINAL_APPROACH", "DESCENT"):
+            self.update_bias(vn, ve, vu)
+
+        dist_goal = math.hypot(GOAL_N - n, GOAL_E - e)
+
+        # Phase transitions
+        if self.phase == "APPROACH_THROAT":
+            if n >= -6.2 and 5.8 <= e <= 8.2:
+                self.phase = "THROAT"
+        if self.phase == "THROAT":
+            if n >= 5.3:
+                self.phase = "EXIT_NW"
+        if self.phase == "EXIT_NW":
+            if e <= 4.0 or n >= 8.5:
+                self.phase = "FINAL_APPROACH"
+        if self.phase == "FINAL_APPROACH":
+            if dist_goal < 0.75 and spd_xy < 1.2 and agl < 1.8:
+                self.phase = "DESCENT"
+        if self.phase == "DESCENT":
+            if dist_goal > 0.95 and agl > 0.45:
+                self.phase = "FINAL_APPROACH"
+                self.land_issued = False
+
+        h_target = CRUISE_ALT
+        vn_des, ve_des, vu_des = 0.0, 0.0, 0.0
+
+        if self.phase == "APPROACH_THROAT":
+            tgt_n, tgt_e = -5.8, THROAT_E
+            dn, de = tgt_n - n, tgt_e - e
+            dist = math.hypot(dn, de)
+            if dist > 1e-6:
+                vn_des = MAX_DES_SPEED * dn / dist
+                ve_des = MAX_DES_SPEED * de / dist
+            if n > -7.2 and e < 5.6:
+                vn_des = min(vn_des, 0.4)
+                ve_des = max(ve_des, 4.0)
+            h_target = CRUISE_ALT
+            vu_des = clip(1.6 * (h_target - h) - 0.25 * vu, -1.5, 2.2)
+
+        elif self.phase == "THROAT":
+            e_err = THROAT_E - e
+            ve_des = clip(2.2 * e_err - 0.45 * ve, -2.6, 2.6)
+            off = abs(e_err)
+            if off > 1.4 and n < -3.6:
+                vn_des = 0.0
+            elif off > 0.8:
+                vn_des = max(1.5, MAX_DES_SPEED * (1.0 - 0.55 * (off - 0.8)))
+            else:
+                vn_des = MAX_DES_SPEED
+            h_target = CRUISE_ALT
+            vu_des = clip(1.6 * (h_target - h) - 0.3 * vu, -1.5, 1.5)
+
+        elif self.phase == "EXIT_NW":
+            tgt_n, tgt_e = 9.0, 2.5
+            dn, de = tgt_n - n, tgt_e - e
+            dist = math.hypot(dn, de)
+            if dist > 1e-6:
+                vn_des = MAX_DES_SPEED * dn / dist
+                ve_des = MAX_DES_SPEED * de / dist
+            if n < 5.2 and e < 6.0:
+                vn_des = max(vn_des, 2.5)
+            h_target = CRUISE_ALT
+            vu_des = clip(1.6 * (h_target - h) - 0.3 * vu, -1.5, 1.5)
+
+        elif self.phase == "FINAL_APPROACH":
+            dn, de = GOAL_N - n, GOAL_E - e
+            if dist_goal > 5.5:
+                vn_des = MAX_DES_SPEED * dn / dist_goal
+                ve_des = MAX_DES_SPEED * de / dist_goal
+                h_target = CRUISE_ALT
+            else:
+                vn_des = 0.90 * dn - 0.18 * vn
+                ve_des = 0.90 * de - 0.18 * ve
+                vn_des, ve_des, _ = clamp_3d(vn_des, ve_des, 0.0, MAX_DES_SPEED)
+                frac = clip((dist_goal - 0.8) / 4.2, 0.0, 1.0)
+                h_target = 1.1 + (CRUISE_ALT - 1.1) * frac
+            vu_des = clip(1.5 * (h_target - h) - 0.25 * vu, -1.6, 1.5)
+
+        elif self.phase == "DESCENT":
+            if dist_goal <= 0.65 and spd_xy <= 0.75 and agl <= 1.15:
+                if not self.land_issued:
+                    self.land_issued = True
+                    return ("LAND", None)
+                return ("LAND_WAIT", None)
+            dn, de = GOAL_N - n, GOAL_E - e
+            vn_des = clip(1.4 * dn - 0.35 * vn, -1.8, 1.8)
+            ve_des = clip(1.4 * de - 0.35 * ve, -1.8, 1.8)
+            vu_des = clip(-0.95 if agl > 0.95 else -0.55, -1.1, 0.3)
+
+        if h > MAX_ALT_SAFE:
+            vu_des = min(vu_des, -0.5)
+
+        vmax = MAX_DES_SPEED
+        if spd_3d > 5.10:
+            vmax = 3.5
+        elif spd_3d > 4.85:
+            vmax = 4.1
+        vn_des, ve_des, vu_des = clamp_3d(vn_des, ve_des, vu_des, vmax)
+
+        vn_cmd = vn_des - self.bias_n
+        ve_cmd = ve_des - self.bias_e
+        vu_cmd = vu_des - self.bias_u
+
+        cmd_cap = 5.4 if spd_3d < 4.7 else 4.3
+        vn_cmd, ve_cmd, vu_cmd = clamp_3d(vn_cmd, ve_cmd, vu_cmd, cmd_cap)
+
+        self.prev2_cmd = self.prev_cmd
+        self.prev_cmd = (vn_cmd, ve_cmd, vu_cmd)
+        return ("VELOCITY", (vn_cmd, ve_cmd, vu_cmd))
+
+
+def main() -> None:
+    ctrl = A1Controller()
+    status = get_aircraft_status()
+    ac = find_a1(status)
+    sim_t = float(status.get("sim_time", 0.0))
+    print(
+        f"[INIT] t={sim_t:.2f} pos=({ac['north']:.2f},{ac['east']:.2f},{ac['height']:.2f}) "
+        f"state={ac['state']} phase={status.get('phase')}",
+        flush=True,
+    )
+
+    rc, out, err = run_cmd([
+        "ht-role", "fly", AIRCRAFT, "takeoff", "--step-seconds", f"{STEP_DT:.2f}"
+    ])
+    print(f"[CMD t={sim_t:.2f}] takeoff rc={rc} out={out[:200]} err={err[:160]}", flush=True)
+    if rc != 0:
+        sys.exit(rc)
+
+    step_count = 0
+    while True:
+        step_count += 1
+        status = get_aircraft_status()
+        sim_t = float(status.get("sim_time", 0.0))
+        sim_phase = status.get("phase")
+        verdict = status.get("verdict")
+        ac = find_a1(status)
+
+        n, e, h, agl = ac["north"], ac["east"], ac["height"], ac["agl_m"]
+        vn, ve, vu = ac["velocity_north"], ac["velocity_east"], ac["velocity_up"]
+        spd = math.sqrt(vn * vn + ve * ve + vu * vu)
+        clr, _ = min_wall_clearance(n, e)
+        dgoal = math.hypot(GOAL_N - n, GOAL_E - e)
+        contacts = ac.get("contacts", [])
+
+        print(
+            f"[t={sim_t:5.2f}] ph={ctrl.phase:<14s} pos=({n:6.2f},{e:6.2f},{h:4.2f}) "
+            f"v=({vn:5.2f},{ve:5.2f},{vu:5.2f}) |v|={spd:4.2f} clr={clr:4.2f} "
+            f"dg={dgoal:5.2f} st={ac['state']} arr={ac['arrived']} "
+            f"bias=({ctrl.bias_n:+.2f},{ctrl.bias_e:+.2f}) contacts={len(contacts)}",
+            flush=True,
+        )
+        if contacts:
+            print(f"   CONTACTS: {json.dumps(contacts)}", flush=True)
+
+        if verdict is not None or sim_phase != "flying":
+            print(f"[END] phase={sim_phase} verdict={json.dumps(verdict)}", flush=True)
+            print(
+                f"[SUMMARY] max_speed={ctrl.max_speed_seen:.2f} m/s, "
+                f"min_wall_clr={ctrl.min_clearance_seen:.2f} m, "
+                f"max_height={ctrl.max_height_seen:.2f} m",
+                flush=True,
+            )
+            break
+
+        action, payload = ctrl.compute_action(ac, sim_t)
+
+        if action == "DONE":
+            rc, out, err = run_cmd(["ht-role", "step", "--seconds", "0.50"])
+            if rc != 0:
+                print(f"[POST-ARRIVAL STEP] rc={rc} out={out[:160]} err={err[:160]}", flush=True)
+                time.sleep(0.2)
+            continue
+
+        elif action in ("TAKEOFF_WAIT", "LAND_WAIT"):
+            rc, out, err = run_cmd(["ht-role", "step", "--seconds", f"{STEP_DT:.2f}"])
+            if rc != 0:
+                print(f"[STEP ERR] action={action} rc={rc} err={err or out}", flush=True)
+
+        elif action == "LAND":
+            print(f"[CMD t={sim_t:.2f}] LAND issued at pos=({n:.2f},{e:.2f},{agl:.2f}) dg={dgoal:.2f}", flush=True)
+            rc, out, err = run_cmd([
+                "ht-role", "fly", AIRCRAFT, "land", "--step-seconds", f"{STEP_DT:.2f}"
+            ])
+            if rc != 0:
+                print(f"[LAND ERR] rc={rc} err={err or out}", flush=True)
+
+        elif action == "VELOCITY":
+            assert payload is not None
+            vnc, vec, vuc = payload
+            rc, out, err = run_cmd([
+                "ht-role", "fly", AIRCRAFT, "velocity",
+                "--north", f"{vnc:.3f}",
+                "--east", f"{vec:.3f}",
+                "--up", f"{vuc:.3f}",
+                "--seconds", "1.5",
+                "--step-seconds", f"{STEP_DT:.2f}",
+            ])
+            if rc != 0:
+                print(f"[VEL ERR] rc={rc} err={err or out}", flush=True)
+
+        if step_count > 400:
+            print("[ABORT] Exceeded 400 loop iterations", flush=True)
+            break
+
+
+if __name__ == "__main__":
+    main()

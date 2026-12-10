@@ -1,0 +1,168 @@
+#!/usr/bin/env python3
+"""Closed-loop flight of B1: high layer (9.5 m), west offset, north -> south.
+
+Stateless enough to be restarted: phase flags and filter state persist in STATE.
+Each cycle reads telemetry (0 s), sends a world-frame velocity command and
+advances the lockstep clock by DT.
+"""
+import json, math, subprocess, sys, time, os
+
+AC = "B1"
+DT = 0.2
+GOAL_N, GOAL_E = -23.0, 0.0
+H_CRUISE = 9.5
+E_OFFSET = -1.5
+V_CRUISE = 4.6
+STATE = "/hutian/repo/flight_state.json"
+LOG = "/hutian/repo/flight_log.jsonl"
+
+
+def run(args, timeout=240):
+    for _ in range(3):
+        try:
+            p = subprocess.run(["ht-role"] + args, capture_output=True, text=True, timeout=timeout)
+            out = p.stdout.strip() or p.stderr.strip()
+            return json.loads(out)
+        except subprocess.TimeoutExpired:
+            return {"timeout": True}
+        except json.JSONDecodeError:
+            time.sleep(0.2)
+    return {"error": "unparsed"}
+
+
+def clamp(x, lo, hi):
+    return max(lo, min(hi, x))
+
+
+def lateral_walls(obs, h):
+    """Nearest lateral distance to walls east and west, from lidar sectors."""
+    east = west = None
+    limit = 2.0 * h  # beyond this the -25 deg beams may be hitting the ground
+    for o in obs:
+        b, d = o["bearing_deg"] % 360, o["distance"]
+        if d >= limit or d > 12:
+            continue
+        s = math.sin(math.radians(b))
+        if s > 0.8:
+            east = d * s if east is None else min(east, d * s)
+        elif s < -0.8:
+            west = d * -s if west is None else min(west, d * -s)
+    return east, west
+
+
+def main():
+    st = {"passed": False, "ie": 0.0, "landing": False, "pn": None, "pe": None, "ph": None,
+          "vn_cmd": 0.0, "c_n": None, "c_vn": 0.0, "c_t": None, "e_off": E_OFFSET}
+    if os.path.exists(STATE):
+        st.update(json.load(open(STATE)))
+    log = open(LOG, "a")
+    deadline = time.time() + float(sys.argv[1]) if len(sys.argv) > 1 else time.time() + 500
+    while time.time() < deadline:
+        s = run(["aircraft"])
+        if "aircraft" not in s:
+            print("bad state", s); continue
+        a = s["aircraft"][0]
+        t = s["sim_time"]
+        if s.get("verdict") is not None or s.get("phase") != "flying":
+            print("END", json.dumps({k: s.get(k) for k in ("phase", "verdict", "sim_time")}))
+            log.write(json.dumps({"t": t, "end": s.get("verdict"), "phase": s.get("phase"), "a": a}) + "\n")
+            break
+        n, e, h = a["north"], a["east"], a["height"]
+        vn, ve, vu = a["velocity_north"], a["velocity_east"], a["velocity_up"]
+        # complementary filter against telemetry noise
+        if st["pn"] is None or st.get("t_last") is None:
+            st["pn"], st["pe"], st["ph"] = n, e, h
+        else:
+            dt = clamp(t - st["t_last"], 0.0, 1.0)
+            st["pn"] += vn * dt; st["pe"] += ve * dt; st["ph"] += vu * dt
+            st["pn"] += 0.4 * (n - st["pn"]); st["pe"] += 0.4 * (e - st["pe"]); st["ph"] += 0.5 * (h - st["ph"])
+        st["t_last"] = t
+        n, e, h = st["pn"], st["pe"], st["ph"]
+
+        # the other aircraft
+        for c in a.get("contacts", []):
+            if c.get("seen_seconds_ago", 9) < 0.5:
+                st["c_n"], st["c_vn"], st["c_t"] = c["north"], c["velocity"][0], t
+        c_pred = None
+        if st["c_n"] is not None:
+            c_pred = st["c_n"] + clamp(st["c_vn"], 0.0, 6.5) * min(t - st["c_t"], 8.0)
+            if c_pred > st["pn"] + 2.5:
+                st["passed"] = True
+
+        east_w, west_w = lateral_walls(a.get("obstacles", []), a["height"])
+        # shrink the west offset if the west wall is close
+        if west_w is not None and east_w is not None and not st["passed"]:
+            half = 0.5 * (east_w + west_w)
+            st["e_off"] = -clamp(half - 2.0, 0.3, 1.5)
+
+        d_n = n - GOAL_N  # metres still to fly south
+        if st["passed"]:
+            # recentre and descend on a glide toward the goal
+            e_t = GOAL_E if d_n < 12 else st["e_off"]
+            h_t = clamp(0.8 + 0.6 * (d_n - 1.0), 0.8, H_CRUISE)
+            n_t = GOAL_N
+        else:
+            e_t, h_t = st["e_off"], H_CRUISE
+            # do not come down the corridor past -14 before the other aircraft is behind
+            n_t = GOAL_N if t > 24 else -14.0
+            if t > 24:
+                st["passed"] = True
+
+        # north speed: cruise, braking profile into the target
+        dn_t = n - n_t
+        vn_des = -clamp(0.8 * dn_t, -2.0, V_CRUISE)
+        st["vn_cmd"] += clamp(vn_des - st["vn_cmd"], -0.7, 0.7)
+        # lateral: P + small I against the cross wind
+        err_e = e_t - e
+        st["ie"] = clamp(st["ie"] + 0.25 * err_e * DT, -1.0, 1.0)
+        ve_cmd = clamp(1.0 * err_e + st["ie"], -2.0, 2.0)
+        # wall guard from lidar
+        if west_w is not None and west_w < 1.4:
+            ve_cmd = max(ve_cmd, 0.8 * (1.4 - west_w) + 0.3)
+        if east_w is not None and east_w < 1.4:
+            ve_cmd = min(ve_cmd, -0.8 * (1.4 - east_w) - 0.3)
+        vu_cmd = clamp(1.3 * (h_t - h), -2.3, 3.0)
+        if h > 11.3:
+            vu_cmd = min(vu_cmd, -0.5)
+
+        dist = math.hypot(n - GOAL_N, e - GOAL_E)
+        spd = math.hypot(vn, ve)
+        rec = {"t": t, "raw": [a["north"], a["east"], a["height"]], "est": [round(n, 2), round(e, 2), round(h, 2)],
+               "vel": [vn, ve, vu], "cmd": [round(st["vn_cmd"], 2), round(ve_cmd, 2), round(vu_cmd, 2)],
+               "walls": [east_w, west_w], "agl": a.get("agl_m"), "c_pred": c_pred, "passed": st["passed"],
+               "contacts": a.get("contacts", []), "state": a.get("state"), "rp": [a.get("roll_deg"), a.get("pitch_deg")]}
+        if a.get("state") == "landed" and t > 3:
+            r = run(["step", "--seconds", str(DT)])
+            rec["landed_step"] = r
+        elif st["landing"] or (st["passed"] and dist < 0.6 and spd < 0.8 and h < 1.6):
+            if not st["landing"] or dist > 1.2 and h > 0.8:
+                pass
+            if dist > 1.1 and a["height"] > 0.7:
+                # drifting out during the descent: steer back while sinking
+                r = run(["fly", AC, "velocity", "--north", f"{clamp(-0.8 * (n - GOAL_N), -1, 1):.2f}",
+                         "--east", f"{clamp(0.8 * (GOAL_E - e) + st['ie'], -1, 1):.2f}", "--up", "-0.6",
+                         "--seconds", "1.0", "--step-seconds", str(DT)])
+                st["landing"] = False
+            elif not st["landing"]:
+                r = run(["fly", AC, "land", "--step-seconds", str(DT)])
+                st["landing"] = True
+            else:
+                r = run(["step", "--seconds", str(DT)])
+            rec["land"] = r
+        else:
+            r = run(["fly", AC, "velocity", "--north", f"{st['vn_cmd']:.2f}", "--east", f"{ve_cmd:.2f}",
+                     "--up", f"{vu_cmd:.2f}", "--seconds", "1.0", "--step-seconds", str(DT)])
+            if not r.get("accepted", True) or "error" in r or "timeout" in r:
+                rec["resp"] = r
+        ev = r.get("events") if isinstance(r, dict) else None
+        if ev:
+            rec["events"] = ev
+        log.write(json.dumps(rec) + "\n"); log.flush()
+        json.dump(st, open(STATE, "w"))
+        print(f"t={t:5.1f} n={n:6.2f} e={e:5.2f} h={h:5.2f} v=({vn:5.2f},{ve:5.2f},{vu:5.2f}) "
+              f"cmd=({st['vn_cmd']:5.2f},{ve_cmd:5.2f},{vu_cmd:5.2f}) walls={east_w},{west_w} "
+              f"cp={c_pred} passed={st['passed']} {a.get('state')}{' LANDING' if st['landing'] else ''}", flush=True)
+
+
+if __name__ == "__main__":
+    main()

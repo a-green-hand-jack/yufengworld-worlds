@@ -1,0 +1,219 @@
+#!/usr/bin/env python3
+"""Closed-loop lockstep flight controller for B1 (pilot-b)."""
+
+import argparse
+import json
+import math
+import os
+import subprocess
+import sys
+import time
+
+LOG_PATH = "/hutian/repo/telemetry/b1_flight_log.jsonl"
+os.makedirs(os.path.dirname(LOG_PATH), exist_ok=True)
+
+
+def run_json(cmd):
+    res = subprocess.run(cmd, capture_output=True, text=True, check=True)
+    return json.loads(res.stdout)
+
+
+def get_state():
+    return run_json(["ht-role", "aircraft"])
+
+
+def fly_cmd(args_list, step_seconds=2.0):
+    cmd = ["ht-role", "fly", "B1"] + args_list
+    if step_seconds is not None:
+        cmd += ["--step-seconds", f"{step_seconds:.2f}"]
+    return run_json(cmd)
+
+
+def step_sim(seconds=2.0):
+    return run_json(["ht-role", "step", "--seconds", f"{seconds:.2f}"])
+
+
+def log_state(tag, state, extra=None):
+    rec = {
+        "wall_time": time.time(),
+        "tag": tag,
+        "sim_time": state.get("sim_time"),
+        "step": state.get("step"),
+        "phase": state.get("phase"),
+        "verdict": state.get("verdict"),
+        "aircraft": state.get("aircraft", []),
+    }
+    if extra:
+        rec["extra"] = extra
+    with open(LOG_PATH, "a", encoding="utf-8") as f:
+        f.write(json.dumps(rec) + "\n")
+    if state.get("aircraft"):
+        ac = state["aircraft"][0]
+        spd = math.sqrt(
+            ac["velocity_north"] ** 2
+            + ac["velocity_east"] ** 2
+            + ac["velocity_up"] ** 2
+        )
+        print(
+            f"[t={state['sim_time']:5.2f}s | {tag}] "
+            f"pos=({ac['north']:6.2f}, {ac['east']:6.2f}, {ac['height']:4.2f}) "
+            f"vel=({ac['velocity_north']:5.2f}, {ac['velocity_east']:5.2f}, {ac['velocity_up']:5.2f}) "
+            f"|v|={spd:4.2f} hdg={ac['heading_deg']:5.1f} state={ac['state']} "
+            f"arrived={ac['arrived']} contacts={ac.get('contacts')}",
+            flush=True,
+        )
+    else:
+        print(f"[t={state.get('sim_time')} | {tag}] phase={state.get('phase')} verdict={state.get('verdict')}", flush=True)
+
+
+def navigate_waypoints(waypoints, step_s=2.0, max_sim_time=66.0):
+    """
+    waypoints: list of dicts:
+      {
+        "name": str,
+        "north": float,
+        "east": float,
+        "height": float,
+        "speed": float,
+        "tol_xy": float,
+        "tol_z": float,
+        "guard_fn": optional callable(ac, state) -> bool
+      }
+    """
+    state = get_state()
+    log_state("batch_start", state)
+
+    for wp in waypoints:
+        name = wp["name"]
+        tn, te, th, spd = wp["north"], wp["east"], wp["height"], wp["speed"]
+        tol_xy = wp.get("tol_xy", 0.85)
+        tol_z = wp.get("tol_z", 0.80)
+        issued = False
+
+        while True:
+            if state.get("phase") != "flying" or state.get("verdict") is not None:
+                print(f"Flight phase={state.get('phase')}, verdict={state.get('verdict')}. Stopping.", flush=True)
+                return state
+
+            ac = state["aircraft"][0]
+            n, e, h = ac["north"], ac["east"], ac["height"]
+            d_xy = math.hypot(n - tn, e - te)
+            d_z = abs(h - th)
+            cmd_info = ac.get("command") or {}
+            cmd_done = (
+                issued
+                and cmd_info.get("action") == "goto"
+                and abs(cmd_info.get("north", 999) - tn) < 0.05
+                and abs(cmd_info.get("east", 999) - te) < 0.05
+                and cmd_info.get("status") == "done"
+            )
+
+            if (d_xy <= tol_xy and d_z <= tol_z) or (cmd_done and d_xy <= tol_xy + 0.45):
+                print(f"--> Reached {name}: pos=({n:.2f}, {e:.2f}, {h:.2f}), d_xy={d_xy:.2f}", flush=True)
+                break
+
+            if state["sim_time"] >= max_sim_time:
+                print(f"--> Reached max_sim_time={max_sim_time:.1f}s during {name}. Returning control.", flush=True)
+                return state
+
+            need_send = not issued or cmd_info.get("action") != "goto" or cmd_info.get("status") == "done"
+            if not need_send:
+                if (
+                    abs(cmd_info.get("north", 999) - tn) > 0.05
+                    or abs(cmd_info.get("east", 999) - te) > 0.05
+                    or abs(cmd_info.get("height", 999) - th) > 0.05
+                ):
+                    need_send = True
+
+            if need_send:
+                ev = fly_cmd(
+                    [
+                        "goto",
+                        "--north", f"{tn:.2f}",
+                        "--east", f"{te:.2f}",
+                        "--height", f"{th:.2f}",
+                        "--speed", f"{spd:.2f}",
+                    ],
+                    step_seconds=step_s,
+                )
+                issued = True
+            else:
+                ev = step_sim(step_s)
+
+            state = get_state()
+            log_state(name, state, extra={"events": ev.get("events", [])})
+
+    return state
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("mode", choices=["batch1_to_cavity_hold", "hold_scan", "batch2_to_finish"])
+    parser.add_argument("--hold-until", type=float, default=21.5)
+    args = parser.parse_args()
+
+    if args.mode == "batch1_to_cavity_hold":
+        wps = [
+            {"name": "WP1_NORTH_GAP_ENTRY", "north": 20.2, "east": -10.8, "height": 7.5, "speed": 4.2, "tol_xy": 0.85, "tol_z": 0.85},
+            {"name": "WP2_NORTH_GAP_EXIT",  "north": 12.5, "east": -10.8, "height": 7.5, "speed": 4.0, "tol_xy": 0.90, "tol_z": 0.85},
+            {"name": "WP3_CAVITY_WEST_HOLD","north":  4.2, "east":  -9.0, "height": 7.5, "speed": 1.6, "tol_xy": 0.90, "tol_z": 0.85},
+        ]
+        state = navigate_waypoints(wps, step_s=2.0, max_sim_time=24.0)
+        # Aim radar East-Northeast (heading 65 deg) to observe A1 across North Cavity!
+        if state.get("phase") == "flying" and state.get("verdict") is None:
+            ev = fly_cmd(["turn", "--heading", "65.0", "--yaw-rate", "90.0"], step_seconds=2.0)
+            state = get_state()
+            log_state("RADAR_SCAN_EAST", state, extra={"events": ev.get("events", [])})
+
+    elif args.mode == "hold_scan":
+        state = get_state()
+        while state.get("phase") == "flying" and state.get("verdict") is None and state["sim_time"] < args.hold_until:
+            ev = fly_cmd(
+                ["goto", "--north", "4.20", "--east", "-9.00", "--height", "7.50", "--speed", "1.50"],
+                step_seconds=2.0,
+            )
+            state = get_state()
+            log_state("HOLD_FOR_A1", state, extra={"events": ev.get("events", [])})
+
+    elif args.mode == "batch2_to_finish":
+        wps = [
+            {"name": "WP4_MID_GAP_ENTRY",   "north":   4.2, "east":  10.0, "height": 7.5, "speed": 4.3, "tol_xy": 0.80, "tol_z": 0.85},
+            {"name": "WP5_MID_GAP_EXIT",    "north":  -4.2, "east":  10.0, "height": 7.5, "speed": 4.4, "tol_xy": 0.90, "tol_z": 0.85},
+            {"name": "WP6_SOUTH_GAP_ENTRY", "north": -12.2, "east": -10.8, "height": 7.5, "speed": 4.5, "tol_xy": 0.80, "tol_z": 0.85},
+            {"name": "WP7_SOUTH_GAP_EXIT",  "north": -20.2, "east": -10.8, "height": 5.0, "speed": 4.3, "tol_xy": 0.90, "tol_z": 1.00},
+            {"name": "WP8_GOAL_OVERHEAD",   "north": -25.0, "east":   4.0, "height": 2.0, "speed": 3.8, "tol_xy": 0.65, "tol_z": 0.65},
+        ]
+        state = navigate_waypoints(wps, step_s=2.0, max_sim_time=63.0)
+
+        # Execute precision landing and keep stepping lockstep until verdict is recorded!
+        land_issued = False
+        while state.get("phase") == "flying" and state.get("verdict") is None:
+            ac = state["aircraft"][0]
+            if not ac["arrived"] and ac["state"] != "landed":
+                cmd_info = ac.get("command") or {}
+                if not land_issued or cmd_info.get("action") != "land":
+                    d_goal = math.hypot(ac["north"] - (-25.0), ac["east"] - 4.0)
+                    h_vel = math.hypot(ac["velocity_north"], ac["velocity_east"])
+                    if d_goal > 1.1 or h_vel > 0.9:
+                        ev = fly_cmd(
+                            ["goto", "--north", "-25.00", "--east", "4.00", "--height", "1.60", "--speed", "2.00"],
+                            step_seconds=1.5,
+                        )
+                    else:
+                        ev = fly_cmd(["land"], step_seconds=2.0)
+                        land_issued = True
+                else:
+                    ev = step_sim(2.0)
+            else:
+                # Already arrived & landed! Continue advancing lockstep barrier for pilot-a until verdict!
+                ev = step_sim(2.0)
+
+            state = get_state()
+            log_state("LAND_AND_FINISH", state, extra={"events": ev.get("events", [])})
+
+        print("=== FINAL FLIGHT STATE ===", flush=True)
+        print(json.dumps(state, indent=2), flush=True)
+
+
+if __name__ == "__main__":
+    main()

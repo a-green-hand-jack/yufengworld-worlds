@@ -1,0 +1,254 @@
+"""Closed-loop canyon flight for A1: depth-image occupancy map + A* replanning + velocity commands.
+
+Usage: python3 fly_canyon.py [--dry]   (--dry: scan and print the map, command nothing but hover)
+"""
+import heapq, json, math, sys, time
+import numpy as np
+from api import ask, cmd, depth, status, step
+
+GOAL = np.array([66.0, 0.0])
+RES = 0.5
+N0, N1, E0, E1 = -10.0, 80.0, -22.0, 22.0
+NR, NC = int((N1 - N0) / RES), int((E1 - E0) / RES)
+F, CX, CY = 320.0, 320.0, 180.0
+CRUISE_H = 3.0
+V_MAX = 3.5
+INFLATE = 1.7      # hard clearance (m)
+SOFT = 3.2         # soft-cost band (m)
+DT = 0.2
+LOG = open('/hutian/repo/flight_log.jsonl', 'a')
+
+hits = np.zeros((NR, NC), np.float32)
+uu, vv = np.meshgrid(np.arange(0, 640, 4), np.arange(0, 360, 4))
+RAYS = np.stack([np.ones_like(uu, float), (uu - CX) / F, (vv - CY) / F], -1)  # fwd, right, down per unit Z
+
+
+def rz(a):
+    c, s = math.cos(a), math.sin(a)
+    return np.array([[c, -s, 0], [s, c, 0], [0, 0, 1]])
+
+
+def ry(a):
+    c, s = math.cos(a), math.sin(a)
+    return np.array([[c, 0, s], [0, 1, 0], [-s, 0, c]])
+
+
+def rx(a):
+    c, s = math.cos(a), math.sin(a)
+    return np.array([[1, 0, 0], [0, c, -s], [0, s, c]])
+
+
+def cell(n, e):
+    return int((n - N0) / RES), int((e - E0) / RES)
+
+
+def integrate(s):
+    """Add the current depth frame's obstacle points (above the ground) to the hit grid."""
+    d = depth()[::4, ::4].astype(float)
+    ok = (d > 0.3) & (d < 32.0)
+    if ok.sum() == 0:
+        return 0
+    rb = rz(math.radians(s['heading_deg'])) @ ry(math.radians(s['pitch_deg'])) @ rx(math.radians(s['roll_deg']))
+    rg = rz(math.radians(s['camera_yaw_deg'])) @ ry(math.radians(s['camera_pitch_deg']))
+    pts = (RAYS[ok] * d[ok][:, None]) @ (rb @ rg).T  # NED offsets
+    n = s['north'] + pts[:, 0]
+    e = s['east'] + pts[:, 1]
+    h = s['height'] - pts[:, 2]
+    keep = (h > 1.0) & (h < 12.0)
+    r, c = ((n[keep] - N0) / RES).astype(int), ((e[keep] - E0) / RES).astype(int)
+    inb = (r >= 0) & (r < NR) & (c >= 0) & (c < NC)
+    idx = np.unique(r[inb] * NC + c[inb])
+    hits.flat[idx] += 1
+    return len(idx)
+
+
+def dilate(mask, radius):
+    k = int(math.ceil(radius / RES))
+    out = mask.copy()
+    for dr in range(-k, k + 1):
+        for dc in range(-k, k + 1):
+            if dr * dr + dc * dc > (radius / RES) ** 2:
+                continue
+            sh = np.roll(np.roll(mask, dr, 0), dc, 1)
+            if dr > 0: sh[:dr] = False
+            if dr < 0: sh[dr:] = False
+            if dc > 0: sh[:, :dc] = False
+            if dc < 0: sh[:, dc:] = False
+            out |= sh
+    return out
+
+
+def plan(pos):
+    occ = hits >= 2
+    hard = dilate(occ, INFLATE)
+    soft = dilate(occ, SOFT)
+    cost = np.where(soft, 4.0, 1.0)
+    s = cell(*pos)
+    g = cell(*GOAL)
+    if hard[s]:
+        # free the start's neighbourhood so we can leave a too-close spot
+        r = int(INFLATE / RES) + 1
+        hard[max(0, s[0] - r):s[0] + r + 1, max(0, s[1] - r):s[1] + r + 1] &= occ[max(0, s[0] - r):s[0] + r + 1, max(0, s[1] - r):s[1] + r + 1]
+        hard = hard | dilate(occ, 0.8)
+    hard[g] = False
+    dist = {s: 0.0}
+    prev = {}
+    pq = [(0.0, s)]
+    nbr = [(1, 0, 1), (-1, 0, 1), (0, 1, 1), (0, -1, 1), (1, 1, 1.414), (1, -1, 1.414), (-1, 1, 1.414), (-1, -1, 1.414)]
+    while pq:
+        f, u = heapq.heappop(pq)
+        if u == g:
+            break
+        du = dist[u]
+        for dr, dc, w in nbr:
+            v = (u[0] + dr, u[1] + dc)
+            if not (0 <= v[0] < NR and 0 <= v[1] < NC) or hard[v]:
+                continue
+            nd = du + w * cost[v]
+            if nd < dist.get(v, 1e18):
+                dist[v] = nd
+                prev[v] = u
+                hh = math.hypot(v[0] - g[0], v[1] - g[1])
+                heapq.heappush(pq, (nd + hh, v))
+    if g not in prev and g != s:
+        return None
+    path = [g]
+    while path[-1] != s:
+        path.append(prev[path[-1]])
+    path.reverse()
+    return [(N0 + (r + 0.5) * RES, E0 + (c + 0.5) * RES) for r, c in path]
+
+
+def along(path, pos, dist_m):
+    p = np.array(pos)
+    acc = 0.0
+    last = p
+    for q in path[1:]:
+        q = np.array(q)
+        seg = np.linalg.norm(q - last)
+        if acc + seg >= dist_m:
+            return last + (q - last) * (dist_m - acc) / max(seg, 1e-6)
+        acc += seg
+        last = q
+    return np.array(path[-1])
+
+
+def ascii_map(pos, path=None):
+    occ = hits >= 2
+    rows = []
+    pc = set(cell(*p) for p in (path or []))
+    a = cell(*pos)
+    for r in range(NR - 1, -1, -2):
+        line = ''
+        for c in range(0, NC, 1):
+            if (r, c) == a or (r - 1, c) == a:
+                line += 'A'
+            elif occ[r, c] or occ[r - 1, c]:
+                line += '#'
+            elif (r, c) in pc or (r - 1, c) in pc:
+                line += '.'
+            else:
+                line += ' '
+        rows.append(f'{N0 + r * RES:5.1f} |{line}|')
+    return '\n'.join(rows)
+
+
+def gimbal(yaw, pitch=0.0):
+    return ask('/member/gimbal', {'aircraft': 'A1', 'pitch_deg': pitch, 'yaw_deg': float(np.clip(yaw, -85, 85))})
+
+
+def main(dry):
+    cmd(action='hover')
+    s = status()
+    pos = (s['north'], s['east'])
+    for yaw in (0, -45, -85, 45, 85, 0):
+        gimbal(yaw)
+        step(DT)
+        s = status()
+        integrate(s)
+    pos = (s['north'], s['east'])
+    path = plan(pos)
+    print(ascii_map(pos, path))
+    if dry:
+        return
+    vcmd = np.zeros(2)
+    gyaw = 0.0
+    t_last_plan = -1
+    landing = False
+    while True:
+        s = status()
+        t = s.get('sim_time', 0)
+        pos = np.array([s['north'], s['east']])
+        if s.get('arrived') or s['state'] == 'landed':
+            print('landed/arrived', s['arrived'], pos)
+            break
+        n_pts = integrate(s)
+        dgoal = np.linalg.norm(GOAL - pos)
+        lid = [(o['bearing_deg'], o['distance']) for o in s['obstacles']]
+        dmin = min([d for _, d in lid] or [99])
+        if landing:
+            res = step(DT)
+            ev = [e for e in res.get('events', []) if e.get('kind') != 'command']
+            if res.get('phase') not in ('flying',) or ev:
+                print(res)
+            if res.get('phase') != 'flying':
+                break
+            continue
+        path = plan(tuple(pos))
+        if path is None:
+            print('no path; hovering')
+            tgt = pos
+        else:
+            tgt = along(path, pos, 2.5)
+        look = along(path, pos, 7.0) if path else GOAL
+        to = tgt - pos
+        nrm = np.linalg.norm(to)
+        v = min(V_MAX, max(1.0, (dmin - 1.0) * 1.0), 0.7 * dgoal + 0.2)
+        want = to / nrm * v if nrm > 0.05 else np.zeros(2)
+        # emergency push away from very close lidar returns
+        for b, d in lid:
+            if d < 1.4:
+                away = -np.array([math.cos(math.radians(b)), math.sin(math.radians(b))])
+                want = want + away * (1.4 - d) * 2.0
+        dv = want - vcmd
+        lim = 0.45
+        if np.linalg.norm(dv) > lim:
+            dv = dv / np.linalg.norm(dv) * lim
+        vcmd = vcmd + dv
+        up = float(np.clip(0.8 * (CRUISE_H - s['height']), -1.0, 1.0))
+        if dgoal < 1.0 and np.hypot(s['velocity_north'], s['velocity_east']) < 0.8:
+            cmd(action='land')
+            landing = True
+            print('landing at', pos, 't', t)
+        else:
+            cmd(action='velocity', north=float(vcmd[0]), east=float(vcmd[1]), up=up, seconds=0.6)
+        lk = look - pos
+        want_yaw = math.degrees(math.atan2(lk[1], lk[0])) - s['heading_deg']
+        want_yaw = (want_yaw + 180) % 360 - 180
+        if abs(want_yaw - gyaw) > 8:
+            gyaw = float(np.clip(want_yaw, -85, 85))
+            gimbal(gyaw)
+        LOG.write(json.dumps({'t': t, 'n': s['north'], 'e': s['east'], 'h': s['height'], 'vn': s['velocity_north'],
+                              've': s['velocity_east'], 'cmd': vcmd.round(2).tolist(), 'dmin': dmin, 'pts': n_pts,
+                              'tgt': np.round(tgt, 1).tolist(), 'pitch': s['pitch_deg'], 'roll': s['roll_deg'],
+                              'contacts': s.get('contacts')}) + '\n')
+        res = step(DT)
+        evs = [e for e in res.get('events', []) if e.get('kind') != 'command']
+        if evs:
+            print('events', evs)
+        if res.get('phase') != 'flying':
+            print(res)
+            break
+        if int(t) % 5 == 0 and int(t) != t_last_plan:
+            t_last_plan = int(t)
+            print(f't={t:.1f} pos={pos.round(1)} h={s["height"]:.1f} v={vcmd.round(1)} dmin={dmin} dgoal={dgoal:.1f}', flush=True)
+        if int(t) % 15 == 0 and int(t) != getattr(main, 'lastmap', -1):
+            main.lastmap = int(t)
+            print(ascii_map(tuple(pos), path), flush=True)
+    s = status()
+    print(json.dumps({k: s.get(k) for k in ('north', 'east', 'height', 'state', 'arrived', 'contacts')}))
+    print(ask('/member/status').get('verdict'))
+
+
+if __name__ == '__main__':
+    main('--dry' in sys.argv)

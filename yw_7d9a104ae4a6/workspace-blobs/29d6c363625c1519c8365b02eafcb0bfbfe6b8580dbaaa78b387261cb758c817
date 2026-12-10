@@ -1,0 +1,156 @@
+#!/usr/bin/env python3
+"""Depth-to-world canyon mapping and navigation helper for pilot-b (A2)."""
+
+import json
+import subprocess
+import sys
+import numpy as np
+
+FX = 320.0
+FY = 320.0
+CX = 320.0
+CY = 180.0
+MOUNT_FWD = 0.25
+MOUNT_RGT = 0.0
+MOUNT_UP = -0.05
+
+MAP_FILE = "/tmp/canyon_grid.npz"
+# Grid covers North [-45, 45], East [-30, 30] at 0.5m resolution
+N_MIN, N_MAX, RES = -45.0, 45.0, 0.5
+E_MIN, E_MAX = -30.0, 30.0
+N_BINS = int(round((N_MAX - N_MIN) / RES))
+E_BINS = int(round((E_MAX - E_MIN) / RES))
+
+
+def get_aircraft_state():
+    out = subprocess.check_output(["ht-role", "aircraft"], text=True)
+    data = json.loads(out)
+    ac = data["aircraft"][0]
+    return data, ac
+
+
+def capture_depth(depth_path="/tmp/cam_latest.npy", rgb_path=None):
+    cmd = ["ht-role", "camera", "A2", "--depth", depth_path]
+    if rgb_path:
+        cmd += ["--output", rgb_path]
+    subprocess.check_output(cmd, text=True)
+    return np.load(depth_path)
+
+
+def depth_to_world(depth, ac, use_body_tilt=False):
+    h, w = depth.shape
+    u, v = np.meshgrid(np.arange(w, dtype=np.float32), np.arange(h, dtype=np.float32))
+    z_c = depth
+    valid = (z_c > 1.0) & (z_c < 49.0)
+    z_c = z_c[valid]
+    x_c = (u[valid] - CX) * z_c / FX
+    y_c = (v[valid] - CY) * z_c / FY
+
+    # Camera pitch (negative = looking down)
+    cam_pitch = np.deg2rad(ac.get("camera_pitch_deg", -10.0))
+    if use_body_tilt:
+        cam_pitch += np.deg2rad(ac.get("pitch_deg", 0.0))
+    # For pitch = -10 deg: alpha = -cam_pitch = +10 deg downward
+    alpha = -cam_pitch
+    ca, sa = np.cos(alpha), np.sin(alpha)
+    fwd = z_c * ca - y_c * sa + MOUNT_FWD
+    rgt = x_c + MOUNT_RGT
+    up = -z_c * sa - y_c * ca + MOUNT_UP
+
+    psi = np.deg2rad(ac["heading_deg"] + ac.get("camera_yaw_deg", 0.0))
+    cp, sp = np.cos(psi), np.sin(psi)
+
+    north = ac["north"] + fwd * cp - rgt * sp
+    east = ac["east"] + fwd * sp + rgt * cp
+    height = ac["height"] + up
+    return north, east, height, z_c
+
+
+def update_map(north, east, height, z_c, ac_h):
+    try:
+        saved = np.load(MAP_FILE)
+        hits = saved["hits"]
+        max_h = saved["max_h"]
+    except FileNotFoundError:
+        hits = np.zeros((N_BINS, E_BINS), dtype=np.int32)
+        max_h = np.zeros((N_BINS, E_BINS), dtype=np.float32)
+
+    # Keep obstacle points above ground (> 1.2 m) and within reasonable range (< 40 m for accuracy)
+    mask = (height > 1.2) & (height < 25.0) & (z_c < 42.0)
+    n_idx = np.floor((north[mask] - N_MIN) / RES).astype(np.int32)
+    e_idx = np.floor((east[mask] - E_MIN) / RES).astype(np.int32)
+    in_bounds = (n_idx >= 0) & (n_idx < N_BINS) & (e_idx >= 0) & (e_idx < E_BINS)
+    n_idx = n_idx[in_bounds]
+    e_idx = e_idx[in_bounds]
+    h_vals = height[mask][in_bounds]
+
+    # Weight nearer measurements higher
+    np.add.at(hits, (n_idx, e_idx), 1)
+    np.maximum.at(max_h, (n_idx, e_idx), h_vals)
+
+    np.savez(MAP_FILE, hits=hits, max_h=max_h)
+    return hits, max_h
+
+
+def print_ascii_map(hits, n_lo=-20, n_hi=22, e_lo=-16, e_hi=18, ac=None, step_m=1.0):
+    # Downsample to step_m
+    print(f"ASCII Map (N={n_hi}..{n_lo}, E={e_lo}..{e_hi}, step={step_m}m):")
+    header = "  N \\ E " + "".join(f"{e:3d}" for e in range(e_lo, e_hi + 1, 2))
+    print(header)
+    for n in np.arange(n_hi, n_lo - 0.01, -step_m):
+        row_chars = []
+        for e in np.arange(e_lo, e_hi + 0.01, step_m):
+            if ac is not None and abs(n - ac["north"]) < step_m * 0.6 and abs(e - ac["east"]) < step_m * 0.6:
+                row_chars.append("A")
+                continue
+            ni0 = max(0, int(round((n - step_m * 0.5 - N_MIN) / RES)))
+            ni1 = min(N_BINS, int(round((n + step_m * 0.5 - N_MIN) / RES)))
+            ei0 = max(0, int(round((e - step_m * 0.5 - E_MIN) / RES)))
+            ei1 = min(E_BINS, int(round((e + step_m * 0.5 - E_MIN) / RES)))
+            cnt = hits[ni0:ni1, ei0:ei1].sum()
+            if cnt >= 25:
+                row_chars.append("#")
+            elif cnt >= 5:
+                row_chars.append("+")
+            elif cnt >= 1:
+                row_chars.append(".")
+            else:
+                row_chars.append(" ")
+        print(f"{n:6.1f}: " + "".join(row_chars))
+
+
+def main():
+    data, ac = get_aircraft_state()
+    print(
+        f"t={data['sim_time']:.2f}s step={data['step']} state={ac['state']} "
+        f"pos=[N={ac['north']:.2f}, E={ac['east']:.2f}, H={ac['height']:.2f}] "
+        f"vel=[vN={ac['velocity_north']:.2f}, vE={ac['velocity_east']:.2f}, vU={ac['velocity_up']:.2f}] "
+        f"hdg={ac['heading_deg']:.1f} roll={ac['roll_deg']:.1f} pitch={ac['pitch_deg']:.1f} "
+        f"dist_goal={ac['distance_to_goal']:.2f} bat={ac['battery_percent']:.1f}%"
+    )
+    if ac.get("other_aircraft"):
+        print("OTHER_AIRCRAFT:", json.dumps(ac["other_aircraft"]))
+    if ac.get("contacts"):
+        print("CONTACTS:", json.dumps(ac["contacts"]))
+
+    if "--scan" in sys.argv:
+        depth = capture_depth()
+        north, east, height, z_c = depth_to_world(depth, ac)
+        hits, max_h = update_map(north, east, height, z_c, ac["height"])
+        # Also print current scan corridor openings by North slices
+        if "--map" in sys.argv:
+            print_ascii_map(hits, ac=ac)
+        if "--slice" in sys.argv:
+            mask = (height > 2.0) & (height < 13.0) & (z_c < 35.0)
+            print("Current scan wall slice (E=-12..+16):")
+            for e in range(-12, 17):
+                m = mask & (east >= e - 0.5) & (east < e + 0.5)
+                if np.any(m):
+                    ns = north[m]
+                    print(f"  E={e:+3d}: N_near={np.percentile(ns,90):6.2f}, N_med={np.median(ns):6.2f}, N_far={np.percentile(ns,10):6.2f} (n={m.sum()})")
+                else:
+                    print(f"  E={e:+3d}: OPEN")
+
+
+if __name__ == "__main__":
+    main()

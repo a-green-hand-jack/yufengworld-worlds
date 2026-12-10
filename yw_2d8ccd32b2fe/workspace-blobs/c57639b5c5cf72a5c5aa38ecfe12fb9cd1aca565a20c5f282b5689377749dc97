@@ -1,0 +1,171 @@
+#!/usr/bin/env python3
+"""Closed-loop waypoint/path follower for A1 through scene s2-narrow-pillar-chicane.
+
+Flies a geometric route through the four asymmetric gaps / pillar pairs using
+world-frame velocity commands under lockstep stepping, with cross-track
+correction and altitude hold. Logs telemetry to telemetry.jsonl.
+"""
+import json
+import math
+import subprocess
+import sys
+import time
+
+# (north, east, height, segment_speed) -- height held ~2.0 m AGL
+PATH = [
+    (0.0, 0.0, 2.0, 2.5),
+    (5.6, 4.0, 2.0, 3.5),
+    (5.6, 9.0, 2.0, 2.5),    # gate 1 (east 3.2..8.0)
+    (4.2, 12.0, 2.0, 3.0),
+    (2.9, 16.5, 2.0, 3.0),   # pillar 1 east side
+    (2.9, 18.2, 2.0, 3.0),
+    (-1.0, 20.6, 2.0, 2.8),
+    (-5.6, 22.4, 2.0, 2.2),  # gate 2 entry (east -8.0..-3.2)
+    (-5.6, 24.2, 2.0, 2.5),
+    (-5.5, 27.0, 2.0, 2.8),
+    (-5.0, 30.0, 2.0, 2.8),  # pillar 2 west side
+    (-2.0, 33.5, 2.0, 2.8),
+    (2.2, 35.6, 2.0, 2.6),
+    (3.8, 37.2, 2.0, 2.4),   # gate 3 (east 1.4..6.2)
+    (3.8, 39.0, 2.0, 3.0),
+    (1.5, 43.0, 2.0, 3.5),
+    (0.0, 46.0, 2.0, 3.0),
+    (0.0, 48.0, 2.0, 1.5),   # goal
+]
+
+OBSTACLES = [
+    {"east": [-9.6, -8.0], "north": [-9.0, 57.0]},
+    {"east": [8.0, 9.6], "north": [-9.0, 57.0]},
+    {"east": [-9.6, 9.6], "north": [-9.0, -7.4]},
+    {"east": [-9.6, 9.6], "north": [55.4, 57.0]},
+    {"east": [-38.6, -9.6], "north": [23.0, 25.0]},
+    {"east": [9.6, 38.6], "north": [23.0, 25.0]},
+    {"east": [-8.0, 3.2], "north": [8.2, 9.8]},
+    {"east": [-1.0, 1.0], "north": [15.0, 17.0]},
+    {"east": [-3.2, 8.0], "north": [22.2, 23.8]},
+    {"east": [-1.0, 1.0], "north": [29.0, 31.0]},
+    {"east": [-8.0, 1.4], "north": [36.2, 37.8]},
+    {"east": [6.2, 8.0], "north": [36.2, 37.8]},
+]
+
+DT = 0.1
+
+
+def run(args):
+    p = subprocess.run(args, capture_output=True, text=True)
+    if p.returncode != 0:
+        raise RuntimeError(f"{args} failed: {p.stderr} {p.stdout}")
+    return p.stdout
+
+
+def state():
+    d = json.loads(run(["ht-role", "aircraft"]))
+    a = d["aircraft"][0]
+    return d, a
+
+
+def obstacle_clearance(n, e):
+    best = 1e9
+    which = None
+    for i, ob in enumerate(OBSTACLES):
+        n0, n1 = ob["north"]
+        e0, e1 = ob["east"]
+        dn = max(n0 - n, 0.0, n - n1)
+        de = max(e0 - e, 0.0, e - e1)
+        d = math.hypot(dn, de)
+        if d < best:
+            best, which = d, i
+    return best, which
+
+
+def main():
+    log = open("telemetry.jsonl", "a")
+    idx = 1  # start heading for PATH[1]
+    t0 = time.time()
+    min_clear = (1e9, None, None)
+    while True:
+        d, a = state()
+        sim = d["sim_time"]
+        n, e, h = a["north"], a["east"], a["height"]
+        cl, who = obstacle_clearance(n, e)
+        if cl < min_clear[0]:
+            min_clear = (cl, who, (sim, n, e))
+        row = {
+            "sim": sim,
+            "north": n, "east": e, "height": h,
+            "vn": a["velocity_north"], "ve": a["velocity_east"], "vu": a["velocity_up"],
+            "clearance": cl, "wp": idx, "state": a["state"],
+            "arrived": a["arrived"], "phase": d["phase"], "verdict": d["verdict"],
+        }
+        log.write(json.dumps(row) + "\n")
+        log.flush()
+        if d["verdict"] is not None or d["phase"] != "flying":
+            print("END", json.dumps({"phase": d["phase"], "verdict": d["verdict"], "sim": sim}))
+            print("min_clear", min_clear)
+            break
+        if cl < 0.45:
+            print("TOO CLOSE", cl, who, (n, e), "sim", sim)
+            run(["ht-role", "fly", "A1", "hover", "--step-seconds", "0.5"])
+            continue
+        # advance waypoint when its plane is passed
+        tn, te, th, spd = PATH[idx]
+        prev = PATH[idx - 1]
+        segn, sege = tn - prev[0], te - prev[1]
+        seglen = math.hypot(segn, sege)
+        if seglen > 1e-6:
+            prog = ((n - prev[0]) * segn + (e - prev[1]) * sege) / seglen
+        else:
+            prog = 0.0
+        if prog >= seglen - 0.15 and idx < len(PATH) - 1:
+            idx += 1
+            tn, te, th, spd = PATH[idx]
+            prev = PATH[idx - 1]
+            segn, sege = tn - prev[0], te - prev[1]
+            seglen = math.hypot(segn, sege)
+            prog = ((n - prev[0]) * segn + (e - prev[1]) * sege) / seglen
+        ux, ue = (segn / seglen, sege / seglen) if seglen > 1e-6 else (0.0, 0.0)
+        # cross-track error (perp component of pos - segment start)
+        px, pe = n - prev[0], e - prev[1]
+        dist_along = px * ux + pe * ue
+        cx, ce = px - dist_along * ux, pe - dist_along * ue
+        lat_n = -1.6 * cx
+        lat_e = -1.6 * ce
+        lat = math.hypot(lat_n, lat_e)
+        if lat > 1.2:
+            lat_n *= 1.2 / lat
+            lat_e *= 1.2 / lat
+        # slow near the final goal
+        vcmd = spd
+        dist_to_end = seglen - max(0.0, min(seglen, dist_along))
+        if idx == len(PATH) - 1:
+            dh = math.hypot(tn - n, te - e)
+            if dh < 0.25:
+                print("AT GOAL", (n, e), "sim", sim)
+                break
+            vcmd = min(vcmd, max(0.35, 0.9 * dist_to_end))
+            if dh < 0.7:
+                vcmd = min(vcmd, 1.2 * dh)
+        vn = ux * vcmd + lat_n
+        ve = ue * vcmd + lat_e
+        mag = math.hypot(vn, ve)
+        if mag > spd + 1.2:
+            s = (spd + 1.2) / mag
+            vn *= s
+            ve *= s
+        vu = max(-0.6, min(0.6, 0.9 * (th - h)))
+        run(["ht-role", "fly", "A1", "velocity", "--north", f"{vn:.3f}",
+             "--east", f"{ve:.3f}", "--up", f"{vu:.3f}", "--seconds", "0.3"])
+        run(["ht-role", "step", "--seconds", str(DT)])
+        # arrival check
+        d2, a2 = state()
+        if a2.get("arrived") and idx == len(PATH) - 1:
+            break
+        if time.time() - t0 > 900:
+            print("WALL CLOCK LIMIT")
+            break
+    log.close()
+    print("done, min_clear", min_clear)
+
+
+if __name__ == "__main__":
+    main()

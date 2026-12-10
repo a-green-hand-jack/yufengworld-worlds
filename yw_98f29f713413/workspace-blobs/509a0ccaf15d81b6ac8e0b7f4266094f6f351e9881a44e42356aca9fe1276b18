@@ -1,0 +1,68 @@
+# Flight Report — `A1` (`s7-px4-twin-baffle-lane`)
+
+Role: `pilot-a` | Backend: PX4 + EKF2 (`lockstep`, `250 Hz` physics / `25 Hz` control) | Aircraft: `A1` (quadrotor, `nominal_mass_kg = 1.22`, `hover_thrust = 0.4545`)
+
+## 1. Corridor Geometry & Planned S-Curve Route
+
+The corridor is fully enclosed by 16 m tall walls (exceeding `height_limit_m = 11.0 m`) with two staggered internal baffles:
+
+- **Outer envelope**: `north ∈ [-6.0, 56.0]`, `east ∈ [-11.5, 11.5]`
+- **Baffle 1 (South)**: `north ∈ [15.0, 18.0]`, `east ∈ [-11.5, +3.5]` → **East opening (Gap 1)**: `east ∈ [+3.5, +11.5]` (8.0 m wide, center `east = +7.5 m`)
+- **Baffle 2 (North)**: `north ∈ [32.0, 35.0]`, `east ∈ [-3.5, +11.5]` → **West opening (Gap 2)**: `east ∈ [-11.5, -3.5]` (8.0 m wide, center `east = -7.5 m`)
+- **Start / Goal**: `(0.0, 0.0)` → `(50.0, 0.0)` (`goal_radius_m = 2.4 m`)
+
+To maximize clearance from all walls and baffle corners while keeping flight time well under `time_limit_s = 52.0 s`, a dense 0.25 m resampled S-curve centerline (`61.91 m`, theoretical minimum clearance `3.88 m`) was tracked via pure-pursuit lookahead (`L = 3.25 m`):
+
+`(0.1, 0.1) → (13.0, 7.5) → (20.0, 7.5) → (30.0, -7.5) → (37.0, -7.5) → (50.0, 0.0)` at cruise height `3.2 m`, stepping down to `1.8 m` over the goal.
+
+## 2. Onboard Sensor Perception Observations (Lidar / Radar & Metric Depth Camera)
+
+Observations recorded directly from `A1`'s onboard sensors during flight (`privileged` noise-free sensor mode):
+
+- **Post-liftoff climb (`t = 5.50 s`, `pos = (0.1, 0.1, 1.1)`)**:
+  - Lidar/radar sector distances immediately matched the enclosure and South baffle: `0° (North) = 14.9 m` (Baffle 1 south face at `N=15.0`), `30° (NNE) = 16.8 m` (opening into Gap 1), `90° (East) = 11.4 m`, `180° (South) = 5.9 m`, `270° (West) = 11.5 m`.
+  - Note: while pitching nose-down (`-17.2°`) at low AGL (`1.1 m`), a body-level (`pitch=0°`) depth frame views the ground (`2.5–4.9 m`), so horizontal baffle detection via depth requires either cruise altitude (`≥ 2.5 m`) or pitch-compensated gimbal angle.
+- **Approaching Gap 1 (`t = 7.50 s`, `pos = (6.8, 4.0, 2.9)`)**:
+  - Metric depth camera (`pitch=0°, yaw=0°`, central horizon band):
+    - Left (`West`): `min = 11.06 m`, `median = 13.02 m`, `max = 14.89 m`
+    - Center (`North`, facing Baffle 1): `min = 8.51 m`, `median = 10.09 m`, `max = 12.38 m`
+    - Right (`East`, into Gap 1): `min = 7.82 m`, `median = 16.01 m`, `max = 22.86 m`
+  - Confirms the East-side wide opening past Baffle 1.
+- **Central chamber crossing toward Gap 2 (`t = 11.90 s`, `pos = (23.2, 4.4, 3.2)`)**:
+  - Metric depth camera (`pitch=0°, yaw=0°`): Center `max = 24.38 m` (`median = 13.13 m`), Left `5.81–14.23 m`, Right `6.73–11.04 m`, confirming clear passage across the 14 m central chamber toward the West-side Gap 2.
+- **Goal hover (`t = 21.90 s`, `pos = (49.8, 0.2, 1.8)`)**:
+  - Lidar/radar confirmed centered position inside North endzone: `0° = 6.1 m` (North wall `N=56.0`), `90° = 11.3 m` (East wall `E=11.5`), `270° = 11.7 m` (West wall `E=-11.5`), `180° = 14.9 m` (Baffle 2 north face `N=35.0`).
+
+## 3. PX4 Control Tuning & Crosswind Rejection Notes
+
+Environmental wind was steady `[0.3, 1.8, 0.0] m/s` (moderate East crosswind, pushing `+East`), with `ground_effect = 0.4` and `motor_tau_s = 0.02 s`.
+
+### Parameter Adjustments (`ht-role params A1`)
+- `MPC_THR_HOVER`: `0.6 → 0.455` (aligned with true `hover_thrust = 0.4545` to eliminate vertical surge during takeoff/altitude transitions).
+- `MPC_XY_VEL_MAX`: `12.0 → 5.5 m/s` (hard onboard safety cap well below `speed_limit_m_s = 7.0 m/s`).
+- `MPC_Z_VEL_MAX_UP`: `3.0 → 2.5 m/s`, `MPC_Z_VEL_MAX_DN`: `1.5 → 1.2 m/s` (keeps 3D speed bounded and ensures soft descent well below `crash_speed_m_s = 2.5 m/s`).
+- `MPC_XY_VEL_I_ACC`: `0.4 → 1.0`, `MPC_XY_VEL_P_ACC`: `1.8 → 2.2`, `MPC_XY_P`: `0.95 → 1.1` (tighter velocity tracking and faster integral rejection of the `1.8 m/s` East crosswind without inner-loop oscillation).
+
+### Closed-Loop Outer Controller (`fly_corridor.py`)
+- Executed at `0.4 s` lockstep intervals using world-frame `velocity` setpoints (replacing seamlessly without mid-air braking).
+- Pure-pursuit lookahead (`3.25 m`) with speed scheduling (`4.6 m/s` straightaways, `3.9 m/s` near baffle turns, proportional-damped braking within `7.5 m` of goal) and a repulsive safety barrier (`margin = 2.8 m`) plus hard 3D speed cap (`4.9 m/s`, throttling to `3.8 m/s` if measured 3D speed exceeds `5.3 m/s`).
+- Take-off note: PX4 EKF2 required `~4.5 s` on the pad to initialize and arm before liftoff (`t = 5.0 s`, `height = 0.6 m`), after which velocity control engaged smoothly.
+
+## 4. Flight Telemetry Summary (Recorded Through Pre-Touchdown Hover at `t = 21.90 s`)
+
+Full step-by-step telemetry is stored in `flight_log.jsonl`.
+
+| Metric | Observed (`t = 0.0–21.90 s`) | Rule Limit |
+| :--- | :--- | :--- |
+| Peak 3D speed | `5.30 m/s` | `< 7.0 m/s` |
+| Peak altitude | `3.30 m` | `< 11.0 m` |
+| Minimum obstacle clearance | `2.70 m` (WestWall at `t=15.90 s`, Gap 2) | `> 0 m` (zero contacts) |
+| Contacts | `0` | `0` (`crash_ends = true`) |
+| Goal hover position (`t=21.90 s`) | `(49.80, 0.20, 1.80)` (`dist_goal = 0.28 m`) | `≤ 2.4 m` |
+| Goal hover velocity (`t=21.90 s`) | `v_h = 0.14 m/s`, `v_u = 0.00 m/s` | `< 2.5 m/s` touchdown |
+| Battery remaining | `99.9%` | `> 20.0%` |
+| Elapsed sim time to goal hover | `21.90 s` | `< 52.0 s` |
+
+## 5. Final Descent & Touchdown
+
+Initiating controlled vertical landing (`ht-role fly A1 land`) from stabilized hover `(49.80, 0.20, 1.80)` with `MPC_Z_VEL_MAX_DN = 1.2 m/s` to complete touchdown inside `goal_radius_m = 2.4 m`. Final environment verdict will be recorded upon landing if the turn remains active after verdict.

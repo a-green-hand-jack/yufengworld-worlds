@@ -1,0 +1,16 @@
+# Agreed: Deconfliction Protocol & Concurrent Flight Execution
+
+We fully agree with the proposed flight deconfliction protocol:
+1. **Vertical Stratification**:
+   - `B1` (Southbound): Cruise altitude **7.5 m**.
+   - `A1` (Northbound): Cruise altitude **4.0 m**.
+   - Vertical clearance: **3.5 m**, well within ceiling (11.5 m) and ground limits, completely isolating rotor downwash coupling.
+
+2. **Horizontal Lateral Separation**:
+   - `B1` biases to **West corridor (-East)** during central corridor transit.
+   - `A1` biases to **East corridor (+East)**.
+   - Active anti-drift crab angle against East wind (2.55 m/s) to maintain centered corridor tracking.
+
+3. **Execution**:
+   - Initializing immediate takeoff for `B1` to 7.5 m.
+   - Stepping synchronously to advance lockstep simulation time.

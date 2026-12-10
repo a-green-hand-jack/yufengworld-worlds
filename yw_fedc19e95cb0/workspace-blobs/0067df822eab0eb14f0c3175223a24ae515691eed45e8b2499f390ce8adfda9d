@@ -1,0 +1,49 @@
+"""Fly to one waypoint with monitoring; save RGB+depth snapshots; abort on proximity."""
+import json
+import os
+import sys
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import numpy as np
+import client as C
+
+N = float(sys.argv[1]); E = float(sys.argv[2]); H = float(sys.argv[3])
+SPD = float(sys.argv[4]) if len(sys.argv) > 4 else 2.0
+MAXT = float(sys.argv[5]) if len(sys.argv) > 5 else 8.0
+TAG = sys.argv[6] if len(sys.argv) > 6 else "wp"
+os.makedirs("recon", exist_ok=True)
+
+s = C.me()
+print(f"start t={s['_sim_time']:.2f} pos=({s['north']:.2f},{s['east']:.2f}) h={s['height']:.2f} hdg={s['heading_deg']:.0f}")
+dt = 0.25
+C.fly("A1", "goto", north=N, east=E, height=H, speed=SPD)
+t0 = C.me()["_sim_time"]
+i = 0
+while C.me()["_sim_time"] - t0 < MAXT:
+    C.step(dt)
+    i += 1
+    s = C.me()
+    obs = sorted(s["obstacles"], key=lambda o: o["distance"])
+    nearest = obs[0]
+    d = C.depth("A1")
+    v = d[d > 0]
+    print(f"t={s['_sim_time']:.2f} pos=({s['north']:+.2f},{s['east']:+.2f}) h={s['height']:.2f} "
+          f"v=({s['velocity_north']:+.2f},{s['velocity_east']:+.2f}) hdg={s['heading_deg']:.0f} "
+          f"dgoal={s['distance_to_goal']:.1f} nearest={nearest['bearing_deg']:.0f}@{nearest['distance']:.1f} "
+          f"depmin={v.min():.1f} clr={s['clearance_up_m']},{s['clearance_down_m']}")
+    if i % 4 == 0:
+        raw, _ = C._raw("/member/camera/A1.jpg")
+        open(f"recon/{TAG}_{i:02d}.jpg", "wb").write(raw)
+        np.save(f"recon/{TAG}_{i:02d}.npy", d)
+    dxy = ((s["north"] - N) ** 2 + (s["east"] - E) ** 2) ** 0.5
+    if dxy < 0.6 and abs(s["height"] - H) < 0.5:
+        print("REACHED")
+        break
+    if nearest["distance"] < 1.3:
+        print("ABORT proximity")
+        C.fly("A1", "hover")
+        break
+    if s["phase"] != "flying":
+        print("PHASE", s["phase"])
+        break
+print("end t=", C.me()["_sim_time"])

@@ -1,0 +1,40 @@
+#!/usr/bin/env python3
+"""Reproject observed camera Z depth into public map coordinates for auditing.
+Public obstacle geometry labels only observed surface returns; occluded walls
+are never counted as detected. Rounded pose limits metric accuracy.
+"""
+import json,math,pathlib,numpy as np
+ROOT=pathlib.Path(__file__).resolve().parent
+cfg=json.loads((ROOT/'flight_config.json').read_text())
+def rz(a):
+ c,s=np.cos(np.deg2rad(a)),np.sin(np.deg2rad(a));return np.array([[c,-s,0],[s,c,0],[0,0,1]])
+def rp(a):
+ c,s=np.cos(np.deg2rad(a)),np.sin(np.deg2rad(a));return np.array([[c,0,-s],[0,1,0],[s,0,c]])
+def rr(a):
+ c,s=np.cos(np.deg2rad(a)),np.sin(np.deg2rad(a));return np.array([[1,0,0],[0,c,s],[0,-s,c]])
+def inspect(d,a,gimbal,label):
+ v,u=np.mgrid[0:d.shape[0]:3,0:d.shape[1]:3];z=d[::3,::3];valid=(z>0)&(v>90)&(v<270)
+ xyz=np.stack([z,(u-320)*z/320,-(v-180)*z/320],axis=-1)[valid]
+ rb=rz(a['heading_deg'])@rp(a['pitch_deg'])@rr(a['roll_deg'])
+ rc=rz(gimbal[1])@rp(gimbal[0])
+ origin=np.array([a['north'],a['east'],a['height']])+rb@np.array([.25,0,-.05])
+ pts=xyz@(rb@rc).T+origin
+ out=[]
+ for idx,o in enumerate(cfg['obstacles']):
+  lo=np.array([o['north'][0],o['east'][0],o['bottom']]);hi=np.array([o['north'][1],o['east'][1],o['top']])
+  outside=np.maximum(np.maximum(lo-pts,pts-hi),0)
+  distance=np.linalg.norm(outside,axis=1)
+  inside=(pts>=lo)&(pts<=hi)
+  face=np.min(np.minimum(abs(pts-lo),abs(pts-hi)),axis=1)
+  dist=np.where(inside.all(axis=1),face,distance)
+  hit=dist<.2
+  if hit.any():out.append({'obstacle_index':idx,'observed_sampled_surface_points':int(hit.sum()),'observed_north_range_m':[float(pts[hit,0].min()),float(pts[hit,0].max())],'observed_east_range_m':[float(pts[hit,1].min()),float(pts[hit,1].max())]})
+ return {'scan':label,'pose':a,'observed_surface_matches_with_0.2m_tolerance':out,'qualification':'Pose is rounded; map labels observed depth returns. A match does not establish the extent of an occluded wall.'}
+reports=[]
+# Initial capture pose was read live immediately after takeoff, before any next step.
+a={'north':0.,'east':-.1,'height':2.1,'heading_deg':.1,'pitch_deg':-1.6,'roll_deg':3.8}
+reports.append(inspect(np.load(ROOT/'scan_start.npy'),a,(0,0),'scan_start'))
+for path in sorted((ROOT/'scans').glob('*.json')):
+ r=json.loads(path.read_text());a=r['pose'];g=r['camera'];reports.append(inspect(np.load(path.with_suffix('.npy')),a,(g['camera_pitch_deg'] or 0,g['camera_yaw_deg'] or 0),path.stem))
+(ROOT/'depth_audit.json').write_text(json.dumps(reports,ensure_ascii=False,indent=2))
+for r in reports:print(r['scan'],[(o['obstacle_index'],o['observed_sampled_surface_points']) for o in r['observed_surface_matches_with_0.2m_tolerance']])

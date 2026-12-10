@@ -1,0 +1,118 @@
+#!/opt/hutian/venv/bin/python
+"""Closed-loop deck landing for A1 (lockstep). State persists across runs in state.json."""
+import argparse, contextlib, io, json, math, os, sys
+from hutian.repo_graph.worker_cli import main as _cli
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+STATE = os.path.join(HERE, 'state.json')
+LOG = os.path.join(HERE, 'log.jsonl')
+
+
+def call(*args):
+    old = sys.argv
+    sys.argv = ['ht-role'] + [str(a) for a in args]
+    buf = io.StringIO()
+    try:
+        with contextlib.redirect_stdout(buf):
+            try:
+                _cli()
+            except SystemExit:
+                pass
+    finally:
+        sys.argv = old
+    out = buf.getvalue().strip()
+    try:
+        return json.loads(out)
+    except ValueError:
+        return {'raw': out}
+
+
+def clip(x, m):
+    return max(-m, min(m, x))
+
+
+def cap(n, e, m):
+    s = math.hypot(n, e)
+    if s > m:
+        return n * m / s, e * m / s
+    return n, e
+
+
+ap = argparse.ArgumentParser()
+ap.add_argument('--until', type=float, required=True)
+ap.add_argument('--dt', type=float, default=0.1)
+ap.add_argument('--hold-height', type=float, default=3.0)
+ap.add_argument('--descend', action='store_true')
+ap.add_argument('--kp', type=float, default=1.2)
+ap.add_argument('--ki', type=float, default=0.4)
+ap.add_argument('--lead', type=float, default=0.3)
+ap.add_argument('--vmax', type=float, default=6.0)
+ap.add_argument('--sink', type=float, default=0.8)
+a = ap.parse_args()
+
+st = {'gprev': None, 'tprev': None, 'vg': [0.0, 0.0], 'int': [0.0, 0.0], 'ok': 0, 'mode': 'track'}
+if os.path.exists(STATE):
+    st.update(json.load(open(STATE)))
+log = open(LOG, 'a')
+
+while True:
+    d = call('aircraft')
+    if 'aircraft' not in d:
+        print('bad status', d); break
+    ac = d['aircraft'][0]
+    t = d['sim_time']
+    if d.get('verdict') or d.get('phase') != 'flying':
+        print('END', json.dumps({k: d.get(k) for k in ('phase', 'verdict', 'sim_time')})); break
+    g = ac['goal']; n, e, h = ac['north'], ac['east'], ac['height']
+    vn, ve = ac['velocity_north'], ac['velocity_east']
+    # deck velocity estimate: low-passed finite difference of the reported goal
+    if st['gprev'] is not None and t > st['tprev'] + 1e-6:
+        ddt = t - st['tprev']
+        raw = [(g[0] - st['gprev'][0]) / ddt, (g[1] - st['gprev'][1]) / ddt]
+        al = min(1.0, ddt / 0.4)
+        st['vg'] = [st['vg'][i] + al * (raw[i] - st['vg'][i]) for i in (0, 1)]
+    st['gprev'], st['tprev'] = g, t
+    vg = st['vg']
+    en = g[0] + vg[0] * a.lead - n
+    ee = g[1] + vg[1] * a.lead - e
+    err = math.hypot(g[0] - n, g[1] - e)
+    rel = math.hypot(vn - vg[0], ve - vg[1])
+    agl = ac.get('agl_m'); cd = ac.get('clearance_down_m')
+    near = err < 3.0
+    if near:
+        st['int'] = [clip(st['int'][0] + a.ki * en * a.dt, 2.5), clip(st['int'][1] + a.ki * ee * a.dt, 2.5)]
+    cn, ce = cap(a.kp * en, a.kp * ee, 4.5)
+    un, ue = cap(vg[0] + cn + st['int'][0], vg[1] + ce + st['int'][1], a.vmax)
+    st['ok'] = st['ok'] + 1 if (err < 0.5 and rel < 0.6) else 0
+    hgt = agl if agl is not None else h
+    up = clip(1.5 * (a.hold_height - hgt), 1.5)
+    if a.descend:
+        if st['mode'] == 'track' and st['ok'] >= 8:
+            st['mode'] = 'descend'
+        if st['mode'] == 'descend':
+            if err > 1.0 and hgt > 1.0:
+                st['mode'] = 'track'; st['ok'] = 0
+            else:
+                up = -a.sink if hgt > 0.8 else -0.5
+    rec = {'t': t, 'pos': [n, e, h], 'agl': agl, 'cd': cd, 'goal': g, 'vg': [round(x, 3) for x in vg], 'err': round(err, 3),
+           'rel': round(rel, 3), 'cmd': [round(un, 2), round(ue, 2), round(up, 2)], 'mode': st['mode'], 'state': ac['state'],
+           'vel': [vn, ve, ac['velocity_up']], 'rp': [ac['roll_deg'], ac['pitch_deg']], 'dist': ac['distance_to_goal'],
+           'arrived': ac['arrived'], 'int': [round(x, 3) for x in st['int']]}
+    log.write(json.dumps(rec) + '\n'); log.flush()
+    if t >= a.until - 1e-6:
+        break
+    if ac['state'] == 'landed' and t > 3:
+        r = call('step', '--seconds', a.dt)
+        print('landed step', json.dumps(r)); continue
+    if a.descend and st['mode'] == 'descend' and hgt < 0.25 and err < 1.4:
+        st['mode'] = 'land'
+    if st['mode'] == 'land':
+        r = call('fly', 'A1', 'land', '--step-seconds', a.dt)
+    else:
+        r = call('fly', 'A1', 'velocity', '--north', round(un, 3), '--east', round(ue, 3), '--up', round(up, 3),
+                 '--seconds', 1.0, '--step-seconds', a.dt)
+    if r.get('events') or not r.get('accepted', True) or 'raw' in r:
+        print('t=%.2f' % t, json.dumps(r))
+    json.dump(st, open(STATE, 'w'))
+json.dump(st, open(STATE, 'w'))
+print(json.dumps(rec))

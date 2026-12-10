@@ -1,0 +1,54 @@
+#!/usr/bin/env python3
+import json
+import math
+import subprocess
+import sys
+from pathlib import Path
+
+LOG_PATH = Path("/hutian/repo/scans/flight_log.jsonl")
+LOG_PATH.parent.mkdir(parents=True, exist_ok=True)
+
+
+def main():
+    out = subprocess.check_output(["ht-role", "aircraft"], text=True)
+    data = json.loads(out)
+    with LOG_PATH.open("a") as f:
+        f.write(json.dumps(data) + "\n")
+
+    ac = data["aircraft"][0]
+    t = data["sim_time"]
+    n, e, h = ac["north"], ac["east"], ac["height"]
+    vn, ve, vu = ac["velocity_north"], ac["velocity_east"], ac["velocity_up"]
+    spd = math.sqrt(vn * vn + ve * ve + vu * vu)
+    print(
+        f"t={t:.2f}s step={data['step']} state={ac['state']} "
+        f"pos=({n:.2f}, {e:.2f}, H={h:.2f}, agl={ac.get('agl_m')}) "
+        f"vel=({vn:+.2f}, {ve:+.2f}, {vu:+.2f}) |v|={spd:.2f} "
+        f"hdg={ac['heading_deg']:.1f} dist_goal={ac['distance_to_goal']:.2f} "
+        f"cmd={ac.get('command')}"
+    )
+    if ac.get("contacts"):
+        print("  CONTACTS:", ac["contacts"])
+    if ac.get("other_aircraft"):
+        print("  OTHER:", ac["other_aircraft"])
+    obs = {int(round(o["bearing_deg"])): o for o in ac.get("obstacles", [])}
+    parts = []
+    for b in range(0, 360, 30):
+        if b in obs:
+            o = obs[b]
+            parts.append(f"{b:3d}°:{o['distance']:4.1f}m(z{o['rises_to']:.0f})")
+    print("  LIDAR:", "  ".join(parts))
+    # Print cardinal clearances
+    dN = obs.get(0, {}).get("distance")
+    dE = obs.get(90, {}).get("distance")
+    dS = obs.get(180, {}).get("distance")
+    dW = obs.get(270, {}).get("distance")
+    print(f"  CARDINAL: N={dN} E={dE} S={dS} W={dW}")
+    if dE is not None and dW is not None:
+        print(f"    E-W sum={dE+dW:.2f}m, center_shift_E={(dE-dW)/2:+.2f}m")
+    if dN is not None and dS is not None:
+        print(f"    N-S sum={dN+dS:.2f}m, center_shift_N={(dN-dS)/2:+.2f}m")
+
+
+if __name__ == "__main__":
+    main()

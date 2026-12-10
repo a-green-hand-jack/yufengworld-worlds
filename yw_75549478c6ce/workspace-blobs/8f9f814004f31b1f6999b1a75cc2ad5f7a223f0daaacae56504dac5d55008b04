@@ -1,0 +1,43 @@
+import subprocess,json,math,numpy as np
+import ctypes
+_lib=ctypes.CDLL('libgdk_pixbuf-2.0.so.0')
+_lib.gdk_pixbuf_new_from_file.argtypes=[ctypes.c_char_p,ctypes.c_void_p]
+_lib.gdk_pixbuf_new_from_file.restype=ctypes.c_void_p
+for _f in ['width','height','rowstride','n_channels']:
+ fn=getattr(_lib,'gdk_pixbuf_get_'+_f);fn.argtypes=[ctypes.c_void_p];fn.restype=ctypes.c_int
+_lib.gdk_pixbuf_get_pixels.argtypes=[ctypes.c_void_p]
+_lib.gdk_pixbuf_get_pixels.restype=ctypes.POINTER(ctypes.c_ubyte)
+def read_rgb(path):
+ pix=_lib.gdk_pixbuf_new_from_file(path.encode(),None)
+ w,h,stride,ch=[getattr(_lib,'gdk_pixbuf_get_'+f)(pix) for f in ['width','height','rowstride','n_channels']]
+ return np.ctypeslib.as_array(_lib.gdk_pixbuf_get_pixels(pix),(h*stride,)).reshape(h,stride)[:,:w*ch].reshape(h,w,ch).copy()
+from pathlib import Path
+
+def call(args):
+ return json.loads(subprocess.check_output(['ht-role']+args,text=True))
+def sense(label='latest'):
+ s=call(['aircraft']); a=s['aircraft'][0]
+ call(['camera','A1','--pitch','0','--yaw','0','--output',f'/tmp/{label}.jpg','--depth',f'/tmp/{label}.npy'])
+ rgb=read_rgb(f'/tmp/{label}.jpg'); d=np.load(f'/tmp/{label}.npy')
+ mask=(rgb[:,:,0]>150)&(rgb[:,:,1]>65)&(rgb[:,:,1]<190)&(rgb[:,:,2]<90)&(rgb[:,:,0]>rgb[:,:,1]*1.2)&(d>0)
+ yy,xx=np.nonzero(mask)
+ yaw,pitch,roll=np.deg2rad([a['heading_deg'],a['pitch_deg'],a['roll_deg']]); cy,sy,cp,sp,cr,sr=np.cos(yaw),np.sin(yaw),np.cos(pitch),np.sin(pitch),np.cos(roll),np.sin(roll)
+ R=np.array([[cy*cp,-sy*cr+cy*sp*sr,-cy*sp*cr-sy*sr],[sy*cp,cy*cr+sy*sp*sr,-sy*sp*cr+cy*sr],[sp,-cp*sr,cp*cr]])
+ pos=np.array([a['north'],a['east'],a['height']])
+ if len(xx):
+  dep=d[yy,xx]; pts=np.stack([dep+.25,(xx-320)/320*dep,-(yy-180)/320*dep-.05],axis=1)@R.T+pos
+  good=pts[(pts[:,0]>a['north']+.8)]
+  gates=[]
+  if len(good):
+   # Orange gate bars have nearly common north coordinates; cluster in one-metre bins.
+   ns=np.round(good[:,0]).astype(int)
+   for n in sorted(set(ns)):
+    q=good[abs(good[:,0]-n)<.65]
+    if len(q)<20: continue
+    gates.append({'n':float(np.median(q[:,0])),'e_bounds':np.percentile(q[:,1],[1,99]).round(3).tolist(),'h_bounds':np.percentile(q[:,2],[1,99]).round(3).tolist(),'pixels':len(q)})
+ else:gates=[]
+ out={'time':s['sim_time'],'phase':s['phase'],'verdict':s['verdict'],'a':a,'gates':gates}
+ Path(f'flight/{label}.json').write_text(json.dumps(out,indent=2))
+ print(json.dumps(out))
+ return out
+if __name__=='__main__':sense()

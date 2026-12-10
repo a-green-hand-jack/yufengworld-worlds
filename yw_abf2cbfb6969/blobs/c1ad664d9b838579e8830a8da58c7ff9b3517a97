@@ -1,0 +1,103 @@
+"""Locate the facing wall and the gate opening in it from one depth frame (camera frame only)."""
+import numpy as np
+
+
+def _runs(mask):
+    """Contiguous True runs of a 1D bool array as (start, end_exclusive)."""
+    out, start = [], None
+    for i, m in enumerate(mask):
+        if m and start is None:
+            start = i
+        if not m and start is not None:
+            out.append((start, i)); start = None
+    if start is not None:
+        out.append((start, len(mask)))
+    return out
+
+
+def measure(d, zmin=1.0, zmax=40.0, stride=2, expect=None):
+    H, W = d.shape
+    v, u = np.mgrid[0:H:stride, 0:W:stride]
+    z = d[::stride, ::stride].astype(float)
+    ok = z > 0.3
+    xr = (u - 320.0) / 320.0
+    yd = (v - 180.0) / 320.0
+    x = xr * z
+    y = yd * z
+    if expect is not None:
+        zmin, zmax = max(zmin, expect - 2.0), expect + 2.0
+    inr = ok & (z > zmin) & (z < zmax)
+    if inr.sum() < 500:
+        return None
+    edges = np.arange(zmin, zmax + 0.25, 0.25)
+    hist, _ = np.histogram(z[inr], bins=edges)
+    sm = hist[:-1] + hist[1:]
+    thr = max(0.05 * ok.sum(), 400)
+    idx = np.where(sm > thr)[0]
+    if len(idx) == 0:
+        return None
+    j = int(np.argmax(sm))
+    D0 = edges[j] + 0.25
+    a, b, c = D0, 0.0, 0.0
+    tol = max(0.5, 0.06 * D0)
+    for it in range(3):
+        sel = ok & (np.abs(z - (a + b * x + c * y)) < tol)
+        if sel.sum() < 300:
+            return None
+        A = np.c_[np.ones(sel.sum()), x[sel], y[sel]]
+        a, b, c = np.linalg.lstsq(A, z[sel], rcond=None)[0]
+        tol = max(0.35, 0.04 * D0)
+    n = np.array([-b, -c, 1.0]); nn = np.linalg.norm(n); n /= nn
+    dn = a / nn
+    ex = np.array([1.0, 0, 0]); ey = np.array([0, 1.0, 0])
+    er = ex - ex.dot(n) * n; er /= np.linalg.norm(er)
+    eu = -(ey - ey.dot(n) * n - ey.dot(er) * er); eu /= np.linalg.norm(eu)
+    ndot = n[0] * xr + n[1] * yd + n[2]
+    t = dn / np.maximum(ndot, 1e-3)          # z of the ray's hit on the wall plane
+    s = t * (xr * er[0] + yd * er[1] + er[2])
+    h = t * (xr * eu[0] + yd * eu[1] + eu[2])
+    wtol = max(0.5, 0.05 * dn)
+    wall = ok & (np.abs(z - t) < wtol)
+    opn = ok & (z > t + 1.2)
+    res = {'d': float(dn), 'yaw_deg': float(np.degrees(np.arctan(b))), 'tilt_deg': float(np.degrees(np.arctan(c))),
+           'n_wall': int(wall.sum()), 'n_open': int(opn.sum()), 's': None, 'h': None}
+    bs = 0.1
+    se = np.arange(-9, 9 + bs, bs); he = np.arange(-8, 9 + bs, bs)
+    Go, _, _ = np.histogram2d(s[opn], h[opn], bins=[se, he])
+    Gw, _, _ = np.histogram2d(s[wall], h[wall], bins=[se, he])
+    # rows where nearly everything is open are above the wall: drop them
+    ro = Go.sum(0); rw = Gw.sum(0)
+    sky = (ro + rw > 20) & (ro > 0.85 * (ro + rw)) & (ro > 0.7 * ro.max())
+    Go[:, sky] = 0
+    co = Go.sum(1); cw = Gw.sum(1)
+    tot = co + cw
+    colopen = (tot >= 4) & (co > 0.45 * tot)
+    # close 1-bin gaps
+    for i in range(1, len(colopen) - 1):
+        if not colopen[i] and colopen[i - 1] and colopen[i + 1]:
+            colopen[i] = True
+    runs = [r for r in _runs(colopen) if 1.0 <= (r[1] - r[0]) * bs <= 4.5]
+    if not runs:
+        res['col_runs'] = [(float(se[r[0]]), float(se[r[1]])) for r in _runs(colopen)]
+        return res
+    r = max(runs, key=lambda r: co[r[0]:r[1]].sum())
+    slo, shi = float(se[r[0]]), float(se[r[1]])
+    res['s'] = (slo, shi, 0.5 * (slo + shi))
+    k0, k1 = r[0] + 2, r[1] - 2
+    po = Go[k0:k1].sum(0); pw = Gw[k0:k1].sum(0)
+    pt = po + pw
+    bar = (pt >= 3) & (pw > 0.5 * pt)
+    free = (pt >= 3) & (po >= 0.5 * pt)
+    res['bars'] = [(round(float(he[q[0]]), 2), round(float(he[q[1]]), 2)) for q in _runs(bar)]
+    cands = []
+    for q in _runs(free):
+        below = bar[max(q[0] - 3, 0):q[0]].any()
+        above = bar[q[1]:q[1] + 3].any()
+        hgt = (q[1] - q[0]) * bs
+        if below and above and 1.0 <= hgt <= 5.0:
+            cands.append((hgt, float(he[q[0]]), float(he[q[1]])))
+    res['free'] = [(round(float(he[q[0]]), 2), round(float(he[q[1]]), 2)) for q in _runs(free)]
+    if cands:
+        _, hlo, hhi = max(cands)
+        res['h'] = (hlo, hhi, 0.5 * (hlo + hhi))
+    return res

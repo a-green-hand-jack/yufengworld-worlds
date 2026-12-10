@@ -1,0 +1,27 @@
+"""Project a depth map (Z-depth, metres) to a top-down list of obstacle points.
+usage: topdown.py DEPTH.npy NORTH EAST HEADING_DEG CAM_YAW CAM_PITCH HEIGHT"""
+import sys, numpy as np
+d = np.load(sys.argv[1]); n0, e0, hdg, cyaw, cpitch, h = map(float, sys.argv[2:8])
+fx = fy = 320.0; cx, cy = 320.0, 180.0
+H, W = d.shape
+r, c = np.mgrid[0:H, 0:W]
+z = d; x = (c - cx) * z / fx; y = (r - cy) * z / fy   # cam: x right, y down, z fwd
+p = np.radians(cpitch)
+fwd = z * np.cos(p) - y * np.sin(p)
+up = z * np.sin(p) - y * np.cos(p)
+yaw = np.radians(hdg + cyaw)
+N = n0 + fwd * np.cos(yaw) - x * np.sin(yaw)
+E = e0 + fwd * np.sin(yaw) + x * np.cos(yaw)
+Z = h + up
+m = (z > 0.2) & (Z > 0.8) & (z < 49)
+N, E, Z = N[m], E[m], Z[m]
+# occupancy grid, 1 m cells
+grid = {}
+for a, b, zz in zip(np.round(N).astype(int), np.round(E).astype(int), Z):
+    grid[(a, b)] = max(grid.get((a, b), 0), zz)
+ns = [k[0] for k in grid]; es = [k[1] for k in grid]
+if not grid: print("nothing"); sys.exit()
+print("east from", min(es), "to", max(es))
+for a in range(max(ns), min(ns) - 1, -1):
+    row = ''.join('#' if (a, b) in grid else '.' for b in range(min(es), max(es) + 1))
+    print('%4d %s' % (a, row))

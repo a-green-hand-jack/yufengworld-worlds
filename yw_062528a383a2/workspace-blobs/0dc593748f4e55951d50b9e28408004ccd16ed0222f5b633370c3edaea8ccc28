@@ -1,0 +1,232 @@
+"""Local lockstep pose estimation, stereo projection and velocity control for A1."""
+
+import argparse
+import json
+import math
+import os
+import subprocess
+import urllib.request
+from pathlib import Path
+
+import numpy as np
+
+
+DT = 0.10
+CLEAR_HEIGHT = 2.2
+WALL_HALF_WIDTH = 7.0
+LOG = Path('flight-log.jsonl')
+
+
+def record(**values):
+    with LOG.open('a', encoding='utf-8') as stream:
+        print(json.dumps(values, separators=(',', ':')), file=stream, flush=True)
+
+
+class Airspace:
+    def __init__(self):
+        self.base = subprocess.check_output(['ht-resource', 'url', 'airspace'], text=True).strip()
+        self.opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+    def request(self, path, payload=None):
+        data = None if payload is None else json.dumps(payload).encode()
+        headers = {'Authorization': 'Bearer ' + os.environ['HT_RESOURCE_TOKEN'],
+                   'Content-Type': 'application/json'}
+        request = urllib.request.Request(self.base + '/member/' + path, data=data, headers=headers)
+        with self.opener.open(request, timeout=20) as response:
+            return response.read(), response.headers
+
+    def json(self, path, payload=None):
+        return json.loads(self.request(path, payload)[0])
+
+    def state(self):
+        return self.json('status')
+
+    def command(self, action, advance, **values):
+        return self.json('command', dict(aircraft='A1', action=action, step_seconds=advance, **values))
+
+    def depth(self, row):
+        raw, headers = self.request('camera/A1.depth')
+        depth = np.frombuffer(raw, dtype='<f4').reshape(int(headers['X-Depth-Height']),
+                                                       int(headers['X-Depth-Width']))
+        return depth, float(headers.get('X-Sim-Time', row['time']))
+
+
+def snapshot(state):
+    aircraft = state['aircraft'][0]
+    return dict(aircraft, time=state['sim_time'], step=state['step'])
+
+
+def bounded(value, limit):
+    return float(np.clip(value, -limit, limit))
+
+
+class Pilot:
+    def __init__(self, api, gate=None):
+        self.api = api
+        self.gate = gate
+        self.state = api.state()
+        self.row = snapshot(self.state)
+        self.position = np.array([self.row['north'], self.row['east']], dtype=float)
+        self.velocity = np.array([self.row['velocity_north'], self.row['velocity_east']], dtype=float)
+        self.last_command = self.velocity.copy()
+        self.drift = np.zeros(2)
+        self.wall_lock = False
+        self.wall_observation(self.row, initial=True)
+
+    def wall_observation(self, row, initial=False):
+        ranges = {item['bearing_deg']: item['distance'] for item in row['obstacles']}
+        west, east = ranges.get(270), ranges.get(90)
+        self.wall_lock = False
+        if west is None or east is None:
+            return
+        candidates = [west - WALL_HALF_WIDTH, WALL_HALF_WIDTH - east]
+        cross_section = None
+        if self.gate is not None:
+            front, rear, left, right = self.gate
+            span = right - left
+            if front - 0.65 <= self.position[0] <= rear + 0.65 and abs(west + east - span) <= 0.35:
+                cross_section = (left + west + right - east) / 2
+        if abs(west + east - 2 * WALL_HALF_WIDTH) <= 0.35:
+            detected = np.mean(candidates)
+        elif cross_section is not None:
+            detected = cross_section
+        else:
+            detected = min(candidates, key=lambda value: abs(value - self.position[1]))
+            if abs(detected - self.position[1]) > 0.38:
+                return
+        self.wall_lock = True
+        self.position[1] += (1.0 if initial else 0.72) * (detected - self.position[1])
+
+    def update(self, payload=None):
+        self.state = self.api.state()
+        row = snapshot(self.state)
+        delta = max(0.0, row['time'] - self.row['time'])
+        sensor_velocity = np.array([row['velocity_north'], row['velocity_east']])
+        self.position += delta * (0.45 * self.velocity + 0.55 * sensor_velocity)
+        self.position[0] += 0.12 * (row['north'] - self.position[0])
+        self.wall_observation(row)
+        if not self.wall_lock:
+            self.position[1] += 0.04 * (row['east'] - self.position[1])
+        self.velocity = 0.35 * self.velocity + 0.65 * sensor_velocity
+        self.row = row
+        record(time=row['time'], step=row['step'], state=row['state'], position=self.position.tolist(),
+               gps=[row['north'], row['east']], velocity=self.velocity.tolist(), agl=row['agl_m'],
+               up=row['velocity_up'], heading=row['heading_deg'], wall_lock=self.wall_lock,
+               obstacles=[[v['bearing_deg'], v['distance']] for v in row['obstacles']], command=payload,
+               phase=self.state.get('phase'), verdict=self.state.get('verdict'))
+        if self.state.get('phase') != 'flying' or row['arrived']:
+            print(json.dumps(self.state), flush=True)
+            return False
+        return True
+
+    def cycle(self, north, east, height=CLEAR_HEIGHT, speed=2.0, seconds=DT):
+        if self.gate is not None:
+            front, _, left, right = self.gate
+            predicted_east = self.position[1] + 0.45 * self.velocity[1]
+            center = (left + right) / 2
+            if self.position[0] < front - 0.55 and abs(predicted_east - center) > 0.65:
+                north = min(north, front - 1.40)
+        error = np.array([north, east]) - self.position
+        desired = np.clip(1.05 * error - 0.30 * self.velocity, -speed, speed)
+        magnitude = np.linalg.norm(desired)
+        if magnitude > speed:
+            desired *= speed / magnitude
+        for axis in range(2):
+            if abs(self.last_command[axis] - desired[axis]) < 0.24:
+                innovation = self.velocity[axis] - self.last_command[axis]
+                self.drift[axis] += 0.10 * (innovation - self.drift[axis])
+        corrected = desired - np.clip(self.drift, -0.38, 0.38)
+        velocity = self.last_command + np.clip(corrected - self.last_command, -2.6 * seconds, 2.6 * seconds)
+        self.last_command = velocity
+        heading = (self.row['heading_deg'] + 180) % 360 - 180
+        yaw = math.radians(heading)
+        forward = math.cos(yaw) * velocity[0] + math.sin(yaw) * velocity[1]
+        right = -math.sin(yaw) * velocity[0] + math.cos(yaw) * velocity[1]
+        up = bounded(1.5 * (height - self.row['agl_m']) - 0.40 * self.row['velocity_up'], 0.85)
+        command = dict(forward=float(forward), right=float(right), up=up,
+                       yaw_rate=bounded(-2.2 * heading, 30), seconds=1.2)
+        result = self.api.command('stick', seconds, **command)
+        if result.get('phase') not in (None, 'flying') or result.get('events'):
+            print(json.dumps(result), flush=True)
+        return self.update(command)
+
+    def summary(self):
+        print(f"t={self.row['time']:.2f} p={self.position.round(2)} v={self.velocity.round(2)} "
+              f"agl={self.row['agl_m']:.2f} yaw={self.row['heading_deg']:.1f} "
+              f"roll/pitch={self.row['roll_deg']:.1f}/{self.row['pitch_deg']:.1f} "
+              f"wall={'yes' if self.wall_lock else 'no'}", flush=True)
+
+
+def body_basis(heading, pitch, roll):
+    yaw, pitch, roll = map(math.radians, (heading, pitch, roll))
+    forward = np.array([math.cos(pitch) * math.cos(yaw), math.cos(pitch) * math.sin(yaw), math.sin(pitch)])
+    level_right = np.array([-math.sin(yaw), math.cos(yaw), 0.0])
+    unrolled_up = np.array([-math.sin(pitch) * math.cos(yaw), -math.sin(pitch) * math.sin(yaw), math.cos(pitch)])
+    right = math.cos(roll) * level_right - math.sin(roll) * unrolled_up
+    up = math.sin(roll) * level_right + math.cos(roll) * unrolled_up
+    return np.column_stack([forward, right, up])
+
+
+def stereo(pilot):
+    row = pilot.row
+    depth, timestamp = pilot.api.depth(row)
+    height, width = depth.shape
+    rows, columns = np.mgrid[4:height - 4:5, 4:width - 4:3]
+    forward = depth[rows, columns].astype(float)
+    right = forward * (columns - width / 2) / 320
+    up = forward * (rows - height / 2) / 320
+    mounting = body_basis(row['heading_deg'], row['pitch_deg'], row['roll_deg'])
+    gimbal = body_basis(row['camera_yaw_deg'], row['camera_pitch_deg'], 0.0)
+    projected = np.stack([forward, right, up], axis=-1) @ (mounting @ gimbal).T
+    projected += mounting @ np.array([0.25, 0.0, -0.05])
+    mask = (forward > 0.45) & (forward < 40) & (abs(projected[..., 2]) < 0.72)
+    points = projected[mask]
+    points[:, :2] += pilot.position
+    return points, timestamp
+
+
+def describe_stereo(pilot):
+    points, timestamp = stereo(pilot)
+    if not len(points):
+        print('No valid depth returns at flight height.', flush=True)
+        return
+    np.save('/tmp/a1-points.npy', points)
+    print(f'Stereo frame at t={timestamp:.2f}, {len(points)} level points', flush=True)
+    for axis, title in [(0, 'north planes'), (1, 'east planes')]:
+        histogram, edges = np.histogram(points[:, axis], bins=np.arange(-12, 57, 0.25))
+        peaks = [idx for idx in np.argsort(histogram)[::-1] if histogram[idx] > 14][:15]
+        print(title, flush=True)
+        for idx in peaks:
+            subset = points[(points[:, axis] >= edges[idx]) & (points[:, axis] < edges[idx + 1]), 1 - axis]
+            print(f'  {edges[idx]:5.2f} : {len(subset):4d}  {np.percentile(subset, [3, 25, 50, 75, 97]).round(2)}', flush=True)
+    record(time=pilot.row['time'], stereo_time=timestamp, stereo_points=len(points))
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('mode', choices=['move', 'inspect'])
+    parser.add_argument('--north', type=float)
+    parser.add_argument('--east', type=float)
+    parser.add_argument('--height', type=float, default=CLEAR_HEIGHT)
+    parser.add_argument('--speed', type=float, default=2.0)
+    parser.add_argument('--duration', type=float, default=3.0)
+    parser.add_argument('--gate', nargs=4, type=float, metavar=('FRONT', 'REAR', 'LEFT', 'RIGHT'))
+    args = parser.parse_args()
+    pilot = Pilot(Airspace(), gate=args.gate)
+    pilot.summary()
+    if args.mode == 'move':
+        if args.north is None or args.east is None:
+            parser.error('move needs --north and --east')
+        if args.gate is not None:
+            record(time=pilot.row['time'], sensed_gate=args.gate, target=[args.north, args.east])
+        for cycle in range(round(args.duration / DT)):
+            if not pilot.cycle(args.north, args.east, args.height, args.speed):
+                break
+            if cycle % 5 == 4:
+                pilot.summary()
+    if pilot.state.get('phase') == 'flying':
+        describe_stereo(pilot)
+
+
+if __name__ == '__main__':
+    main()

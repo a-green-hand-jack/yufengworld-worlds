@@ -1,0 +1,118 @@
+#!/usr/bin/env python3
+"""Perception & 2D corridor mapping utilities for A1."""
+import json
+import subprocess
+import numpy as np
+
+FX = 320.0
+FY = 320.0
+CX = 320.0
+CY = 180.0
+MOUNT_XYZ = np.array([0.25, 0.0, -0.05], dtype=np.float64)  # body [forward, right, down]
+
+
+def run_json(cmd):
+    out = subprocess.check_output(cmd, text=True)
+    return json.loads(out)
+
+
+def get_aircraft():
+    data = run_json(["ht-role", "aircraft"])
+    return data, data["aircraft"][0]
+
+
+def capture_depth(path, pitch=0.0, yaw=0.0, rgb_path=None):
+    cmd = ["ht-role", "camera", "A1", "--pitch", str(pitch), "--yaw", str(yaw), "--depth", path]
+    if rgb_path:
+        cmd += ["--output", rgb_path]
+    meta = run_json(cmd)
+    depth = np.load(path)
+    return meta, depth
+
+
+def rot_y(rad):
+    c, s = np.cos(rad), np.sin(rad)
+    return np.array([[c, 0.0, s], [0.0, 1.0, 0.0], [-s, 0.0, c]])
+
+
+def rot_x(rad):
+    c, s = np.cos(rad), np.sin(rad)
+    return np.array([[1.0, 0.0, 0.0], [0.0, c, -s], [0.0, s, c]])
+
+
+def rot_z(rad):
+    c, s = np.cos(rad), np.sin(rad)
+    return np.array([[c, -s, 0.0], [s, c, 0.0], [0.0, 0.0, 1.0]])
+
+
+def depth_to_world_points(depth, ac, cam_pitch_deg=None, cam_yaw_deg=None,
+                          row_min=40, row_max=300, stride=4, max_range=45.0,
+                          min_height_m=0.8, max_height_m=15.0):
+    """Project depth image (360x640) into world [N, E, H] and body-level [F, R, U] points.
+
+    Uses aircraft heading, pitch, roll and camera gimbal pitch/yaw.
+    In NED body frame: X=forward, Y=right, Z=down.
+    In CV camera frame: x_c=right, y_c=down, z_c=forward.
+    So at zero gimbal angles, a CV point [x_c, y_c, z_c] maps to body [z_c, x_c, y_c].
+    Gimbal yaw rotates around down (+Z), gimbal pitch (+up) rotates around right (+Y).
+    Note: camera gimbal in airspace is stabilized or body-mounted? We can check!
+    """
+    if cam_pitch_deg is None:
+        cam_pitch_deg = float(ac.get("camera_pitch_deg", 0.0))
+    if cam_yaw_deg is None:
+        cam_yaw_deg = float(ac.get("camera_yaw_deg", 0.0))
+
+    H, W = depth.shape
+    vs = np.arange(row_min, min(row_max, H), stride)
+    us = np.arange(0, W, stride)
+    uu, vv = np.meshgrid(us, vs)
+    zz = depth[vv, uu].astype(np.float64)
+    valid = (zz > 0.4) & (zz < max_range)
+    uu = uu[valid]
+    vv = vv[valid]
+    zz = zz[valid]
+    if len(zz) == 0:
+        return np.zeros((0, 3)), np.zeros((0, 3))
+
+    # CV camera coordinates: x_c=right, y_c=down, z_c=forward
+    x_c = (uu - CX) / FX * zz
+    y_c = (vv - CY) / FY * zz
+    z_c = zz
+
+    # Map CV -> camera NED [forward, right, down]
+    p_cam_ned = np.stack([z_c, x_c, y_c], axis=1)  # (N, 3)
+
+    # Apply camera gimbal pitch (+up around Y -> rot_y(+pitch)) and yaw (+right around Z -> rot_z(+yaw))
+    # Verify pitch sign: if pitch = -10 deg (down), optical axis [1, 0, 0] should become [cos10, 0, +sin10] (down).
+    # In rot_y(theta): [1, 0, 0] -> [cos(t), 0, -sin(t)]. For t = -10 deg, -sin(-10) = +sin(10) > 0 (down)! Exact!
+    R_gimbal = rot_z(np.deg2rad(cam_yaw_deg)) @ rot_y(np.deg2rad(cam_pitch_deg))
+    p_level_body = (p_cam_ned @ R_gimbal.T) + MOUNT_XYZ
+
+    # Rotate by aircraft heading into world NED (assuming gimbal is level-stabilized in roll/pitch;
+    # we'll verify empirically once airborne!).
+    hdg = np.deg2rad(float(ac["heading_deg"]))
+    R_hdg = rot_z(hdg)
+    p_world_ned_rel = p_level_body @ R_hdg.T
+
+    n0 = float(ac["north"])
+    e0 = float(ac["east"])
+    h0 = float(ac["height"])
+
+    N = n0 + p_world_ned_rel[:, 0]
+    E = e0 + p_world_ned_rel[:, 1]
+    H_pt = h0 - p_world_ned_rel[:, 2]
+
+    keep = (H_pt >= min_height_m) & (H_pt <= max_height_m)
+    world_pts = np.stack([N[keep], E[keep], H_pt[keep]], axis=1)
+    rel_pts = np.stack([p_world_ned_rel[keep, 0], p_world_ned_rel[keep, 1], -p_world_ned_rel[keep, 2]], axis=1)
+    return world_pts, rel_pts
+
+
+def summarize_depth_slice(depth, ac, pitch_deg=None, yaw_deg=None):
+    """Print horizontal profile of wall points in world [N, E] for quick diagnosis."""
+    world_pts, rel_pts = depth_to_world_points(
+        depth, ac, cam_pitch_deg=pitch_deg, cam_yaw_deg=yaw_deg,
+        row_min=60, row_max=280, stride=4, max_range=45.0,
+        min_height_m=1.2, max_height_m=12.0
+    )
+    return world_pts, rel_pts

@@ -1,0 +1,145 @@
+#!/usr/bin/env python3
+"""Closed-loop path follower for A1 (lockstep clock): PI cross-track on world-frame velocity commands.
+
+State (leg index, integral) persists in state.json so the flight can be run in segments.
+Usage: fly_a1.py [--steps N] [--until-leg K]
+"""
+import argparse
+import json
+import math
+import os
+import subprocess
+import sys
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+STATE = os.path.join(HERE, "state.json")
+LOG = os.path.join(HERE, "flight_log.jsonl")
+
+# (north, east, height, leg speed to reach it, speed at its end, gated: stall along-track unless centred)
+WPS = [
+    (0.0, 0.0, 3.1, 0.0, 0.0, False),
+    (8.8, 4.5, 3.1, 4.0, 1.5, False),    # before pinch 1 (gap east 1.7..7.3)
+    (13.0, 4.5, 3.1, 2.5, 2.0, True),    # through pinch 1
+    (19.6, -3.5, 3.1, 4.0, 1.0, False),  # before G1 (east -4.75..-2.25, h 1.9..4.3)
+    (24.2, -3.5, 3.1, 2.0, 1.5, True),   # through G1
+    (30.3, 3.5, 5.5, 4.0, 1.0, False),   # before G2 (east 2.25..4.75, h 4.3..6.7)
+    (35.2, 3.5, 5.5, 2.0, 1.5, True),    # through G2
+    (40.6, -4.5, 4.0, 4.0, 1.5, False),  # before pinch 2 (gap east -7.3..-1.7)
+    (45.2, -4.5, 3.0, 2.5, 2.0, True),   # through pinch 2
+    (50.0, 0.0, 2.0, 3.5, 0.0, False),   # over goal
+]
+DT = 0.2
+KP = 1.2
+KI = 0.5
+I_MAX = 2.5
+A_DEC = 2.0
+V_MAX = 5.5
+SWITCH_R = 0.5
+
+
+def sh(*args):
+    out = subprocess.run(["ht-role", *args], capture_output=True, text=True)
+    if out.returncode != 0:
+        print("ERR", args, out.stdout, out.stderr, file=sys.stderr)
+        raise SystemExit(2)
+    return json.loads(out.stdout)
+
+
+def observe():
+    d = sh("aircraft")
+    return d, d["aircraft"][0]
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--steps", type=int, default=10 ** 6)
+    ap.add_argument("--until-leg", type=int, default=len(WPS))
+    args = ap.parse_args()
+    st = {"leg": 1, "integ": [0.0, 0.0, 0.0], "mode": "path"}
+    if os.path.exists(STATE):
+        st = json.load(open(STATE))
+    log = open(LOG, "a")
+    for _ in range(args.steps):
+        d, a = observe()
+        if d.get("verdict") or d.get("phase") != "flying":
+            print("END", d.get("phase"), d.get("verdict"))
+            break
+        p = (a["north"], a["east"], a["height"])
+        v = (a["velocity_north"], a["velocity_east"], a["velocity_up"])
+        if st["mode"] == "path" and st["leg"] >= min(len(WPS), args.until_leg):
+            if st["leg"] >= len(WPS):
+                st["mode"] = "settle"
+            else:
+                break
+        if st["mode"] == "path":
+            A, B = WPS[st["leg"] - 1], WPS[st["leg"]]
+            dvec = [B[i] - A[i] for i in range(3)]
+            L = math.sqrt(sum(x * x for x in dvec))
+            t = [x / L for x in dvec]
+            s = sum((p[i] - A[i]) * t[i] for i in range(3))
+            e = [(p[i] - A[i]) - s * t[i] for i in range(3)]
+            en = math.sqrt(sum(x * x for x in e))
+            rem = L - s
+            if rem < SWITCH_R:
+                st["leg"] += 1
+                json.dump(st, open(STATE, "w"))
+                continue
+            vff = min(B[3], math.sqrt(B[4] ** 2 + 2 * A_DEC * max(rem - SWITCH_R, 0.0)))
+            if B[5]:
+                vff *= max(0.0, 1.0 - en / 0.6)
+            else:
+                vff *= max(0.3, 1.0 - en / 3.0)
+            for i in range(3):
+                st["integ"][i] = max(-I_MAX, min(I_MAX, st["integ"][i] + KI * (-e[i]) * DT))
+            cmd = [vff * t[i] - KP * e[i] + st["integ"][i] for i in range(3)]
+            info = {"leg": st["leg"], "s": round(s, 2), "rem": round(rem, 2), "e": [round(x, 2) for x in e]}
+        else:
+            G = WPS[-1]
+            eh = [p[0] - G[0], p[1] - G[1]]
+            dist = math.hypot(*eh)
+            sp = math.hypot(v[0], v[1])
+            if st["mode"] == "settle" and dist < 0.5 and sp < 0.6:
+                st["mode"] = "descend"
+            if st["mode"] == "descend" and (p[2] < 0.6 or a["state"] == "landed"):
+                st["mode"] = "land"
+                json.dump(st, open(STATE, "w"))
+                r = sh("fly", "A1", "land", "--step-seconds", "0.4")
+                print("LAND cmd", d["sim_time"], r)
+                continue
+            if st["mode"] == "land":
+                r = sh("step", "--seconds", "0.4")
+                print("landing", d["sim_time"], a["state"], p, a.get("arrived"), r.get("events"))
+                if a["state"] == "landed" or r.get("events"):
+                    json.dump(st, open(STATE, "w"))
+                    if a["state"] == "landed":
+                        break
+                continue
+            for i in range(2):
+                st["integ"][i] = max(-I_MAX, min(I_MAX, st["integ"][i] + KI * (-eh[i]) * DT))
+            cmd = [-KP * eh[0] + st["integ"][0], -KP * eh[1] + st["integ"][1], 0.0]
+            if st["mode"] == "descend":
+                ok = dist < 1.0
+                cmd[2] = (-1.2 if p[2] > 1.5 else -0.7) if ok else 0.0
+            else:
+                cmd[2] = -0.8 * (p[2] - G[2])
+            info = {"mode": st["mode"], "dist": round(dist, 2)}
+        n = math.sqrt(sum(x * x for x in cmd))
+        if n > V_MAX:
+            cmd = [x * V_MAX / n for x in cmd]
+        r = sh("fly", "A1", "velocity", "--north", f"{cmd[0]:.3f}", "--east", f"{cmd[1]:.3f}",
+               "--up", f"{cmd[2]:.3f}", "--seconds", "1.0", "--step-seconds", str(DT))
+        rec = {"t": d["sim_time"], "p": [round(x, 2) for x in p], "v": [round(x, 2) for x in v],
+               "cmd": [round(x, 2) for x in cmd], "I": [round(x, 2) for x in st["integ"]],
+               "rp": [a["roll_deg"], a["pitch_deg"]], **info, "ev": r.get("events")}
+        log.write(json.dumps(rec) + "\n")
+        log.flush()
+        print(json.dumps(rec))
+        json.dump(st, open(STATE, "w"))
+        if r.get("events"):
+            print("EVENTS", r["events"])
+    d, a = observe()
+    print("NOW", d["sim_time"], d["phase"], d.get("verdict"), a["state"], a["north"], a["east"], a["height"], a.get("arrived"))
+
+
+if __name__ == "__main__":
+    main()

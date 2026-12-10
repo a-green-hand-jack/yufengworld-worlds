@@ -1,0 +1,8 @@
+"""Print a one-line summary of A1 from `ht-role aircraft` (stdin: its JSON)."""
+import json, sys
+d = json.load(sys.stdin)
+a = d["aircraft"][0]
+print(f"t={d['sim_time']} N={a['north']:.2f} E={a['east']:.2f} H={a['height']:.2f} "
+      f"vN={a['velocity_north']:.2f} vE={a['velocity_east']:.2f} vU={a['velocity_up']:.2f} "
+      f"state={a['state']} cmd={a['command']} dgoal={a['distance_to_goal']} verdict={d['verdict']}")
+print("contacts", a["contacts"])

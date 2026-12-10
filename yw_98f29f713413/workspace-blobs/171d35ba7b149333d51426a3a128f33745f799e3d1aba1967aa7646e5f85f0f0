@@ -1,0 +1,247 @@
+import json
+import math
+import subprocess
+import sys
+import numpy as np
+
+OBSTACLES = [
+    {"name": "WestWall",  "north": [-10.0, 60.0], "east": [-38.5, -11.5]},
+    {"name": "EastWall",  "north": [-10.0, 60.0], "east": [11.5, 38.5]},
+    {"name": "SouthWall", "north": [-10.0, -6.0], "east": [-13.5, 13.5]},
+    {"name": "NorthWall", "north": [56.0, 60.0],  "east": [-13.5, 13.5]},
+    {"name": "Baffle1",   "north": [15.0, 18.0],  "east": [-11.5, 3.5]},
+    {"name": "Baffle2",   "north": [32.0, 35.0],  "east": [-3.5, 11.5]},
+]
+
+WPS = np.array([
+    [0.1, 0.1],
+    [13.0, 7.5],
+    [20.0, 7.5],
+    [30.0, -7.5],
+    [37.0, -7.5],
+    [50.0, 0.0],
+])
+
+def build_path(wps, spacing=0.25):
+    pts = []
+    for i in range(len(wps) - 1):
+        a, b = wps[i], wps[i + 1]
+        seg = np.linalg.norm(b - a)
+        n_steps = max(2, int(math.ceil(seg / spacing)))
+        for t in np.linspace(0.0, 1.0, n_steps, endpoint=(i == len(wps) - 2)):
+            pts.append(a + t * (b - a))
+    return np.array(pts)
+
+def box_closest_and_dist(n, e, box):
+    cn = min(max(n, box["north"][0]), box["north"][1])
+    ce = min(max(e, box["east"][0]), box["east"][1])
+    dn = n - cn
+    de = e - ce
+    return math.hypot(dn, de), dn, de
+
+def clearance_and_repulsion(n, e, safe_margin=2.8):
+    min_d = 1e9
+    nearest = ""
+    rep_n, rep_e = 0.0, 0.0
+    for box in OBSTACLES:
+        d, dn, de = box_closest_and_dist(n, e, box)
+        if d < min_d:
+            min_d = d
+            nearest = box["name"]
+        if d < safe_margin and d > 1e-4:
+            strength = 2.0 * (safe_margin - d) / safe_margin
+            rep_n += strength * (dn / d)
+            rep_e += strength * (de / d)
+    return min_d, nearest, rep_n, rep_e
+
+def run_json(cmd):
+    out = subprocess.check_output(cmd, text=True)
+    return json.loads(out)
+
+def get_state():
+    data = run_json(["ht-role", "aircraft"])
+    ac = data["aircraft"][0]
+    return data["sim_time"], data["phase"], data.get("verdict"), ac
+
+def capture_depth_summary(tag):
+    jpg = f"/tmp/cam_{tag}.jpg"
+    npy = f"/tmp/cam_{tag}.npy"
+    subprocess.check_call(
+        ["ht-role", "camera", "A1", "--pitch", "0", "--yaw", "0", "--output", jpg, "--depth", npy],
+        stdout=subprocess.DEVNULL,
+    )
+    d = np.load(npy)
+    mid = d[d.shape[0] // 2 - 25 : d.shape[0] // 2 + 25, :]
+    summary = {}
+    for label, sl in [("left", slice(0, 213)), ("center", slice(213, 426)), ("right", slice(426, 640))]:
+        vals = mid[:, sl]
+        valid = vals[vals > 0.2]
+        if len(valid) > 0:
+            summary[label] = {
+                "min_m": round(float(valid.min()), 2),
+                "median_m": round(float(np.median(valid)), 2),
+                "max_m": round(float(valid.max()), 2),
+            }
+        else:
+            summary[label] = None
+    return summary
+
+def main():
+    path = build_path(WPS, spacing=0.25)
+    progress_idx = 0
+    goal = np.array([50.0, 0.0])
+
+    cam_taken = {"gap1": False, "gap2": False}
+    cam_summaries = {}
+
+    log_f = open("/tmp/flight_log.jsonl", "w")
+    step_dt = 0.4
+    max_speed_3d_seen = 0.0
+    max_height_seen = 0.0
+    min_clearance_seen = 1e9
+
+    for it in range(120):
+        sim_time, phase, verdict, ac = get_state()
+        if verdict is not None or phase != "flying":
+            print(f"[STOP] phase={phase} verdict={verdict} t={sim_time:.2f}", flush=True)
+            break
+
+        n = float(ac["north"])
+        e = float(ac["east"])
+        h = float(ac["height"])
+        vn = float(ac["velocity_north"])
+        ve = float(ac["velocity_east"])
+        vu = float(ac["velocity_up"])
+        spd_h = math.hypot(vn, ve)
+        spd_3d = math.sqrt(vn * vn + ve * ve + vu * vu)
+        pos = np.array([n, e])
+        dist_goal = float(np.linalg.norm(goal - pos))
+
+        min_clr, nearest_obs, rep_n, rep_e = clearance_and_repulsion(n, e, safe_margin=2.8)
+        max_speed_3d_seen = max(max_speed_3d_seen, spd_3d)
+        max_height_seen = max(max_height_seen, h)
+        min_clearance_seen = min(min_clearance_seen, min_clr)
+
+        # Capture clean camera/depth checks approaching Gap 1 and Gap 2
+        if not cam_taken["gap1"] and 6.0 <= n <= 11.5 and h >= 2.2:
+            cam_summaries["gap1"] = {"sim_time": sim_time, "pos": [n, e, h], "depth": capture_depth_summary("gap1")}
+            cam_taken["gap1"] = True
+            print(f"[CAM gap1] t={sim_time:.2f} pos=({n:.1f},{e:.1f},{h:.1f}) {cam_summaries['gap1']['depth']}", flush=True)
+        if not cam_taken["gap2"] and 23.0 <= n <= 28.5 and h >= 2.2:
+            cam_summaries["gap2"] = {"sim_time": sim_time, "pos": [n, e, h], "depth": capture_depth_summary("gap2")}
+            cam_taken["gap2"] = True
+            print(f"[CAM gap2] t={sim_time:.2f} pos=({n:.1f},{e:.1f},{h:.1f}) {cam_summaries['gap2']['depth']}", flush=True)
+
+        # Check hover-ready stop condition over goal (before final touchdown)
+        if dist_goal < 0.35 and abs(h - 1.8) < 0.30 and spd_h < 0.35 and abs(vu) < 0.35:
+            print(
+                f"[GOAL HOVER READY] t={sim_time:.2f} pos=({n:.2f},{e:.2f},{h:.2f}) "
+                f"dist_goal={dist_goal:.2f}m spd_h={spd_h:.2f} vu={vu:.2f}",
+                flush=True,
+            )
+            break
+
+        if sim_time >= 42.0:
+            print(f"[TIMEOUT GUARD] t={sim_time:.2f} pos=({n:.2f},{e:.2f},{h:.2f})", flush=True)
+            break
+
+        # Advance monotonic progress index on dense path
+        search_end = min(len(path), progress_idx + 40)
+        dists = np.linalg.norm(path[progress_idx:search_end] - pos, axis=1)
+        progress_idx = progress_idx + int(np.argmin(dists))
+
+        # Lookahead point 3.2m ahead (13 indices * 0.25m = 3.25m)
+        if dist_goal < 5.0:
+            target = goal
+        else:
+            la_idx = min(len(path) - 1, progress_idx + 13)
+            target = path[la_idx]
+
+        vec = target - pos
+        d_vec = float(np.linalg.norm(vec))
+        dir_vec = vec / d_vec if d_vec > 1e-4 else np.zeros(2)
+
+        # Speed profile: smooth deceleration into goal, brisk but safe cruise through corridor
+        if dist_goal < 7.5:
+            # Smooth PD braking into (50, 0)
+            v_des_h = min(4.2, 0.72 * dist_goal)
+            # Small velocity damping when very close to prevent overshoot
+            cmd_vn = v_des_h * dir_vec[0] - (0.15 * vn if dist_goal < 2.0 else 0.0)
+            cmd_ve = v_des_h * dir_vec[1] - (0.15 * ve if dist_goal < 2.0 else 0.0)
+        else:
+            # Slightly gentler speed through the two turns around N=13..20 and N=30..37
+            in_turn = (10.5 <= n <= 15.0) or (18.5 <= n <= 23.0) or (27.5 <= n <= 32.0) or (35.5 <= n <= 39.5)
+            v_des_h = 3.9 if in_turn else 4.6
+            cmd_vn = v_des_h * dir_vec[0] + rep_n
+            cmd_ve = v_des_h * dir_vec[1] + rep_e
+
+        # Altitude profile: cruise at 3.2m, gently descend to 1.8m once within 3.5m of goal
+        z_target = 1.8 if dist_goal < 3.5 else 3.2
+        cmd_vu = max(-1.0, min(1.8, 1.15 * (z_target - h)))
+
+        # Hard 3D speed safety cap (keep strictly below 7.0 m/s limit)
+        cmd_norm = math.sqrt(cmd_vn**2 + cmd_ve**2 + cmd_vu**2)
+        cap = 4.9 if spd_3d < 5.3 else 3.8
+        if cmd_norm > cap:
+            scale = cap / cmd_norm
+            cmd_vn *= scale
+            cmd_ve *= scale
+            cmd_vu *= scale
+
+        # Log state & command
+        obs_list = ac.get("obstacles", [])
+        lidar_min = min((o["distance"] for o in obs_list), default=None)
+        rec = {
+            "t": round(sim_time, 2),
+            "n": round(n, 3),
+            "e": round(e, 3),
+            "h": round(h, 3),
+            "vn": round(vn, 3),
+            "ve": round(ve, 3),
+            "vu": round(vu, 3),
+            "spd_3d": round(spd_3d, 3),
+            "roll": ac.get("roll_deg"),
+            "pitch": ac.get("pitch_deg"),
+            "hdg": ac.get("heading_deg"),
+            "dist_goal": round(dist_goal, 3),
+            "min_clr": round(min_clr, 3),
+            "nearest_obs": nearest_obs,
+            "lidar_min": lidar_min,
+            "contacts": ac.get("contacts", []),
+            "cmd": [round(cmd_vn, 3), round(cmd_ve, 3), round(cmd_vu, 3)],
+        }
+        log_f.write(json.dumps(rec) + "\n")
+        log_f.flush()
+
+        print(
+            f"t={sim_time:5.2f} pos=({n:5.2f},{e:6.2f},{h:4.2f}) "
+            f"v=({vn:5.2f},{ve:5.2f},{vu:5.2f}) |v|={spd_3d:4.2f} "
+            f"clr={min_clr:4.2f}({nearest_obs}) dgoal={dist_goal:5.2f} "
+            f"cmd=({cmd_vn:5.2f},{cmd_ve:5.2f},{cmd_vu:5.2f})",
+            flush=True,
+        )
+
+        # Send velocity command and advance lockstep by step_dt
+        res = run_json([
+            "ht-role", "fly", "A1", "velocity",
+            "--north", f"{cmd_vn:.3f}",
+            "--east", f"{cmd_ve:.3f}",
+            "--up", f"{cmd_vu:.3f}",
+            "--seconds", "1.5",
+            "--step-seconds", f"{step_dt:.2f}",
+        ])
+        if res.get("events"):
+            print(f"[EVENTS] {res['events']}", flush=True)
+
+    log_f.close()
+    with open("/tmp/cam_summaries.json", "w") as f:
+        json.dump(cam_summaries, f, indent=2)
+    print(
+        f"[SUMMARY] max_speed_3d={max_speed_3d_seen:.2f} m/s "
+        f"max_height={max_height_seen:.2f} m "
+        f"min_clearance={min_clearance_seen:.2f} m",
+        flush=True,
+    )
+
+if __name__ == "__main__":
+    main()

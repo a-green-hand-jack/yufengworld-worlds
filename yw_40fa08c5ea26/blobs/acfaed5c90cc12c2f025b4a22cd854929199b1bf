@@ -1,0 +1,40 @@
+import sys,os,json,math,time
+from pathlib import Path
+import numpy as np
+sys.path.append('/opt/hutian/venv/lib/python3.12/site-packages')
+from yufengworld.role_cli import _ask,_ask_raw
+OUT=Path('flight_record');OUT.mkdir(exist_ok=True)
+def ask(path,body=None):
+ r=json.loads(_ask(path,body)[0]);
+ with (OUT/'events.jsonl').open('a') as f:f.write(json.dumps({'path':path,'body':body,'response':r})+'\n')
+ return r
+def state():return ask('/member/status')
+def command(action,**kw):return ask('/member/command',dict(aircraft='A1',action=action,**kw))
+def snapshot(tag,yaw=0,pitch=0):
+ ask('/member/gimbal',dict(aircraft='A1',yaw_deg=yaw,pitch_deg=pitch))
+ # CLI uses camera_yaw keys? actual capture below
+ s=state();a=s['aircraft'][0]
+ raw,_,headers=_ask_raw('/member/camera/A1.depth');d=np.frombuffer(raw,dtype='<f4').reshape(int(headers['x-depth-height']),int(headers['x-depth-width'])).copy()
+ np.save(OUT/f'{tag}.npy',d)
+ (OUT/f'{tag}.jpg').write_bytes(_ask('/member/camera/A1.jpg')[0]);(OUT/f'{tag}.json').write_text(json.dumps(s))
+ return s,d
+if __name__=='__main__':
+ print(state())
+
+def go(target,speed=3.0,max_s=8.0):
+ target=np.array(target,float);integ=np.zeros(3);t0=None
+ while True:
+  s=state();a=s['aircraft'][0];t=s['sim_time']
+  if s['phase']!='flying':print('END',s,flush=True);return s
+  if t0 is None:t0=t
+  p=np.array([a['north'],a['east'],a['height']]);v=np.array([a['velocity_north'],a['velocity_east'],a['velocity_up']]);err=target-p
+  dist=np.linalg.norm(err[:2]);want=err.copy()*1.25
+  norm=np.linalg.norm(want[:2]);want[:2]*=min(1,speed/max(norm,1e-8));want[2]=np.clip(want[2],-1.2,1.2)
+  integ=np.clip(integ+0.20*(want-v)*0.2,-0.8,0.8)
+  vel=want+integ
+  command('velocity',north=float(vel[0]),east=float(vel[1]),up=float(vel[2]),seconds=1.0)
+  r=ask('/member/step',{'seconds':0.2})
+  print(f't={t:.2f} p={p.round(2)} v={v.round(2)} err={dist:.2f}',flush=True)
+  if dist<0.4 and abs(err[2])<0.35 and np.linalg.norm(v)<0.65:break
+  if t-t0>=max_s:break
+ return state()

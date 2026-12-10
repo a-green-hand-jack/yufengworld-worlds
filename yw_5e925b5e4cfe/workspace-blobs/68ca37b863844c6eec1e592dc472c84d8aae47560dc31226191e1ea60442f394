@@ -1,0 +1,224 @@
+import math
+import sys
+import numpy as np
+import pilot_lib as pl
+
+FX, FY, CX, CY = 320.0, 320.0, 320.0, 180.0
+H_IMG, W_IMG = 360, 640
+U_GRID, V_GRID = np.meshgrid(np.arange(W_IMG), np.arange(H_IMG))
+
+
+def detect_gate(depth, roll_deg, expected_dn=None):
+    """
+    Detect rectangular gate opening in transverse wall ahead.
+    Returns dict with dN, delta_E, delta_U, width, height, n_px, or None if not clearly visible.
+    """
+    valid = (depth > 0.5) & (depth < 49.0)
+    # Central region avoiding extreme side walls (especially East wall on right)
+    roi = valid & (U_GRID >= 80) & (U_GRID <= 520) & (V_GRID >= 30) & (V_GRID <= 310)
+    if roi.sum() < 1000:
+        return None
+
+    # Estimate wall depth: if expected_dn given, look around it; else use lower-quartile/mode of ROI
+    d_roi = depth[roi]
+    if expected_dn is not None:
+        m_wall = roi & (depth > max(1.5, expected_dn - 2.5)) & (depth < expected_dn + 2.5)
+    else:
+        med = np.median(d_roi)
+        m_wall = roi & (depth > med - 2.0) & (depth < med + 2.0)
+
+    if m_wall.sum() < 500:
+        return None
+
+    # Fit plane to transverse wall: a*X + b*Y + c*Z = 1
+    Zw = depth[m_wall]
+    Xw = (U_GRID[m_wall] - CX) * Zw / FX
+    Yw = (V_GRID[m_wall] - CY) * Zw / FY
+    Aw = np.column_stack([Xw, Yw, Zw])
+    cw, _, _, _ = np.linalg.lstsq(Aw, np.ones_like(Zw), rcond=None)
+    N_hat = cw / np.linalg.norm(cw)
+    if N_hat[2] < 0:
+        N_hat = -N_hat
+    dN_wall = 1.0 / np.linalg.norm(cw)
+
+    # Reject outliers and refit wall plane once for high accuracy
+    res = np.abs(Aw @ N_hat - dN_wall)
+    inliers = res < 0.35
+    if inliers.sum() >= 500:
+        cw, _, _, _ = np.linalg.lstsq(Aw[inliers], np.ones(inliers.sum()), rcond=None)
+        N_hat = cw / np.linalg.norm(cw)
+        if N_hat[2] < 0:
+            N_hat = -N_hat
+        dN_wall = 1.0 / np.linalg.norm(cw)
+
+    # Construct E_hat (horizontal right) and U_hat (vertical up) orthogonal to N_hat using roll
+    r = np.deg2rad(roll_deg)
+    down_cam = np.array([math.sin(r), math.cos(r), 0.0])
+    E_hat = np.cross(down_cam, N_hat)
+    E_hat /= np.linalg.norm(E_hat)
+    U_hat = np.cross(E_hat, N_hat)
+    U_hat /= np.linalg.norm(U_hat)
+    if U_hat[1] > 0:
+        U_hat = -U_hat
+
+    # Find gate pixels: significantly deeper than the wall plane!
+    # Compute expected wall depth at every pixel: Z_wall(u,v) = dN_wall / (ray . N_hat)
+    rx = (U_GRID - CX) / FX
+    ry = (V_GRID - CY) / FY
+    denom = rx * N_hat[0] + ry * N_hat[1] + N_hat[2]
+    z_wall_map = np.where(denom > 0.2, dN_wall / np.maximum(denom, 0.2), 999.0)
+
+    # Gate pixels: depth > z_wall_map + 3.0 (and valid < 49.0, OR invalid==0 inside wall? Check > z_wall+3)
+    mgate = (depth > z_wall_map + 3.0) & (depth < 49.0) & (V_GRID >= 10) & (V_GRID <= 340) & (U_GRID >= 10) & (U_GRID <= 620)
+    if mgate.sum() < 200:
+        return None
+
+    vs, us = np.where(mgate)
+    # Filter out isolated stray pixels using median + IQR
+    u_med, v_med = np.median(us), np.median(vs)
+    rays = np.column_stack([(us - CX) / FX, (vs - CY) / FY, np.ones_like(us, dtype=float)])
+    t_hit = dN_wall / (rays @ N_hat)
+    P_hit = rays * t_hit[:, None]
+    E_hit = P_hit @ E_hat
+    U_hit = P_hit @ U_hat
+
+    # Trim outer 1% noise
+    e_lo, e_hi = np.percentile(E_hit, [1.5, 98.5])
+    u_lo, u_hi = np.percentile(U_hit, [1.5, 98.5])
+    width = e_hi - e_lo
+    height = u_hi - u_lo
+    if not (1.5 <= width <= 3.2 and 1.5 <= height <= 3.2):
+        return None
+
+    # Check if gate touches image border (clipped)
+    clipped = (us.min() <= 15 or us.max() >= 615 or vs.min() <= 15 or vs.max() >= 335)
+
+    return {
+        "dN": float(dN_wall),
+        "delta_E": float(0.5 * (e_lo + e_hi)),
+        "delta_U": float(0.5 * (u_lo + u_hi)),
+        "width": float(width),
+        "height": float(height),
+        "n_px": int(mgate.sum()),
+        "clipped": bool(clipped),
+        "u_range": (int(us.min()), int(us.max())),
+        "v_range": (int(vs.min()), int(vs.max())),
+    }
+
+
+def run_phase2():
+    data, ac = pl.get_aircraft()
+    # Initial check on p1_end
+    d0 = np.load("/hutian/repo/data/depth_p1_end.npy")
+    g0 = detect_gate(d0, ac["roll_deg"], expected_dn=9.6)
+    print("Initial gate detection on depth_p1_end:", g0)
+    if "--test-only" in sys.argv:
+        return
+
+    E_lock = ac["east"] + g0["delta_E"]
+    H_lock = ac["height"] + g0["delta_U"]
+    N_wall_est = ac["north"] + 0.25 + g0["dN"]
+    N_exit = N_wall_est + 3.8  # ~26.2 m, completely clear of transverse wall!
+    print(f"Initial targets: E_lock={E_lock:+.2f}, H_lock={H_lock:.2f}, N_wall_est={N_wall_est:.2f}, N_exit={N_exit:.2f}")
+
+    int_e = 0.25  # small positive East bias to counter -2.2 m/s East crosswind
+    int_u = 0.0
+    step_s = 0.25
+    transit_mode = False
+    expected_dn = g0["dN"]
+
+    for k in range(55):
+        data, ac = pl.get_aircraft()
+        if data.get("verdict") is not None or data.get("phase") != "flying":
+            print(f"[phase2] Ended: phase={data.get('phase')} verdict={data.get('verdict')}")
+            pl.log_state("phase2_gate", data, ac, None)
+            return
+
+        n, e, h = ac["north"], ac["east"], ac["height"]
+        vn_cur, ve_cur, vu_cur = ac["velocity_north"], ac["velocity_east"], ac["velocity_up"]
+        spd = math.sqrt(vn_cur**2 + ve_cur**2 + vu_cur**2)
+
+        if n >= N_exit:
+            print(f"[phase2] Cleared Gate G1 at t={data['sim_time']:.2f}: N={n:.2f} E={e:+.2f} H={h:.2f}")
+            pl.log_state("phase2_gate", data, ac, None)
+            break
+
+        # Visual servo update before entering gate
+        g = None
+        if not transit_mode:
+            _, _, dep_path = pl.capture_camera(f"g1_{k:02d}", pitch=0.0, yaw=0.0)
+            dep = np.load(dep_path)
+            expected_dn = max(1.5, N_wall_est - n - 0.25)
+            g = detect_gate(dep, ac["roll_deg"], expected_dn=expected_dn)
+            if g is not None and not g["clipped"]:
+                # Update locked telemetry targets smoothly
+                E_meas = e + g["delta_E"]
+                H_meas = h + g["delta_U"]
+                N_wall_meas = n + 0.25 + g["dN"]
+                E_lock = 0.55 * E_meas + 0.45 * E_lock
+                H_lock = 0.55 * H_meas + 0.45 * H_lock
+                N_wall_est = 0.5 * N_wall_meas + 0.5 * N_wall_est
+                N_exit = N_wall_est + 3.8
+                if g["dN"] < 2.5:
+                    transit_mode = True
+                    print(f"[phase2] >>> ENTERING TRANSIT MODE at t={data['sim_time']:.2f}, dN={g['dN']:.2f}, E_lock={E_lock:+.2f}, H_lock={H_lock:.2f}, N_exit={N_exit:.2f}")
+            else:
+                if (N_wall_est - n) < 3.0:
+                    transit_mode = True
+                    print(f"[phase2] >>> ENTERING TRANSIT MODE (close/clipped) at t={data['sim_time']:.2f}, N={n:.2f}, E_lock={E_lock:+.2f}, H_lock={H_lock:.2f}")
+
+        # Control error
+        if g is not None and not g["clipped"] and not transit_mode:
+            err_e = g["delta_E"]
+            err_u = g["delta_U"]
+            dn_rem = g["dN"]
+        else:
+            err_e = E_lock - e
+            err_u = H_lock - h
+            dn_rem = N_wall_est - n
+
+        int_e = max(-1.2, min(1.5, int_e + err_e * step_s * 0.7))
+        int_u = max(-0.8, min(0.8, int_u + err_u * step_s * 0.6))
+
+        ve_cmd = 1.9 * err_e + 0.5 * int_e
+        vu_cmd = 1.8 * err_u + 0.4 * int_u
+        ve_cmd = max(-2.2, min(2.2, ve_cmd))
+        vu_cmd = max(-1.3, min(1.5, vu_cmd))
+
+        if transit_mode:
+            vn_cmd = 3.0
+        elif dn_rem > 5.0:
+            vn_cmd = 2.6
+        else:
+            # Fine alignment zone before gate entry!
+            if abs(err_e) < 0.28 and abs(err_u) < 0.28:
+                vn_cmd = 2.5
+            else:
+                vn_cmd = 1.0  # slow down to finish centering before entry!
+
+        # 3D speed clamp
+        v3 = math.sqrt(vn_cmd**2 + ve_cmd**2 + vu_cmd**2)
+        if v3 > 4.5:
+            s = 4.5 / v3
+            vn_cmd *= s; ve_cmd *= s; vu_cmd *= s
+
+        cmd = {"vn": round(vn_cmd, 2), "ve": round(ve_cmd, 2), "vu": round(vu_cmd, 2), "transit": transit_mode}
+        pl.log_state("phase2_gate", data, ac, cmd)
+        res = pl.send_velocity(vn_cmd, ve_cmd, vu_cmd, step_s=step_s)
+
+        gstr = f"dN={g['dN']:.2f} dE={g['delta_E']:+.2f} dU={g['delta_U']:+.2f} WxH={g['width']:.2f}x{g['height']:.2f}" if g else "LOCKED"
+        print(
+            f"t={data['sim_time']:5.2f} pos=({n:5.2f},{e:+5.2f},{h:4.2f}) "
+            f"vel=({vn_cur:+4.2f},{ve_cur:+4.2f},{vu_cur:+4.2f}) spd={spd:4.2f} "
+            f"cmd=({vn_cmd:+4.2f},{ve_cmd:+4.2f},{vu_cmd:+4.2f}) [{gstr}]"
+        )
+        if res.get("phase") != "flying":
+            print(f"[phase2] Step returned phase={res.get('phase')} events={res.get('events')}")
+            break
+
+    info, rgb, dep = pl.capture_camera("p2_end", pitch=0.0, yaw=0.0)
+    print("Captured p2_end:", info)
+
+
+if __name__ == "__main__":
+    run_phase2()

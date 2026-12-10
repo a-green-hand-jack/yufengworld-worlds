@@ -1,0 +1,119 @@
+"""B1 closed-loop relay script: pocket hold, then throat after A1 clears."""
+import json, math, subprocess, sys, time
+
+DT = 0.2
+SPEED = 4.5
+H = 3.0
+POCKET = (9.5, 16.5)
+ENTRY = (6.0, 7.0)
+EXIT_S = (-6.0, 7.0)
+GOAL = (-18.0, 2.0)
+LOG = open("/hutian/repo/flight/b1.log", "a")
+
+
+def sh(*args):
+    r = subprocess.run(["ht-role", *args], capture_output=True, text=True)
+    out = r.stdout.strip()
+    try:
+        return json.loads(out) if out else {}
+    except json.JSONDecodeError:
+        return {"raw": out, "err": r.stderr.strip()}
+
+
+def fly(*args):
+    r = sh("fly", "B1", *args)
+    log("fly", args, r)
+    return r
+
+
+def log(*a):
+    LOG.write(json.dumps(a, default=str) + "\n")
+    LOG.flush()
+    print(*a, flush=True)
+
+
+def others(state, me):
+    """Every other aircraft B1 senses, as (north, east)."""
+    found = []
+    def walk(x):
+        if isinstance(x, dict):
+            name = x.get("aircraft") or x.get("name") or x.get("id")
+            if name != "B1" and "north" in x and "east" in x and x is not me:
+                found.append((x["north"], x["east"], name))
+            elif name != "B1" and x is not me and "bearing_deg" in x and "distance" in x and (
+                    x.get("kind") in ("aircraft", "drone") or "aircraft" in x or "velocity_north" in x):
+                b = math.radians(x["bearing_deg"])
+                found.append((me["north"] + x["distance"] * math.cos(b),
+                              me["east"] + x["distance"] * math.sin(b), name))
+            for k, v in x.items():
+                if k != "obstacles":
+                    walk(v)
+        elif isinstance(x, list):
+            for v in x:
+                walk(v)
+    walk(state)
+    return found
+
+
+def main():
+    phase = "to_pocket"
+    fly("path", "--point", "19", "-0.5", str(H), "--point", "14", "6", str(H),
+        "--point", str(POCKET[0]), str(POCKET[1]), str(H), "--speed", str(SPEED))
+    a1_seen_t = None
+    a1_last = None
+    t0 = time.time()
+    while True:
+        st = sh("step", "--seconds", str(DT))
+        s = sh("aircraft")
+        if s.get("verdict") is not None or s.get("phase") not in (None, "flying"):
+            log("end", s.get("phase"), s.get("verdict"), st)
+            if s.get("verdict") is not None:
+                return
+        me = next((a for a in s.get("aircraft", []) if a.get("aircraft") == "B1"), None)
+        if me is None:
+            log("no B1", s); continue
+        t = s.get("sim_time", 0)
+        oth = [o for o in others(s, me)]
+        if oth:
+            a1_last = oth[0]; a1_seen_t = t
+        log(round(t, 2), phase, me["state"], round(me["north"], 2), round(me["east"], 2),
+            round(me["height"], 2), "v", me.get("velocity_north"), me.get("velocity_east"),
+            "others", oth, "contacts", me.get("contacts"))
+        if me.get("arrived"):
+            log("arrived", t); phase = "done"
+        n, e = me["north"], me["east"]
+        if phase == "to_pocket":
+            if math.hypot(n - POCKET[0], e - POCKET[1]) < 1.0:
+                fly("turn", "--heading", "235")
+                phase = "hold"
+        if phase in ("to_pocket", "hold"):
+            clear = False
+            if a1_last is not None:
+                an, ae, _ = a1_last
+                clear = an >= 8.0 and ae <= 3.5
+            if a1_seen_t is not None and t - a1_seen_t > 1.5 and t > 14:
+                clear = clear or (a1_last is not None and a1_last[0] >= 4.0)
+            if t > 22 and a1_seen_t is None:
+                clear = True  # never seen: rely on A1's stated schedule (clear by ~12 s)
+            if clear and phase == "hold":
+                fly("path", "--point", str(ENTRY[0]), str(ENTRY[1]), str(H),
+                    "--point", str(EXIT_S[0]), str(EXIT_S[1]), str(H),
+                    "--point", str(GOAL[0]), str(GOAL[1]), str(H), "--speed", str(SPEED))
+                phase = "transit"
+        elif phase == "transit":
+            if a1_last is not None and a1_seen_t == t and math.hypot(a1_last[0] - n, a1_last[1] - e) < 4.0:
+                log("A1 close", a1_last)
+            if math.hypot(n - GOAL[0], e - GOAL[1]) < 0.6:
+                fly("land")
+                phase = "landing"
+        elif phase == "landing":
+            if math.hypot(n - GOAL[0], e - GOAL[1]) > 1.0:
+                fly("goto", "--north", str(GOAL[0]), "--east", str(GOAL[1]), "--height", str(max(me["height"], 1.0)), "--speed", "1.0")
+                phase = "transit"
+        elif phase == "done":
+            pass
+        if time.time() - t0 > 1100:
+            log("wall timeout"); return
+
+
+main()

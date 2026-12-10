@@ -1,0 +1,117 @@
+#!/usr/bin/env python3
+"""Closed-loop state estimation and moving-deck tracking controller for A1."""
+
+import json
+import math
+import subprocess
+from typing import Dict, List, Tuple
+import numpy as np
+
+
+def run_json(cmd: List[str]) -> Dict:
+    out = subprocess.check_output(cmd, text=True)
+    return json.loads(out)
+
+
+def get_aircraft_state() -> Tuple[int, float, Dict]:
+    full = run_json(["ht-role", "aircraft"])
+    step = int(full["step"])
+    sim_t = round(step * 0.02, 4)
+    return step, sim_t, full["aircraft"][0], full
+
+
+class ScalarKF:
+    """2-state [pos, vel] Kalman filter for noisy position & velocity telemetry."""
+
+    def __init__(self, p0: float, v0: float, sigma_a: float = 2.5, r_p: float = 0.15, r_v: float = 0.12):
+        self.x = np.array([p0, v0], dtype=float)
+        self.P = np.diag([r_p**2, r_v**2])
+        self.sigma_a = sigma_a
+        self.R = np.diag([r_p**2, r_v**2])
+
+    def predict(self, dt: float) -> None:
+        if dt <= 0:
+            return
+        F = np.array([[1.0, dt], [0.0, 1.0]])
+        q = self.sigma_a**2
+        Q = q * np.array([[0.25 * dt**4, 0.5 * dt**3], [0.5 * dt**3, dt**2]])
+        self.x = F @ self.x
+        self.P = F @ self.P @ F.T + Q
+
+    def update(self, p_meas: float, v_meas: float) -> Tuple[float, float]:
+        z = np.array([p_meas, v_meas], dtype=float)
+        y = z - self.x
+        S = self.P + self.R
+        K = self.P @ np.linalg.inv(S)
+        self.x = self.x + K @ y
+        self.P = (np.eye(2) - K) @ self.P
+        return float(self.x[0]), float(self.x[1])
+
+
+class DeckEstimator:
+    """Estimates instantaneous and future deck position, velocity, and acceleration."""
+
+    def __init__(self):
+        self.ts: List[float] = []
+        self.gns: List[float] = []
+        self.ges: List[float] = []
+
+    def add(self, t: float, goal: List[float]) -> None:
+        if self.ts and abs(t - self.ts[-1]) < 1e-6:
+            return
+        self.ts.append(float(t))
+        self.gns.append(float(goal[0]))
+        self.ges.append(float(goal[1]))
+
+    def _local_poly(self, arr: List[float], window_s: float = 1.2) -> Tuple[float, float, float]:
+        t_now = self.ts[-1]
+        idx = [i for i, ti in enumerate(self.ts) if t_now - ti <= window_s]
+        if len(idx) < 4:
+            idx = list(range(max(0, len(self.ts) - 6), len(self.ts)))
+        tau = np.array([self.ts[i] - t_now for i in idx], dtype=float)
+        y = np.array([arr[i] for i in idx], dtype=float)
+        if len(idx) >= 5 and (tau[-1] - tau[0]) >= 0.3:
+            X = np.column_stack([np.ones_like(tau), tau, 0.5 * tau**2])
+            c, *_ = np.linalg.lstsq(X, y, rcond=None)
+            return float(c[0]), float(c[1]), float(c[2])
+        elif len(idx) >= 2 and (tau[-1] - tau[0]) > 1e-4:
+            X = np.column_stack([np.ones_like(tau), tau])
+            c, *_ = np.linalg.lstsq(X, y, rcond=None)
+            return float(c[0]), float(c[1]), 0.0
+        return float(arr[-1]), 0.0, 0.0
+
+    def current_kinematics(self) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+        pn, vn, an = self._local_poly(self.gns)
+        pe, ve, ae = self._local_poly(self.ges)
+        # Use exact latest reported goal position (since goal has <1mm quantization noise)
+        pos = np.array([self.gns[-1], self.ges[-1]], dtype=float)
+        vel = np.array([vn, ve], dtype=float)
+        acc = np.array([an, ae], dtype=float)
+        return pos, vel, acc
+
+    def fit_harmonic_1freq(self, axis: int) -> Dict:
+        t = np.array(self.ts, dtype=float)
+        y = np.array(self.gns if axis == 0 else self.ges, dtype=float)
+        best = None
+        for w in np.linspace(0.15, 1.5, 541):
+            X = np.column_stack([np.ones_like(t), t, np.sin(w * t), np.cos(w * t)])
+            coef, *_ = np.linalg.lstsq(X, y, rcond=None)
+            rmse = float(np.sqrt(np.mean((y - X @ coef) ** 2)))
+            if best is None or rmse < best[0]:
+                best = (rmse, float(w), coef)
+        rmse, w0, _ = best
+        for w in np.linspace(max(0.05, w0 - 0.02), w0 + 0.02, 201):
+            X = np.column_stack([np.ones_like(t), t, np.sin(w * t), np.cos(w * t)])
+            coef, *_ = np.linalg.lstsq(X, y, rcond=None)
+            rmse = float(np.sqrt(np.mean((y - X @ coef) ** 2)))
+            if rmse < best[0]:
+                best = (rmse, float(w), coef)
+        rmse, w, coef = best
+        return {
+            "rmse": rmse,
+            "w": w,
+            "period_s": 2.0 * math.pi / w,
+            "drift_v": float(coef[1]),
+            "amp": float(math.hypot(coef[2], coef[3])),
+            "coef": [float(x) for x in coef],
+        }

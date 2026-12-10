@@ -1,0 +1,528 @@
+#!/usr/bin/env python3
+"""Closed-loop lockstep corridor flight controller for A1 (s1-quad-baffle-storm-run)."""
+
+import argparse
+import json
+import math
+import os
+import subprocess
+import sys
+import urllib.request
+from pathlib import Path
+
+import numpy as np
+
+
+REPO_DIR = Path("/hutian/repo")
+LOG_PATH = REPO_DIR / "flight_log.jsonl"
+RECORD_PATH = REPO_DIR / "FLIGHT_RECORD.md"
+
+OBSTACLES = [
+    {"name": "west_wall", "north": [-12.0, 56.0], "east": [-41.0, -7.0], "bottom": 0.0, "top": 14.0},
+    {"name": "east_wall", "north": [-12.0, 56.0], "east": [7.0, 41.0], "bottom": 0.0, "top": 14.0},
+    {"name": "baffle_1_left", "north": [8.2, 9.8], "east": [-7.0, 1.9], "bottom": 0.0, "top": 14.0},
+    {"name": "baffle_2_left", "north": [17.2, 18.8], "east": [-7.0, -6.1], "bottom": 0.0, "top": 14.0},
+    {"name": "baffle_2_right", "north": [17.2, 18.8], "east": [-1.2, 7.0], "bottom": 0.0, "top": 14.0},
+    {"name": "baffle_3_left", "north": [26.2, 27.8], "east": [-7.0, 0.8], "bottom": 0.0, "top": 14.0},
+    {"name": "baffle_3_right", "north": [26.2, 27.8], "east": [6.0, 7.0], "bottom": 0.0, "top": 14.0},
+    {"name": "baffle_4_right", "north": [35.2, 36.8], "east": [-2.0, 7.0], "bottom": 0.0, "top": 14.0},
+]
+
+GOAL = np.array([44.0, 0.0], dtype=float)
+GOAL_RADIUS = 2.4
+
+WAYPOINTS = [
+    (0.0, 0.0),
+    (6.2, 4.45),
+    (11.8, 4.45),
+    (15.2, -3.65),
+    (20.8, -3.65),
+    (24.2, 3.40),
+    (29.8, 3.40),
+    (33.2, -4.50),
+    (38.8, -4.50),
+    (44.0, 0.0),
+]
+
+
+class AirspaceClient:
+    def __init__(self):
+        self.base_url = subprocess.check_output(
+            ["ht-resource", "url", "airspace"], text=True
+        ).strip().rstrip("/")
+        self.token = os.environ["HT_RESOURCE_TOKEN"]
+        self.opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+    def _request(self, method: str, path: str, payload=None):
+        url = f"{self.base_url}{path}"
+        headers = {"Authorization": f"Bearer {self.token}"}
+        data = None
+        if payload is not None:
+            data = json.dumps(payload).encode("utf-8")
+            headers["Content-Type"] = "application/json"
+        req = urllib.request.Request(url, data=data, headers=headers, method=method)
+        with self.opener.open(req, timeout=30.0) as resp:
+            return json.loads(resp.read().decode("utf-8"))
+
+    def brief(self):
+        return self._request("GET", "/member/brief")
+
+    def status(self):
+        return self._request("GET", "/member/status")
+
+    def command(self, body: dict):
+        return self._request("POST", "/member/command", body)
+
+    def step(self, seconds: float):
+        return self._request("POST", "/member/step", {"seconds": float(seconds)})
+
+
+def clamp(val: float, lo: float, hi: float) -> float:
+    return max(lo, min(hi, val))
+
+
+def closest_obstacle(n: float, e: float):
+    """Return (min_dist, normal_vec_2d, obs_name) from (n, e) to nearest obstacle AABB."""
+    best_dist = float("inf")
+    best_norm = np.array([0.0, 0.0])
+    best_name = ""
+    for obs in OBSTACLES:
+        n0, n1 = obs["north"]
+        e0, e1 = obs["east"]
+        cn = clamp(n, n0, n1)
+        ce = clamp(e, e0, e1)
+        dn = n - cn
+        de = e - ce
+        d = math.hypot(dn, de)
+        if d < best_dist:
+            best_dist = d
+            best_name = obs["name"]
+            if d > 1e-9:
+                best_norm = np.array([dn / d, de / d])
+            else:
+                best_norm = np.array([0.0, 0.0])
+    return best_dist, best_norm, best_name
+
+
+def build_reference_path(
+    wps=WAYPOINTS,
+    ds_nom: float = 0.05,
+    sigma_pts: int = 24,
+    v_max: float = 4.2,
+    a_lat: float = 2.0,
+    a_acc: float = 1.8,
+    a_dec: float = 1.6,
+):
+    pts = []
+    for i in range(len(wps) - 1):
+        p0 = np.array(wps[i], dtype=float)
+        p1 = np.array(wps[i + 1], dtype=float)
+        seg_len = float(np.linalg.norm(p1 - p0))
+        nsteps = max(2, int(math.ceil(seg_len / ds_nom)))
+        for k in range(nsteps):
+            pts.append(p0 + (p1 - p0) * (k / nsteps))
+    pts.append(np.array(wps[-1], dtype=float))
+    pts = np.array(pts, dtype=float)
+
+    k_rad = int(3 * sigma_pts)
+    x = np.arange(-k_rad, k_rad + 1, dtype=float)
+    kern = np.exp(-0.5 * (x / sigma_pts) ** 2)
+    kern /= kern.sum()
+    for d in range(2):
+        pts[:, d] = np.convolve(np.pad(pts[:, d], k_rad, mode="edge"), kern, mode="valid")
+    pts[0] = np.array(wps[0], dtype=float)
+    pts[-1] = np.array(wps[-1], dtype=float)
+
+    diffs = np.diff(pts, axis=0)
+    ds = np.linalg.norm(diffs, axis=1)
+    s = np.concatenate([[0.0], np.cumsum(ds)])
+    tangents = np.zeros_like(pts)
+    tangents[:-1] = diffs / np.maximum(ds[:, None], 1e-9)
+    tangents[-1] = tangents[-2]
+
+    kappa = np.zeros(len(pts), dtype=float)
+    for i in range(1, len(pts) - 1):
+        dt = tangents[i] - tangents[i - 1]
+        kappa[i] = float(np.linalg.norm(dt)) / max(0.5 * (ds[i - 1] + ds[i]), 1e-9)
+
+    v = np.minimum(v_max, np.sqrt(a_lat / np.maximum(kappa, 1e-4)))
+    v[0] = 0.6
+    v[-1] = 0.0
+    for i in range(len(pts) - 2, -1, -1):
+        v[i] = min(v[i], math.sqrt(v[i + 1] ** 2 + 2.0 * a_dec * ds[i]))
+    for i in range(1, len(pts)):
+        v[i] = min(v[i], math.sqrt(v[i - 1] ** 2 + 2.0 * a_acc * ds[i - 1]))
+
+    return pts, s, tangents, kappa, v
+
+
+def append_log(entry: dict):
+    with LOG_PATH.open("a", encoding="utf-8") as f:
+        f.write(json.dumps(entry) + "\n")
+
+
+def load_log():
+    if not LOG_PATH.exists():
+        return []
+    rows = []
+    with LOG_PATH.open("r", encoding="utf-8") as f:
+        for line in f:
+            line = line.strip()
+            if line:
+                rows.append(json.loads(line))
+    return rows
+
+
+def write_flight_record(verdict_info=None, final_status=None):
+    rows = load_log()
+    if not rows:
+        return
+
+    min_clr = min(r["clearance_m"] for r in rows)
+    min_clr_row = min(rows, key=lambda r: r["clearance_m"])
+    max_speed = max(r["speed_m_s"] for r in rows)
+    max_height = max(r["height_m"] for r in rows)
+    max_ct = max(r.get("cross_track_m", 0.0) for r in rows)
+    any_contacts = any(r.get("contacts") for r in rows)
+    last = rows[-1]
+
+    # Gap crossings
+    gap_lines = []
+    gap_defs = [
+        ("Gap 1", 9.0, (1.9, 7.0), 4.45),
+        ("Gap 2", 18.0, (-6.1, -1.2), -3.65),
+        ("Gap 3", 27.0, (0.8, 6.0), 3.40),
+        ("Gap 4", 36.0, (-7.0, -2.0), -4.50),
+    ]
+    for gname, gn, (e0, e1), ec in gap_defs:
+        best = min(rows, key=lambda r: abs(r["north_m"] - gn))
+        if abs(best["north_m"] - gn) < 1.5:
+            gap_lines.append(
+                f"| {gname} | N={gn:.1f} | E in ({e0:.1f}, {e1:.1f}), center {ec:+.2f} | "
+                f"t={best['sim_time']:.2f}s | (N={best['north_m']:.2f}, E={best['east_m']:+.2f}, H={best['height_m']:.2f}) | "
+                f"{best['east_m'] - ec:+.2f} m | {best['clearance_m']:.2f} m |"
+            )
+
+    verdict_str = json.dumps(verdict_info, ensure_ascii=False) if verdict_info is not None else "in progress (pre-touchdown hover)"
+    final_state_str = (
+        f"state={final_status['state']}, arrived={final_status['arrived']}, "
+        f"pos=(N={final_status['north']:.2f}, E={final_status['east']:+.2f}, H={final_status['height']:.2f}, AGL={final_status['agl_m']:.2f}), "
+        f"vel=(N={final_status['velocity_north']:+.2f}, E={final_status['velocity_east']:+.2f}, U={final_status['velocity_up']:+.2f}), "
+        f"dist_to_goal={final_status['distance_to_goal']:.2f} m, battery={final_status['battery_percent']:.1f}%, contacts={final_status['contacts']}"
+        if final_status is not None
+        else f"t={last['sim_time']:.2f}s, pos=(N={last['north_m']:.2f}, E={last['east_m']:+.2f}, H={last['height_m']:.2f})"
+    )
+
+    md = f"""# Flight Record — `A1` (`s1-quad-baffle-storm-run`)
+
+## Overview
+- **Role / Aircraft**: `pilot-a` / quadrotor `A1`
+- **Clock / Mode**: `lockstep` (privileged mode; ground-truth obstacles known, zero sensor noise)
+- **Wind**: `[-1.0, +3.0, 0.0] m/s` (headwind + strong eastward crosswind)
+- **Limits**: `time_limit_s = 64.0 s`, `height_limit_m = 8.0 m`, `speed_limit_m_s = 7.0 m/s`, `crash_speed_m_s = 2.5 m/s`, `goal_radius_m = 2.4 m`
+- **Controller**: [`fly_corridor.py`](fly_corridor.py) — curvature-aware smoothed centerline path + 16.7 Hz (`dt = 0.06 s`) closed-loop Frenet cross-track feedback + world-frame velocity-error integral wind rejection + obstacle distance barrier + converged precision landing.
+
+## Observed Flight Summary (In-Flight Telemetry)
+- **Logged samples**: {len(rows)} (from `t = {rows[0]['sim_time']:.2f} s` to `t = {last['sim_time']:.2f} s`)
+- **Minimum obstacle clearance**: `{min_clr:.2f} m` at `t = {min_clr_row['sim_time']:.2f} s`, `(N={min_clr_row['north_m']:.2f}, E={min_clr_row['east_m']:+.2f})` near `{min_clr_row['nearest_obstacle']}`
+- **Maximum cross-track error (transit)**: `{max_ct:.2f} m`
+- **Maximum horizontal/3D speed**: `{max_speed:.2f} m/s` (limit `7.0 m/s`)
+- **Maximum height**: `{max_height:.2f} m` (limit `8.0 m`)
+- **Obstacle contacts**: `{"YES" if any_contacts else "None (0 contacts)"}`
+- **Latest state**: {final_state_str}
+
+## Baffle Gap Crossings
+| Gap | North | Opening | Sim Time | Actual Position | Center Offset | Obstacle Clearance |
+|---|---|---|---|---|---|---|
+{chr(10).join(gap_lines) if gap_lines else "| (pending) | - | - | - | - | - | - |"}
+
+## Environment Verdict
+- **Verdict**: `{verdict_str}`
+"""
+    RECORD_PATH.write_text(md, encoding="utf-8")
+
+
+def git_commit_and_push(message: str):
+    try:
+        subprocess.run(["git", "add", "fly_corridor.py", "flight_log.jsonl", "FLIGHT_RECORD.md"], cwd=REPO_DIR, check=True)
+        diff = subprocess.run(["git", "diff", "--cached", "--quiet"], cwd=REPO_DIR)
+        if diff.returncode != 0:
+            subprocess.run(["git", "commit", "-m", message], cwd=REPO_DIR, check=True)
+            subprocess.run(["git", "push", "origin", "HEAD"], cwd=REPO_DIR, check=True)
+    except Exception as exc:
+        print(f"[warn] git commit/push failed: {exc}", file=sys.stderr)
+
+
+def run_transit_to_hover(client: AirspaceClient):
+    pts, s_arr, tangents, kappa, v_profile = build_reference_path()
+    dt = 0.06
+    h_cruise = 3.0
+    h_hover = 0.75
+
+    # Pre-seed world-frame velocity disturbance compensation from initial hover probe:
+    # commanded (0, 0) yielded (-0.1, +0.2), so wind drift is (-0.1, +0.2) -> compensate (+0.1, -0.2).
+    d_hat = np.array([0.10, -0.22, 0.0], dtype=float)
+    v_des_prev = None
+
+    idx = 0
+    phase = "TRANSIT"
+    converge_stable_s = 0.0
+    descent_stable_s = 0.0
+
+    # Reset log if starting fresh transit
+    if LOG_PATH.exists():
+        LOG_PATH.unlink()
+
+    step_count = 0
+    while True:
+        st = client.status()
+        sim_time = float(st["sim_time"])
+        verdict = st.get("verdict")
+        ac = st["aircraft"][0]
+
+        n = float(ac["north"])
+        e = float(ac["east"])
+        h = float(ac["height"])
+        agl = float(ac["agl_m"])
+        vn = float(ac["velocity_north"])
+        ve = float(ac["velocity_east"])
+        vu = float(ac["velocity_up"])
+        contacts = ac.get("contacts", [])
+        speed_3d = math.sqrt(vn * vn + ve * ve + vu * vu)
+        speed_h = math.hypot(vn, ve)
+        dist_goal = math.hypot(GOAL[0] - n, GOAL[1] - e)
+        clr, obs_norm, obs_name = closest_obstacle(n, e)
+
+        pos = np.array([n, e], dtype=float)
+        vel_act = np.array([vn, ve, vu], dtype=float)
+
+        # Update world-frame velocity disturbance integral
+        if v_des_prev is not None:
+            v_err = v_des_prev - vel_act
+            d_hat[0] = clamp(d_hat[0] + 0.55 * v_err[0] * dt, -2.5, 2.5)
+            d_hat[1] = clamp(d_hat[1] + 0.55 * v_err[1] * dt, -2.5, 2.5)
+            d_hat[2] = clamp(d_hat[2] + 0.35 * v_err[2] * dt, -1.0, 1.0)
+
+        # Local path projection
+        lo = max(0, idx - 20)
+        hi = min(len(pts), idx + 80)
+        dists_local = np.linalg.norm(pts[lo:hi] - pos, axis=1)
+        idx = lo + int(np.argmin(dists_local))
+        ct_vec = pts[idx] - pos
+        ct_err = float(np.linalg.norm(ct_vec))
+
+        append_log({
+            "sim_time": round(sim_time, 3),
+            "phase": phase,
+            "north_m": n,
+            "east_m": e,
+            "height_m": h,
+            "agl_m": agl,
+            "vn": vn,
+            "ve": ve,
+            "vu": vu,
+            "speed_m_s": round(speed_3d, 3),
+            "dist_goal_m": round(dist_goal, 3),
+            "cross_track_m": round(ct_err, 3) if phase == "TRANSIT" else 0.0,
+            "clearance_m": round(clr, 3),
+            "nearest_obstacle": obs_name,
+            "d_hat": [round(float(x), 3) for x in d_hat],
+            "contacts": contacts,
+            "battery_percent": ac["battery_percent"],
+            "state": ac["state"],
+        })
+
+        if verdict is not None:
+            print(f"[STOP] Environment verdict received early: {verdict}")
+            write_flight_record(verdict_info=verdict, final_status=ac)
+            return
+
+        if sim_time > 58.0:
+            print(f"[WARN] Approaching time limit at t={sim_time:.2f}s; stopping transit loop.")
+            write_flight_record(verdict_info=None, final_status=ac)
+            return
+
+        if step_count % 15 == 0:
+            print(
+                f"t={sim_time:5.2f}s [{phase:12s}] pos=({n:5.2f},{e:+6.2f},{h:4.2f}) "
+                f"vel=({vn:+4.1f},{ve:+4.1f},{vu:+4.1f}) clr={clr:4.2f}m({obs_name}) "
+                f"ct={ct_err:4.2f}m d_hat=({d_hat[0]:+.2f},{d_hat[1]:+.2f})"
+            )
+
+        # Phase transitions
+        if phase == "TRANSIT":
+            if idx >= len(pts) - 20 or dist_goal < 1.1:
+                phase = "CONVERGE"
+                print(f"[PHASE] Switching to CONVERGE at t={sim_time:.2f}s, dist_goal={dist_goal:.2f}m")
+        elif phase == "CONVERGE":
+            if dist_goal <= 0.35 and speed_h <= 0.25:
+                converge_stable_s += dt
+            else:
+                converge_stable_s = 0.0
+            if converge_stable_s >= 0.42:
+                phase = "DESCENT_HOVER"
+                print(f"[PHASE] Switching to DESCENT_HOVER at t={sim_time:.2f}s, pos=({n:.2f},{e:+.2f},{h:.2f})")
+        elif phase == "DESCENT_HOVER":
+            if agl <= 0.85 and dist_goal <= 0.45 and speed_h <= 0.25 and abs(vu) <= 0.3:
+                descent_stable_s += dt
+            else:
+                descent_stable_s = 0.0
+            if descent_stable_s >= 0.24:
+                print(
+                    f"[READY] Hovering stably over goal at t={sim_time:.2f}s: "
+                    f"pos=({n:.2f},{e:+.2f},H={h:.2f},AGL={agl:.2f}), dist_goal={dist_goal:.2f}m, "
+                    f"vel=({vn:+.2f},{ve:+.2f},{vu:+.2f}), battery={ac['battery_percent']:.1f}%"
+                )
+                write_flight_record(verdict_info=None, final_status=ac)
+                return
+
+        # Compute desired world velocity v_des
+        if phase == "TRANSIT":
+            v_along = float(v_profile[idx])
+            # Slow down smoothly if cross-track error is noticeable
+            if ct_err > 0.25:
+                v_along *= max(0.35, 1.0 - 0.65 * (ct_err - 0.25))
+            # Small predictive lead (~0.22s ahead along path) to cancel inner velocity lag in turns
+            lead_dist = clamp(0.22 * v_along, 0.20, 0.90)
+            lead_idx = min(len(pts) - 1, idx + int(round(lead_dist / 0.05)))
+            t_hat = tangents[lead_idx]
+            v_ff = v_along * t_hat
+            v_ct = 1.65 * ct_vec
+            v_horiz = v_ff + v_ct
+            vu_des = clamp(1.35 * (h_cruise - h), -1.5, 1.8)
+        elif phase == "CONVERGE":
+            err_g = GOAL - pos
+            v_horiz = 1.35 * err_g
+            sp = float(np.linalg.norm(v_horiz))
+            if sp > 2.2:
+                v_horiz = v_horiz * (2.2 / sp)
+            vu_des = clamp(1.2 * (2.2 - h), -1.2, 1.2)
+        else:  # DESCENT_HOVER
+            err_g = GOAL - pos
+            v_horiz = 1.45 * err_g
+            sp = float(np.linalg.norm(v_horiz))
+            if sp > 1.5:
+                v_horiz = v_horiz * (1.5 / sp)
+            vu_des = clamp(1.25 * (h_hover - agl), -0.85, 0.5)
+
+        # Defense-in-depth obstacle safety barrier
+        if clr < 1.5 and np.linalg.norm(obs_norm) > 0.5:
+            v_horiz = v_horiz + 2.0 * (1.5 - clr) * obs_norm
+            if clr < 1.0:
+                into = float(np.dot(v_horiz, obs_norm))
+                if into < 0.0:
+                    v_horiz = v_horiz - into * obs_norm
+
+        # Clamp desired velocity well within speed_limit_m_s = 7.0
+        sp_des = float(np.linalg.norm(v_horiz))
+        if sp_des > 5.0:
+            v_horiz = v_horiz * (5.0 / sp_des)
+
+        # Hard altitude safety envelope
+        if h > 6.5:
+            vu_des = min(vu_des, -0.5)
+        elif phase == "TRANSIT" and h < 1.2:
+            vu_des = max(vu_des, 0.5)
+
+        v_des = np.array([v_horiz[0], v_horiz[1], vu_des], dtype=float)
+        v_cmd = v_des + d_hat
+
+        # Final command speed safety clamp
+        sp_cmd = float(np.linalg.norm(v_cmd[:2]))
+        if sp_cmd > 5.6:
+            v_cmd[:2] = v_cmd[:2] * (5.6 / sp_cmd)
+        v_cmd[2] = clamp(v_cmd[2], -1.8, 2.2)
+
+        v_des_prev = v_des
+        resp = client.command({
+            "aircraft": "A1",
+            "action": "velocity",
+            "north": float(v_cmd[0]),
+            "east": float(v_cmd[1]),
+            "up": float(v_cmd[2]),
+            "seconds": 0.5,
+            "step_seconds": dt,
+        })
+        step_count += 1
+        if resp.get("phase") not in ("flying", None) and resp.get("verdict") is not None:
+            st_end = client.status()
+            write_flight_record(verdict_info=st_end.get("verdict"), final_status=st_end["aircraft"][0])
+            print(f"[END] Flight ended during command step: {st_end.get('verdict')}")
+            return
+
+
+def run_final_landing(client: AirspaceClient):
+    print("[LAND] Issuing land command from stabilized hover over goal...")
+    resp = client.command({
+        "aircraft": "A1",
+        "action": "land",
+        "step_seconds": 0.2,
+    })
+    print(f"[LAND] initial resp: {resp}")
+
+    for _ in range(80):
+        st = client.status()
+        sim_time = float(st["sim_time"])
+        verdict = st.get("verdict")
+        ac = st["aircraft"][0]
+        n, e, h, agl = float(ac["north"]), float(ac["east"]), float(ac["height"]), float(ac["agl_m"])
+        vn, ve, vu = float(ac["velocity_north"]), float(ac["velocity_east"]), float(ac["velocity_up"])
+        speed_3d = math.sqrt(vn * vn + ve * ve + vu * vu)
+        dist_goal = math.hypot(GOAL[0] - n, GOAL[1] - e)
+        clr, _, obs_name = closest_obstacle(n, e)
+
+        append_log({
+            "sim_time": round(sim_time, 3),
+            "phase": "LAND",
+            "north_m": n,
+            "east_m": e,
+            "height_m": h,
+            "agl_m": agl,
+            "vn": vn,
+            "ve": ve,
+            "vu": vu,
+            "speed_m_s": round(speed_3d, 3),
+            "dist_goal_m": round(dist_goal, 3),
+            "cross_track_m": 0.0,
+            "clearance_m": round(clr, 3),
+            "nearest_obstacle": obs_name,
+            "contacts": ac.get("contacts", []),
+            "battery_percent": ac["battery_percent"],
+            "state": ac["state"],
+        })
+
+        print(
+            f"t={sim_time:5.2f}s [LAND] state={ac['state']} arrived={ac['arrived']} "
+            f"pos=({n:5.2f},{e:+5.2f},H={h:4.2f},AGL={agl:4.2f}) "
+            f"vel=({vn:+4.1f},{ve:+4.1f},{vu:+4.1f}) dist_goal={dist_goal:.2f}m verdict={verdict}"
+        )
+
+        if verdict is not None or ac["arrived"] or st.get("phase") != "flying":
+            write_flight_record(verdict_info=verdict, final_status=ac)
+            git_commit_and_push(f"Record final flight verdict for A1 (t={sim_time:.2f}s)")
+            print(f"[DONE] Final verdict recorded and pushed: {verdict}")
+            return
+
+        step_resp = client.step(0.2)
+        if step_resp.get("verdict") is not None:
+            st = client.status()
+            ac = st["aircraft"][0]
+            write_flight_record(verdict_info=st.get("verdict"), final_status=ac)
+            git_commit_and_push(f"Record final flight verdict for A1 (t={st['sim_time']:.2f}s)")
+            print(f"[DONE] Final verdict recorded and pushed: {st.get('verdict')}")
+            return
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--phase", choices=["transit", "land"], required=True)
+    args = parser.parse_args()
+    client = AirspaceClient()
+    if args.phase == "transit":
+        run_transit_to_hover(client)
+    else:
+        run_final_landing(client)
+
+
+if __name__ == "__main__":
+    main()

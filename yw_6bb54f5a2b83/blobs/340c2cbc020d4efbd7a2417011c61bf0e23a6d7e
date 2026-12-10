@@ -1,0 +1,90 @@
+import http.client
+import json
+import os
+import subprocess
+from urllib.parse import urlparse
+import numpy as np
+
+
+class AirspaceClient:
+    def __init__(self):
+        base_url = subprocess.check_output(["ht-resource", "url", "airspace"], text=True).strip()
+        parsed = urlparse(base_url)
+        self.host = parsed.hostname
+        self.port = parsed.port or (443 if parsed.scheme == "https" else 80)
+        self.base_path = parsed.path.rstrip("/")
+        self.token = os.environ["HT_RESOURCE_TOKEN"]
+        self.conn = http.client.HTTPConnection(self.host, self.port, timeout=30)
+
+    def _request(self, method, subpath, payload=None):
+        url = f"{self.base_path}{subpath}"
+        headers = {"Authorization": f"Bearer {self.token}"}
+        body = None
+        if payload is not None:
+            body = json.dumps(payload).encode("utf-8")
+            headers["Content-Type"] = "application/json"
+        try:
+            self.conn.request(method, url, body=body, headers=headers)
+            resp = self.conn.getresponse()
+            raw = resp.read()
+            resp_headers = {k.lower(): v for k, v in resp.getheaders()}
+            status = resp.status
+        except (http.client.HTTPException, OSError):
+            self.conn.close()
+            self.conn = http.client.HTTPConnection(self.host, self.port, timeout=30)
+            self.conn.request(method, url, body=body, headers=headers)
+            resp = self.conn.getresponse()
+            raw = resp.read()
+            resp_headers = {k.lower(): v for k, v in resp.getheaders()}
+            status = resp.status
+        if status >= 400:
+            raise RuntimeError(f"HTTP {status} on {method} {subpath}: {raw.decode('utf-8', 'replace')}")
+        return raw, resp_headers
+
+    def brief(self):
+        raw, _ = self._request("GET", "/member/brief")
+        return json.loads(raw.decode("utf-8"))
+
+    def status(self):
+        raw, _ = self._request("GET", "/member/status")
+        return json.loads(raw.decode("utf-8"))
+
+    def aircraft(self, name="A1"):
+        st = self.status()
+        for ac in st["aircraft"]:
+            if ac["aircraft"] == name:
+                return ac, st
+        raise KeyError(f"Aircraft {name} not found")
+
+    def step(self, seconds):
+        raw, _ = self._request("POST", "/member/step", {"seconds": float(seconds)})
+        return json.loads(raw.decode("utf-8"))
+
+    def command(self, action, aircraft="A1", step_seconds=None, **kwargs):
+        payload = {"aircraft": aircraft, "action": action}
+        payload.update(kwargs)
+        if step_seconds is not None:
+            payload["step_seconds"] = float(step_seconds)
+        raw, _ = self._request("POST", "/member/command", payload)
+        return json.loads(raw.decode("utf-8"))
+
+    def gimbal(self, pitch_deg=None, yaw_deg=None, aircraft="A1"):
+        payload = {"aircraft": aircraft}
+        if pitch_deg is not None:
+            payload["pitch_deg"] = float(pitch_deg)
+        if yaw_deg is not None:
+            payload["yaw_deg"] = float(yaw_deg)
+        raw, _ = self._request("POST", "/member/gimbal", payload)
+        return json.loads(raw.decode("utf-8"))
+
+    def depth(self, aircraft="A1"):
+        raw, headers = self._request("GET", f"/member/camera/{aircraft}.depth")
+        w = int(headers.get("x-depth-width", "640"))
+        h = int(headers.get("x-depth-height", "360"))
+        sim_t = float(headers.get("x-sim-time", "0.0"))
+        arr = np.frombuffer(raw, dtype="<f4").reshape((h, w)).copy()
+        return arr, sim_t
+
+    def jpeg(self, aircraft="A1"):
+        raw, _ = self._request("GET", f"/member/camera/{aircraft}.jpg")
+        return raw

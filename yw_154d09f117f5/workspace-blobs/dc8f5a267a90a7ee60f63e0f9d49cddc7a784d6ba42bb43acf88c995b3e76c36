@@ -1,0 +1,15 @@
+import subprocess
+import json
+
+def get_aircraft():
+    res = subprocess.run(["ht-role", "aircraft"], capture_output=True, text=True, check=True)
+    return json.loads(res.stdout)
+
+def step(s=1.0):
+    res = subprocess.run(["ht-role", "step", "--seconds", str(s)], capture_output=True, text=True, check=True)
+    return json.loads(res.stdout)
+
+print("Current aircraft:", get_aircraft())
+print("Stepping 1.0s...")
+print("Step result:", step(1.0))
+print("After step aircraft:", get_aircraft())

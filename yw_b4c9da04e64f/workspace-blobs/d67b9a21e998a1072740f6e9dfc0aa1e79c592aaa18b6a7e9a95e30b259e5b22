@@ -1,0 +1,7 @@
+import subprocess,json,numpy as np
+def sh(*a): return subprocess.run(['ht-role',*a],capture_output=True,text=True)
+for p,y in [(-45,-60),(-45,0),(-45,60),(-90,0),(0,0)]:
+    print('SET',p,y, sh('camera','A1','--pitch',str(p),'--yaw',str(y)).stdout.strip()[:160])
+    sh('step','--seconds','0.5')
+    print('get', sh('camera','A1','--pitch',str(p),'--yaw',str(y),'--depth','work/t.npy').stdout.strip()[:200])
+    d=np.load('work/t.npy'); print('   med',round(float(np.median(d[d>0])),2),'min',round(float(d[d>0].min()),2),'max',round(float(d.max()),2))

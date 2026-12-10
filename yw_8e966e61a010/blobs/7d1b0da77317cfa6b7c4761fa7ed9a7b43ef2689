@@ -1,0 +1,23 @@
+"""Stabilize above the goal and descend at <=0.45 m/s, stopping before touchdown."""
+import json,math
+from fly_control import P,request,cli,length,clamp
+with (P/'telemetry.jsonl').open('a',buffering=1) as log:
+ for cycle in range(100):
+  state=cli('aircraft'); a=state['aircraft'][0]
+  p=[a['north'],a['east'],a['height']]
+  v=[a['velocity_north'],a['velocity_east'],a['velocity_up']]
+  log.write(json.dumps({'stage':'landing-preparation','observation':state})+'\n')
+  (P/'latest-state.json').write_text(json.dumps(state,indent=2)+'\n')
+  if state['phase']!='flying' or state.get('verdict') or a.get('contacts'):
+   raise RuntimeError('Unexpected terminal/contact state; paused')
+  if math.hypot(p[0]-40,p[1])>1.0 or state['sim_time']>=100:
+   raise RuntimeError('Landing position/time guard; paused')
+  if p[2]<.95 and length(v[:2])<.2 and abs(v[2])<.2:
+   (P/'ready-to-land.json').write_text(json.dumps(state,indent=2)+'\n')
+   print(json.dumps({'ready_to_land':state}),flush=True)
+   break
+  u=clamp([1.15*(40-p[0])-.22*v[0],-1.15*p[1]-.22*v[1]],.6)
+  z=max(-.45,min(.45,1.15*(.8-p[2])-.22*v[2]))
+  answer=cli('fly','A1','velocity','--north',u[0],'--east',u[1],'--up',z,'--seconds',.6,'--step-seconds',.2)
+  log.write(json.dumps({'stage':'landing-preparation','command':[*u,z],'response':answer})+'\n')
+ else: raise RuntimeError('Landing preparation convergence timeout')

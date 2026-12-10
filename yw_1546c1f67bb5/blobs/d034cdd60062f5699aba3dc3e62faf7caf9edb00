@@ -1,0 +1,125 @@
+#!/usr/bin/env python3
+"""Privileged lockstep canyon controller; native goto servo, 0.5 s feedback.
+No hidden geometry: obstacles and sensor data come exclusively from ht-role.
+Navigation stops at the goal for review; landing is a separate authorized phase.
+"""
+import argparse, json, math, pathlib, subprocess, sys
+import numpy as np
+ROOT = pathlib.Path(__file__).resolve().parent
+LOG = ROOT / 'navigation.jsonl'
+
+def cli(*args):
+    p = subprocess.run(['ht-role', *map(str,args)], capture_output=True, text=True)
+    if p.returncode:
+        raise RuntimeError(p.stderr or p.stdout)
+    return json.loads(p.stdout)
+
+def write(kind, data):
+    with LOG.open('a') as f:
+        f.write(json.dumps({'kind':kind, 'data':data},ensure_ascii=False)+'\n')
+
+def obs():
+    o=cli('aircraft'); write('observation',o); return o
+
+def clearance(a, obstacles):
+    n,e,h = a['north'],a['east'],a['height']
+    distances=[]
+    for b in obstacles:
+        dn=max(b['north'][0]-n,0,n-b['north'][1])
+        de=max(b['east'][0]-e,0,e-b['east'][1])
+        dh=max(b['bottom']-h,0,h-b['top'])
+        distances.append(math.sqrt(dn*dn+de*de+dh*dh))
+    return min(distances)
+
+def capture(label, state):
+    rgb=ROOT/'sensors'/f'{label}.jpg'; dep=ROOT/'sensors'/f'{label}.npy'
+    c=cli('camera','A1','--pitch',0,'--yaw',0,'--output',rgb,'--depth',dep)
+    d=np.load(dep); valid=d[d>0]
+    # Mid-image directional depth evidence; short ranges provoke smaller steps.
+    bands=[]
+    for x in (80,240,400,560):
+        z=d[140:220,max(0,x-30):x+30]; z=z[z>0]
+        bands.append(float(np.median(z)) if z.size else None)
+    r={'capture':c,'sim_time':state['sim_time'],'aircraft':state['aircraft'][0],
+       'valid_fraction':float(np.mean(d>0)),
+       'depth_percentiles_m':np.percentile(valid,[5,50,95]).tolist() if valid.size else [],
+       'middle_band_medians_m_left_to_right':bands}
+    write('camera',r); return r
+
+parser=argparse.ArgumentParser()
+parser.add_argument('--resume',type=int,default=0)
+args=parser.parse_args()
+flight=cli('flight'); write('flight',flight)
+(ROOT/'flight-config.json').write_text(json.dumps(flight,indent=2))
+o=obs(); capture('initial-enroute',o)
+# East openings are [5,14], west opening [-14,-5]. Corners stay at
+# least 4 m north/south of wall faces before switching sides.
+waypoints=[(8,9.5,5),(22,9.5,5),(27,-9.5,5),(40,-9.5,5),
+           (44,9.5,5),(57,9.5,5),(66,0,5)]
+min_clear=100.; max_speed=0.; max_height=0.
+for index,(n,e,h) in enumerate(waypoints):
+    if index < args.resume:
+        continue
+    speed_cmd=4.0
+    last_depth=None
+    write('waypoint',{'index':index,'target':[n,e,h]})
+    result=cli('fly','A1','goto','--north',n,'--east',e,'--height',h,'--speed',speed_cmd)
+    write('command',result)
+    for iteration in range(100):
+        o=obs(); a=o['aircraft'][0]
+        if o.get('verdict') or o.get('phase')!='flying':
+            raise RuntimeError('Unexpected environment end: '+json.dumps(o))
+        c=clearance(a,flight['obstacles']); min_clear=min(min_clear,c)
+        v=math.sqrt(sum(a[k]**2 for k in ('velocity_north','velocity_east','velocity_up')))
+        max_speed=max(max_speed,v); max_height=max(max_height,a['height'])
+        error=math.sqrt((n-a['north'])**2+(e-a['east'])**2+(h-a['height'])**2)
+        if a.get('contacts') or c<1.7 or a['height']>11.5 or v>7.5:
+            write('safety_stop',{'clearance':c,'speed':v,'observation':o})
+            cli('fly','A1','hover')
+            raise RuntimeError('Safety envelope violated; simulation held for review')
+        if o['sim_time']>85:
+            cli('fly','A1','hover'); raise RuntimeError('Navigation time reserve reached')
+        if iteration % 6 == 0:
+            depth=capture(f'wp{index}-{iteration:02}',o)
+            last_depth=depth
+            print(json.dumps({'waypoint':index,'t':o['sim_time'],'position':[a['north'],a['east'],a['height']], 'clearance':c,'speed':v}),flush=True)
+        if error<0.7 and v<1.0:
+            break
+        # Lidar sectors are world bearings. Compare the sector toward the
+        # destination; depth is used when the camera faces travel direction.
+        bearing=math.degrees(math.atan2(e-a['east'],n-a['north']))%360
+        sectors=a.get('obstacles',[])
+        delta=lambda x,y: abs((x-y+180)%360-180)
+        ray=min(sectors,key=lambda r:delta(r['bearing_deg'],bearing)) if sectors else None
+        lidar_range=ray['distance'] if ray else None
+        camera_aligned=delta(a['heading_deg'],bearing)<25
+        depth_range=None
+        if last_depth and camera_aligned:
+            vals=last_depth['middle_band_medians_m_left_to_right'][1:3]
+            vals=[x for x in vals if x is not None]
+            depth_range=min(vals) if vals else None
+        sensed_near=(lidar_range is not None and lidar_range<5) or (depth_range is not None and depth_range<5)
+        sensed_stop=lidar_range is not None and lidar_range<2
+        if sensed_stop:
+            cli('fly','A1','hover')
+            write('sensor_stop',{'lidar_range':lidar_range,'depth_range':depth_range})
+            raise RuntimeError('Sensor obstacle in travel direction; held for review')
+        desired_speed=2.0 if sensed_near else 4.0
+        dt=0.25 if c<3 or sensed_near else 0.5
+        write('sensor_policy',{'sim_time':o['sim_time'],'bearing':bearing,
+              'lidar_range':lidar_range,'depth_range':depth_range,
+              'camera_aligned':camera_aligned,'speed':desired_speed,'dt':dt})
+        if desired_speed != speed_cmd:
+            speed_cmd=desired_speed
+            result=cli('fly','A1','goto','--north',n,'--east',e,'--height',h,'--speed',speed_cmd)
+            write('sensor_speed_command',result)
+        result=cli('step','--seconds',dt); write('step',result)
+    else:
+        raise RuntimeError('Waypoint did not converge')
+cli('fly','A1','hover')
+o=obs(); capture('goal-hover',o)
+summary={'metrics_scope':'this invocation only; analyze.py covers all appended observations','status':'goal_hover_ready_for_landing','sim_time':o['sim_time'],
+         'min_sampled_center_to_wall_m':min_clear,'max_sampled_speed_m_s':max_speed,
+         'max_sampled_height_m':max_height,'final_observation':o}
+(ROOT/'navigation-summary.json').write_text(json.dumps(summary,indent=2))
+print('HUTIAN_WAKE: A1 at goal hover; navigation record and landing-ready summary saved.',flush=True)

@@ -1,0 +1,177 @@
+#!/usr/bin/env python3
+"""Closed-loop lockstep guidance for A1 through the pillar/throat corridor.
+
+Carrot-following velocity guidance along a slalom path built from the
+published obstacle truth, with a map-based repulsion as a safety net,
+then a PI position hold over the goal and a controlled descent.
+"""
+import json
+import math
+import subprocess
+import sys
+
+NAME = "A1"
+DT = 0.2
+CRUISE_H = 3.0
+V_CRUISE = 3.6
+LOOKAHEAD = 3.0
+PATH = [(0.0, 0.0), (8.0, 6.1), (14.0, 6.1), (22.0, 0.5), (26.0, -0.5),
+        (34.0, -6.1), (40.0, -6.1), (48.0, 0.0)]
+LOG = "/hutian/repo/flight/flight_log.jsonl"
+
+
+def run(*args):
+    out = subprocess.run(["ht-role", *args], capture_output=True, text=True)
+    if out.returncode != 0:
+        print("ERR", args, out.stdout, out.stderr, flush=True)
+    try:
+        return json.loads(out.stdout)
+    except Exception:
+        return {"raw": out.stdout, "err": out.stderr}
+
+
+flight = run("flight")
+RECTS = [(o["north"][0], o["north"][1], o["east"][0], o["east"][1]) for o in flight["obstacles"]]
+GOAL = tuple(flight["your_aircraft"][NAME]["goal"])
+
+# cumulative arc length
+SEG = []
+acc = 0.0
+for (a, b) in zip(PATH[:-1], PATH[1:]):
+    l = math.hypot(b[0] - a[0], b[1] - a[1])
+    SEG.append((a, b, acc, l))
+    acc += l
+TOTAL = acc
+
+
+def point_at(s):
+    s = max(0.0, min(TOTAL, s))
+    for a, b, s0, l in SEG:
+        if s <= s0 + l:
+            t = (s - s0) / l
+            return (a[0] + t * (b[0] - a[0]), a[1] + t * (b[1] - a[1]))
+    return PATH[-1]
+
+
+def project(pos, s_prev):
+    best, bs = 1e9, s_prev
+    s = s_prev
+    while s <= min(TOTAL, s_prev + 4.0):
+        p = point_at(s)
+        d = math.hypot(p[0] - pos[0], p[1] - pos[1])
+        if d < best:
+            best, bs = d, s
+        s += 0.05
+    return bs, best
+
+
+def clearance(pos):
+    """distance and away-vector from the nearest obstacle rectangle (truth map)"""
+    best = (1e9, (0.0, 0.0))
+    for n0, n1, e0, e1 in RECTS:
+        cn = min(max(pos[0], n0), n1)
+        ce = min(max(pos[1], e0), e1)
+        d = math.hypot(pos[0] - cn, pos[1] - ce)
+        if d < best[0]:
+            u = ((pos[0] - cn) / d, (pos[1] - ce) / d) if d > 1e-6 else (0.0, 0.0)
+            best = (d, u)
+    return best
+
+
+def state():
+    d = run("aircraft")
+    return d, d["aircraft"][0]
+
+
+def main():
+    logf = open(LOG, "a")
+    phase = "takeoff"
+    s_prog = 0.0
+    integ = [0.0, 0.0]
+    settle = 0
+    land_sent = False
+    for it in range(400):
+        d, a = state()
+        t = d["sim_time"]
+        pos = (a["north"], a["east"])
+        vel = (a["velocity_north"], a["velocity_east"])
+        h = a["height"]
+        spd = math.hypot(*vel)
+        clr, away = clearance(pos)
+        sensed = min([o["distance"] for o in a.get("obstacles", [])
+                      if o["rises_to"] > h + 0.5] or [None], key=lambda x: 1e9 if x is None else x)
+        dist_goal = math.hypot(GOAL[0] - pos[0], GOAL[1] - pos[1])
+        rec = {"t": t, "phase": phase, "n": pos[0], "e": pos[1], "h": h, "vn": vel[0], "ve": vel[1],
+               "vu": a["velocity_up"], "roll": a["roll_deg"], "pitch": a["pitch_deg"], "state": a["state"],
+               "clr_map": round(clr, 2), "clr_sensed": sensed, "dgoal": round(dist_goal, 2),
+               "verdict": d.get("verdict"), "arrived": a.get("arrived")}
+        if d.get("verdict") is not None or d.get("phase") != "flying":
+            rec["final"] = d.get("verdict")
+            logf.write(json.dumps(rec) + "\n"); logf.flush()
+            print("END", json.dumps(d.get("verdict")), d.get("phase"), flush=True)
+            break
+
+        cmd = None
+        if phase == "takeoff":
+            if h >= 2.0:
+                phase = "cruise"
+            else:
+                res = run("step", "--seconds", str(DT))
+        if phase == "cruise":
+            s_prog, xte = project(pos, s_prog)
+            rec["s"] = round(s_prog, 2); rec["xte"] = round(xte, 2)
+            if TOTAL - s_prog < 4.0:
+                phase = "final"
+            else:
+                c = point_at(s_prog + LOOKAHEAD)
+                dn, de = c[0] - pos[0], c[1] - pos[1]
+                n = math.hypot(dn, de) or 1.0
+                v = min(V_CRUISE, math.sqrt(2 * 1.5 * max(0.0, TOTAL - s_prog)) + 0.5, max(1.5, spd + 1.5))
+                cmd = [v * dn / n, v * de / n, max(-1.0, min(1.0, 1.0 * (CRUISE_H - h)))]
+        if phase in ("final", "descend"):
+            en, ee = GOAL[0] - pos[0], GOAL[1] - pos[1]
+            if dist_goal < 1.5:
+                integ[0] = max(-1.0, min(1.0, integ[0] + 0.3 * en * DT))
+                integ[1] = max(-1.0, min(1.0, integ[1] + 0.3 * ee * DT))
+            vn, ve = 0.9 * en + integ[0], 0.9 * ee + integ[1]
+            m = math.hypot(vn, ve)
+            if m > 2.5:
+                vn, ve = vn * 2.5 / m, ve * 2.5 / m
+            if phase == "final":
+                settle = settle + 1 if (dist_goal < 0.6 and spd < 0.6) else 0
+                if settle >= 3:
+                    phase = "descend"
+                up = max(-1.0, min(1.0, 1.0 * (CRUISE_H - h)))
+            if phase == "descend":
+                agl = a.get("agl_m", h)
+                up = -1.0 if agl > 1.2 else -0.5
+                if agl < 0.35 or a["state"] == "landed":
+                    if not land_sent:
+                        res = run("fly", NAME, "land", "--step-seconds", str(DT))
+                        land_sent = True
+                    else:
+                        res = run("step", "--seconds", str(DT))
+                    rec["res"] = res
+                    cmd = None
+                    logf.write(json.dumps(rec) + "\n"); logf.flush()
+                    print(json.dumps(rec), flush=True)
+                    continue
+            cmd = [vn, ve, up]
+        if cmd is not None:
+            # safety net: push away from any obstacle closer than 1.8 m (truth map)
+            if clr < 1.8:
+                k = 2.0 * (1.8 - clr)
+                cmd[0] += k * away[0]; cmd[1] += k * away[1]
+            m = math.hypot(cmd[0], cmd[1])
+            if m > 5.0:
+                cmd[0] *= 5.0 / m; cmd[1] *= 5.0 / m
+            rec["cmd"] = [round(x, 2) for x in cmd]
+            res = run("fly", NAME, "velocity", "--north", f"{cmd[0]:.3f}", "--east", f"{cmd[1]:.3f}",
+                      "--up", f"{cmd[2]:.3f}", "--seconds", "1.0", "--step-seconds", str(DT))
+        rec["res"] = res if (res.get("events") or not res.get("accepted", True) or "raw" in res) else None
+        logf.write(json.dumps(rec) + "\n"); logf.flush()
+        print(json.dumps(rec), flush=True)
+
+
+if __name__ == "__main__":
+    main()

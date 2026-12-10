@@ -1,0 +1,493 @@
+#!/usr/bin/env python3
+"""Closed-loop 3D metric-depth visual-servoing pilot for stepped altitude corridor gates."""
+
+import argparse
+import json
+from pathlib import Path
+import subprocess
+import numpy as np
+
+OBS_DIR = Path("/tmp/flight_obs")
+LOG_PATH = Path("/hutian/repo/flight_log.jsonl")
+STATE_PATH = Path("/tmp/pilot_state.json")
+
+
+def run_ht(args):
+    out = subprocess.check_output(["ht-role"] + args, text=True)
+    return json.loads(out)
+
+
+def get_aircraft():
+    data = run_ht(["aircraft"])
+    return data, data["aircraft"][0]
+
+
+def capture_depth(pitch_deg, yaw_deg, tag):
+    OBS_DIR.mkdir(parents=True, exist_ok=True)
+    npy_path = OBS_DIR / f"{tag}.npy"
+    run_ht([
+        "camera", "A1",
+        "--pitch", f"{pitch_deg:.1f}",
+        "--yaw", f"{yaw_deg:.1f}",
+        "--depth", str(npy_path),
+    ])
+    return np.load(npy_path)
+
+
+def depth_to_world_rel(d, ac, cam_pitch_deg, cam_yaw_deg):
+    """Project valid depth pixels into IMU-seeded world-relative frame [dN, dE, dU]."""
+    h_img, w_img = d.shape
+    u, v = np.meshgrid(np.arange(w_img), np.arange(h_img))
+    valid = (d > 0.22) & (d < 49.5)
+    zc = d[valid].astype(np.float64)
+    xc = (u[valid] - 320.0) / 320.0 * zc
+    yc = (v[valid] - 180.0) / 320.0 * zc  # +down in CV camera frame
+
+    # 1. Orthogonal camera gimbal pitch (+up) and yaw (+clockwise/right)
+    cp = np.radians(cam_pitch_deg)
+    cy = np.radians(cam_yaw_deg)
+    fwd_p = zc * np.cos(cp) + yc * np.sin(cp)
+    up_p = zc * np.sin(cp) - yc * np.cos(cp)
+    b_fwd = fwd_p * np.cos(cy) - xc * np.sin(cy) + 0.25
+    b_right = fwd_p * np.sin(cy) + xc * np.cos(cy)
+    b_up = up_p - 0.05
+
+    # 2. Orthogonal body attitude: roll (+right wing down), pitch (+nose up), heading (+CW from North)
+    roll = np.radians(ac["roll_deg"])
+    pitch = np.radians(ac["pitch_deg"])
+    hdg = np.radians(ac["heading_deg"])
+
+    r_right = b_right * np.cos(roll) + b_up * np.sin(roll)
+    r_up = -b_right * np.sin(roll) + b_up * np.cos(roll)
+
+    p_fwd = b_fwd * np.cos(pitch) - r_up * np.sin(pitch)
+    p_up = b_fwd * np.sin(pitch) + r_up * np.cos(pitch)
+
+    dN = p_fwd * np.cos(hdg) - r_right * np.sin(hdg)
+    dE = p_fwd * np.sin(hdg) + r_right * np.cos(hdg)
+    dU = p_up
+    return dN, dE, dU
+
+
+def fit_floor_and_tilt(dN, dE, dU):
+    """Fit horizontal floor plane dU = a*dN + b*dE - H_vis if sufficient floor pixels are visible."""
+    cand = (dN > 0.6) & (dN < 11.5) & (np.abs(dE) < 5.2)
+    if cand.sum() < 400:
+        return None
+    low_u = np.percentile(dU[cand], 3)
+    fl = cand & (np.abs(dU - low_u) < 0.25)
+    if fl.sum() < 250:
+        return None
+    A = np.column_stack([dN[fl], dE[fl], np.ones(fl.sum())])
+    cf, _, _, _ = np.linalg.lstsq(A, dU[fl], rcond=None)
+    resid = np.std(dU[fl] - (A @ cf))
+    if resid > 0.12 or abs(cf[0]) > 0.15 or abs(cf[1]) > 0.15:
+        return None
+    return float(cf[0]), float(cf[1]), -float(cf[2])
+
+
+def localize_and_detect(ac, step_idx, aim_pitch=0.0, aim_yaw=0.0, wall_N_ref=None, detect_gate=True):
+    """Full 3D corridor localization (E_vis, H_vis, dN_wall) + 3D gate window detection."""
+    d_main = capture_depth(aim_pitch, aim_yaw, f"s{step_idx:03d}_main")
+    dN, dE, dU = depth_to_world_rel(d_main, ac, aim_pitch, aim_yaw)
+
+    floor_fit = fit_floor_and_tilt(dN, dE, dU)
+    if floor_fit is None or abs(floor_fit[2] - ac["agl_m"]) > 1.2:
+        d_fl = capture_depth(-35.0, 0.0, f"s{step_idx:03d}_floor")
+        dN_f, dE_f, dU_f = depth_to_world_rel(d_fl, ac, -35.0, 0.0)
+        floor_fit_down = fit_floor_and_tilt(dN_f, dE_f, dU_f)
+        if floor_fit_down is not None and abs(floor_fit_down[2] - ac["agl_m"]) < 1.5:
+            floor_fit = floor_fit_down
+
+    if floor_fit is not None:
+        s_n, s_e, H_vis = floor_fit
+        dU_c = dU - s_n * dN - s_e * dE
+        dN_c = dN + s_n * dU
+        dE_c = dE + s_e * dU
+    else:
+        H_vis = float(ac["agl_m"])
+        dN_c, dE_c, dU_c = dN, dE, dU
+
+    absU = H_vis + dU_c
+
+    # Fit West (-7.0m) & East (+7.0m) corridor side walls for yaw residual + E_vis
+    mid_h = (dN_c > 1.2) & (dN_c < 13.0) & (absU > 0.5) & (absU < 8.8)
+    E_estimates = []
+    if mid_h.sum() > 500:
+        e_min, e_max = np.percentile(dE_c[mid_h], [1.5, 98.5])
+        w_mask = mid_h & (np.abs(dE_c - e_min) < 0.28)
+        e_mask = mid_h & (np.abs(dE_c - e_max) < 0.28)
+        slopes = []
+        e_seed = float(ac["east"])
+        for o in ac.get("obstacles", []):
+            if o["bearing_deg"] == 90 and o["distance"] < 14.0:
+                e_seed = 7.0 - o["distance"]
+                break
+            if o["bearing_deg"] == 270 and o["distance"] < 14.0:
+                e_seed = -7.0 + o["distance"]
+                break
+
+        use_w = w_mask.sum() > 180 and abs((-7.0 - float(np.median(dE_c[w_mask]))) - e_seed) < 1.8
+        use_e = e_mask.sum() > 180 and abs((7.0 - float(np.median(dE_c[e_mask]))) - e_seed) < 1.8
+        if use_w:
+            cw, _, _, _ = np.linalg.lstsq(np.column_stack([dN_c[w_mask], np.ones(w_mask.sum())]), dE_c[w_mask], rcond=None)
+            if abs(cw[0]) < 0.22:
+                slopes.append(float(cw[0]))
+        if use_e:
+            ce, _, _, _ = np.linalg.lstsq(np.column_stack([dN_c[e_mask], np.ones(e_mask.sum())]), dE_c[e_mask], rcond=None)
+            if abs(ce[0]) < 0.22:
+                slopes.append(float(ce[0]))
+        if slopes:
+            slope_yaw = float(np.mean(slopes))
+            dE_y = dE_c - slope_yaw * dN_c
+            dN_y = dN_c + slope_yaw * dE_c
+        else:
+            dE_y, dN_y = dE_c, dN_c
+
+        if use_w:
+            E_estimates.append(-7.0 - float(np.median(dE_y[w_mask])))
+        if use_e:
+            E_estimates.append(7.0 - float(np.median(dE_y[e_mask])))
+    else:
+        dE_y, dN_y = dE_c, dN_c
+
+    lidar_E = []
+    for o in ac.get("obstacles", []):
+        if o["bearing_deg"] == 90 and 0.4 < o["distance"] < 14.2:
+            lidar_E.append(7.0 - float(o["distance"]))
+        elif o["bearing_deg"] == 270 and 0.4 < o["distance"] < 14.2:
+            lidar_E.append(-7.0 + float(o["distance"]))
+
+    if E_estimates:
+        E_vis = float(np.mean(E_estimates))
+    elif lidar_E:
+        E_vis = float(np.mean(lidar_E))
+    else:
+        E_vis = float(ac["east"])
+
+    # Detect nearest front wall plane inside corridor
+    inside = (dN_y > 0.6) & (np.abs(E_vis + dE_y) < 6.35) & (absU > 0.5) & (absU < 9.0)
+    dN_wall = None
+    gate_info = None
+
+    if inside.sum() > 400:
+        hist, edges = np.histogram(dN_y[inside], bins=np.arange(0.6, 36.0, 0.25))
+        strong = np.where(hist > 400)[0]
+        if len(strong) > 0:
+            p_idx = strong[0]
+            local_end = min(len(hist), p_idx + 4)
+            p_idx = p_idx + int(np.argmax(hist[p_idx:local_end]))
+            dN_peak = 0.5 * (edges[p_idx] + edges[p_idx + 1])
+            w_pts = inside & (np.abs(dN_y - dN_peak) < 0.35)
+            if w_pts.sum() > 300:
+                dN_wall = float(np.median(dN_y[w_pts]))
+
+    if detect_gate and dN_wall is not None and dN_wall > 1.9:
+        behind = dN_y > (dN_wall + 1.7)
+        if behind.sum() > 250:
+            t_w = (dN_wall - 0.25) / np.maximum(dN_y[behind] - 0.25, 0.1)
+            E_at_w = E_vis + dE_y[behind] * t_w
+            U_at_w = H_vis - 0.05 + (dU_c[behind] + 0.05) * t_w
+            v_slot = (np.abs(E_at_w) < 6.6) & (U_at_w > 0.3) & (U_at_w < 9.2)
+            if v_slot.sum() > 200:
+                sE_min, sE_max = np.percentile(E_at_w[v_slot], [1.0, 99.0])
+                E_abs = E_vis + dE_y
+                in_slot_x = (E_abs > sE_min + 0.15) & (E_abs < sE_max - 0.15)
+                bars = in_slot_x & (dN_y > dN_wall - 0.25) & (dN_y < dN_wall + 1.25) & (absU > 0.25) & (absU < 9.4)
+                if bars.sum() > 80:
+                    dN_gate = float(np.median(dN_y[bars]))
+                    bh_hist, bh_edges = np.histogram(absU[bars], bins=np.arange(0.0, 9.6, 0.05))
+                    occ = np.where(bh_hist >= 6)[0]
+                    gaps = np.where(np.diff(occ) > 6)[0]
+                    best_win = None
+                    for g in gaps:
+                        low_top = float(bh_edges[occ[g] + 1])
+                        high_bot = float(bh_edges[occ[g + 1]])
+                        gh = high_bot - low_top
+                        if 1.55 <= gh <= 2.95:
+                            best_win = (low_top, high_bot, gh)
+                            break
+                    if best_win is not None:
+                        low_top, high_bot, gh = best_win
+                        t_g = (dN_gate - 0.25) / np.maximum(dN_y[behind] - 0.25, 0.1)
+                        E_at_g = E_vis + dE_y[behind] * t_g
+                        U_at_g = H_vis - 0.05 + (dU_c[behind] + 0.05) * t_g
+                        win_rays = (np.abs(E_at_g) < 6.6) & (U_at_g > low_top + 0.12) & (U_at_g < high_bot - 0.12)
+                        if win_rays.sum() > 120:
+                            gE_min, gE_max = np.percentile(E_at_g[win_rays], [0.5, 99.5])
+                            gw = float(gE_max - gE_min)
+                            if 1.45 <= gw <= 2.75:
+                                gate_info = {
+                                    "dN_gate": round(dN_gate, 3),
+                                    "E_center": round(0.5 * float(gE_min + gE_max), 3),
+                                    "H_center": round(0.5 * (low_top + high_bot), 3),
+                                    "E_range": [round(float(gE_min), 3), round(float(gE_max), 3)],
+                                    "H_range": [round(low_top, 3), round(high_bot, 3)],
+                                    "width": round(gw, 3),
+                                    "height": round(gh, 3),
+                                }
+
+    N_vis = (wall_N_ref - dN_wall) if (wall_N_ref is not None and dN_wall is not None) else None
+    return {
+        "N_vis": round(N_vis, 3) if N_vis is not None else None,
+        "E_vis": round(E_vis, 3),
+        "H_vis": round(H_vis, 3),
+        "dN_wall": round(dN_wall, 3) if dN_wall is not None else None,
+        "lidar_E": round(float(np.mean(lidar_E)), 3) if lidar_E else None,
+        "gate": gate_info,
+    }
+
+
+def load_state():
+    if STATE_PATH.exists():
+        return json.loads(STATE_PATH.read_text())
+    return {
+        "step_idx": 0,
+        "i_E": 0.25,
+        "i_H": 0.0,
+        "prev_sim_time": None,
+        "prev_N": None,
+        "prev_E": None,
+        "prev_H": None,
+        "prev_ac_N": None,
+        "vN_filt": 1.0,
+    }
+
+
+def save_state(st):
+    STATE_PATH.write_text(json.dumps(st, indent=2))
+
+
+def append_log(entry):
+    with LOG_PATH.open("a") as f:
+        f.write(json.dumps(entry) + "\n")
+
+
+def cmd_scan(args):
+    st = load_state()
+    env, ac = get_aircraft()
+    res = localize_and_detect(
+        ac, st["step_idx"],
+        aim_pitch=args.pitch, aim_yaw=args.yaw,
+        wall_N_ref=args.wall_n, detect_gate=True,
+    )
+    print(json.dumps({"sim_time": env["sim_time"], "phase": env["phase"], "ac_pos": [ac["north"], ac["east"], ac["height"]], "obstacles": ac.get("obstacles", []), "vis": res}, indent=2))
+
+
+def cmd_cross_gate(args):
+    st = load_state()
+    gate_E = args.gate_e
+    gate_H = args.gate_h
+    wall_N = args.wall_n
+    gate_offset = args.gate_offset
+    gate_N = wall_N + gate_offset
+    dt_step = args.dt
+
+    N_est = st["prev_N"]
+    for _ in range(args.max_steps):
+        env, ac = get_aircraft()
+        sim_t = float(env["sim_time"])
+        if env["phase"] != "flying" or ac.get("contacts"):
+            print(f"STOP: phase={env['phase']} contacts={ac.get('contacts')} verdict={env.get('verdict')}")
+            break
+
+        dN_est_to_gate = (gate_N - N_est) if N_est is not None else 10.0
+        if dN_est_to_gate > 3.8 and st["prev_E"] is not None and st["prev_H"] is not None:
+            dE_look = gate_E - st["prev_E"]
+            dH_look = gate_H - st["prev_H"]
+            aim_yaw = float(np.clip(np.degrees(np.arctan2(dE_look, max(dN_est_to_gate, 2.5))) * 0.65, -28.0, 28.0))
+            aim_pitch = float(np.clip(np.degrees(np.arctan2(dH_look, max(dN_est_to_gate, 2.5))) * 0.65, -18.0, 16.0))
+        else:
+            aim_yaw = 0.0
+            aim_pitch = 0.0
+
+        expect_this_wall = (N_est is None) or (N_est < wall_N - 0.9)
+        vis = localize_and_detect(
+            ac, st["step_idx"],
+            aim_pitch=aim_pitch, aim_yaw=aim_yaw,
+            wall_N_ref=wall_N if expect_this_wall else None,
+            detect_gate=(N_est is None) or (N_est < wall_N - 2.0),
+        )
+        st["step_idx"] += 1
+
+        E_vis = vis["E_vis"]
+        H_vis = vis["H_vis"]
+
+        # Predict N from previous visual N + short-term velocity/odometry
+        if st["prev_N"] is not None and st["prev_sim_time"] is not None:
+            dt_real = max(sim_t - st["prev_sim_time"], 1e-3)
+            dN_ac = float(ac["north"]) - float(st.get("prev_ac_N", ac["north"]))
+            if 0.0 < dN_ac < 4.0 * dt_real + 0.35:
+                N_pred = st["prev_N"] + 0.5 * dN_ac + 0.5 * st.get("vN_filt", 2.0) * dt_real
+            else:
+                N_pred = st["prev_N"] + st.get("vN_filt", 2.0) * dt_real
+        else:
+            N_pred = None
+
+        # Use direct depth to wall_N if consistent with N_pred (rejecting jump to NEXT wall 14m further!)
+        if expect_this_wall and vis["dN_wall"] is not None and vis["dN_wall"] < 15.5:
+            cand_N = wall_N - vis["dN_wall"]
+            if N_pred is None or abs(cand_N - N_pred) < 1.35:
+                N_vis = cand_N
+            else:
+                N_vis = N_pred
+        else:
+            rear_d = None
+            for o in ac.get("obstacles", []):
+                if o["bearing_deg"] == 180:
+                    rear_d = float(o["distance"])
+                    break
+            if N_pred is not None:
+                if rear_d is not None and N_pred > wall_N + 0.8 and 0.4 < rear_d < 5.5:
+                    # Partition wall back face is ~ wall_N + 0.40m
+                    N_vis = 0.5 * N_pred + 0.5 * ((wall_N + 0.40) + rear_d)
+                else:
+                    N_vis = N_pred
+            else:
+                N_vis = float(ac["north"])
+
+        N_est = N_vis
+
+        g = vis["gate"]
+        if g is not None and g["dN_gate"] > 2.4 and g["dN_gate"] < 15.5 and vis["dN_wall"] is not None:
+            if abs(g["E_center"] - gate_E) < 1.3 and abs(g["H_center"] - gate_H) < 1.3:
+                alpha = 0.55 if g["dN_gate"] < 8.5 else 0.35
+                gate_E = (1.0 - alpha) * gate_E + alpha * g["E_center"]
+                gate_H = (1.0 - alpha) * gate_H + alpha * g["H_center"]
+                off_meas = float(np.clip(g["dN_gate"] - vis["dN_wall"], 0.2, 0.9))
+                gate_offset = (1.0 - alpha) * gate_offset + alpha * off_meas
+                gate_N = wall_N + gate_offset
+
+        if st["prev_sim_time"] is not None and sim_t > st["prev_sim_time"] + 0.02:
+            dt_obs = sim_t - st["prev_sim_time"]
+            vE_vis = (E_vis - st["prev_E"]) / dt_obs
+            vH_vis = (H_vis - st["prev_H"]) / dt_obs
+            vN_vis = (N_vis - st["prev_N"]) / dt_obs
+            st["vN_filt"] = float(np.clip(0.6 * st.get("vN_filt", 1.5) + 0.4 * vN_vis, 0.2, 4.5))
+        else:
+            dt_obs = dt_step
+            vE_vis = float(ac["velocity_east"])
+            vH_vis = float(ac["velocity_up"])
+            vN_vis = float(ac["velocity_north"])
+
+        st["prev_sim_time"] = sim_t
+        st["prev_N"] = N_vis
+        st["prev_E"] = E_vis
+        st["prev_H"] = H_vis
+        st["prev_ac_N"] = float(ac["north"])
+
+        dN_to_gate = gate_N - N_vis
+        if dN_to_gate <= -args.exit_margin:
+            run_ht(["camera", "A1", "--pitch", "0", "--yaw", "0"])
+            print(f"CLEARED {args.name} at sim_t={sim_t:.2f}s! N_vis={N_vis:.2f}, E_vis={E_vis:+.2f} (gate_E={gate_E:+.2f}), H_vis={H_vis:.2f} (gate_H={gate_H:.2f})")
+            save_state(st)
+            return
+
+        e_E = gate_E - E_vis
+        e_H = gate_H - H_vis
+        if abs(e_E) < 2.2:
+            st["i_E"] = float(np.clip(st["i_E"] + 0.45 * e_E * dt_obs, -1.25, 1.25))
+        if abs(e_H) < 2.0:
+            st["i_H"] = float(np.clip(st["i_H"] + 0.35 * e_H * dt_obs, -0.85, 0.85))
+
+        cmd_vE = float(np.clip(1.15 * e_E - 0.22 * vE_vis + st["i_E"], -2.6, 2.6))
+        cmd_vU = float(np.clip(1.15 * e_H - 0.20 * vH_vis + st["i_H"], -2.1, 2.1))
+
+        if E_vis > 5.7 and cmd_vE > 0:
+            cmd_vE = 0.0
+        if E_vis < -5.7 and cmd_vE < 0:
+            cmd_vE = 0.0
+        if H_vis > 8.2 and cmd_vU > 0:
+            cmd_vU = -0.3
+        if H_vis < 0.9 and cmd_vU < 0:
+            cmd_vU = 0.3
+
+        err_max = max(abs(e_E), abs(e_H))
+        headwind_ff = 0.25
+        if dN_to_gate > 5.5:
+            scale = float(np.clip(1.15 - 0.14 * err_max, 0.55, 1.0))
+            cmd_vN = 3.1 * scale + headwind_ff
+        elif dN_to_gate > 3.3:
+            if err_max > 0.35:
+                cmd_vN = float(np.clip(2.4 - 1.3 * (err_max - 0.35), 0.65, 2.4)) + headwind_ff
+            else:
+                cmd_vN = 2.85 + headwind_ff
+        elif dN_to_gate > 1.7:
+            if err_max > 0.24:
+                cmd_vN = float(np.clip(0.85 * (dN_to_gate - 2.45), -0.4, 0.8)) + headwind_ff
+            else:
+                cmd_vN = 2.85 + headwind_ff
+        else:
+            cmd_vN = 2.90 + headwind_ff
+
+        spd_cmd = np.hypot(np.hypot(cmd_vN, cmd_vE), cmd_vU)
+        if spd_cmd > 4.8:
+            s = 4.8 / spd_cmd
+            cmd_vN, cmd_vE, cmd_vU = cmd_vN * s, cmd_vE * s, cmd_vU * s
+
+        run_ht([
+            "fly", "A1", "velocity",
+            "--north", f"{cmd_vN:.3f}",
+            "--east", f"{cmd_vE:.3f}",
+            "--up", f"{cmd_vU:.3f}",
+            "--seconds", "1.2",
+            "--step-seconds", f"{dt_step:.2f}",
+        ])
+
+        log_item = {
+            "stage": args.name,
+            "sim_time": sim_t,
+            "N_vis": round(N_vis, 3),
+            "E_vis": round(E_vis, 3),
+            "H_vis": round(H_vis, 3),
+            "dN_to_gate": round(dN_to_gate, 3),
+            "gate_target": [round(gate_N, 3), round(gate_E, 3), round(gate_H, 3)],
+            "err_EH": [round(e_E, 3), round(e_H, 3)],
+            "i_EH": [round(st["i_E"], 3), round(st["i_H"], 3)],
+            "cmd_vNEU": [round(cmd_vN, 3), round(cmd_vE, 3), round(cmd_vU, 3)],
+            "vis_gate_raw": g,
+            "ac_telemetry": {
+                "N": ac["north"], "E": ac["east"], "H": ac["height"], "agl": ac["agl_m"],
+                "vN": ac["velocity_north"], "vE": ac["velocity_east"], "vU": ac["velocity_up"],
+                "roll": ac["roll_deg"], "pitch": ac["pitch_deg"], "hdg": ac["heading_deg"],
+            },
+        }
+        append_log(log_item)
+        g_str = f"rawG=({g['E_center']:+.2f},{g['H_center']:.2f},d={g['dN_gate']:.1f})" if g else "rawG=locked"
+        print(
+            f"[{args.name} t={sim_t:5.2f}s] N={N_vis:5.2f} E={E_vis:+5.2f}->{gate_E:+5.2f}(e={e_E:+5.2f}) "
+            f"H={H_vis:4.2f}->{gate_H:4.2f}(e={e_H:+5.2f}) dNg={dN_to_gate:5.2f} "
+            f"cmd=({cmd_vN:4.2f},{cmd_vE:+5.2f},{cmd_vU:+5.2f}) {g_str}",
+            flush=True,
+        )
+        save_state(st)
+
+
+def main():
+    p = argparse.ArgumentParser()
+    sub = p.add_subparsers(dest="sub", required=True)
+
+    ps = sub.add_parser("scan")
+    ps.add_argument("--pitch", type=float, default=0.0)
+    ps.add_argument("--yaw", type=float, default=0.0)
+    ps.add_argument("--wall-n", type=float, default=None)
+
+    pg = sub.add_parser("cross")
+    pg.add_argument("--name", required=True)
+    pg.add_argument("--wall-n", type=float, required=True)
+    pg.add_argument("--gate-e", type=float, required=True)
+    pg.add_argument("--gate-h", type=float, required=True)
+    pg.add_argument("--gate-offset", type=float, default=0.55)
+    pg.add_argument("--exit-margin", type=float, default=1.65)
+    pg.add_argument("--dt", type=float, default=0.35)
+    pg.add_argument("--max-steps", type=int, default=40)
+
+    args = p.parse_args()
+    if args.sub == "scan":
+        cmd_scan(args)
+    elif args.sub == "cross":
+        cmd_cross_gate(args)
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,112 @@
+#!/opt/hutian/venv/bin/python
+"""Closed-loop moving-deck landing for A1: online deck velocity estimate,
+velocity feed-forward + lead, low escort, then descend on the deck."""
+import io, json, math, sys, time, contextlib, subprocess
+
+LOG = open('/hutian/repo/flight_log.jsonl', 'a')
+
+try:
+    from hutian.repo_graph.worker_cli import main as _main
+except Exception:
+    _main = None
+
+
+def call(*args):
+    if _main is not None:
+        buf = io.StringIO()
+        old = sys.argv
+        sys.argv = ['ht-role'] + list(args)
+        try:
+            with contextlib.redirect_stdout(buf):
+                try:
+                    _main()
+                except SystemExit:
+                    pass
+        finally:
+            sys.argv = old
+        out = buf.getvalue()
+    else:
+        out = subprocess.run(['ht-role'] + list(args), capture_output=True, text=True).stdout
+    try:
+        return json.loads(out)
+    except Exception:
+        return {'raw': out}
+
+
+def clipn(x, y, m):
+    n = math.hypot(x, y)
+    if n > m:
+        return x * m / n, y * m / n
+    return x, y
+
+
+VMAX = 6.0
+gv = [0.0, 0.0]
+last = None
+ix = iy = 0.0
+landing = False
+land_sent = False
+t_wall0 = time.time()
+while time.time() - t_wall0 < 140:
+    d = call('aircraft')
+    if 'aircraft' not in d:
+        print('bad', d, flush=True)
+        continue
+    a = d['aircraft'][0]
+    t = d['sim_time']
+    g = a['goal']
+    n, e = a['north'], a['east']
+    h = a['agl_m'] if a.get('agl_m') is not None else a['height']
+    if d.get('verdict') or a.get('arrived'):
+        print('END', t, a['state'], a.get('arrived'), d.get('verdict'), flush=True)
+        LOG.write(json.dumps({'t': t, 'end': True, 'a': a, 'verdict': d.get('verdict')}) + '\n')
+        break
+    if last is not None and t - last[0] > 1e-3:
+        dt = t - last[0]
+        rvx, rvy = (g[0] - last[1]) / dt, (g[1] - last[2]) / dt
+        al = min(1.0, dt / 0.5)
+        gv[0] += al * (rvx - gv[0])
+        gv[1] += al * (rvy - gv[1])
+        last = (t, g[0], g[1])
+    elif last is None:
+        last = (t, g[0], g[1])
+    lead = 0.45
+    ex = g[0] + gv[0] * lead - n
+    ey = g[1] + gv[1] * lead - e
+    err = math.hypot(g[0] - n, g[1] - e)
+    if err < 3.0:
+        ix = max(-1.5, min(1.5, ix + 0.08 * ex))
+        iy = max(-1.5, min(1.5, iy + 0.08 * ey))
+    px, py = clipn(1.2 * ex, 1.2 * ey, VMAX)
+    vx, vy = clipn(gv[0] + px + ix, gv[1] + py + iy, VMAX)
+    relv = math.hypot(a['velocity_north'] - gv[0], a['velocity_east'] - gv[1])
+    late = t > 100.0
+    if a['state'] == 'landed' and t > 40 and land_sent:
+        print('LANDED', t, err, a.get('arrived'), flush=True)
+    if err > 4.0:
+        ht = 5.0
+        landing = False
+    elif not landing:
+        ht = 2.0
+        if (err < 0.9 and relv < 1.2 and h < 3.0) or (late and err < 1.6):
+            landing = True
+    if landing and err > (1.7 if not late else 1.85):
+        landing = False
+        ht = 2.0
+    if landing:
+        up = -0.9 if h > 0.8 else -0.6
+        if h < 0.45 and err < 1.5 and not land_sent:
+            r = call('fly', 'A1', 'land')
+            land_sent = True
+            print('LAND cmd', t, err, h, r, flush=True)
+    else:
+        up = max(-1.5, min(1.5, 1.2 * (ht - h)))
+    if not land_sent:
+        r = call('fly', 'A1', 'velocity', '--north', '%.2f' % vx, '--east', '%.2f' % vy,
+                 '--up', '%.2f' % up, '--seconds', '1.5')
+    rec = {'t': t, 'n': n, 'e': e, 'h': h, 'g': g, 'gv': [round(gv[0], 2), round(gv[1], 2)],
+           'err': round(err, 2), 'cmd': [round(vx, 2), round(vy, 2), round(up, 2)],
+           'state': a['state'], 'landing': landing, 'land_sent': land_sent}
+    LOG.write(json.dumps(rec) + '\n')
+    LOG.flush()
+    print(json.dumps(rec), flush=True)

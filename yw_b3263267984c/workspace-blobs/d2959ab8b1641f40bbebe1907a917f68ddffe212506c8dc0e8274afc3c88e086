@@ -1,0 +1,158 @@
+import argparse
+import json
+import math
+import subprocess
+from pathlib import Path
+
+import numpy as np
+
+
+AIRCRAFT = "A1"
+ALTITUDE = 5.5
+HORIZON = 0.9
+WAYPOINTS = np.array([
+    (10.5, 9.5), (21.7, 9.5),
+    (28.3, -9.5), (39.7, -9.5),
+    (44.3, 9.5), (55.7, 9.5),
+    (66.0, 0.0),
+])
+PIXEL_X, PIXEL_Y = np.meshgrid(np.arange(0, 640, 6), np.arange(0, 360, 6))
+IMAGE_RIGHT = (PIXEL_X - 320.0) / 320.0
+IMAGE_DOWN = (PIXEL_Y - 180.0) / 320.0
+
+
+def role(*args):
+    return json.loads(subprocess.check_output(["ht-role", *map(str, args)], text=True))
+
+
+def telemetry():
+    snapshot = role("aircraft")
+    state = next(item for item in snapshot["aircraft"] if item["aircraft"] == AIRCRAFT)
+    return snapshot, state
+
+
+def horizontal(position):
+    return np.array([position["north"], position["east"]])
+
+
+def map_clearance(points, obstacles):
+    closest = math.inf
+    for obstacle in obstacles:
+        lower = np.array([obstacle["north"][0], obstacle["east"][0]])
+        upper = np.array([obstacle["north"][1], obstacle["east"][1]])
+        delta = np.maximum(np.maximum(lower - points, points - upper), 0)
+        closest = min(closest, float(np.min(np.linalg.norm(delta, axis=-1))))
+    return closest
+
+
+def depth_clearance(depth, state, direction, yaw):
+    heading, pitch, roll = np.radians([state["heading_deg"], state["pitch_deg"], state["roll_deg"]])
+    forward = np.array([np.cos(pitch) * np.cos(heading), np.cos(pitch) * np.sin(heading), np.sin(pitch)])
+    level_right = np.array([-np.sin(heading), np.cos(heading), 0.0])
+    level_up = np.cross(forward, level_right)
+    right = np.cos(roll) * level_right - np.sin(roll) * level_up
+    up = np.sin(roll) * level_right + np.cos(roll) * level_up
+    yaw = math.radians(yaw)
+    camera_forward = np.cos(yaw) * forward + np.sin(yaw) * right
+    camera_right = -np.sin(yaw) * forward + np.cos(yaw) * right
+    mount = 0.25 * forward - 0.05 * up
+    depths = depth[PIXEL_Y, PIXEL_X]
+    offsets = depths[..., None] * (
+        camera_forward + IMAGE_RIGHT[..., None] * camera_right - IMAGE_DOWN[..., None] * up
+    ) + mount
+    along = offsets[..., :2] @ direction
+    across = offsets[..., :2] @ np.array([-direction[1], direction[0]])
+    corridor = (depths > 0.0) & (along > 0) & (np.abs(across) < 1.3) & (np.abs(offsets[..., 2]) < 1.25)
+    if np.count_nonzero(corridor) < 12:
+        return math.inf
+    return float(np.percentile(along[corridor], 10))
+
+
+def move(velocity, up):
+    return role("fly", AIRCRAFT, "velocity", "--north", round(velocity[0], 3),
+                "--east", round(velocity[1], 3), "--up", round(up, 3),
+                "--seconds", 1.2, "--step-seconds", HORIZON)
+
+
+def fly(first, last, evidence_dir):
+    flight = role("flight")
+    obstacles = flight["obstacles"]
+    evidence_dir.mkdir(parents=True, exist_ok=True)
+    for index in range(first - 1, last):
+        target = WAYPOINTS[index]
+        snapshot, state = telemetry()
+        origin = horizontal(state)
+        leg = target - origin
+        length = np.linalg.norm(leg)
+        if length < 0.6:
+            raise RuntimeError("Leg start too close to its destination")
+        direction = leg / length
+        depth_file = evidence_dir / "latest.npy"
+        for tick in range(22):
+            position = horizontal(state)
+            velocity = np.array([state["velocity_north"], state["velocity_east"]])
+            error = target - position
+            remaining = error @ direction
+            if np.linalg.norm(error) <= 0.6 and np.linalg.norm(velocity) < 0.85:
+                print(f"waypoint {index + 1} reached: {snapshot['sim_time']} s, {position.tolist()}", flush=True)
+                break
+            if snapshot["phase"] != "flying" or state["contacts"] or snapshot["sim_time"] > 91.0:
+                raise RuntimeError("Flight phase, contacts or time does not permit proceeding")
+            speed = float(np.clip(1.12 * remaining, -1.0, 3.1))
+            correction = 1.05 * (error - remaining * direction)
+            command = speed * direction + correction
+            command *= min(1.0, 3.2 / max(np.linalg.norm(command), 0.01))
+            aim = command / np.linalg.norm(command) if np.linalg.norm(command) > 0.15 else direction
+            bearing = math.degrees(math.atan2(aim[1], aim[0]))
+            yaw = float(np.clip((bearing - state["heading_deg"] + 180) % 360 - 180, -90, 90))
+            camera_options = ["--output", evidence_dir / f"leg-{index + 1}.jpg"] if tick == 0 else []
+            camera = role("camera", AIRCRAFT, "--yaw", round(yaw, 2), "--pitch", 0, "--depth", depth_file,
+                          *camera_options)
+            depth = np.load(depth_file)
+            if depth.shape != (360, 640) or np.count_nonzero(depth) < 1000:
+                raise RuntimeError("Invalid metric depth frame")
+            if tick == 0:
+                np.save(evidence_dir / f"leg-{index + 1}.npy", depth)
+            depth_margin = depth_clearance(depth, state, aim, camera["camera_yaw_deg"])
+            lidar_margin = min((item["distance"] for item in state["obstacles"]), default=math.inf)
+            predicted = np.vstack([np.linspace(position, position + 0.48 * velocity, 5),
+                                   np.linspace(position, position + HORIZON * command, 9)])
+            clearance = map_clearance(predicted, obstacles)
+            sample = {
+                "leg": index + 1, "t": snapshot["sim_time"], "step": snapshot["step"],
+                "position": [*position.tolist(), state["height"]], "velocity": velocity.tolist(),
+                "map_m": round(map_clearance(position, obstacles), 2), "predicted_m": round(clearance, 2),
+                "lidar_m": lidar_margin if math.isfinite(lidar_margin) else None,
+                "depth_ahead_m": round(depth_margin, 2) if math.isfinite(depth_margin) else None,
+            }
+            with (evidence_dir / "track.jsonl").open("a") as track:
+                print(json.dumps(sample), file=track)
+            guard_depth = max(2.0, 0.85 * np.linalg.norm(velocity) + 0.6)
+            if clearance < 2.45 or lidar_margin < 2.1 or depth_margin < guard_depth:
+                role("fly", AIRCRAFT, "hover")
+                raise RuntimeError(f"Obstacle guard stopped leg: {sample}")
+            up = float(np.clip(0.95 * (ALTITUDE - state["height"]), -0.75, 1.1))
+            reply = move(command, up)
+            if not reply.get("accepted"):
+                raise RuntimeError(reply)
+            snapshot, state = telemetry()
+            if state["contacts"] or snapshot["phase"] != "flying":
+                raise RuntimeError(f"Unexpected flight response: {reply}, {snapshot}")
+        else:
+            role("fly", AIRCRAFT, "hover")
+            raise RuntimeError(f"Leg {index + 1} did not converge")
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("first", type=int, choices=range(1, len(WAYPOINTS) + 1))
+    parser.add_argument("last", type=int, choices=range(1, len(WAYPOINTS) + 1))
+    parser.add_argument("--evidence-dir", type=Path, default=Path("/tmp/a1-flight"))
+    args = parser.parse_args()
+    if args.last < args.first:
+        parser.error("last must be no less than first")
+    fly(args.first, args.last, args.evidence_dir)
+
+
+if __name__ == "__main__":
+    main()

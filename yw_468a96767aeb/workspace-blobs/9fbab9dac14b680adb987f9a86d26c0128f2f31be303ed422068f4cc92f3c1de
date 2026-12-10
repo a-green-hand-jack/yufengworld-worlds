@@ -1,0 +1,307 @@
+import json
+import math
+import subprocess
+import numpy as np
+
+FX = 320.0
+FY = 320.0
+CX = 320.0
+CY = 180.0
+MOUNT_FWD = 0.25
+
+
+def get_aircraft():
+    out = subprocess.check_output(["ht-role", "aircraft"]).decode()
+    return json.loads(out)
+
+
+def fly_velocity(vn, ve, vu, step_s=0.2, hold_s=1.0):
+    out = subprocess.check_output([
+        "ht-role", "fly", "A1", "velocity",
+        "--north", f"{vn:.3f}",
+        "--east", f"{ve:.3f}",
+        "--up", f"{vu:.3f}",
+        "--seconds", f"{hold_s:.2f}",
+        "--step-seconds", f"{step_s:.2f}",
+    ]).decode()
+    return json.loads(out)
+
+
+def fly_cmd(args):
+    out = subprocess.check_output(["ht-role", "fly", "A1"] + args).decode()
+    return json.loads(out)
+
+
+def step_sim(seconds):
+    out = subprocess.check_output(["ht-role", "step", "--seconds", f"{seconds:.2f}"]).decode()
+    return json.loads(out)
+
+
+def capture_depth(yaw_deg=0.0, pitch_deg=0.0, depth_path="/tmp/scan.npy", rgb_path=None):
+    cmd = ["ht-role", "camera", "A1", "--pitch", f"{pitch_deg:.1f}", "--yaw", f"{yaw_deg:.1f}", "--depth", depth_path]
+    if rgb_path:
+        cmd += ["--output", rgb_path]
+    subprocess.check_call(cmd, stdout=subprocess.DEVNULL)
+    return np.load(depth_path)
+
+
+def estimate_east_from_walls(a):
+    """Estimate true East coordinate using unobstructed 90/270 lidar hits when plausible."""
+    obs = {int(round(o["bearing_deg"])) % 360: o["distance"] for o in a.get("obstacles", [])}
+    e_telem = a["east"]
+    # Outer walls are at E = -10.0 and E = +10.0.
+    # Only trust a lidar hit as an outer wall if it predicts E within 1.2m of e_telem.
+    cands = []
+    if 90 in obs:
+        e_from_east = 10.0 - obs[90]
+        if abs(e_from_east - e_telem) < 1.2:
+            cands.append(e_from_east)
+    if 270 in obs:
+        e_from_west = -10.0 + obs[270]
+        if abs(e_from_west - e_telem) < 1.2:
+            cands.append(e_from_west)
+    if cands:
+        return sum(cands) / len(cands)
+    return e_telem + 0.18  # fallback using observed initial bias
+
+
+def scan_corridor(n_range=None, e_range=(-11, 11), tag="scan"):
+    """Take a 5-yaw depth scan at pitch=0 (0 sim-time) and print top-down wall map + exact E_true."""
+    ac = get_aircraft()
+    a = ac["aircraft"][0]
+    n0 = a["north"]
+    e0 = a["east"]
+    hdg = math.radians(a["heading_deg"])
+
+    # First check yaw=-90 and +90 center depth to get accurate E_true
+    d_m90 = capture_depth(-90, 0, f"/tmp/{tag}_m90.npy")
+    d_p90 = capture_depth(90, 0, f"/tmp/{tag}_p90.npy")
+    c_m90 = d_m90[160:200, 280:360]
+    c_p90 = d_p90[160:200, 280:360]
+    v_m90 = c_m90[(c_m90 > 0.3) & (c_m90 < 49.0)]
+    v_p90 = c_p90[(c_p90 > 0.3) & (c_p90 < 49.0)]
+    z_west = float(np.median(v_m90)) if len(v_m90) > 100 else None
+    z_east = float(np.median(v_p90)) if len(v_p90) > 100 else None
+    e_cands = []
+    if z_west is not None and abs((-10.0 + z_west) - e0) < 1.2:
+        e_cands.append(-10.0 + z_west)
+    if z_east is not None and abs((10.0 - z_east) - e0) < 1.2:
+        e_cands.append(10.0 - z_east)
+    e_true = sum(e_cands) / len(e_cands) if e_cands else e0 + 0.18
+    print(f"[{tag}] t={ac['sim_time']:.1f} telem=({n0:.2f}, {e0:.2f}) hdg={a['heading_deg']:.1f} agl={a['agl_m']:.2f} z_west={z_west} z_east={z_east} -> E_true≈{e_true:.2f} (bias E_telem-E_true={e0-e_true:.2f})")
+
+    # Project yaw = -90, -45, 0, 45, 90 into (N, E) using n0 and e_true
+    depths = {-90: d_m90, 90: d_p90}
+    for y in [-45, 0, 45]:
+        depths[y] = capture_depth(y, 0, f"/tmp/{tag}_{y}.npy")
+
+    pts = []
+    for y, d in depths.items():
+        # Horizon is row 180; take rows 150..210 (around aircraft height ~3m, safely above ground and below wall tops)
+        vs, us = np.mgrid[150:210:3, 0:640:3]
+        Z = d[vs, us]
+        mask = (Z > 0.4) & (Z < 48.0)
+        Z = Z[mask]
+        u = us[mask]
+        fwd = Z
+        rgt = (u - CX) / FX * Z
+        ang = hdg + math.radians(y)
+        # Camera mount is MOUNT_FWD ahead of body center along aircraft heading
+        cam_n = n0 + MOUNT_FWD * math.cos(hdg)
+        cam_e = e_true + MOUNT_FWD * math.sin(hdg)
+        wn = cam_n + fwd * math.cos(ang) - rgt * math.sin(ang)
+        we = cam_e + fwd * math.sin(ang) + rgt * math.cos(ang)
+        pts.append(np.stack([wn, we], axis=-1))
+
+    all_pts = np.concatenate(pts, axis=0)
+    if n_range is None:
+        n_min = int(math.floor(n0)) - 3
+        n_max = int(math.ceil(n0)) + 25
+    else:
+        n_min, n_max = n_range
+    e_min, e_max = e_range
+
+    grid = np.zeros((n_max - n_min + 1, e_max - e_min + 1), dtype=int)
+    for n, e in all_pts:
+        ni = int(round(n)) - n_min
+        ei = int(round(e)) - e_min
+        if 0 <= ni < grid.shape[0] and 0 <= ei < grid.shape[1]:
+            grid[ni, ei] += 1
+
+    print(f"\n[{tag}] Top-Down Map (N=[{n_min},{n_max}], E=[{e_min},{e_max}]):")
+    print("N\\E " + "".join(f"{e:3d}" for e in range(e_min, e_max + 1)))
+    an_i = int(round(n0))
+    ae_i = int(round(e_true))
+    for n in range(n_max, n_min - 1, -1):
+        ni = n - n_min
+        row = f"{n:3d} "
+        for e in range(e_min, e_max + 1):
+            ei = e - e_min
+            c = grid[ni, ei]
+            if n == an_i and e == ae_i:
+                row += "  A"
+            elif c >= 12:
+                row += " ##"
+            elif c >= 3:
+                row += " .."
+            else:
+                row += "   "
+        print(row)
+    return all_pts, e_true, n0
+
+
+def analyze_baffle_ahead(all_pts, n_min_search, n_max_search):
+    """Find the nearest horizontal wall (baffle) in [n_min_search, n_max_search] and its E-occupancy at 0.25m bins."""
+    # Exclude outer walls (|E| > 9.3)
+    interior = all_pts[(all_pts[:, 0] >= n_min_search) & (all_pts[:, 0] <= n_max_search) & (np.abs(all_pts[:, 1]) <= 9.2)]
+    if len(interior) < 20:
+        print(f"No interior baffle found in N=[{n_min_search}, {n_max_search}] (pts={len(interior)})")
+        return None
+    # Histogram in N at 0.5m resolution to find the nearest baffle peak
+    bins = np.arange(n_min_search, n_max_search + 0.5, 0.5)
+    hist, edges = np.histogram(interior[:, 0], bins=bins)
+    # Find the first bin with >= 30 points
+    idx = None
+    for i, h in enumerate(hist):
+        if h >= 30:
+            idx = i
+            break
+    if idx is None:
+        idx = int(np.argmax(hist))
+    n_peak = 0.5 * (edges[idx] + edges[idx + 1])
+    # Collect all points within +/- 1.0m of n_peak
+    wall_pts = interior[np.abs(interior[:, 0] - n_peak) <= 1.2]
+    n_front = float(np.percentile(wall_pts[:, 0], 10))
+    n_med = float(np.median(wall_pts[:, 0]))
+    e_min_wall = float(np.percentile(wall_pts[:, 1], 1))
+    e_max_wall = float(np.percentile(wall_pts[:, 1], 99))
+    print(f"Baffle detected near N_front={n_front:.2f} (N_med={n_med:.2f}), spanning E=[{e_min_wall:.2f}, {e_max_wall:.2f}] (pts={len(wall_pts)})")
+    # Also print E-bins of width 0.5m from -10 to +10
+    ebins = np.arange(-10.0, 10.5, 0.5)
+    ehist, _ = np.histogram(wall_pts[:, 1], bins=ebins)
+    occ = "".join("#" if c >= 3 else "." for c in ehist)
+    print(f"  E occupancy [-10..+10 @0.5m]: {occ}")
+    return {"n_front": n_front, "n_med": n_med, "e_min_wall": e_min_wall, "e_max_wall": e_max_wall}
+
+
+def fly_to_waypoint(
+    target_n,
+    target_e,
+    target_h=3.0,
+    accept_radius=0.8,
+    max_steps=120,
+    dt=0.2,
+    v_max_base=3.6,
+    v_max_east=2.9,
+    baffle_barrier=None,
+    min_stop_speed=None,
+    label="wp",
+):
+    """
+    Closed-loop velocity controller with:
+    - Wall-grounded East estimation
+    - Tailwind speed limiting & overspeed brake
+    - 360-deg lidar obstacle repulsion
+    - Hard geometric baffle barrier: baffle_barrier = dict(n_limit=..., e_safe_min=..., e_safe_max=...)
+      which prevents N from exceeding n_limit until E is inside [e_safe_min, e_safe_max].
+    """
+    max_spd_seen = 0.0
+    min_obs_seen = 99.0
+    for step_i in range(max_steps):
+        ac = get_aircraft()
+        if ac.get("phase") != "flying" or ac.get("verdict") is not None:
+            print(f"[{label}] Flight ended! phase={ac.get('phase')} verdict={ac.get('verdict')}")
+            return ac
+
+        a = ac["aircraft"][0]
+        n_est = a["north"] + 0.05  # mild bias check; we keep large margins
+        e_est = estimate_east_from_walls(a)
+        h_est = a["agl_m"]
+        vn_cur = a["velocity_north"]
+        ve_cur = a["velocity_east"]
+        vu_cur = a["velocity_up"]
+        spd_cur = math.sqrt(vn_cur**2 + ve_cur**2 + vu_cur**2)
+        max_spd_seen = max(max_spd_seen, spd_cur)
+
+        # Lidar min obstacle & repulsion
+        obs_list = a.get("obstacles", [])
+        rep_n = 0.0
+        rep_e = 0.0
+        min_d = 99.0
+        for o in obs_list:
+            d = o["distance"]
+            min_d = min(min_d, d)
+            if d < 2.2:
+                brg = math.radians(o["bearing_deg"])
+                # Push AWAY from obstacle bearing
+                mag = min(2.0, 1.4 * (2.2 - d))
+                rep_n -= mag * math.cos(brg)
+                rep_e -= mag * math.sin(brg)
+        min_obs_seen = min(min_obs_seen, min_d)
+
+        # Check arrival at waypoint
+        dn = target_n - n_est
+        de = target_e - e_est
+        dist = math.hypot(dn, de)
+        if dist <= accept_radius and (min_stop_speed is None or spd_cur <= min_stop_speed):
+            print(f"[{label}] Reached ({target_n:.1f},{target_e:.1f}) at t={ac['sim_time']:.1f} pos=({n_est:.2f},{e_est:.2f},agl={h_est:.2f}) dist={dist:.2f} |V|={spd_cur:.2f} max|V|={max_spd_seen:.2f} minObs={min_obs_seen:.2f}")
+            return ac
+
+        # Position PD -> desired velocity
+        kp = 1.15
+        kd = 0.20
+        vn_cmd = kp * dn - kd * vn_cur + rep_n
+        ve_cmd = kp * de - kd * ve_cur + rep_e
+
+        # Apply baffle barrier if active
+        if baffle_barrier is not None:
+            in_safe_e = (baffle_barrier["e_safe_min"] <= e_est <= baffle_barrier["e_safe_max"])
+            if not in_safe_e:
+                n_lim = baffle_barrier["n_limit"]
+                if n_lim - 0.5 <= n_est <= n_lim + 1.2:
+                    # Do not allow advancing past n_lim
+                    vn_cmd = min(vn_cmd, max(-1.5, 1.0 * (n_lim - n_est)))
+
+        # Keep strictly inside outer corridor walls E in [-8.2, +8.2]
+        if e_est > 8.2:
+            ve_cmd = min(ve_cmd, -1.2 * (e_est - 8.0))
+        elif e_est < -8.2:
+            ve_cmd = max(ve_cmd, 1.2 * (-8.0 - e_est))
+
+        # Directional speed cap (stricter when moving East with tailwind!)
+        if ve_cmd > 0.2:
+            # Blend speed cap toward v_max_east
+            ve_cmd = min(ve_cmd, v_max_east)
+        h_spd = math.hypot(vn_cmd, ve_cmd)
+        v_cap = v_max_east if ve_cmd > 0.8 else v_max_base
+        if h_spd > v_cap:
+            scale = v_cap / h_spd
+            vn_cmd *= scale
+            ve_cmd *= scale
+
+        # Altitude hold (strictly bounded below 8.5m ceiling, target ~3.0m)
+        vu_cmd = max(-1.2, min(1.2, 1.0 * (target_h - h_est) - 0.15 * vu_cur))
+        if h_est > 6.5:
+            vu_cmd = min(vu_cmd, -1.0)
+
+        # Overspeed emergency guard (speed limit is 7.6 m/s)
+        if spd_cur > 4.8:
+            # Damp strongly opposite current velocity
+            vn_cmd = min(vn_cmd, 0.3 * vn_cmd) if vn_cmd * vn_cur > 0 else vn_cmd
+            ve_cmd = min(ve_cmd, 0.3 * ve_cmd) if ve_cmd * ve_cur > 0 else ve_cmd
+            if ve_cur > 3.8:
+                ve_cmd = min(ve_cmd, -1.0)
+
+        res = fly_velocity(vn_cmd, ve_cmd, vu_cmd, step_s=dt, hold_s=1.0)
+        if step_i % 5 == 0 or res.get("events") or spd_cur > 4.5 or min_d < 2.3:
+            print(
+                f"[{label}] t={res['sim_time']:4.1f} pos=({n_est:5.2f},{e_est:5.2f},H={h_est:4.2f}) "
+                f"V=({vn_cur:5.2f},{ve_cur:5.2f},{vu_cur:4.2f}) |V|={spd_cur:4.2f} "
+                f"cmd=({vn_cmd:5.2f},{ve_cmd:5.2f},{vu_cmd:4.2f}) minD={min_d:4.2f} hdg={a['heading_deg']:5.1f} ev={res.get('events')}"
+            )
+        if res.get("phase") != "flying":
+            print(f"[{label}] Phase changed: {res}")
+            return get_aircraft()
+
+    print(f"[{label}] Max steps reached! max|V|={max_spd_seen:.2f} minObs={min_obs_seen:.2f}")
+    return get_aircraft()

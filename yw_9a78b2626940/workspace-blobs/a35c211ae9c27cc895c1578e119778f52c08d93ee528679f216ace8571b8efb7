@@ -1,0 +1,146 @@
+#!/usr/bin/env python3
+"""Closed-loop flight of A1 through the s1-shear-step-dogleg corridor.
+
+Lockstep loop at DT: read state, compute a world-frame velocity command, step.
+Path following = pure pursuit on a polyline through the two gaps, plus a
+cross-track P term and a world-frame integral of the cross-track error that
+absorbs the steady wind. Every step is appended to the log given as argv[1].
+"""
+import json
+import math
+import subprocess
+import sys
+
+import numpy as np
+
+NAME = "A1"
+DT = 0.1
+CRUISE_H = 2.5
+V_MAX = 4.5
+V_CORNER = 2.2
+A_DEC = 2.5
+LOOKAHEAD = 2.5
+KP_CT = 1.0
+KI_CT = 0.6
+I_MAX = 3.0
+U_MAX = 6.0
+# (north, east): start, gap 1 (east 5.2..11), gap 2 (east -11..-5.2), goal
+PATH = np.array([[0.0, 0.0], [10.0, 8.0], [19.0, 8.0], [22.0, -8.1], [31.0, -8.1], [41.0, 0.0]])
+GOAL = PATH[-1]
+SEG = np.diff(PATH, axis=0)
+SEG_LEN = np.linalg.norm(SEG, axis=1)
+CUM = np.concatenate([[0.0], np.cumsum(SEG_LEN)])
+
+
+def call(*args):
+    out = subprocess.run(["ht-role", *args], capture_output=True, text=True).stdout
+    return json.loads(out)
+
+
+def point_at(s):
+    s = min(max(s, 0.0), CUM[-1])
+    i = min(int(np.searchsorted(CUM, s, side="right")) - 1, len(SEG) - 1)
+    return PATH[i] + SEG[i] * ((s - CUM[i]) / SEG_LEN[i])
+
+
+def project(p, s_prev):
+    """Arc length of the closest path point, searched only ahead of s_prev."""
+    best_s, best_d = s_prev, float("inf")
+    for i in range(len(SEG)):
+        if CUM[i + 1] < s_prev - 1e-6:
+            continue
+        t = float(np.clip(np.dot(p - PATH[i], SEG[i]) / SEG_LEN[i] ** 2, 0.0, 1.0))
+        s = max(CUM[i] + t * SEG_LEN[i], s_prev)
+        d = float(np.linalg.norm(point_at(s) - p))
+        if d < best_d - 1e-9 and s <= s_prev + 4.0:
+            best_s, best_d = s, d
+    return best_s
+
+
+def speed_at(s):
+    v = V_MAX
+    for k in range(1, len(CUM)):
+        d = CUM[k] - s
+        if d >= -0.5:
+            vc = 0.0 if k == len(CUM) - 1 else V_CORNER
+            v = min(v, math.sqrt(vc ** 2 + 2 * A_DEC * max(d, 0.0)))
+    return v
+
+
+def main():
+    log = open(sys.argv[1], "a")
+    s, integ, phase = 0.0, np.zeros(2), "climb"
+    while True:
+        st = call("aircraft")
+        a = st["aircraft"][0]
+        rec = {"t": st["sim_time"], "phase": phase, "n": a["north"], "e": a["east"], "h": a["height"],
+               "agl": a["agl_m"], "vn": a["velocity_north"], "ve": a["velocity_east"],
+               "vu": a["velocity_up"], "state": a["state"], "arrived": a["arrived"],
+               "obst_min": min((o["distance"] for o in a["obstacles"]), default=None),
+               "verdict": st["verdict"]}
+        if st["verdict"] is not None or a["arrived"] or st["phase"] != "flying":
+            log.write(json.dumps(rec) + "\n")
+            print("END", json.dumps(st)[:1500])
+            return
+        p = np.array([a["north"], a["east"]])
+        v = np.array([a["velocity_north"], a["velocity_east"]])
+        dgoal = float(np.linalg.norm(GOAL - p))
+
+        if phase == "land":
+            r = call("step", "--seconds", str(DT))
+            rec["events"] = r.get("events")
+            log.write(json.dumps(rec) + "\n")
+            log.flush()
+            continue
+
+        s = project(p, s)
+        e_ct = point_at(s) - p
+        if a["agl_m"] > 0.8:
+            integ = np.clip(integ + KI_CT * e_ct * DT, -I_MAX, I_MAX)
+        if phase == "climb" and a["agl_m"] > 1.0:
+            phase = "cruise"
+        if phase == "cruise" and dgoal < 1.5:
+            phase = "final"
+
+        if phase == "final":
+            # position hold on the goal while descending
+            u = 1.2 * (GOAL - p) + integ
+            settled = dgoal < 0.6 and np.linalg.norm(v) < 0.6
+            if settled and a["agl_m"] < 0.45:
+                r = call("fly", NAME, "land", "--step-seconds", str(DT))
+                phase = "land"
+                rec.update(cmd="land", events=r.get("events"))
+                log.write(json.dumps(rec) + "\n")
+                log.flush()
+                continue
+            h_des = 0.3 if settled or a["agl_m"] < 1.0 and dgoal < 0.8 else 1.2
+            up = float(np.clip(1.5 * (h_des - a["agl_m"]), -0.9, 1.5))
+        else:
+            look = point_at(s + LOOKAHEAD) - p
+            d = look / max(np.linalg.norm(look), 1e-6)
+            vref = speed_at(s) if phase == "cruise" else 0.0
+            vref = min(vref, max(0.8, 2.0 * (st["sim_time"] - 0.5)))  # launch ramp
+            if phase == "climb":
+                vref = 0.0
+            u = vref * d + KP_CT * e_ct + integ
+            h_des = CRUISE_H if dgoal > 6.0 else 1.2
+            up = float(np.clip(1.5 * (h_des - a["agl_m"]), -1.5, 2.0))
+        n = np.linalg.norm(u)
+        if n > U_MAX:
+            u *= U_MAX / n
+        r = call("fly", NAME, "velocity", "--north", f"{u[0]:.3f}", "--east", f"{u[1]:.3f}",
+                 "--up", f"{up:.3f}", "--seconds", "1.0", "--step-seconds", str(DT))
+        rec.update(s=s, ect=[float(e_ct[0]), float(e_ct[1])], integ=[float(integ[0]), float(integ[1])],
+                   u=[float(u[0]), float(u[1])], up=up, events=r.get("events"), accepted=r.get("accepted"))
+        log.write(json.dumps(rec) + "\n")
+        log.flush()
+        if not r.get("accepted", True) or "error" in r:
+            print("REFUSED", r)
+            return
+        if len(sys.argv) > 2 and st["sim_time"] >= float(sys.argv[2]):
+            print("PAUSE", json.dumps(rec))
+            return
+
+
+if __name__ == "__main__":
+    main()

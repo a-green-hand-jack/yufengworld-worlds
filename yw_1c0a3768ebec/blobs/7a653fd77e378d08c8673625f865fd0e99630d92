@@ -1,0 +1,11 @@
+# A1 flight record
+
+The objective is pilot-a#1; the assigned flying commitment is pilot-a#2.
+
+`flight-config.json` is the environment's published map, aircraft, dynamics and limits. `control.jsonl` records command/step responses and aircraft observations during the flight. `g1-state.json` is the observation just after crossing the G1 plane.
+
+Route: align at points four metres before each gate along its normal, cross towards the corresponding point four metres beyond it at 2.5 m/s, and transition between gates at 3 m/s. Gate centre heights are 2.8, 4.8, 3.2, and 5.6 m. The onboard controller runs at 100 Hz; the supervising script advances lockstep physics by 0.25 s and checks state and contacts after each advance. The supervisor stops on an environment phase change and does not invent a verdict from estimated crossings.
+
+The initial takeoff and G1 approach were commanded interactively before the continuous JSONL log began at simulation time 7.9 s. G1's post-plane observation reports (north,east,height)=(15.8,-3.8,2.8), no contacts, and no verdict at that time. Crossing observations are contemporaneous telemetry; final gate validation and the flight verdict belong to the environment.
+
+At simulation time 28.5 s the G4 approach camera and metric depth were captured (`g4-approach.jpg`, `g4-depth.npy`). The aperture was visible. `observed-summary.json` contains interpolated G2–G4 crossings and observed limits, explicitly not a gate verdict. At 36.2 s the aircraft reported (73.1,-0.1,1.5), with horizontal velocity (0.2,-0.1) m/s, no contacts, and its goal-approach command done. The next action is landing; the final environment response is to be captured separately.

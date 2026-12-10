@@ -1,0 +1,12 @@
+import time, math
+from scan import sh, state
+sh('ht-role', 'fly', 'A1', 'path', '--point', '53.5', '-10.5', '2.2', '--point', '56', '-0.3', '1.5', '--speed', '5')
+landed = False
+for k in range(200):
+    d, a = state()
+    dist = math.hypot(a['north'] - 56, a['east']); sp = math.hypot(a['velocity_north'], a['velocity_east'])
+    print('%.1f %s N%.1f E%.1f H%.1f v%.1f d%.1f %s | %s' % (d['sim_time'], a['state'], a['north'], a['east'], a['height'], sp, dist, (a['command'] or {}).get('action'), ' '.join('%d:%.0f' % (o['bearing_deg'], o['distance']) for o in a['obstacles'])), d.get('verdict') or '', flush=True)
+    if d.get('verdict') or a.get('arrived'): break
+    if not landed and dist < 1.3 and sp < 1.5:
+        print(sh('ht-role', 'fly', 'A1', 'land')); landed = True
+    time.sleep(0.25)

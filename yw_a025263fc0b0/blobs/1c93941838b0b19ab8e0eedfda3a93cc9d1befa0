@@ -1,0 +1,68 @@
+import json
+import os
+import subprocess
+import time
+from pathlib import Path
+import numpy as np
+
+LOG_DIR = Path("/hutian/repo/flight_logs")
+LOG_DIR.mkdir(parents=True, exist_ok=True)
+TRACE_FILE = LOG_DIR / "flight_trace.jsonl"
+
+
+def _run_json(cmd):
+    res = subprocess.run(cmd, capture_output=True, text=True)
+    if res.returncode != 0:
+        raise RuntimeError(f"Command failed ({res.returncode}): {' '.join(cmd)}\nSTDOUT: {res.stdout}\nSTDERR: {res.stderr}")
+    return json.loads(res.stdout)
+
+
+def log_event(event_type, payload):
+    rec = {"ts": time.time(), "type": event_type, "data": payload}
+    with open(TRACE_FILE, "a") as f:
+        f.write(json.dumps(rec) + "\n")
+
+
+def get_flight():
+    return _run_json(["ht-role", "flight"])
+
+
+def get_aircraft():
+    data = _run_json(["ht-role", "aircraft"])
+    log_event("aircraft", data)
+    return data
+
+
+def fly(name, action, args=None, step_seconds=None):
+    cmd = ["ht-role", "fly", name, action]
+    if args:
+        cmd.extend([str(a) for a in args])
+    if step_seconds is not None:
+        cmd.extend(["--step-seconds", f"{step_seconds:.3f}"])
+    data = _run_json(cmd)
+    log_event("fly", {"cmd": cmd, "resp": data})
+    return data
+
+
+def step(seconds):
+    data = _run_json(["ht-role", "step", "--seconds", f"{seconds:.3f}"])
+    log_event("step", {"seconds": seconds, "resp": data})
+    return data
+
+
+def capture_depth(name, yaw_deg=0.0, pitch_deg=0.0, save_prefix=None, save_rgb=False):
+    if save_prefix is None:
+        save_prefix = str(LOG_DIR / f"tmp_cam")
+    depth_path = f"{save_prefix}_y{int(round(yaw_deg))}_p{int(round(pitch_deg))}.npy"
+    cmd = [
+        "ht-role", "camera", name,
+        "--pitch", f"{pitch_deg:.1f}",
+        "--yaw", f"{yaw_deg:.1f}",
+        "--depth", depth_path,
+    ]
+    if save_rgb:
+        rgb_path = f"{save_prefix}_y{int(round(yaw_deg))}_p{int(round(pitch_deg))}.jpg"
+        cmd.extend(["--output", rgb_path])
+    meta = _run_json(cmd)
+    depth = np.load(depth_path)
+    return depth, meta

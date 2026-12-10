@@ -1,0 +1,72 @@
+#!/usr/bin/env python3
+"""Top-down wall map from A2's depth camera (lockstep: costs 0 sim seconds).
+
+usage: scan.py [--yaws -90,-45,0,45,90] [--pitch 0] [--hmin 2] [--hmax 11] [--save pts.npy]
+"""
+import argparse, json, subprocess, sys, tempfile, os
+import numpy as np
+
+FX = FY = 320.0; CX = 320.0; CY = 180.0
+
+def state():
+    d = json.loads(subprocess.check_output(["ht-role", "aircraft"]))
+    return d, d["aircraft"][0]
+
+def capture(pitch, yaw):
+    # the gateway errors on a combined aim+capture call but applies the aim: aim first, then capture
+    f = tempfile.mktemp(suffix=".npy", dir="/tmp")
+    subprocess.run(["ht-role", "camera", "A2", "--pitch", str(pitch), "--yaw", str(yaw)], capture_output=True, text=True)
+    for _ in range(3):
+        r = subprocess.run(["ht-role", "camera", "A2", "--depth", f], capture_output=True, text=True)
+        if os.path.exists(f):
+            z = np.load(f); os.remove(f); return z
+    sys.exit("camera failed: " + r.stdout + r.stderr)
+
+def points(z, a, pitch, yaw, stride=4):
+    v, u = np.mgrid[0:z.shape[0]:stride, 0:z.shape[1]:stride]
+    z = z[::stride, ::stride]
+    ok = z > 0.3
+    u, v, z = u[ok], v[ok], z[ok]
+    x = (u - CX) / FX * z; y = (v - CY) / FY * z
+    p = np.radians(pitch); az = np.radians(a["heading_deg"] + yaw)
+    fwd = z * np.cos(p) + y * np.sin(p)
+    up = z * np.sin(p) - y * np.cos(p)
+    n = a["north"] + fwd * np.cos(az) - x * np.sin(az)
+    e = a["east"] + fwd * np.sin(az) + x * np.cos(az)
+    h = a["height"] - 0.05 + up
+    return np.stack([n, e, h, z], 1)
+
+def render(pts, a, hmin, hmax, nlo, nhi, elo, ehi, extra=()):
+    m = pts[(pts[:, 2] > hmin) & (pts[:, 2] < hmax)]
+    H, W = nhi - nlo, ehi - elo
+    g = np.zeros((H, W), int)
+    i = np.floor(nhi - m[:, 0]).astype(int); j = np.floor(m[:, 1] - elo).astype(int)
+    ok = (i >= 0) & (i < H) & (j >= 0) & (j < W)
+    np.add.at(g, (i[ok], j[ok]), 1)
+    ch = np.full((H, W), " ")
+    ch[g > 0] = "."; ch[g > 8] = "#"
+    def put(n, e, c):
+        ii, jj = int(np.floor(nhi - n)), int(np.floor(e - elo))
+        if 0 <= ii < H and 0 <= jj < W: ch[ii, jj] = c
+    put(26, 0, "S"); put(-26, 0, "G")
+    for n, e, c in extra: put(n, e, c)
+    put(a["north"], a["east"], "@")
+    print("     E:" + "".join(f"{e:<5d}" for e in range(elo, ehi, 5)))
+    for r in range(H):
+        print(f"N{nhi - r - 1:+4d} |" + "".join(ch[r]) + "|")
+
+if __name__ == "__main__":
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--yaws", default="-90,-45,0,45,90")
+    ap.add_argument("--pitch", type=float, default=0)
+    ap.add_argument("--hmin", type=float, default=2); ap.add_argument("--hmax", type=float, default=11)
+    ap.add_argument("--box", default="-32,32,-28,28")
+    ap.add_argument("--save"); ap.add_argument("--merge")
+    o = ap.parse_args()
+    d, a = state()
+    pts = np.concatenate([points(capture(o.pitch, float(y)), a, o.pitch, float(y)) for y in o.yaws.split(",")])
+    if o.merge and os.path.exists(o.merge): pts = np.concatenate([np.load(o.merge), pts])
+    if o.save: np.save(o.save, pts)
+    print(f"t={d['sim_time']} A2 N{a['north']:.1f} E{a['east']:.1f} H{a['height']:.1f} hdg{a['heading_deg']:.0f} v=({a['velocity_north']:.1f},{a['velocity_east']:.1f},{a['velocity_up']:.1f}) {a['state']} contacts={a['contacts']}")
+    nlo, nhi, elo, ehi = map(int, o.box.split(","))
+    render(pts, a, o.hmin, o.hmax, nlo, nhi, elo, ehi)

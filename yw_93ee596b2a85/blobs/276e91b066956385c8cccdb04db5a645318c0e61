@@ -1,0 +1,11 @@
+# A1 flight observations
+
+Objective: pilot-a issue #1. Commitment: pilot-a issue #2.
+
+The published privileged map is in `flight.json`. The actual feedback-driven controller is `../fly_closed_loop.py`; it advances lockstep time by 0.2 s per observation and uses smooth lateral/height references, velocity feedforward, and position error correction. Course changes occur between the full-width partitions, leaving straight approach/exit sections around each gate. Velocity and altitude are bounded with explicit guards.
+
+`control.jsonl` contains the observed onboard states and command responses from sim time 1.4 s through the stabilized final approach. `prelanding-summary.json` gives interpolated gate-plane crossings from those rounded observations, observed peak speed/height, and the final airborne state. These are pilot observations, not an environment verdict. The initial takeoff reached 2.0 m at 1.39 s; subsequent velocity feedback brought A1 to the 3.0 m G1 reference.
+
+At sim time 20.2 s, A1 was at north 54.0 m, east -0.1 m, height 2.0 m, horizontal velocity approximately (-0.1, 0.1) m/s, without reported contacts. Landing is the remaining action. Airspace's final flight record and verdict are authoritative for task success and full-flight limits.
+
+The RGB/depth captures were obtained after takeoff without advancing simulation time. The controller used the published privileged map and current onboard state/range observations. No reset was available or used.

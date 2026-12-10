@@ -1,0 +1,14 @@
+import subprocess,json,time
+from pathlib import Path
+p=Path('/hutian/repo/flight-record.jsonl')
+with p.open('a') as f:
+ while True:
+  r=subprocess.run(['ht-role','aircraft'],capture_output=True,text=True)
+  if r.returncode: print(r.stdout,r.stderr,flush=True);break
+  s=json.loads(r.stdout);f.write(json.dumps(s)+'\n');f.flush()
+  print(json.dumps(s),flush=True)
+  if s.get('verdict') or s.get('phase') not in ['flying']:break
+  a=s['aircraft'][0]
+  if a['distance_to_goal']<0.8 and a['state']!='landed':
+   subprocess.run(['ht-role','fly','A1','land'])
+  time.sleep(.15)

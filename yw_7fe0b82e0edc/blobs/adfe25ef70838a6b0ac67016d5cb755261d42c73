@@ -1,0 +1,37 @@
+import json, subprocess, math, argparse
+import numpy as np
+from pathlib import Path
+p=argparse.ArgumentParser();p.add_argument('--until',type=float,required=True);p.add_argument('--height',type=float,default=3.0);p.add_argument('--dt',type=float,default=.4);p.add_argument('--cap',type=float,default=6.5);a=p.parse_args()
+log=Path('flight/observations.jsonl')
+def cli(args):
+ r=subprocess.run(['ht-role']+args,capture_output=True,text=True)
+ if r.returncode:raise RuntimeError(r.stdout+r.stderr)
+ return json.loads(r.stdout)
+hist=[]
+if log.exists():
+ for l in log.read_text().splitlines():
+  d=json.loads(l)
+  if 'aircraft' in d:hist.append(d)
+while True:
+ d=cli(['aircraft']); t=d['sim_time']; s=d['aircraft'][0]
+ with log.open('a') as f:f.write(json.dumps(d)+'\n')
+ if not hist or hist[-1]['sim_time']!=t:hist.append(d)
+ g=np.array(s['goal']);pos=np.array([s['north'],s['east']]);err=g-pos
+ v=np.zeros(2);acc=np.zeros(2)
+ hs=hist[-5:]
+ if len(hs)>=2:
+  ts=np.array([x['sim_time']-t for x in hs]);gs=np.array([x['aircraft'][0]['goal'] for x in hs]);deg=min(2,len(hs)-1)
+  coef=np.polynomial.polynomial.polyfit(ts,gs,deg);v=coef[1]
+  if deg==2:acc=2*coef[2]
+ actual=np.array([s['velocity_north'],s['velocity_east']]);vel=v+np.clip(acc,-4,4)*.35+err*.9
+ n=np.linalg.norm(vel)
+ if n>a.cap:vel*=a.cap/n
+ up=float(np.clip((a.height-s['height'])*1.2,-.6,.6))
+ print(json.dumps({'t':t,'p':pos.tolist(),'g':g.tolist(),'e':round(float(np.linalg.norm(err)),3),'h':s['height'],'v':actual.tolist(),'gv':v.round(3).tolist(),'ga':acc.round(3).tolist(),'cmd':vel.round(3).tolist(),'state':s['state'],'phase':d['phase'],'verdict':d['verdict']}),flush=True)
+ if d['phase']!='flying' or s['arrived'] or t>=a.until-1e-6:break
+ if s['height']>14 or np.linalg.norm([*actual,s['velocity_up']])>7.25:raise RuntimeError('safety margin approached')
+ dt=round(min(a.dt,a.until-t),4)
+ r=cli(['fly','A1','velocity','--north',str(vel[0]),'--east',str(vel[1]),'--up',str(up),'--seconds',str(max(.5,dt+.1)),'--step-seconds',str(dt)])
+ with log.open('a') as f:f.write(json.dumps({'command':{'north':vel[0],'east':vel[1],'up':up,'dt':dt},'result':r})+'\n')
+ if r.get('phase')!='flying':
+  print(json.dumps(r),flush=True);break

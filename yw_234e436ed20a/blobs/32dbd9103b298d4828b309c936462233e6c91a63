@@ -1,0 +1,681 @@
+#!/usr/bin/env python3
+"""Closed-loop PX4 slalom guidance, online depth/lidar perception, and precision landing controller.
+
+Designed for `pilot-a` (`A1`) in `s7-px4-gust-slalom-gauntlet` (lockstep PX4 + EKF2).
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import math
+import pathlib
+import subprocess
+import sys
+from typing import Any
+
+import numpy as np
+
+# Nominal corridor geometry (used for cross-check & initialization; online depth/lidar verifies walls & gaps live)
+CORRIDOR_WEST_E = -6.8
+CORRIDOR_EAST_E = 6.8
+CORRIDOR_NORTH_END = 72.0
+GOAL_N = 66.0
+GOAL_E = 0.0
+GOAL_RADIUS = 2.6
+
+# Four alternating internal baffles: (north_min, north_max, blocked_east_min, blocked_east_max, nominal_gap_center)
+BAFFLES = [
+    (11.0, 13.0, -1.2, 6.8, -4.0),
+    (25.0, 27.0, -6.8, 1.2, 4.0),
+    (39.0, 41.0, -1.2, 6.8, -4.0),
+    (53.0, 55.0, -6.8, 1.2, 4.0),
+]
+
+
+def clamp(val: float, lo: float, hi: float) -> float:
+    return max(lo, min(hi, val))
+
+
+def wrap_deg_180(angle_deg: float) -> float:
+    return ((angle_deg + 180.0) % 360.0) - 180.0
+
+
+def run_ht_json(args: list[str], check: bool = True) -> dict[str, Any]:
+    proc = subprocess.run(["ht-role", *args], capture_output=True, text=True, check=False)
+    if check and proc.returncode != 0:
+        raise RuntimeError(f"ht-role {' '.join(args)} failed ({proc.returncode}): {proc.stderr.strip()}")
+    txt = proc.stdout.strip()
+    if not txt:
+        return {"returncode": proc.returncode, "stderr": proc.stderr.strip()}
+    try:
+        return json.loads(txt)
+    except json.JSONDecodeError:
+        return {"returncode": proc.returncode, "raw_stdout": txt, "stderr": proc.stderr.strip()}
+
+
+def cosine_interp(x: float, x0: float, x1: float, y0: float, y1: float) -> tuple[float, float]:
+    """Return (y(x), dy/dx) for a C1-smooth half-cosine transition on [x0, x1]."""
+    if x <= x0:
+        return y0, 0.0
+    if x >= x1:
+        return y1, 0.0
+    span = x1 - x0
+    u = (x - x0) / span
+    y = y0 + 0.5 * (y1 - y0) * (1.0 - math.cos(math.pi * u))
+    dydx = 0.5 * (y1 - y0) * (math.pi / span) * math.sin(math.pi * u)
+    return y, dydx
+
+
+def reference_east_and_slope(
+    north: float,
+    gap_centers: list[float] | None = None,
+    start_n: float = 1.1,
+    start_e: float = -0.7,
+) -> tuple[float, float]:
+    """Piecewise C1-smooth slalom reference E_des(N) and dE_des/dN.
+
+    Aligns onto each gap center >= 2.0 m BEFORE the baffle front face and holds straight
+    until >= 2.0 m PAST the baffle back face so zero corner-cutting occurs.
+    """
+    g1, g2, g3, g4 = gap_centers if gap_centers is not None else [-4.0, 4.0, -4.0, 4.0]
+    segments = [
+        (start_n, 8.4, start_e, g1),
+        (8.4, 15.0, g1, g1),
+        (15.0, 23.0, g1, g2),
+        (23.0, 29.0, g2, g2),
+        (29.0, 37.0, g2, g3),
+        (37.0, 43.0, g3, g3),
+        (43.0, 51.0, g3, g4),
+        (51.0, 57.0, g4, g4),
+        (57.0, 64.0, g4, GOAL_E),
+    ]
+    if north < start_n:
+        return start_e, 0.0
+    for n0, n1, e0, e1 in segments:
+        if north <= n1:
+            if abs(e1 - e0) < 1e-6:
+                return e0, 0.0
+            return cosine_interp(north, n0, n1, e0, e1)
+    return GOAL_E, 0.0
+
+
+def analyze_depth_frame(
+    depth_map: np.ndarray,
+    ac: dict[str, Any],
+    est_north: float,
+    est_east: float,
+) -> dict[str, Any]:
+    """Back-project 640x360 metric depth into attitude-compensated world-relative 3D points.
+
+    Performs:
+      1) Outer corridor wall localization (E_west = -6.8, E_east = +6.8, N_end = 72.0)
+      2) Upcoming baffle wall & lateral open gap detection (wall contour & gap bounds)
+    """
+    z_c = depth_map[::2, ::2].astype(np.float64)
+    u = (np.arange(0, 640, 2)[None, :] + 0.5)
+    v = (np.arange(0, 360, 2)[:, None] + 0.5)
+    x_c = (u - 320.0) / 320.0 * z_c
+    y_c = (v - 180.0) / 320.0 * z_c
+
+    gy = math.radians(float(ac.get("camera_yaw_deg", 0.0)))
+    gp = -math.radians(float(ac.get("camera_pitch_deg", 0.0)))
+    cgy, sgy = math.cos(gy), math.sin(gy)
+    cgp, sgp = math.cos(gp), math.sin(gp)
+
+    xc1 = cgp * z_c + sgp * y_c
+    yc1 = x_c
+    zc1 = -sgp * z_c + cgp * y_c
+
+    x_frd = cgy * xc1 - sgy * yc1 + 0.25
+    y_frd = sgy * xc1 + cgy * yc1
+    z_frd = zc1 + 0.05
+
+    roll = math.radians(float(ac["roll_deg"]))
+    pitch = -math.radians(float(ac["pitch_deg"]))
+    yaw = math.radians(float(ac["heading_deg"]))
+
+    cr, sr = math.cos(roll), math.sin(roll)
+    cp, sp = math.cos(pitch), math.sin(pitch)
+    cy, sy = math.cos(yaw), math.sin(yaw)
+
+    x1 = x_frd
+    y1 = cr * y_frd - sr * z_frd
+    z1 = sr * y_frd + cr * z_frd
+
+    x2 = cp * x1 + sp * z1
+    y2 = y1
+    z2 = -sp * x1 + cp * z1
+
+    n_rel = cy * x2 - sy * y2
+    e_rel = sy * x2 + cy * y2
+    u_rel = -z2
+
+    valid = (z_c > 0.8) & (z_c < 48.0)
+    wall_band = valid & (u_rel > 0.2) & (u_rel < 3.5)
+
+    result: dict[str, Any] = {
+        "e_from_walls": None,
+        "n_from_wall": None,
+        "detected_gap": None,
+    }
+
+    e_world_approx = est_east + e_rel
+    west_mask = wall_band & (n_rel > 2.5) & (n_rel < 14.0) & (np.abs(e_world_approx - CORRIDOR_WEST_E) < 0.9)
+    east_mask = wall_band & (n_rel > 2.5) & (n_rel < 14.0) & (np.abs(e_world_approx - CORRIDOR_EAST_E) < 0.9)
+
+    e_estimates: list[float] = []
+    if int(np.count_nonzero(west_mask)) >= 40:
+        e_wl = CORRIDOR_WEST_E - float(np.median(e_rel[west_mask]))
+        e_estimates.append(e_wl)
+    if int(np.count_nonzero(east_mask)) >= 40:
+        e_wr = CORRIDOR_EAST_E - float(np.median(e_rel[east_mask]))
+        e_estimates.append(e_wr)
+    if e_estimates:
+        result["e_from_walls"] = round(float(np.mean(e_estimates)), 4)
+
+    n_world_approx = est_north + n_rel
+    if est_north >= 55.5:
+        end_mask = wall_band & (np.abs(e_world_approx) < 4.5) & (np.abs(n_world_approx - CORRIDOR_NORTH_END) < 1.5)
+        if int(np.count_nonzero(end_mask)) >= 60:
+            result["n_from_wall"] = round(CORRIDOR_NORTH_END - float(np.median(n_rel[end_mask])), 4)
+    else:
+        for idx, (bn0, _bn1, be0, be1, nom_gap) in enumerate(BAFFLES):
+            dist_to_baffle = bn0 - est_north
+            if 2.2 <= dist_to_baffle <= 13.5:
+                b_mask = (
+                    wall_band
+                    & (np.abs(n_world_approx - bn0) < 1.2)
+                    & (e_world_approx > be0 + 0.4)
+                    & (e_world_approx < be1 - 0.4)
+                )
+                if int(np.count_nonzero(b_mask)) >= 50:
+                    d_front = float(np.median(n_rel[b_mask]))
+                    result["n_from_wall"] = round(bn0 - d_front, 4)
+
+                    scan_mask = (
+                        valid
+                        & (u_rel > 0.3)
+                        & (u_rel < 2.2)
+                        & (e_world_approx > CORRIDOR_WEST_E + 0.35)
+                        & (e_world_approx < CORRIDOR_EAST_E - 0.35)
+                    )
+                    if int(np.count_nonzero(scan_mask)) >= 80:
+                        e_pts = e_world_approx[scan_mask]
+                        n_pts = n_rel[scan_mask]
+                        bins = np.linspace(-6.4, 6.4, 33)
+                        open_centers: list[float] = []
+                        for b_i in range(len(bins) - 1):
+                            in_bin = (e_pts >= bins[b_i]) & (e_pts < bins[b_i + 1])
+                            if int(np.count_nonzero(in_bin)) >= 4:
+                                if float(np.percentile(n_pts[in_bin], 75)) > d_front + 2.5:
+                                    open_centers.append(0.5 * (bins[b_i] + bins[b_i + 1]))
+                        if len(open_centers) >= 4:
+                            gap_lo = min(open_centers) - 0.2
+                            gap_hi = max(open_centers) + 0.2
+                            if nom_gap < 0 and gap_lo < -5.2:
+                                gap_lo = CORRIDOR_WEST_E
+                            elif nom_gap > 0 and gap_hi > 5.2:
+                                gap_hi = CORRIDOR_EAST_E
+                            gap_c = 0.5 * (gap_lo + gap_hi)
+                            result["detected_gap"] = {
+                                "baffle_index": idx + 1,
+                                "baffle_north_m": round(est_north + d_front, 3),
+                                "gap_east_interval": [round(gap_lo, 2), round(gap_hi, 2)],
+                                "gap_center_east_m": round(gap_c, 3),
+                            }
+                break
+
+    return result
+
+
+def extract_lidar_metrics(ac: dict[str, Any]) -> dict[str, Any]:
+    """Extract directional obstacle clearances, lidar wall-relative coordinates, and repulsive safety push."""
+    obs = ac.get("obstacles", [])
+    by_bearing: dict[int, float] = {}
+    min_dist = 99.0
+    min_bearing = 0.0
+    rep_n = 0.0
+    rep_e = 0.0
+    d_safe = 1.75
+
+    for item in obs:
+        b = float(item["bearing_deg"])
+        d = float(item["distance"])
+        by_bearing[int(round(b)) % 360] = d
+        if d < min_dist:
+            min_dist = d
+            min_bearing = b
+        if d < d_safe and d > 0.05:
+            push = 1.15 * (d_safe - d)
+            rad = math.radians(b)
+            rep_n -= push * math.cos(rad)
+            rep_e -= push * math.sin(rad)
+
+    d_west = by_bearing.get(270)
+    d_east = by_bearing.get(90)
+    d_north = by_bearing.get(0)
+
+    e_lidar = None
+    if d_west is not None and d_east is not None:
+        if abs((d_west + d_east) - 13.6) < 0.55:
+            e_lidar = round(0.5 * (d_west - d_east), 4)
+
+    n_lidar_end = None
+    if d_north is not None and float(ac["north"]) > 55.8:
+        n_cand = CORRIDOR_NORTH_END - d_north
+        if abs(n_cand - float(ac["north"])) < 2.5:
+            n_lidar_end = round(n_cand, 4)
+
+    return {
+        "min_clearance_m": round(min_dist, 3),
+        "min_bearing_deg": min_bearing,
+        "rep_n": clamp(rep_n, -1.2, 1.2),
+        "rep_e": clamp(rep_e, -1.2, 1.2),
+        "e_lidar": e_lidar,
+        "n_lidar_end": n_lidar_end,
+        "bearings": by_bearing,
+    }
+
+
+def run_traverse_and_approach(log_path: pathlib.Path) -> int:
+    """Fly A1 through all 4 slalom gaps and descend under tight closed-loop hold to H ~ 0.45 m over goal."""
+    dt = 0.25
+    h_cruise = 2.5
+    v_path_cruise = 2.85
+
+    ac_init = run_ht_json(["aircraft"])
+    a0 = ac_init["aircraft"][0]
+    start_n = float(a0["north"])
+    start_e = float(a0["east"])
+
+    bias_n = 0.0
+    bias_e = 0.0
+    int_e = 0.0
+    int_n_goal = 0.0
+    int_h = 0.0
+
+    gap_centers = [-4.0, 4.0, -4.0, 4.0]
+    detected_gaps_log: dict[int, dict[str, Any]] = {}
+    history: list[dict[str, Any]] = []
+
+    depth_tmp = pathlib.Path("/tmp/live_slalom_depth.npy")
+    max_steps = 360
+
+    for step_idx in range(max_steps):
+        state = run_ht_json(["aircraft"])
+        sim_time = float(state.get("sim_time", 0.0))
+        verdict = state.get("verdict")
+        ac = state["aircraft"][0]
+
+        if verdict is not None or ac["state"] == "landed":
+            print(f"[traverse] Episode ended early at t={sim_time:.2f}, state={ac['state']}, verdict={verdict}")
+            break
+
+        rep_n = float(ac["north"])
+        rep_e = float(ac["east"])
+        rep_h = float(ac["height"])
+        vn = float(ac["velocity_north"])
+        ve = float(ac["velocity_east"])
+        vu = float(ac["velocity_up"])
+        hdg = float(ac["heading_deg"])
+        horiz_speed = math.hypot(vn, ve)
+
+        lidar = extract_lidar_metrics(ac)
+
+        # Zero-lag Lidar wall-relative localization cross-check
+        if lidar["e_lidar"] is not None:
+            meas_bias_e = rep_e - float(lidar["e_lidar"])
+            if abs(meas_bias_e - bias_e) < 1.2:
+                bias_e = 0.78 * bias_e + 0.22 * meas_bias_e
+        if lidar["n_lidar_end"] is not None:
+            meas_bias_n = rep_n - float(lidar["n_lidar_end"])
+            if abs(meas_bias_n - bias_n) < 1.2:
+                bias_n = 0.78 * bias_n + 0.22 * meas_bias_n
+
+        # Capture 640x360 metric depth camera every 4 steps (1.0 s) for online baffle/gap detection & low-speed bias lock
+        depth_info = None
+        if abs(wrap_deg_180(hdg)) < 12.0 and (step_idx % 4 == 0):
+            subprocess.check_call(
+                ["ht-role", "camera", "A1", "--depth", str(depth_tmp)],
+                stdout=subprocess.DEVNULL,
+            )
+            d_arr = np.load(depth_tmp)
+            depth_info = analyze_depth_frame(
+                d_arr,
+                ac,
+                (rep_n - 0.08 * vn) - bias_n,
+                (rep_e - 0.08 * ve) - bias_e,
+            )
+            w_depth = 0.25 if horiz_speed < 0.8 else 0.08
+            if depth_info["e_from_walls"] is not None:
+                meas_be = (rep_e - 0.08 * ve) - float(depth_info["e_from_walls"])
+                if abs(meas_be - bias_e) < 1.2:
+                    bias_e = (1.0 - w_depth) * bias_e + w_depth * meas_be
+            if depth_info["n_from_wall"] is not None:
+                meas_bn = (rep_n - 0.08 * vn) - float(depth_info["n_from_wall"])
+                if abs(meas_bn - bias_n) < 1.2:
+                    bias_n = (1.0 - w_depth) * bias_n + w_depth * meas_bn
+            if depth_info["detected_gap"] is not None:
+                g_info = depth_info["detected_gap"]
+                b_idx = int(g_info["baffle_index"]) - 1
+                g_c = float(g_info["gap_center_east_m"])
+                nom_c = BAFFLES[b_idx][4]
+                if abs(g_c - nom_c) < 0.75:
+                    gap_centers[b_idx] = round(0.5 * gap_centers[b_idx] + 0.5 * g_c, 3)
+                detected_gaps_log[b_idx + 1] = g_info
+
+        n_true = rep_n - bias_n
+        e_true = rep_e - bias_e
+        dist_goal_xy = math.hypot(GOAL_N - n_true, GOAL_E - e_true)
+
+        # Stopping condition for Phase 1: low, stable hover right over goal (66.0, 0.0)
+        if n_true > 64.5 and dist_goal_xy < 0.45 and rep_h <= 0.48 and horiz_speed < 0.28:
+            if depth_info is None:
+                subprocess.check_call(
+                    ["ht-role", "camera", "A1", "--depth", str(depth_tmp)],
+                    stdout=subprocess.DEVNULL,
+                )
+                depth_info = analyze_depth_frame(np.load(depth_tmp), ac, n_true, e_true)
+            print(
+                f"[traverse] Reached stable pre-touchdown hover at t={sim_time:.2f}s: "
+                f"N_true={n_true:.3f}, E_true={e_true:.3f}, H={rep_h:.2f}, dist_goal={dist_goal_xy:.3f}m"
+            )
+            history.append({
+                "sim_time": sim_time,
+                "north_rep": rep_n,
+                "east_rep": rep_e,
+                "north_true": round(n_true, 4),
+                "east_true": round(e_true, 4),
+                "e_des": GOAL_E,
+                "height": rep_h,
+                "vn": vn,
+                "ve": ve,
+                "vu": vu,
+                "speed_3d": round(math.sqrt(vn * vn + ve * ve + vu * vu), 3),
+                "heading_deg": hdg,
+                "bias_n": round(bias_n, 4),
+                "bias_e": round(bias_e, 4),
+                "min_clearance_m": lidar["min_clearance_m"],
+                "mode": "pre_touchdown_ready",
+                "depth_info": depth_info,
+            })
+            break
+
+        # Mode selection: Slalom Cruise vs Final Goal Convergence & Controlled Descent
+        if n_true < 64.2:
+            mode = "slalom_cruise"
+            e_des, slope = reference_east_and_slope(n_true, gap_centers, start_n=start_n, start_e=start_e)
+            err_e = e_des - e_true
+            int_e = clamp(int_e + err_e * dt, -1.5, 1.5)
+
+            v_p = v_path_cruise
+            if n_true > 59.0:
+                v_p = clamp(1.2 + 0.32 * (64.5 - n_true), 1.25, v_path_cruise)
+
+            vn_nom = v_p / math.sqrt(1.0 + slope * slope)
+            if abs(err_e) > 0.35:
+                vn_scale = clamp(1.0 - (abs(err_e) - 0.35) / 0.75, 0.20, 1.0)
+                vn_nom *= vn_scale
+
+            ve_ff = vn_nom * slope
+            vn_cmd = vn_nom + lidar["rep_n"]
+            ve_cmd = ve_ff + 1.45 * err_e + 0.38 * int_e - 0.12 * (ve - ve_ff) + lidar["rep_e"]
+
+            err_h = h_cruise - rep_h
+            int_h = clamp(int_h + err_h * dt, -0.8, 0.8)
+            vu_cmd = clamp(1.1 * err_h + 0.22 * int_h, -0.65, 0.85)
+        else:
+            mode = "goal_convergence_descent"
+            e_des = GOAL_E
+            err_n = GOAL_N - n_true
+            err_e = GOAL_E - e_true
+            int_n_goal = clamp(int_n_goal + err_n * dt, -1.2, 1.2)
+            int_e = clamp(int_e + err_e * dt, -1.5, 1.5)
+
+            vn_cmd = clamp(1.15 * err_n + 0.35 * int_n_goal - 0.15 * vn, -1.6, 1.8) + lidar["rep_n"]
+            ve_cmd = clamp(1.30 * err_e + 0.42 * int_e - 0.15 * ve, -1.8, 1.8) + lidar["rep_e"]
+
+            if dist_goal_xy < 0.75:
+                h_target = 0.42
+                vu_cmd = clamp(0.85 * (h_target - rep_h), -0.48, 0.40)
+            else:
+                vu_cmd = clamp(0.9 * (1.8 - rep_h), -0.45, 0.50)
+
+        v_horiz = math.hypot(vn_cmd, ve_cmd)
+        if v_horiz > 3.6:
+            scale = 3.6 / v_horiz
+            vn_cmd *= scale
+            ve_cmd *= scale
+
+        err_yaw = wrap_deg_180(0.0 - hdg)
+        yaw_rate_cmd = clamp(1.25 * err_yaw, -28.0, 28.0)
+        rad = math.radians(hdg)
+        vf_cmd = math.cos(rad) * vn_cmd + math.sin(rad) * ve_cmd
+        vr_cmd = -math.sin(rad) * vn_cmd + math.cos(rad) * ve_cmd
+
+        subprocess.check_call(
+            [
+                "ht-role",
+                "fly",
+                "A1",
+                "stick",
+                "--forward",
+                f"{vf_cmd:.3f}",
+                "--right",
+                f"{vr_cmd:.3f}",
+                "--up",
+                f"{vu_cmd:.3f}",
+                "--yaw-rate",
+                f"{yaw_rate_cmd:.2f}",
+                "--seconds",
+                "1.0",
+                "--step-seconds",
+                f"{dt:.2f}",
+            ],
+            stdout=subprocess.DEVNULL,
+        )
+
+        history.append({
+            "sim_time": sim_time,
+            "north_rep": rep_n,
+            "east_rep": rep_e,
+            "north_true": round(n_true, 4),
+            "east_true": round(e_true, 4),
+            "e_des": round(e_des, 3),
+            "height": rep_h,
+            "vn": vn,
+            "ve": ve,
+            "vu": vu,
+            "speed_3d": round(math.sqrt(vn * vn + ve * ve + vu * vu), 3),
+            "heading_deg": hdg,
+            "bias_n": round(bias_n, 4),
+            "bias_e": round(bias_e, 4),
+            "min_clearance_m": lidar["min_clearance_m"],
+            "mode": mode,
+            "depth_info": depth_info,
+        })
+
+        if step_idx % 10 == 0:
+            print(
+                f"[step {step_idx:03d} t={sim_time:5.2f}s] mode={mode} "
+                f"pos=({n_true:5.2f}, {e_true:5.2f}, {rep_h:4.2f}) e_des={e_des:5.2f} "
+                f"vel=({vn:4.2f},{ve:4.2f},{vu:4.2f}) clr={lidar['min_clearance_m']:4.2f}m "
+                f"bias=({bias_n:+.3f},{bias_e:+.3f})"
+            )
+
+    summary = {
+        "steps_executed": len(history),
+        "min_obstacle_clearance_m": min((h["min_clearance_m"] for h in history), default=None),
+        "max_speed_3d_m_s": max((h.get("speed_3d", 0.0) for h in history), default=0.0),
+        "max_height_m": max((h["height"] for h in history), default=0.0),
+        "detected_gaps": detected_gaps_log,
+        "final_bias_estimate_m": {"north": round(bias_n, 4), "east": round(bias_e, 4)},
+        "final_sample": history[-1] if history else None,
+        "telemetry": history,
+    }
+    log_path.write_text(json.dumps(summary, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    print(f"[traverse] Saved approach telemetry to {log_path}")
+    return 0
+
+
+def run_final_touchdown(
+    approach_log: pathlib.Path,
+    final_record_path: pathlib.Path,
+    finalize_repo: bool = False,
+) -> int:
+    """Execute gentle precision touchdown from low hover (H ~ 0.40 m) over goal and record verdict."""
+    touchdown_steps: list[dict[str, Any]] = []
+
+    res = run_ht_json(["fly", "A1", "land", "--step-seconds", "0.25"], check=False)
+    for k in range(32):
+        state = run_ht_json(["aircraft"], check=False)
+        ac_list = state.get("aircraft") or []
+        if not ac_list:
+            break
+        ac = ac_list[0]
+        sim_time = float(state.get("sim_time", 0.0))
+        verdict = state.get("verdict") if state.get("verdict") is not None else res.get("verdict")
+        phase = state.get("phase")
+        lidar = extract_lidar_metrics(ac)
+        touchdown_steps.append({
+            "sim_time": sim_time,
+            "phase": phase,
+            "verdict": verdict,
+            "state": ac.get("state"),
+            "arrived": ac.get("arrived"),
+            "north": ac.get("north"),
+            "east": ac.get("east"),
+            "height": ac.get("height"),
+            "agl_m": ac.get("agl_m"),
+            "north_wall_rel": lidar["n_lidar_end"],
+            "east_wall_rel": lidar["e_lidar"],
+            "vn": ac.get("velocity_north"),
+            "ve": ac.get("velocity_east"),
+            "vu": ac.get("velocity_up"),
+            "distance_to_goal": ac.get("distance_to_goal"),
+            "contacts": ac.get("contacts"),
+            "battery_percent": ac.get("battery_percent"),
+        })
+        print(
+            f"[touchdown k={k}] t={sim_time:.2f}s phase={phase} state={ac.get('state')} "
+            f"arrived={ac.get('arrived')} pos=({ac.get('north')},{ac.get('east')},{ac.get('height')}) "
+            f"wall_pos=({lidar['n_lidar_end']},{lidar['e_lidar']}) "
+            f"d_goal={ac.get('distance_to_goal')}m verdict={verdict}"
+        )
+        if verdict is not None or ac.get("arrived") or ac.get("state") == "landed" or phase != "flying":
+            break
+        res = run_ht_json(["step", "--seconds", "0.25"], check=False)
+
+    approach_data: dict[str, Any] = {}
+    if approach_log.exists():
+        approach_data = json.loads(approach_log.read_text(encoding="utf-8"))
+
+    final_st = touchdown_steps[-1] if touchdown_steps else None
+    record = {
+        "final_step_response": res,
+        "touchdown_trace": touchdown_steps,
+        "final_state": final_st,
+        "approach_summary": {
+            k: v for k, v in approach_data.items() if k != "telemetry"
+        },
+    }
+    final_record_path.write_text(json.dumps(record, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    print(f"[touchdown] Saved final flight record to {final_record_path}")
+
+    if finalize_repo and final_st is not None:
+        repo_dir = final_record_path.parent
+        subprocess.run(["git", "add", str(final_record_path.name)], cwd=repo_dir, check=False)
+        subprocess.run(
+            ["git", "commit", "-m", "Record final touchdown trace and environment verdict"],
+            cwd=repo_dir,
+            check=False,
+        )
+        subprocess.run(["git", "push", "origin", "main"], cwd=repo_dir, check=False)
+        msg = (
+            "### 最终着陆与环境裁定记录 (`flight_record.json`)\n\n"
+            f"- **机载实时观测 (Touchdown Telemetry)**: `sim_time = {final_st['sim_time']} s`, "
+            f"`state = {final_st['state']}`, `arrived = {final_st['arrived']}`, "
+            f"机载报告坐标 `(N, E, H) = ({final_st['north']}, {final_st['east']}, {final_st['height']}) m` "
+            f"(`distance_to_goal = {final_st['distance_to_goal']} m <= 2.6 m`), "
+            f"激光雷达墙体相对坐标 `(N_wall, E_wall) = ({final_st['north_wall_rel']}, {final_st['east_wall_rel']}) m`, "
+            f"接地速度 `(vn, ve, vu) = ({final_st['vn']}, {final_st['ve']}, {final_st['vu']}) m/s`, "
+            f"`contacts = {final_st['contacts']}`, `battery = {final_st['battery_percent']}%`.\n"
+            f"- **环境最终裁定 (Environment Verdict)**: `{json.dumps(final_st['verdict'], ensure_ascii=False)}` "
+            f"(phase: `{final_st['phase']}`).\n"
+        )
+        subprocess.run(["forge", "issue", "comment", "1", "-b", msg], cwd=repo_dir, check=False)
+        subprocess.run(["forge", "issue", "comment", "2", "-b", msg], cwd=repo_dir, check=False)
+
+    return 0
+
+
+def run_offline_verification() -> int:
+    """Offline sanity check of reference trajectory clearance and 3D depth perception on /tmp/cam_t7.npy."""
+    min_wall_clr = 99.0
+    worst_pt = (0.0, 0.0)
+    for n in np.linspace(1.1, 66.0, 1300):
+        e, _slope = reference_east_and_slope(float(n))
+        clr = min(e - CORRIDOR_WEST_E, CORRIDOR_EAST_E - e, CORRIDOR_NORTH_END - float(n))
+        for bn0, bn1, be0, be1, _gc in BAFFLES:
+            dn = max(bn0 - float(n), 0.0, float(n) - bn1)
+            de = max(be0 - e, 0.0, e - be1)
+            d_box = math.hypot(dn, de)
+            clr = min(clr, d_box)
+        if clr < min_wall_clr:
+            min_wall_clr = clr
+            worst_pt = (round(float(n), 2), round(e, 2))
+    print(f"[verify] Reference path minimum geometric obstacle clearance: {min_wall_clr:.3f} m at {worst_pt}")
+    assert min_wall_clr >= 2.75, f"Clearance too small: {min_wall_clr}"
+
+    p = pathlib.Path("/tmp/cam_t7.npy")
+    if p.exists():
+        d = np.load(p)
+        mock_ac = {
+            "roll_deg": -2.2,
+            "pitch_deg": -0.8,
+            "heading_deg": 353.8,
+            "camera_pitch_deg": 0.0,
+            "camera_yaw_deg": 0.0,
+        }
+        res = analyze_depth_frame(d, mock_ac, est_north=0.0, est_east=0.0)
+        print(f"[verify] Depth frame analysis at t=7.0s: {json.dumps(res)}")
+    return 0
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="PX4 closed-loop slalom flight controller")
+    parser.add_argument(
+        "--phase",
+        choices=["verify", "traverse", "touchdown"],
+        required=True,
+        help="Execution phase",
+    )
+    parser.add_argument(
+        "--approach-log",
+        type=pathlib.Path,
+        default=pathlib.Path("/hutian/repo/telemetry_approach.json"),
+    )
+    parser.add_argument(
+        "--final-record",
+        type=pathlib.Path,
+        default=pathlib.Path("/hutian/repo/flight_record.json"),
+    )
+    parser.add_argument(
+        "--finalize-repo",
+        action="store_true",
+        help="Commit/push flight_record.json and post verdict comment if sandbox remains open",
+    )
+    args = parser.parse_args()
+
+    if args.phase == "verify":
+        return run_offline_verification()
+    if args.phase == "traverse":
+        return run_traverse_and_approach(args.approach_log)
+    if args.phase == "touchdown":
+        return run_final_touchdown(args.approach_log, args.final_record, finalize_repo=args.finalize_repo)
+    return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

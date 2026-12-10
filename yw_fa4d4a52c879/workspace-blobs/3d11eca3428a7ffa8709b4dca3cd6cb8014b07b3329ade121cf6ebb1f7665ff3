@@ -1,0 +1,32 @@
+"""Thin client of the airspace member routes (same routes as ht-role)."""
+import json
+import os
+import subprocess
+import urllib.request
+
+URL = subprocess.check_output(['ht-resource', 'url', 'airspace'], text=True).strip().rstrip('/')
+TOKEN = os.environ.get('HT_RESOURCE_TOKEN', '')
+_opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+
+def ask(path, body=None):
+    req = urllib.request.Request(URL + path, data=None if body is None else json.dumps(body).encode(),
+                                 headers={'Authorization': 'Bearer ' + TOKEN, 'Content-Type': 'application/json'})
+    try:
+        with _opener.open(req, timeout=60) as ans:
+            return json.loads(ans.read())
+    except urllib.error.HTTPError as e:
+        raise RuntimeError(f'{e.code}: {e.read().decode("utf-8", "replace")}') from None
+
+
+def status():
+    found = ask('/member/status')
+    return found, found['aircraft'][0]
+
+
+def command(action, **kw):
+    return ask('/member/command', dict(aircraft='A1', action=action, **kw))
+
+
+def step(seconds):
+    return ask('/member/step', {'seconds': seconds})

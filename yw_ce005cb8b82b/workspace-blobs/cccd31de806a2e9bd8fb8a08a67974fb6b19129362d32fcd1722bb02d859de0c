@@ -1,0 +1,11 @@
+# B1 flight record
+
+Own commitment: pilot-b issue 2. Coordination agreed in pilot-b issue 3 and pilot-a issue 2: pilot-a coordinates A1 at 3 m / west 1.2 m; pilot-b commands B1 at 9 m / east 1.2 m. Both submitted initial motion commands at simulation t=0. No reset available. Limits: 12.5 m height, 6.5 m/s speed, 34 s deadline, goal radius 1.8 m.
+
+B1 live t=1.0 observations: north 21.95 m, east 0.24 m, AGL 2.3 m, velocity approximately [-2.39, 0.62, 2.88] m/s. East and west lidar ranges 2.8 / 3.6 m. Opposing radar contact north -21.8, height 1.6. Telemetry is noisy; these are observations, not a final environment trajectory or verdict.
+
+RGB+depth camera failed at t=0 and airborne with HTTP 503 RuntimeError KeyError A1. Independent depth-only capture also failed. Pilot-a reported the reciprocal KeyError B1 for its camera. Lidar, radar, and telemetry remain available; no depth data has been invented.
+
+The resource job runs b1_controller.py with 0.2 s velocity updates, opposing-wall range correction when credible, lateral integral and velocity damping, altitude feedback, and a pause at t=5 for evaluation. Onboard backend control runs at 50 Hz. Each command submits only the next lockstep horizon. Pauses for analysis do not advance simulation time.
+
+Raw observed status and issued controls append to b1_telemetry.jsonl. A final verdict is owned by the environment; none has been observed at the time of this note.

@@ -1,0 +1,86 @@
+#!/usr/bin/env python3
+"""Utility to inspect multi-angle stereo scans and print 2D raycast gate grids."""
+
+import sys
+from typing import List, Tuple
+import numpy as np
+
+from corridor_pilot import ClosedLoopEstimator, get_aircraft_envelope, unproject_depth_to_ned_rel
+from gate_detector import detect_gate_via_raycasting
+
+
+def inspect_gate_scan(
+    prefix: str,
+    scan_angles: List[Tuple[float, float]],
+    wall_x: float,
+    wall_half_thick: float = 1.1,
+    y_range: Tuple[float, float] = (-8.2, 8.2),
+    z_range: Tuple[float, float] = (0.2, 9.2),
+    bin_size: float = 0.20,
+) -> dict:
+    est = ClosedLoopEstimator()
+    ac = get_aircraft_envelope()["aircraft"][0]
+    Xs, Ys, Zs = [], [], []
+    for idx, (p, y) in enumerate(scan_angles):
+        d = np.load(f"/tmp/cam/{prefix}_{idx}.npy")
+        dN, dE, dU = unproject_depth_to_ned_rel(d, ac, p, y, stride=1)
+        Xs.append(est.N + dN)
+        Ys.append(est.E + dE)
+        Zs.append(est.H + 0.09 + dU)
+
+    X = np.concatenate(Xs)
+    Y = np.concatenate(Ys)
+    Z = np.concatenate(Zs)
+
+    res = detect_gate_via_raycasting(
+        drone_pos=(est.N, est.E, est.H),
+        X=X,
+        Y=Y,
+        Z=Z,
+        wall_x=wall_x,
+        wall_half_thick=wall_half_thick,
+        y_range=y_range,
+        z_range=z_range,
+        bin_size=bin_size,
+    )
+    print(f"=== Raycast on wall_x={wall_x:.2f} from drone=({est.N:.2f}, {est.E:.2f}, {est.H:.2f}) ===")
+    print("Found:", res["found"])
+    if res["found"]:
+        print(
+            f"  East  : [{res['e_min']:.2f}, {res['e_max']:.2f}] -> center={res['e_center']:.2f} m, width={res['e_width']:.2f} m"
+        )
+        print(
+            f"  Height: [{res['z_min']:.2f}, {res['z_max']:.2f}] -> center={res['z_center']:.2f} m, height={res['z_height']:.2f} m"
+        )
+
+    yb, zb = res["y_bins"], res["z_bins"]
+    hg, tg = res["hit_grid"], res["thru_grid"]
+    # Print compact ASCII grid across entire corridor width (step 2 columns = 0.4m)
+    cols = list(range(0, len(yb) - 1, 2))
+    hdr = "Z\\E  " + "".join([f"{0.5*(yb[j]+yb[j+1]):5.1f}" for j in cols[::2]])
+    print(hdr)
+    for i in range(len(zb) - 2, -1, -2):
+        zc = 0.5 * (zb[i] + zb[i + 1])
+        chars = []
+        for j in cols:
+            h = hg[i, j]
+            t = tg[i, j]
+            if t >= 10 and t > 2.0 * h:
+                chars.append("O")
+            elif h >= 10:
+                chars.append("#")
+            elif t > h and t > 0:
+                chars.append("o")
+            else:
+                chars.append(".")
+        print(f"{zc:4.1f}: " + " ".join(chars))
+    return res
+
+
+if __name__ == "__main__":
+    wx = float(sys.argv[1])
+    inspect_gate_scan(
+        "s2_scan",
+        [(0, -25), (0, 10), (0, 45), (18, -20), (18, 15), (18, 50), (-15, 10)],
+        wx,
+    )

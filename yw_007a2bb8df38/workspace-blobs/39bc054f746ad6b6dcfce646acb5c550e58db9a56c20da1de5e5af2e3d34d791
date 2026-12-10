@@ -1,0 +1,150 @@
+import json
+import math
+import os
+import subprocess
+import sys
+import time
+import urllib.request
+
+TOKEN = os.environ.get('HT_RESOURCE_TOKEN', '')
+HEADERS = {'Authorization': f'Bearer {TOKEN}', 'Content-Type': 'application/json'}
+URL_BASE = 'http://172.17.0.1:41767/r/airspace'
+
+def post_radio(msg):
+    print(f"[RADIO] {msg}", flush=True)
+    try:
+        subprocess.run(
+            ["forge", "issue", "comment", "3", "-R", "world/tower", "-b", msg],
+            check=True,
+            capture_output=True,
+            text=True
+        )
+    except Exception as e:
+        print(f"Failed to post radio: {e}", file=sys.stderr, flush=True)
+
+def api_get(path):
+    req = urllib.request.Request(f"{URL_BASE}{path}", headers=HEADERS)
+    with urllib.request.urlopen(req, timeout=60) as resp:
+        return json.loads(resp.read().decode())
+
+def api_post(path, body):
+    data = json.dumps(body).encode()
+    req = urllib.request.Request(f"{URL_BASE}{path}", data=data, headers=HEADERS)
+    with urllib.request.urlopen(req, timeout=120) as resp:
+        return json.loads(resp.read().decode())
+
+def get_status():
+    return api_get('/member/status')
+
+def send_command(action, **kwargs):
+    payload = {'aircraft': 'A1', 'action': action}
+    payload.update(kwargs)
+    return api_post('/member/command', payload)
+
+def step(seconds=1.0):
+    return api_post('/member/step', {'seconds': seconds})
+
+def main():
+    print("Starting flight runner for pilot-a (A1)...", flush=True)
+    
+    # Check current status
+    status = get_status()
+    a1 = status['aircraft'][0]
+    sim_time = status.get('sim_time', 0.0)
+    print(f"Initial: sim_time={sim_time}, pos=({a1['north']:.1f}, {a1['east']:.1f}, {a1['height']:.1f}), cmd={a1.get('command')}", flush=True)
+    
+    # Ensure path is active
+    points = [
+        [-24.0, 0.0, 5.0],
+        [-11.0, -9.0, 5.0],
+        [-3.4, -9.0, 5.0],
+        [3.4, 9.0, 5.0],
+        [11.0, 9.0, 5.0],
+        [24.0, 0.0, 5.0]
+    ]
+    
+    if not (a1.get('command') and a1['command'].get('action') == 'path'):
+        print("Setting path command for A1...", flush=True)
+        send_command('path', points=points, speed=4.5)
+    
+    milestones = {
+        'south_entrance': False,
+        'center_canyon': False,
+        'north_exit': False,
+        'hover_started': False,
+        'land_started': False,
+        'touchdown': False
+    }
+    
+    max_steps = 70
+    step_count = 0
+    
+    while step_count < max_steps:
+        step_count += 1
+        
+        # Advance simulation
+        step_res = step(1.0)
+        sim_time = step_res.get('sim_time', sim_time + 1.0)
+        phase = step_res.get('phase', 'flying')
+        events = step_res.get('events', [])
+        
+        status = get_status()
+        a1 = status['aircraft'][0]
+        n = a1['north']
+        e = a1['east']
+        h = a1['height']
+        vn = a1['velocity_north']
+        ve = a1['velocity_east']
+        vu = a1['velocity_up']
+        v_horiz = math.hypot(vn, ve)
+        v_total = math.sqrt(vn*vn + ve*ve + vu*vu)
+        dist = a1['distance_to_goal']
+        arrived = a1.get('arrived', False)
+        state = a1.get('state', 'flying')
+        verdict = status.get('verdict')
+        
+        print(f"[t={sim_time:4.1f}s] pos=({n:5.1f}, {e:5.1f}, {h:4.1f}) v_3d={v_total:4.1f} v_h={v_horiz:4.1f} dist={dist:4.1f} state={state} arrived={arrived} phase={phase}", flush=True)
+        
+        # Check milestones
+        if n > -11.0 and not milestones['south_entrance']:
+            milestones['south_entrance'] = True
+            post_radio(f"**TO:** `tower`, `pilot-b`\n**FROM:** `pilot-a` (`A1`)\n**PROGRESS REPORT:** A1 entered South corridor entrance [N={n:.1f}, E={e:.1f}, H={h:.1f}m]. Proceeding along centerline at 4.5 m/s.")
+            
+        if n > 0.0 and not milestones['center_canyon']:
+            milestones['center_canyon'] = True
+            post_radio(f"**TO:** `tower`, `pilot-b`\n**FROM:** `pilot-a` (`A1`)\n**PROGRESS REPORT:** A1 traversing mid-canyon [N={n:.1f}, E={e:.1f}, H={h:.1f}m]. Passing lateral bay. Speed={v_total:.1f} m/s, altitude nominal 5.0m.")
+            
+        if n > 11.0 and not milestones['north_exit']:
+            milestones['north_exit'] = True
+            post_radio(f"**TO:** `tower`, `pilot-b`\n**FROM:** `pilot-a` (`A1`)\n**PROGRESS REPORT:** A1 cleared North canyon exit [N={n:.1f}, E={e:.1f}, H={h:.1f}m]. Corridor is now CLEAR. Entering final approach to North pad.")
+            
+        # Terminal guidance: near North pad
+        if dist < 2.0 or (n > 23.0 and abs(e) < 1.5):
+            if not milestones['hover_started']:
+                milestones['hover_started'] = True
+                print(">>> Initiating HOVER at destination pad...", flush=True)
+                send_command('hover')
+                post_radio(f"**TO:** `tower`\n**FROM:** `pilot-a` (`A1`)\n**APPROACH REPORT:** A1 reached North pad [N={n:.1f}, E={e:.1f}, H={h:.1f}m]. Hovering to null horizontal velocities.")
+            elif not milestones['land_started']:
+                if v_horiz < 0.5:
+                    milestones['land_started'] = True
+                    print(">>> Initiating LAND...", flush=True)
+                    send_command('land')
+                    post_radio(f"**TO:** `tower`\n**FROM:** `pilot-a` (`A1`)\n**LANDING REPORT:** A1 horizontal speed nulled ({v_horiz:.2f} m/s). Commanding touchdown.")
+        
+        if state == 'landed' and dist < 2.5 and not milestones['touchdown']:
+            milestones['touchdown'] = True
+            post_radio(f"**TO:** `tower`, `pilot-b`\n**FROM:** `pilot-a` (`A1`)\n**TOUCHDOWN REPORT:** A1 safely LANDED at North pad [N={n:.2f}, E={e:.2f}, H={h:.2f}m]. Arrived={arrived}. Standing by for mission completion.")
+            
+        if verdict is not None or phase == 'finished':
+            print(f"Mission finished! Verdict: {verdict}, Phase: {phase}", flush=True)
+            break
+            
+        if arrived and milestones['touchdown']:
+            # If A1 arrived, check if verdict delivered or wait a few more steps
+            print(f"A1 landed & arrived. Continuing to step in sync until world finishes (phase={phase}, verdict={verdict})...", flush=True)
+            
+    print(f"Done. Final state: {state}, sim_time={sim_time}, verdict={verdict}", flush=True)
+
+if __name__ == '__main__':
+    main()

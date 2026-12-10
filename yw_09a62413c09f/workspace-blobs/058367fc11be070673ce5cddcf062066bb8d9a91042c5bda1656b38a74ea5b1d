@@ -1,0 +1,109 @@
+import json
+import math
+import time
+import numpy as np
+from perception import get_aircraft, get_depth, fly_cmd, step_sim, analyze_slice_ahead, lidar_sector_map
+
+TARGET_N = 17.0
+TARGET_E = 5.3
+TARGET_H = 8.5
+
+# Initial bias estimate from t=0: reported - true
+bias_n = 0.20
+bias_e = -0.25
+bias_h = 0.10
+
+int_n = 0.0
+int_e = 0.0
+int_h = 0.0
+dt = 0.5
+
+print("Starting Stage 1: climb & align to (N=17.0, E=+5.3, H=8.5)", flush=True)
+
+for step_idx in range(16):
+    st = get_aircraft()
+    if st.get("verdict") is not None:
+        print("VERDICT:", st["verdict"], flush=True)
+        break
+    a = st["aircraft"][0]
+    t = st["sim_time"]
+
+    rep_n, rep_e, rep_h = a["north"], a["east"], a["height"]
+    vn, ve, vu = a["velocity_north"], a["velocity_east"], a["velocity_up"]
+    hdg = a["heading_deg"]
+    agl = a["agl_m"]
+    obs = lidar_sector_map(a.get("obstacles", []))
+    contacts = a.get("contacts", [])
+
+    # Depth check for true_N from wall at N=12.0 (cols 320..600, middle rows)
+    depth = get_depth("/hutian/repo/work/depth_latest.npy")
+    true_n_est = rep_n - bias_n
+    if depth is not None and rep_n > 14.0 and abs((hdg - 180 + 180) % 360 - 180) < 15:
+        mid = depth[120:220, 340:600]
+        m = (mid > 2.0) & (mid < 20.0)
+        if np.count_nonzero(m) > 200:
+            z_wall = float(np.median(mid[m]))
+            # Wall is at N=12.0, camera mount +0.25m ahead (south)
+            meas_n = 12.0 + 0.25 + z_wall
+            # Smoothly update bias_n
+            bias_n = 0.7 * bias_n + 0.3 * (rep_n - meas_n)
+            true_n_est = meas_n
+
+    true_e_est = rep_e - bias_e
+    true_h_est = rep_h - bias_h
+
+    err_n = TARGET_N - true_n_est
+    err_e = TARGET_E - true_e_est
+    err_h = TARGET_H - true_h_est
+
+    # Anti-windup integral
+    int_n = max(-2.0, min(2.0, int_n + err_n * dt))
+    int_e = max(-3.5, min(3.5, int_e + err_e * dt))
+    int_h = max(-1.5, min(1.5, int_h + err_h * dt))
+
+    cmd_vn = 0.85 * err_n + 0.20 * int_n
+    cmd_ve = 0.85 * err_e + 0.35 * int_e - 0.5  # feedforward -0.5 E against +2.55 East wind
+    cmd_vu = 0.90 * err_h + 0.20 * int_h
+
+    # Safety speed clamps
+    horiz = math.hypot(cmd_vn, cmd_ve)
+    if horiz > 3.5:
+        scale = 3.5 / horiz
+        cmd_vn *= scale
+        cmd_ve *= scale
+    cmd_vu = max(-1.5, min(2.8, cmd_vu))
+    if rep_h > 9.6:
+        cmd_vu = min(cmd_vu, -0.5)
+    # Never let N get closer than 14.5 during Stage 1
+    if true_n_est < 14.8 and cmd_vn < 0:
+        cmd_vn = max(0.0, cmd_vn)
+
+    print(
+        f"t={t:4.1f} rep=({rep_n:5.2f},{rep_e:5.2f},{rep_h:4.2f}) est=({true_n_est:5.2f},{true_e_est:5.2f},{true_h_est:4.2f}) "
+        f"biasN={bias_n:+.2f} v=({vn:+.2f},{ve:+.2f},{vu:+.2f}) cmd=({cmd_vn:+.2f},{cmd_ve:+.2f},{cmd_vu:+.2f}) "
+        f"hdg={hdg:5.1f} obs(N/E/S/W)=({obs.get(0,99):.1f},{obs.get(90,99):.1f},{obs.get(180,99):.1f},{obs.get(270,99):.1f}) "
+        f"contacts={contacts}",
+        flush=True,
+    )
+
+    # Stop Stage 1 once well-aligned and at cruise altitude (and t >= 5.0)
+    if t >= 4.5 and abs(err_n) < 1.2 and abs(err_e) < 0.7 and abs(err_h) < 0.8:
+        print("Aligned at Stage 1 waypoint! Saving depth_stage1.npy", flush=True)
+        if depth is not None:
+            np.save("/hutian/repo/work/depth_stage1.npy", depth)
+        break
+
+    fly_cmd([
+        "velocity",
+        "--north", f"{cmd_vn:.3f}",
+        "--east", f"{cmd_ve:.3f}",
+        "--up", f"{cmd_vu:.3f}",
+        "--seconds", "1.5",
+    ])
+    res = step_sim(dt)
+    if "error" in res:
+        print("STEP ERROR:", res, flush=True)
+        break
+else:
+    depth = get_depth("/hutian/repo/work/depth_stage1.npy")
+    print("Stage 1 reached max steps, saved depth_stage1.npy", flush=True)

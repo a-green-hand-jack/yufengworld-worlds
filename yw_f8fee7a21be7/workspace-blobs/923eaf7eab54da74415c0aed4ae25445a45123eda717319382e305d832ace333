@@ -1,0 +1,130 @@
+#!/usr/bin/env python3
+"""Closed-loop flight of A1: low layer, side lane, lockstep 0.2 s slices.
+
+Usage: fly_a1.py [--lane EAST] [--max-steps N]
+Logs every control slice to flight_log.jsonl (one JSON object per line).
+"""
+import argparse
+import json
+import math
+import subprocess
+import sys
+
+GOAL_N, GOAL_E = 23.0, 0.0
+H_CRUISE = 3.0
+V_CRUISE = 5.0
+DT = 0.2
+
+
+def sh(*args, timeout=600):
+    r = subprocess.run(["ht-role", *map(str, args)], capture_output=True, text=True, timeout=timeout)
+    return r.returncode, r.stdout.strip(), r.stderr.strip()
+
+
+def state():
+    rc, out, err = sh("aircraft")
+    d = json.loads(out)
+    return d, d["aircraft"][0]
+
+
+def clamp(x, lo, hi):
+    return max(lo, min(hi, x))
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--lane", type=float, default=-1.2)
+    ap.add_argument("--max-steps", type=int, default=400)
+    args = ap.parse_args()
+    lane = args.lane
+    lane_latched = False
+    passed = False
+    integ_e = 0.0
+    landing = False
+    log = open("flight_log.jsonl", "a")
+    last_contact = None
+
+    for k in range(args.max_steps):
+        d, a = state()
+        if d.get("verdict") is not None or d.get("phase") != "flying":
+            print("END", json.dumps({"verdict": d.get("verdict"), "phase": d.get("phase"), "t": d["sim_time"]}))
+            break
+        n, e, h = a["north"], a["east"], a["height"]
+        agl = a["agl_m"]
+        t = d["sim_time"]
+        contacts = a.get("contacts") or []
+        c = contacts[0] if contacts else None
+        if c is not None:
+            last_contact = c
+            sep = c["north"] - n
+            # pick the side opposite to where the other aircraft really is, once
+            if not lane_latched and sep < 28.0:
+                lane_latched = True
+                if c["east"] < -0.5 and lane < 0:
+                    lane = 1.2
+                elif c["east"] > 0.5 and lane > 0:
+                    lane = -1.2
+            if sep < -8.0:
+                passed = True
+        elif last_contact is not None and n > 8.0:
+            passed = True
+        if n > 12.0:
+            passed = True
+
+        dn = GOAL_N - n
+        dist = math.hypot(dn, GOAL_E - e)
+        e_ref = GOAL_E if passed else lane
+        h_ref = H_CRUISE
+        if passed and dist < 6.0:
+            h_ref = clamp(1.2 + (dist - 1.0) * 0.36, 1.2, H_CRUISE)
+
+        rec = {"k": k, "t": t, "n": n, "e": e, "h": h, "agl": agl, "state": a["state"],
+               "vn": a["velocity_north"], "ve": a["velocity_east"], "vu": a["velocity_up"],
+               "lane": lane, "e_ref": e_ref, "passed": passed, "arrived": a["arrived"],
+               "contact": c and {x: c[x] for x in ("north", "east", "height", "distance")}}
+
+        if a["arrived"]:
+            cmd = None
+        elif landing:
+            cmd = None  # land command is running
+        elif agl < 0.8 and dist > 5.0:
+            cmd = None  # let the takeoff command lift off
+        else:
+            vn = clamp(min(V_CRUISE, math.sqrt(2 * 2.2 * abs(dn)), 1.2 * abs(dn)) * (1 if dn > 0 else -1), -V_CRUISE, V_CRUISE)
+            err_e = e_ref - e
+            integ_e = clamp(integ_e + 0.6 * err_e * DT, -1.5, 1.5)
+            ve = clamp(1.6 * err_e + integ_e, -2.0, 2.0)
+            vu = clamp(1.5 * (h_ref - h), -1.2, 2.0)
+            spd = math.hypot(a["velocity_north"], a["velocity_east"])
+            if dist < 0.45 and spd < 0.6:
+                if agl < 1.5:
+                    landing = True
+                    cmd = ["fly", "A1", "land"]
+                else:
+                    vu = -1.2
+                    cmd = ["fly", "A1", "velocity", "--north", round(vn, 3), "--east", round(ve, 3), "--up", vu, "--seconds", 1.0]
+            else:
+                cmd = ["fly", "A1", "velocity", "--north", round(vn, 3), "--east", round(ve, 3), "--up", round(vu, 3), "--seconds", 1.0]
+
+        if cmd is None:
+            rc, out, err = sh("step", "--seconds", DT)
+        else:
+            rc, out, err = sh(*cmd, "--step-seconds", DT)
+        rec["cmd"] = cmd and [str(x) for x in cmd[2:]]
+        rec["rc"] = rc
+        rec["out"] = out[:400]
+        if err:
+            rec["err"] = err[:300]
+        log.write(json.dumps(rec) + "\n")
+        log.flush()
+        if k < 3 or k % 5 == 0 or rc != 0 or landing:
+            print(json.dumps(rec))
+            sys.stdout.flush()
+        if rc != 0:
+            print("STEP FAILED", out, err)
+            break
+    log.close()
+
+
+if __name__ == "__main__":
+    main()

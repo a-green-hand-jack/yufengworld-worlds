@@ -1,0 +1,341 @@
+#!/usr/bin/env python3
+"""Closed-loop lockstep controller for A1 (pilot-a) in s5-offset-throat-relay."""
+
+import json
+import math
+import subprocess
+import sys
+import time
+import numpy as np
+
+DT = 0.2
+GOAL_N, GOAL_E = 18.0, -7.0
+
+# Waypoints: (north, east, height, nominal_speed)
+WPS = [
+    (-11.5, 5.2, 3.0, 4.7),   # 0: concurrent climb & diagonal advance
+    (-7.2,  7.0, 3.0, 4.5),   # 1: pre-throat centerline alignment
+    (-4.0,  7.0, 3.0, 4.6),   # 2: south throat entrance (centerline east=7.0)
+    ( 4.6,  7.0, 3.0, 4.7),   # 3: north throat exit
+    ( 9.5,  1.5, 3.0, 4.7),   # 4: rapid NW breakaway clearing throat & east pocket
+    (18.0, -7.0, 2.2, 4.4),   # 5: north-west goal approach & precision descent
+]
+
+OBS = [
+    ([-28.0, -24.0], [-20.0, 25.0]),
+    ([24.0, 28.0], [-20.0, 25.0]),
+    ([-24.0, -4.0], [-20.0, -16.0]),
+    ([4.0, 24.0], [-20.0, -16.0]),
+    ([-24.0, -4.0], [21.0, 25.0]),
+    ([4.0, 24.0], [21.0, 25.0]),
+    ([-4.0, 4.0], [-36.0, 4.0]),
+    ([-4.0, 4.0], [10.0, 36.0]),
+    ([14.5, 16.5], [13.5, 21.0]),
+]
+
+
+def min_wall_dist(n: float, e: float) -> float:
+    best = 999.0
+    for nr, er in OBS:
+        dn = max(nr[0] - n, 0.0, n - nr[1])
+        de = max(er[0] - e, 0.0, e - er[1])
+        best = min(best, math.hypot(dn, de))
+    return best
+
+
+def run_cli(args, timeout=120.0):
+    p = subprocess.run(args, text=True, capture_output=True, timeout=timeout)
+    return p.returncode, p.stdout.strip(), p.stderr.strip()
+
+
+def get_aircraft_state():
+    rc, out, err = run_cli(["ht-role", "aircraft"])
+    if rc != 0:
+        raise RuntimeError(f"ht-role aircraft failed ({rc}): {err or out}")
+    return json.loads(out)
+
+
+def sample_depth_metrics():
+    depth_path = "/tmp/a1_live_depth.npy"
+    try:
+        rc, _, _ = run_cli(["ht-role", "camera", "A1", "--depth", depth_path], timeout=15.0)
+        if rc != 0:
+            return None
+        arr = np.load(depth_path)
+        front = arr[150:210, 280:360]
+        left = arr[140:220, 40:180]
+        right = arr[140:220, 460:600]
+        f_val = float(np.median(front[front > 0])) if np.any(front > 0) else 50.0
+        l_val = float(np.median(left[left > 0])) if np.any(left > 0) else 50.0
+        r_val = float(np.median(right[right > 0])) if np.any(right > 0) else 50.0
+        return {"front_m": round(f_val, 2), "left_m": round(l_val, 2), "right_m": round(r_val, 2)}
+    except Exception:
+        return None
+
+
+def main():
+    log_path = "/tmp/a1_flight_log.jsonl"
+    log_file = open(log_path, "w", buffering=1)
+
+    wp_idx = 0
+    bn_hat, be_hat = 0.0, 0.0
+    prev_cmd = None
+    prev_v = None
+    landing_engaged = False
+    step_count = 0
+    min_wall_seen = 999.0
+    min_peer_seen = 999.0
+    max_speed_seen = 0.0
+    last_depth = None
+
+    print("Starting A1 closed-loop lockstep execution...", flush=True)
+
+    while True:
+        st = get_aircraft_state()
+        phase = st.get("phase")
+        verdict = st.get("verdict")
+        sim_time = float(st.get("sim_time", 0.0))
+
+        if verdict is not None or phase not in ("flying", "starting", None):
+            print(f"[DONE] sim_time={sim_time:.2f}s phase={phase} verdict={json.dumps(verdict)}", flush=True)
+            log_file.write(json.dumps({"event": "finished", "sim_time": sim_time, "phase": phase, "verdict": verdict}) + "\n")
+            break
+
+        ac_list = st.get("aircraft", [])
+        if not ac_list:
+            rc, out, err = run_cli(["ht-role", "step", "--seconds", str(DT)])
+            if rc != 0:
+                print(f"step exited {rc}: {err or out}", flush=True)
+                break
+            continue
+
+        a = ac_list[0]
+        n = float(a["north"])
+        e = float(a["east"])
+        h = float(a["height"])
+        vn = float(a["velocity_north"])
+        ve = float(a["velocity_east"])
+        vu = float(a["velocity_up"])
+        spd = math.sqrt(vn * vn + ve * ve + vu * vu)
+        state_str = a.get("state", "")
+        arrived = bool(a.get("arrived", False))
+        contacts = a.get("contacts", []) or []
+        lidar_obs = a.get("obstacles", []) or []
+
+        w_dist = min_wall_dist(n, e)
+        if h > 0.5:
+            min_wall_seen = min(min_wall_seen, w_dist)
+        max_speed_seen = max(max_speed_seen, spd)
+
+        for c in contacts:
+            cd = c.get("distance")
+            if cd is not None:
+                min_peer_seen = min(min_peer_seen, float(cd))
+
+        # Periodically sample depth camera when airborne
+        if not arrived and h >= 1.0 and (step_count % 4 == 0):
+            d_info = sample_depth_metrics()
+            if d_info is not None:
+                last_depth = d_info
+
+        log_entry = {
+            "sim_time": round(sim_time, 3),
+            "step": st.get("step"),
+            "n": round(n, 3),
+            "e": round(e, 3),
+            "h": round(h, 3),
+            "vn": round(vn, 3),
+            "ve": round(ve, 3),
+            "vu": round(vu, 3),
+            "spd": round(spd, 3),
+            "state": state_str,
+            "arrived": arrived,
+            "wp_idx": wp_idx,
+            "wall_dist": round(w_dist, 3),
+            "contacts": contacts,
+            "depth": last_depth,
+            "b_hat": [round(bn_hat, 3), round(be_hat, 3)],
+        }
+        log_file.write(json.dumps(log_entry) + "\n")
+
+        if step_count % 5 == 0 or arrived or contacts:
+            print(
+                f"t={sim_time:5.2f}s pos=({n:6.2f},{e:6.2f},{h:4.2f}) "
+                f"v=({vn:5.2f},{ve:5.2f},{vu:5.2f}|s={spd:4.2f}) "
+                f"wp={wp_idx} st={state_str} arr={arrived} wall={w_dist:4.2f}m "
+                f"b=({bn_hat:4.2f},{be_hat:4.2f}) contacts={len(contacts)}",
+                flush=True,
+            )
+
+        # If A1 has arrived at goal, keep advancing lockstep horizon until flight ends!
+        if arrived:
+            rc, out, err = run_cli(["ht-role", "step", "--seconds", str(DT)])
+            if rc != 0:
+                # Re-check aircraft state on next iteration in case verdict arrived
+                time.sleep(0.05)
+            step_count += 1
+            continue
+
+        # Clean vertical lift-off from pad until h >= 0.80m so rotor tips clear ground before pitching
+        dist_goal_xy = math.hypot(GOAL_N - n, GOAL_E - e)
+        if dist_goal_xy > 2.0 and (state_str == "landed" or h < 0.80):
+            if state_str == "landed":
+                rc, out, err = run_cli(["ht-role", "fly", "A1", "takeoff", "--step-seconds", str(DT)])
+            else:
+                # Already unlatched: climb briskly while gently beginning NE motion once h >= 0.55m
+                v_start = 1.2 if h >= 0.55 else 0.0
+                rc, out, err = run_cli([
+                    "ht-role", "fly", "A1", "velocity",
+                    "--north", f"{0.65 * v_start:.2f}",
+                    "--east", f"{0.75 * v_start:.2f}",
+                    "--up", "2.00",
+                    "--seconds", "1.0",
+                    "--step-seconds", f"{DT:.2f}",
+                ])
+                if rc != 0:
+                    rc, out, err = run_cli(["ht-role", "step", "--seconds", str(DT)])
+            step_count += 1
+            continue
+
+        # Update unbiased wind/steady-velocity disturbance observer
+        if prev_cmd is not None and prev_v is not None and sim_time >= 0.8 and not landing_engaged:
+            if abs(prev_cmd[0] - prev_v[0]) < 2.2:
+                bn_meas = vn - (0.45 * prev_v[0] + 0.55 * prev_cmd[0])
+                bn_hat = max(-2.2, min(2.2, 0.82 * bn_hat + 0.18 * (bn_meas / 0.55)))
+            if abs(prev_cmd[1] - prev_v[1]) < 2.2:
+                be_meas = ve - (0.45 * prev_v[1] + 0.55 * prev_cmd[1])
+                be_hat = max(-2.2, min(2.2, 0.82 * be_hat + 0.18 * (be_meas / 0.55)))
+
+        # Advance waypoint index
+        while wp_idx < len(WPS) - 1:
+            tn, te, th, _ = WPS[wp_idx]
+            rad = 1.15 if wp_idx in (1, 2, 3) else 1.45
+            if math.hypot(tn - n, te - e) < rad:
+                wp_idx += 1
+            else:
+                break
+
+        # Check landing condition at final waypoint
+        if wp_idx == len(WPS) - 1:
+            if landing_engaged:
+                # Guard against wind drift outside 0.90m during final touchdown
+                if dist_goal_xy > 0.90 and state_str != "landed":
+                    landing_engaged = False
+                else:
+                    rc, out, err = run_cli(["ht-role", "fly", "A1", "land", "--step-seconds", str(DT)])
+                    if rc != 0:
+                        run_cli(["ht-role", "step", "--seconds", str(DT)])
+                    step_count += 1
+                    continue
+
+            if dist_goal_xy < 0.38 and (h <= 0.78 or a.get("agl_m", h) <= 0.78) and math.hypot(vn, ve) < 0.45:
+                landing_engaged = True
+                print(f"Engaging final touchdown at t={sim_time:.2f}s pos=({n:.2f},{e:.2f},{h:.2f})", flush=True)
+                rc, out, err = run_cli(["ht-role", "fly", "A1", "land", "--step-seconds", str(DT)])
+                if rc != 0:
+                    run_cli(["ht-role", "step", "--seconds", str(DT)])
+                step_count += 1
+                continue
+
+        tn, te, th, v_nom = WPS[wp_idx]
+        dn_g, de_g = tn - n, te - e
+        dist_xy = math.hypot(dn_g, de_g)
+
+        if wp_idx == len(WPS) - 1:
+            spd_des = min(v_nom, max(0.0, 1.25 * dist_xy))
+            if dist_xy < 1.0:
+                th = 0.56
+            elif dist_xy < 2.8:
+                th = 1.25
+        else:
+            spd_des = v_nom
+
+        if dist_xy > 1e-4:
+            vn_des = (dn_g / dist_xy) * spd_des
+            ve_des = (de_g / dist_xy) * spd_des
+        else:
+            vn_des, ve_des = 0.0, 0.0
+
+        # Strong closed-loop lateral centerline lock + depth symmetry trim in throat corridor
+        if -7.8 <= n <= 4.4 and wp_idx in (1, 2, 3):
+            depth_trim = 0.0
+            if last_depth is not None and -4.0 <= n <= 3.5:
+                l_m = min(last_depth["left_m"], 6.0)
+                r_m = min(last_depth["right_m"], 6.0)
+                # Heading is ~0 deg (North): left is West (east=4), right is East (east=10)
+                if l_m < 4.5 and r_m < 4.5:
+                    depth_trim = max(-0.25, min(0.25, 0.08 * (r_m - l_m)))
+            ve_des = 1.75 * (7.0 - e) - 0.25 * ve + depth_trim
+            if n < -3.8 and abs(7.0 - e) > 0.55:
+                vn_des = min(vn_des, 2.0)
+
+        # Active LiDAR & wall proximity barrier when airborne
+        if h >= 1.6:
+            for ob in lidar_obs:
+                od = float(ob.get("distance", 99.0))
+                orise = float(ob.get("rises_to", 0.0))
+                obear = math.radians(float(ob.get("bearing_deg", 0.0)))
+                # Ignore 1.0m ground/pad bin artifact; enforce repulsion if real wall < 1.65m
+                if 1.05 < od < 1.65 and orise >= h - 0.3:
+                    push = 1.3 * (1.65 - od)
+                    vn_des -= push * math.cos(obear)
+                    ve_des -= push * math.sin(obear)
+
+        # Active peer-aircraft separation barrier from radar contacts
+        for c in contacts:
+            cd = c.get("distance")
+            cb = c.get("bearing_deg")
+            if cd is not None and cb is not None and float(cd) < 5.5:
+                rad_b = math.radians(float(cb))
+                push_c = 1.5 * (5.5 - float(cd))
+                vn_des -= push_c * math.cos(rad_b)
+                ve_des -= push_c * math.sin(rad_b)
+
+        max_down = -0.65 if (wp_idx == len(WPS) - 1 and dist_xy < 1.5) else -1.2
+        vu_des = max(max_down, min(1.8, 1.4 * (th - h)))
+
+        # Bound desired ground speed strictly below 5.5 m/s limit (cap at 4.75 m/s)
+        exp_spd = math.sqrt(vn_des * vn_des + ve_des * ve_des + vu_des * vu_des)
+        if exp_spd > 4.75:
+            scale = 4.75 / exp_spd
+            vn_des *= scale
+            ve_des *= scale
+            vu_des *= scale
+
+        vn_cmd = vn_des - bn_hat
+        ve_cmd = ve_des - be_hat
+        vu_cmd = vu_des
+
+        # Extra safety governor if actual speed approaches 4.95 m/s
+        if spd > 4.95:
+            vn_cmd *= 0.88
+            ve_cmd *= 0.88
+
+        rc, out, err = run_cli([
+            "ht-role", "fly", "A1", "velocity",
+            "--north", f"{vn_cmd:.3f}",
+            "--east", f"{ve_cmd:.3f}",
+            "--up", f"{vu_cmd:.3f}",
+            "--seconds", "1.0",
+            "--step-seconds", f"{DT:.2f}",
+        ])
+        if rc != 0:
+            print(f"velocity cmd warning ({rc}): {err or out}", flush=True)
+            # If still in taking_off state where velocity wasn't accepted, step forward
+            run_cli(["ht-role", "step", "--seconds", f"{DT:.2f}"])
+        else:
+            prev_v = (vn, ve)
+            prev_cmd = (vn_cmd, ve_cmd)
+
+        step_count += 1
+
+    log_file.close()
+    print(
+        f"Summary: min_wall_dist={min_wall_seen:.2f}m, "
+        f"min_peer_dist={min_peer_seen:.2f}m, max_speed={max_speed_seen:.2f}m/s",
+        flush=True,
+    )
+
+
+if __name__ == "__main__":
+    main()

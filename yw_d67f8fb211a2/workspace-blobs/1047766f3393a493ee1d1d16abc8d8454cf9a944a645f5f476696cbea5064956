@@ -1,0 +1,146 @@
+"""Local lockstep stereo navigation for the A1 flight."""
+
+import argparse
+import json
+import math
+import os
+from pathlib import Path
+import subprocess
+import urllib.request
+
+import numpy as np
+
+
+class Airspace:
+    def __init__(self):
+        self.url = subprocess.check_output(['ht-resource', 'url', 'airspace'], text=True).strip()
+        self.token = os.environ['HT_RESOURCE_TOKEN']
+        self.opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        self.brief = self.read('/brief')
+        self.name, self.spec = next(iter(self.brief['your_aircraft'].items()))
+
+    def request(self, route, payload=None):
+        body = None if payload is None else json.dumps(payload).encode()
+        req = urllib.request.Request(self.url + '/member' + route, body, {
+            'Authorization': 'Bearer ' + self.token, 'Content-Type': 'application/json',
+        })
+        with self.opener.open(req, timeout=30) as answer:
+            return answer.read(), answer.headers
+
+    def read(self, route, payload=None):
+        return json.loads(self.request(route, payload)[0])
+
+    def command(self, action, **options):
+        result = self.read('/command', {'aircraft': self.name, 'action': action, **options})
+        if not result.get('accepted', False):
+            raise RuntimeError(result)
+        return result
+
+    def capture(self, yaw, pitch=0, rgb=None):
+        self.read('/gimbal', {'aircraft': self.name, 'yaw_deg': yaw, 'pitch_deg': pitch})
+        if rgb is not None:
+            rgb.write_bytes(self.request(f'/camera/{self.name}.jpg')[0])
+        raw, headers = self.request(f'/camera/{self.name}.depth')
+        shape = int(headers['X-Depth-Height']), int(headers['X-Depth-Width'])
+        return np.frombuffer(raw, dtype='<f4').reshape(shape)
+
+
+class Stereo:
+    def __init__(self, camera):
+        intrinsic = np.array(camera['intrinsic_cv'])
+        self.cols = np.arange(6, camera['width'] - 5, 3)
+        self.rows = np.arange(95, camera['height'] - 90, 12)
+        self.right = (self.cols - intrinsic[0, 2]) / intrinsic[0, 0]
+        self.down = (self.rows - intrinsic[1, 2]) / intrinsic[1, 1]
+        self.mount = np.array(camera['mount_xyz'])
+
+    def project(self, image, craft, pose, yaw=0, pitch=0):
+        heading, tilt, bank, pan, elevation = np.radians([
+            craft['heading_deg'], craft['pitch_deg'], craft['roll_deg'], yaw, pitch,
+        ])
+        level = np.array([np.cos(heading), np.sin(heading), 0.0])
+        world_up = np.array([0.0, 0.0, 1.0])
+        forward = np.cos(tilt) * level + np.sin(tilt) * world_up
+        level_up = -np.sin(tilt) * level + np.cos(tilt) * world_up
+        level_right = np.array([-np.sin(heading), np.cos(heading), 0.0])
+        right = np.cos(bank) * level_right - np.sin(bank) * level_up
+        up = np.sin(bank) * level_right + np.cos(bank) * level_up
+        pivot = pose + self.mount @ np.array([forward, right, up])
+        aimed = np.cos(pan) * forward + np.sin(pan) * right
+        optical = np.cos(elevation) * aimed + np.sin(elevation) * up
+        image_right = -np.sin(pan) * forward + np.cos(pan) * right
+        image_up = -np.sin(elevation) * aimed + np.cos(elevation) * up
+        rays = optical + self.right[None, :, None] * image_right - self.down[:, None, None] * image_up
+        depths = image[self.rows[:, None, None] + np.arange(-3, 4)[None, :, None], self.cols]
+        ordered = np.sort(np.where(depths > 0, depths, np.inf), axis=1)
+        counts = (depths > 0).sum(axis=1)
+        typical = np.take_along_axis(ordered, np.maximum(0, (counts - 1) // 2)[:, None, :], axis=1)[:, 0]
+        valid = (counts >= 4) & (typical < 45)
+        return pivot, rays[valid], typical[valid]
+
+
+def wall_plane(views, pose, minimum=1.0, maximum=24.0):
+    samples = []
+    for origin, rays, depth in views:
+        points = origin + rays * depth[:, None]
+        valid = (points[:, 2] > 0.65) & (points[:, 2] < 8.7) & (rays[:, 0] > 0.16)
+        samples.append(points[valid])
+    points = np.concatenate(samples)
+    centers = np.arange(pose[0] + minimum, pose[0] + maximum, 0.2)
+    if not len(points):
+        return None
+    offsets = (points[:, 0] - centers[0]) / 0.2
+    indices = np.rint(offsets).astype(int)
+    keep = (indices >= 0) & (indices < len(centers))
+    hist = np.bincount(indices[keep], minlength=len(centers))
+    score = np.convolve(hist, [1, 2, 3, 2, 1], 'same')
+    peak = max(score, default=0)
+    for index in range(2, len(score) - 2):
+        if score[index] < max(150, peak * 0.22) or score[index] < max(score[index - 2:index + 3]):
+            continue
+        patch = points[np.abs(points[:, 0] - centers[index]) < 0.45]
+        if np.ptp(np.percentile(patch[:, 1], [10, 90])) < 1.8:
+            continue
+        return float(np.median(patch[:, 0]))
+    return None
+
+
+def aperture(views, plane, pose):
+    spacing = 0.12
+    first = pose[1] - 26.0
+    open_votes = np.zeros(435)
+    wall_votes = np.zeros_like(open_votes)
+    for origin, rays, depth in views:
+        forward = rays[:, 0] > 0.05
+        rays, depth = rays[forward], depth[forward]
+        distance = (plane - origin[0]) / rays[:, 0]
+        at_plane = origin + rays * distance[:, None]
+        indices = np.floor((at_plane[:, 1] - first) / spacing).astype(int)
+        valid = ((distance > 0) & (indices >= 0) & (indices < len(open_votes))
+                 & (np.abs(at_plane[:, 2] - pose[2]) < 0.8))
+        beyond = (depth - distance) * rays[:, 0]
+        tolerance = 0.55 + 0.0025 * distance ** 2 * rays[:, 0]
+        np.add.at(open_votes, indices[valid & (beyond > tolerance)], 1)
+        np.add.at(wall_votes, indices[valid & (np.abs(beyond) <= tolerance)], 1)
+    window = [1, 2, 3, 2, 1]
+    votes = np.convolve(open_votes, window, 'same')
+    walls = np.convolve(wall_votes, window, 'same')
+    is_open = (votes >= 12) & (votes > 1.65 * walls)
+    transitions = np.flatnonzero(np.diff(np.r_[False, is_open, False]))
+    gaps = []
+    for left, right in transitions.reshape(-1, 2):
+        if (right - left) * spacing >= 1.25:
+            gaps.append((first + left * spacing, first + right * spacing))
+    return sorted(gaps, key=lambda gap: gap[1] - gap[0], reverse=True)
+
+
+def local_clearance(view, pose, direction, width=0.67):
+    origin, rays, depth = view
+    relative = origin + rays * depth[:, None] - pose
+    along = relative[:, :2] @ direction
+    across = relative[:, :2] @ np.array([-direction[1], direction[0]])
+    usable = (along > 0.25) & (np.abs(across) < width) & (np.abs(relative[:, 2]) < 0.85)
+    selected = along[usable]
+    if len(selected) < 8:
+        return math.inf
+    return float(np.percentile(selected, 12))

@@ -1,0 +1,238 @@
+#!/usr/bin/env python3
+"""
+Quadrotor Dynamic Deck Landing Controller (Strong Crosswind & Lissajous Deck)
+Role: pilot-a
+Aircraft: A1
+"""
+import os
+import sys
+import time
+import json
+import math
+import urllib.request
+import urllib.error
+import numpy as np
+
+TOKEN = os.environ.get('HT_RESOURCE_TOKEN', '')
+BASE_URL = 'http://172.17.0.1:37555/r/airspace'
+
+def http_post(endpoint, data):
+    url = f"{BASE_URL}{endpoint}"
+    req = urllib.request.Request(
+        url,
+        data=json.dumps(data).encode('utf-8'),
+        headers={
+            'Authorization': f'Bearer {TOKEN}',
+            'Content-Type': 'application/json'
+        }
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            return json.loads(resp.read().decode('utf-8'))
+    except urllib.error.HTTPError as e:
+        err_body = e.read().decode('utf-8', 'replace')
+        print(f"HTTPError {e.code} on {endpoint}: {err_body}", file=sys.stderr)
+        raise
+
+def http_get(endpoint):
+    url = f"{BASE_URL}{endpoint}"
+    req = urllib.request.Request(
+        url,
+        headers={'Authorization': f'Bearer {TOKEN}'}
+    )
+    with urllib.request.urlopen(req, timeout=10) as resp:
+        return json.loads(resp.read().decode('utf-8'))
+
+def send_fly(action, **kwargs):
+    body = {'aircraft': 'A1', 'action': action}
+    body.update(kwargs)
+    return http_post('/member/command', body)
+
+def step_sim(dt):
+    return http_post('/member/step', {'seconds': dt})
+
+def get_status():
+    return http_get('/member/status')
+
+def main():
+    print("Initializing Landing Controller for pilot-a (A1)...")
+    st = get_status()
+    sim_time = st['sim_time']
+    ac = st['aircraft'][0]
+    print(f"Initial State: sim_time={sim_time:.2f}s, pos=({ac['north']:.2f}, {ac['east']:.2f}, {ac['height']:.2f}), goal={ac['goal']}")
+
+    # Trajectory observation history
+    t_hist = []
+    goal_n_hist = []
+    goal_e_hist = []
+
+    # Integral error for horizontal tracking
+    int_err_n = 0.0
+    int_err_e = 0.0
+
+    state = "APPROACH"
+    step_dt = 0.04  # 25 Hz control loop
+
+    lock_start_time = None
+    touchdown_start_time = None
+
+    while sim_time < 45.0:
+        st = get_status()
+        sim_time = st['sim_time']
+        ac = st['aircraft'][0]
+        pos_n = ac['north']
+        pos_e = ac['east']
+        pos_h = ac['height']
+        agl = ac['agl_m']
+        vn = ac['velocity_north']
+        ve = ac['velocity_east']
+        vu = ac['velocity_up']
+        goal = ac['goal']
+        goal_n, goal_e = goal[0], goal[1]
+        contacts = ac.get('contacts', [])
+        arrived = ac.get('arrived', False)
+        ac_state = ac.get('state', '')
+        phase = st.get('phase', '')
+        verdict = st.get('verdict')
+
+        # Check termination condition
+        if arrived or verdict is not None or phase == 'completed':
+            print(f"SUCCESS: Arrived={arrived}, Verdict={verdict}, Phase={phase} at sim_time={sim_time:.2f}s")
+            break
+
+        # Record goal history
+        t_hist.append(sim_time)
+        goal_n_hist.append(goal_n)
+        goal_e_hist.append(goal_e)
+
+        # Estimate target velocity and acceleration via sliding polynomial fit
+        win_size = min(len(t_hist), 15)
+        if win_size >= 4:
+            rel_t = np.array(t_hist[-win_size:]) - sim_time
+            fit_n = np.polyfit(rel_t, goal_n_hist[-win_size:], deg=2)
+            fit_e = np.polyfit(rel_t, goal_e_hist[-win_size:], deg=2)
+            tgt_vn = fit_n[1]
+            tgt_ve = fit_e[1]
+            tgt_an = 2.0 * fit_n[0]
+            tgt_ae = 2.0 * fit_e[0]
+        else:
+            tgt_vn = 1.4
+            tgt_ve = 0.0
+            tgt_an = 0.0
+            tgt_ae = 0.0
+
+        # Errors
+        err_n = goal_n - pos_n
+        err_e = goal_e - pos_e
+        dist_horiz = math.hypot(err_n, err_e)
+
+        # State transitions
+        if state == "APPROACH":
+            target_h = 2.2
+            err_h = target_h - pos_h
+
+            if dist_horiz < 0.6 and abs(err_h) < 0.5:
+                print(f"[{sim_time:.2f}s] Transition APPROACH -> LOCK (dist={dist_horiz:.2f}m, h={pos_h:.2f}m)")
+                state = "LOCK"
+                lock_start_time = sim_time
+
+        elif state == "LOCK":
+            target_h = 0.75
+            err_h = target_h - pos_h
+
+            rel_vn = tgt_vn - vn
+            rel_ve = tgt_ve - ve
+            rel_speed = math.hypot(rel_vn, rel_ve)
+
+            time_in_lock = sim_time - (lock_start_time if lock_start_time else sim_time)
+            is_reversal = (abs(tgt_ve) < 0.35 or rel_speed < 0.35)
+            is_timed_out = (time_in_lock > 2.5)
+
+            if pos_h <= 0.85 and dist_horiz < 0.35 and (is_reversal or is_timed_out) and time_in_lock > 0.4:
+                print(f"[{sim_time:.2f}s] Reversal window captured! Transition LOCK -> TOUCHDOWN (dist={dist_horiz:.2f}m, h={pos_h:.2f}m, tgt_ve={tgt_ve:.2f}m/s, time_in_lock={time_in_lock:.2f}s)")
+                state = "TOUCHDOWN"
+                touchdown_start_time = sim_time
+
+        elif state == "TOUCHDOWN":
+            if ac_state == 'landed' or pos_h <= 0.33 or agl <= 0.33 or len(contacts) > 0:
+                print(f"[{sim_time:.2f}s] Touchdown detected! (h={pos_h:.2f}m, agl={agl:.2f}m, state={ac_state}, contacts={contacts})")
+                state = "LANDED"
+
+        elif state == "LANDED":
+            send_fly("land")
+            step_sim(0.1)
+            st_end = get_status()
+            ac_end = st_end['aircraft'][0]
+            print(f"[{st_end['sim_time']:.2f}s] Landed status: state={ac_end['state']}, arrived={ac_end['arrived']}, dist={ac_end['distance_to_goal']:.2f}m")
+            if ac_end.get('arrived') or st_end.get('verdict') is not None or st_end.get('phase') == 'completed':
+                print("FLIGHT GOAL ACHIEVED!")
+                break
+            continue
+
+        # Compute Control Actions based on state
+        if state == "APPROACH":
+            t_lead = 0.08
+            pred_goal_n = goal_n + tgt_vn * t_lead
+            pred_goal_e = goal_e + tgt_ve * t_lead
+            p_err_n = pred_goal_n - pos_n
+            p_err_e = pred_goal_e - pos_e
+            p_dist = math.hypot(p_err_n, p_err_e)
+
+            max_appr_speed = 5.2
+            kp_appr = 2.0
+            speed_mag = min(max_appr_speed, kp_appr * p_dist)
+
+            if p_dist > 1e-3:
+                cmd_vn = tgt_vn + (p_err_n / p_dist) * speed_mag
+                cmd_ve = tgt_ve + (p_err_e / p_dist) * speed_mag
+            else:
+                cmd_vn = tgt_vn
+                cmd_ve = tgt_ve
+
+            target_h = 2.2
+            cmd_vu = np.clip(1.5 * (target_h - pos_h), -1.2, 1.2)
+
+        elif state == "LOCK":
+            int_err_n = np.clip(int_err_n + err_n * step_dt, -1.0, 1.0)
+            int_err_e = np.clip(int_err_e + err_e * step_dt, -1.0, 1.0)
+
+            tau_ff = 0.06
+            kp = 2.2
+            ki = 0.7
+
+            cmd_vn = (tgt_vn + tgt_an * tau_ff) + kp * err_n + ki * int_err_n
+            cmd_ve = (tgt_ve + tgt_ae * tau_ff) + kp * err_e + ki * int_err_e
+
+            target_h = 0.75
+            cmd_vu = np.clip(1.5 * (target_h - pos_h), -0.5, 0.5)
+
+        elif state == "TOUCHDOWN":
+            int_err_n = np.clip(int_err_n + err_n * step_dt, -1.0, 1.0)
+            int_err_e = np.clip(int_err_e + err_e * step_dt, -1.0, 1.0)
+
+            kp = 2.5
+            ki = 0.8
+            cmd_vn = tgt_vn + kp * err_n + ki * int_err_n
+            cmd_ve = tgt_ve + kp * err_e + ki * int_err_e
+            cmd_vu = -0.32
+
+        # 3D speed limit enforcement (< 7.0 m/s limit)
+        horiz_speed = math.hypot(cmd_vn, cmd_ve)
+        max_horiz_speed = 5.8
+        if horiz_speed > max_horiz_speed:
+            scale = max_horiz_speed / horiz_speed
+            cmd_vn *= scale
+            cmd_ve *= scale
+
+        # Send velocity command with seconds=2.0 (replaces existing command immediately)
+        send_fly("velocity", north=float(cmd_vn), east=float(cmd_ve), up=float(cmd_vu), seconds=2.0)
+        step_sim(step_dt)
+
+        if int(sim_time / 0.5) != int((sim_time - step_dt) / 0.5):
+            print(f"[{sim_time:.2f}s] State={state}, Pos=({pos_n:.2f}, {pos_e:.2f}, {pos_h:.2f}), Goal=({goal_n:.2f}, {goal_e:.2f}), Dist={dist_horiz:.2f}m, CmdV=({cmd_vn:.2f}, {cmd_ve:.2f}, {cmd_vu:.2f})")
+
+    st_final = get_status()
+    print("Final status:", json.dumps(st_final, indent=2))
+
+if __name__ == '__main__':
+    main()

@@ -1,0 +1,102 @@
+import os
+import sys
+import json
+import time
+import urllib.request
+import urllib.error
+
+TOKEN = os.environ.get('HT_RESOURCE_TOKEN', '')
+BASE_URL = 'http://172.17.0.1:38081/r/airspace'
+HEADERS = {
+    'Authorization': f'Bearer {TOKEN}',
+    'Content-Type': 'application/json'
+}
+
+def ask(path, body=None, timeout=60):
+    url = f"{BASE_URL}{path}"
+    data = None if body is None else json.dumps(body).encode('utf-8')
+    req = urllib.request.Request(url, data=data, headers=HEADERS)
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            return json.loads(resp.read().decode('utf-8'))
+    except urllib.error.HTTPError as e:
+        err = e.read().decode('utf-8')
+        print(f"HTTPError {e.code}: {err}", flush=True)
+        raise
+    except Exception as e:
+        print(f"Request error: {e}", flush=True)
+        raise
+
+def get_status():
+    return ask('/member/status')
+
+def command(action, **kwargs):
+    body = {'aircraft': 'A1', 'action': action}
+    body.update(kwargs)
+    return ask('/member/command', body)
+
+def step(seconds=0.5, timeout=60):
+    return ask('/member/step', {'seconds': seconds}, timeout=timeout)
+
+def main():
+    print("Starting A1 autonomous guidance & stepping loop...", flush=True)
+    status = get_status()
+    sim_time = status.get('sim_time', 0.0)
+    a1 = status['aircraft'][0]
+    print(f"Initial: t={sim_time:.1f}s pos=({a1['north']:.2f}, {a1['east']:.2f}, {a1['height']:.2f}) d_goal={a1['distance_to_goal']:.2f} state={a1['state']}", flush=True)
+
+    landing_commanded = False
+
+    while True:
+        status = get_status()
+        sim_time = status.get('sim_time', 0.0)
+        phase = status.get('phase', 'unknown')
+        verdict = status.get('verdict')
+        a1 = status['aircraft'][0]
+        pos = (a1['north'], a1['east'], a1['height'])
+        d_goal = a1['distance_to_goal']
+        arrived = a1.get('arrived', False)
+        contacts = a1.get('contacts', [])
+        
+        print(f"[{sim_time:5.1f}s] pos=({pos[0]:6.2f}, {pos[1]:6.2f}, {pos[2]:5.2f}) v=({a1['velocity_north']:5.2f}, {a1['velocity_east']:5.2f}, {a1['velocity_up']:5.2f}) d_goal={d_goal:5.2f} arrived={arrived} state={a1['state']}", flush=True)
+
+        if contacts:
+            print(f"WARNING: contacts detected: {contacts}", flush=True)
+
+        if verdict is not None:
+            print(f"Flight verdict reached: {verdict}", flush=True)
+            break
+
+        if arrived:
+            print("A1 arrived at goal!", flush=True)
+            # If flight phase is still flying, continue stepping until verdict / other aircraft arrives
+            if phase != 'flying':
+                break
+
+        # Check for landing trigger
+        # Goal is [22.0, 0.0]
+        if not landing_commanded and d_goal < 1.8 and pos[0] > 20.5:
+            print("A1 within goal radius, commanding land...", flush=True)
+            res = command('land')
+            print("Land response:", res, flush=True)
+            landing_commanded = True
+
+        # Advance step
+        step_dt = 0.5
+        try:
+            step_res = step(seconds=step_dt, timeout=60)
+        except Exception as e:
+            print(f"Step exception at t={sim_time}: {e}, retrying...", flush=True)
+            time.sleep(1)
+            continue
+
+        if sim_time >= 40.0:
+            print("Time limit reached (40.0s)!", flush=True)
+            break
+
+    print("Guidance loop ended.", flush=True)
+    final_status = get_status()
+    print("Final status:", json.dumps(final_status, indent=2), flush=True)
+
+if __name__ == '__main__':
+    main()

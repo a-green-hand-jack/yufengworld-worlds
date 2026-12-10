@@ -1,0 +1,71 @@
+import json, subprocess
+import numpy as np
+
+def rot_body_to_ned(yaw_deg, pitch_deg, roll_deg):
+    # NED: X=North, Y=East, Z=Down. Body: X=Forward, Y=Right, Z=Down.
+    # yaw (+clockwise from North), pitch (+nose up), roll (+right wing down)
+    psi = np.deg2rad(yaw_deg)
+    theta = np.deg2rad(pitch_deg)
+    phi = np.deg2rad(roll_deg)
+    cy, sy = np.cos(psi), np.sin(psi)
+    cp, sp = np.cos(theta), np.sin(theta)
+    cr, sr = np.cos(phi), np.sin(phi)
+    Rz = np.array([[cy, -sy, 0], [sy, cy, 0], [0, 0, 1]])
+    Ry = np.array([[cp, 0, sp], [0, 1, 0], [-sp, 0, cp]])
+    Rx = np.array([[1, 0, 0], [0, cr, -sr], [0, sr, cr]])
+    return Rz @ Ry @ Rx
+
+def main():
+    out = subprocess.check_output(["ht-role", "aircraft"], text=True)
+    data = json.loads(out)
+    a = data["aircraft"][0]
+    vn, ve, vu = a["velocity_north"], a["velocity_east"], a["velocity_up"]
+    spd3d = (vn**2 + ve**2 + vu**2)**0.5
+    spd2d = (vn**2 + ve**2)**0.5
+    print(f"=== t={data['sim_time']:.2f}s (step={data['step']}) phase={data['phase']} verdict={data['verdict']} ===")
+    print(f"A1 state={a['state']} pos=({a['north']:.2f}, {a['east']:.2f}, h={a['height']:.2f}, agl={a['agl_m']}) "
+          f"vel=({vn:.2f}, {ve:.2f}, {vu:.2f}) spd2d={spd2d:.2f} spd3d={spd3d:.2f} hdg={a['heading_deg']:.1f} "
+          f"att=(p={a['pitch_deg']:.1f}, r={a['roll_deg']:.1f}) dist_goal={a['distance_to_goal']:.2f} arrived={a['arrived']}")
+    print(f"   clearances: up={a['clearance_up_m']} down={a['clearance_down_m']} contacts={a['contacts']}")
+    print(f"   cmd={a['command']}")
+    obs_str = ", ".join(f"{o['bearing_deg']:.0f}deg:{o['distance']:.1f}m(h{o['rises_to']:.1f})" for o in a.get("obstacles", []))
+    print(f"   obstacles: {obs_str}")
+
+    rc = subprocess.call(["ht-role", "camera", "A1", "--depth", "/tmp/depth.npy"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    if rc == 0:
+        d = np.load("/tmp/depth.npy")
+        ds = d[::4, ::4]
+        v = np.arange(0, 360, 4)[:, None]
+        u = np.arange(0, 640, 4)[None, :]
+        valid = (ds > 0.6) & (ds < 49.0)
+        # Camera frame: forward = z, right = x, down = y
+        zf = ds[valid]
+        xr = ((u - 320.0) / 320.0 * ds)[valid]
+        yd = ((v - 180.0) / 320.0 * ds)[valid]
+        pts_cam = np.stack([zf, xr, yd], axis=0) # (3, N) in Forward-Right-Down cam frame
+        # Gimbal rotation relative to body
+        R_cam = rot_body_to_ned(a.get("camera_yaw_deg", 0.0), a.get("camera_pitch_deg", 0.0), 0.0)
+        R_b2n = rot_body_to_ned(a["heading_deg"], a["pitch_deg"], a["roll_deg"])
+        # Mount offset [0.25, 0.0, 0.05 in FRD since mount_xyz=[0.25,0,-0.05] in FRU]
+        pts_ned = R_b2n @ (R_cam @ pts_cam + np.array([[0.25], [0.0], [0.05]]))
+        north = a["north"] + pts_ned[0]
+        east  = a["east"]  + pts_ned[1]
+        up    = a["height"] - pts_ned[2]
+        wall = (up > 1.8) & (up < 12.5)
+        nw, ew = north[wall], east[wall]
+        print(f"   depth wall pts (1.8<h<12.5m): {len(nw)}")
+        if len(nw) > 0:
+            bins_n = np.floor(nw / 2.0).astype(int) * 2
+            bins_e = np.floor(ew / 2.0).astype(int) * 2
+            pairs = np.stack([bins_n, bins_e], axis=1)
+            uniq, cnts = np.unique(pairs, axis=0, return_counts=True)
+            uniq = uniq[cnts >= 6]
+            by_n = {}
+            for nb, eb in uniq:
+                by_n.setdefault(int(nb), []).append(int(eb))
+            for nb in sorted(by_n.keys()):
+                if -24 <= nb <= 24:
+                    print(f"     Wall @ N[{nb:3d}..{nb+2:3d}]: E bins {sorted(by_n[nb])}")
+
+if __name__ == "__main__":
+    main()

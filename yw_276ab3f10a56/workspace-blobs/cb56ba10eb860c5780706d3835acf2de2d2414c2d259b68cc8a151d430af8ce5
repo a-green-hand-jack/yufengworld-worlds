@@ -1,0 +1,44 @@
+"""B1 lockstep flight loop: west lane (east=-3) at 7 m, then land at (-22, 0)."""
+import json, subprocess, sys, math
+
+LOG = open("flight/b1_log.jsonl", "a")
+
+def sh(*args):
+    r = subprocess.run(["ht-role", *args], capture_output=True, text=True)
+    try:
+        return json.loads(r.stdout)
+    except Exception:
+        print("RAW", args, r.stdout[-400:], r.stderr[-400:]); return {}
+
+def state():
+    d = sh("aircraft"); a = d["aircraft"][0]
+    row = {k: a.get(k) for k in ["north", "east", "height", "state", "velocity_north", "velocity_east", "velocity_up", "distance_to_goal", "arrived", "contacts"]}
+    row.update(sim_time=d["sim_time"], verdict=d["verdict"], phase=d["phase"], command=a.get("command"))
+    LOG.write(json.dumps(row) + "\n"); LOG.flush()
+    c = row["command"] or {}
+    print(f"t={row['sim_time']:.1f} N={row['north']:.2f} E={row['east']:.2f} H={row['height']:.2f} v=({row['velocity_north']:.1f},{row['velocity_east']:.1f},{row['velocity_up']:.1f}) {row['state']} cmd={c.get('action')}/{c.get('status')} dgoal={row['distance_to_goal']:.1f} contacts={row['contacts']} verdict={row['verdict']}", flush=True)
+    return row
+
+s = state()
+if s["state"] != "landed" or s["sim_time"] < 2:
+    r = sh("fly", "B1", "path", "--point", "11", "-3", "7", "--point", "-11", "-3", "7", "--point", "-22", "0", "3", "--speed", "5", "--step-seconds", "1")
+    print(r, flush=True)
+landing = False
+for i in range(60):
+    s = state()
+    if s["verdict"] or s["phase"] != "flying":
+        break
+    if s["arrived"]:
+        landing = True
+    c = s["command"] or {}
+    if not landing and (c.get("status") != "running" or (s["distance_to_goal"] < 0.8 and s["north"] < -20)):
+        if s["distance_to_goal"] > 1.2:
+            r = sh("fly", "B1", "goto", "--north", "-22", "--east", "0", "--height", "3", "--speed", "2", "--step-seconds", "0.5")
+        else:
+            r = sh("fly", "B1", "land", "--step-seconds", "0.5"); landing = True
+        print(r, flush=True)
+        continue
+    r = sh("step", "--seconds", "0.5" if (landing or s["north"] < -17) else "1")
+    if r.get("events"):
+        print("EVENTS", r["events"], flush=True)
+print("FINAL", json.dumps(sh("aircraft"))[:1500])

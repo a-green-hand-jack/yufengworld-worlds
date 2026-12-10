@@ -1,0 +1,19 @@
+# A2 flight observations
+
+Flight scene: s6-boxed-dogleg-radar-atc. Clock: lockstep. Pilot: pilot-b. No resets.
+
+Own observations, not a flight verdict:
+- t0 A2 north pad, measured N24.29 E-0.31 H0.22. Goal N-24 E0.
+- t1.4 takeoff reported complete near H2.06 despite requested height7; goto established H7.
+- RGB capture/pose requests returned HTTP503 KeyError A1. Depth-only without pose/output succeeded; pose changes persisted despite error.
+- Depth scans reconstructed north entry face N~11.4, east leg walls E~5.3 and12.1, far south face N~-3.0. Side scan from N4.77 E8.74 saw middle west wall E~-12.4 and continuous center near N0.
+- t8.1 stage N17.14 E9.79 H6.93; residual horizontal speed~0.09m/s.
+- t13.7 local contact appeared 18m away bearing259. Identity not supplied by sensor.
+- t16.1 holding N5.14 E8.53 H6.83, vN0.20 vE0.19; tower directed holding there for A1 eastward bay access.
+- t19.1 holding N5.08 E8.53 H7.03, vN-0.18 vE-0.06; last contact E6 N0 H4.3 at6.5m slant consistent with A1 report.
+
+All radio authorizations and shared reports are on world/tower issue3. Tower owns sequencing; pilot-b owns only A2 flight. Final verdict pending environment.
+- t22.5 holding N5.41 E8.58 H6.89. Own contact E17.9 N-0.1 H4.1, velocity near0; consistent with A1 stable bay report. Tower formally cleared A2 crossing on issue3 comment41 after radar confirmation.
+- t23.62 departed north hold toward east bend.
+- t26.3 east bend N0.11 E8.32 H7.02, vN-0.34 vE0.03; stopped then commanded westward middle centerline at4m/s.
+- t30.3 middle N-0.01 E-5.26 H7.07, vN0.19 vE-3.93. Sector ranges north3.5m, south3.3m; no collision reported.

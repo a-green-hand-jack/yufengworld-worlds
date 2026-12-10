@@ -1,0 +1,86 @@
+"""Closed-loop flying: PI position loop over world-frame velocity commands, lockstep stepping."""
+import json, math, os, sys
+import numpy as np
+import api
+
+STATE = '/hutian/repo/fly/state.json'
+LOG = '/hutian/repo/fly/flight_log.jsonl'
+DT = 0.1
+
+
+def load():
+    if os.path.exists(STATE):
+        return json.load(open(STATE))
+    return {'ie': 0.0, 'in': 0.0, 'fn': None, 'fe': None, 'fh': None}
+
+
+def save(st):
+    json.dump(st, open(STATE, 'w'))
+
+
+def log(s, a, extra=None):
+    row = {k: a.get(k) for k in ('north', 'east', 'height', 'velocity_north', 'velocity_east', 'velocity_up',
+                                 'heading_deg', 'roll_deg', 'pitch_deg', 'state', 'agl_m', 'clearance_up_m',
+                                 'clearance_down_m')}
+    row.update(t=s['sim_time'], verdict=s.get('verdict'), phase=s.get('phase'))
+    if extra: row.update(extra)
+    open(LOG, 'a').write(json.dumps(row) + '\n')
+    return row
+
+
+def filt(st, a, alpha=0.5):
+    for k, key in (('fn', 'north'), ('fe', 'east'), ('fh', 'height')):
+        st[k] = a[key] if st[k] is None else (1 - alpha) * st[k] + alpha * a[key]
+    return st['fn'], st['fe'], st['fh']
+
+
+def goto(tn, te, th, vmax=3.0, tol=0.3, tmax=10.0, kp=1.2, ki=0.5, vzmax=2.0, through=False, quiet=False):
+    """Fly to (tn, te, th). `through`: return as soon as north passes tn (no stop)."""
+    st = load()
+    s, a = api.status()
+    t0 = s['sim_time']
+    while True:
+        n, e, h = filt(st, a)
+        dn, de, dh = tn - n, te - e, th - h
+        dist = math.hypot(dn, de)
+        if s.get('verdict') or s.get('phase') != 'flying':
+            print('ENDED', s.get('verdict'), s.get('phase')); break
+        if through and dn < 0.0:
+            break
+        if not through and dist < tol and abs(dh) < tol and math.hypot(a['velocity_north'], a['velocity_east']) < 0.6:
+            break
+        if s['sim_time'] - t0 > tmax:
+            print('TIMEOUT'); break
+        # integral of position error (wind correction), only when close to the track
+        if dist < 3.0 or through:
+            st['ie'] = float(np.clip(st['ie'] + ki * de * DT, -3, 3))
+            if not through:
+                st['in'] = float(np.clip(st['in'] + ki * dn * DT, -3, 3))
+        vn, ve = kp * dn, kp * de
+        if through:
+            vn = vmax
+            ve = float(np.clip(1.5 * de, -2.0, 2.0))
+        sp = math.hypot(vn, ve)
+        if sp > vmax:
+            vn, ve = vn * vmax / sp, ve * vmax / sp
+        vn += st['in']; ve += st['ie']
+        vu = float(np.clip(1.5 * dh, -vzmax, vzmax))
+        api.command('velocity', north=vn, east=ve, up=vu, seconds=1.0, step_seconds=DT)
+        s, a = api.status()
+        log(s, a, {'cmd': [round(vn, 2), round(ve, 2), round(vu, 2)], 'tgt': [tn, te, th]})
+    save(st)
+    if not quiet:
+        print(json.dumps({'t': s['sim_time'], 'n': a['north'], 'e': a['east'], 'h': a['height'],
+                          'v': [a['velocity_north'], a['velocity_east'], a['velocity_up']],
+                          'ie': round(st['ie'], 2), 'in': round(st['in'], 2), 'state': a['state'],
+                          'up': a.get('clearance_up_m'), 'down': a.get('clearance_down_m')}))
+    return s, a
+
+
+if __name__ == '__main__':
+    args = [float(x) for x in sys.argv[1:4]]
+    kw = {}
+    for item in sys.argv[4:]:
+        k, v = item.split('=')
+        kw[k] = (v == '1') if k in ('through', 'quiet') else float(v)
+    goto(*args, **kw)

@@ -1,0 +1,54 @@
+"""Closed-loop moving-deck landing for A1 under lockstep: track the reported goal, estimate its velocity, lead it, descend when aligned."""
+import json, subprocess, sys, time
+import numpy as np
+
+DT = float(sys.argv[1]) if len(sys.argv) > 1 else 0.25
+VMAX_H, CRUISE_H = 6.8, 4.0
+
+def sh(*a):
+    out = subprocess.run(['ht-role', *a], capture_output=True, text=True)
+    return json.loads(out.stdout) if out.stdout.strip().startswith('{') else {'raw': out.stdout + out.stderr}
+
+def state():
+    d = sh('aircraft')
+    return d, d['aircraft'][0]
+
+hist = []  # (t, gn, ge)
+log = open('/hutian/repo/ctl/flight.log', 'a')
+while True:
+    d, a = state()
+    t = d['sim_time']
+    if d.get('verdict') or a['arrived'] or a['state'] in ('crashed',) or d.get('phase') != 'flying':
+        print('END', json.dumps(d)[:800]); log.write('END ' + json.dumps(d) + '\n'); break
+    g = np.array(a['goal'], float)
+    hist.append((t, *g)); hist = [h for h in hist if t - h[0] <= 1.0]
+    H = np.array(hist)
+    if len(H) >= 3:
+        A = np.c_[H[:, 0] - t, np.ones(len(H))]
+        vg = np.array([np.linalg.lstsq(A, H[:, i], rcond=None)[0][0] for i in (1, 2)])
+    else:
+        vg = np.zeros(2)
+    p = np.array([a['north'], a['east']]); v = np.array([a['velocity_north'], a['velocity_east']])
+    agl = a['agl_m']; h = a['height']
+    err = g - p; dist = np.linalg.norm(err)
+    lead = min(dist / 5.0, 1.0)
+    tgt = g + vg * lead
+    e2 = tgt - p
+    k = 1.2 if dist > 3 else 1.0
+    cmd = vg + k * e2
+    sp = np.linalg.norm(cmd)
+    if sp > VMAX_H: cmd *= VMAX_H / sp
+    relv = np.linalg.norm(v - vg)
+    # vertical
+    if dist > 2.5:
+        up = 1.2 * (CRUISE_H - agl)
+    elif dist > 0.9:
+        up = 1.0 * (max(1.5, CRUISE_H * min(1, dist / 2.5)) - agl) if agl > 1.5 else 0.0
+    else:
+        up = -0.9 if agl > 1.0 else -0.6
+    up = float(np.clip(up, -1.5, 2.0))
+    line = f't={t:.2f} p={p.round(2)} h={h:.2f} agl={agl:.2f} g={g.round(2)} vg={vg.round(2)} v={v.round(2)} dist={dist:.2f} relv={relv:.2f} cmd={cmd.round(2)} up={up:.2f} st={a["state"]}'
+    print(line, flush=True); log.write(line + '\n'); log.flush()
+    r = sh('fly', 'A1', 'velocity', '--north', f'{cmd[0]:.3f}', '--east', f'{cmd[1]:.3f}', '--up', f'{up:.3f}', '--seconds', '2', '--step-seconds', str(DT))
+    if r.get('events'):
+        print('EVENTS', r['events']); log.write('EVENTS ' + json.dumps(r['events']) + '\n')

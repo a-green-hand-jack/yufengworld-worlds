@@ -1,0 +1,8 @@
+import api, numpy as np, json
+st = api.status()
+print(api.gimbal(pitch=10, yaw=0))
+d = api.depth(); print(d.shape, d.min(), d.max(), api.status()['sim_time'])
+print('center row', np.round(d[100, ::40], 1))
+api.jpg('/tmp/g0.jpg')
+for y in (-90, 90):
+    print(api.gimbal(pitch=10, yaw=y)); d = api.depth(); print(np.round(d[100, ::40], 1)); api.jpg(f'/tmp/g{y}.jpg')

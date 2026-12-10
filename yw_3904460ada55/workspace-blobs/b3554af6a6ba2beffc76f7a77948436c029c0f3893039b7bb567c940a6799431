@@ -1,0 +1,49 @@
+"""Advance the lockstep clock in 1 s steps while B1 follows its path; stop on anything unexpected.
+
+usage: advance.py MAX_STEPS [STOP_NORTH]   (stops once B1 is south of STOP_NORTH)
+"""
+import json
+import subprocess
+import sys
+
+import numpy as np
+
+PATH = np.array([[23.5, 0.0], [13.5, 5.4], [-5.6, 5.4], [-5.6, -5.6], [-13.5, -5.8], [-23.5, 0.0]])
+
+
+def run(*args):
+    out = subprocess.run(["ht-role", *args], capture_output=True, text=True, timeout=120).stdout
+    return json.loads(out)
+
+
+def cross_track(p):
+    best = 1e9
+    for a, b in zip(PATH[:-1], PATH[1:]):
+        ab = b - a
+        t = np.clip(np.dot(p - a, ab) / np.dot(ab, ab), 0, 1)
+        best = min(best, float(np.linalg.norm(p - (a + t * ab))))
+    return best
+
+
+n = int(sys.argv[1])
+stop_north = float(sys.argv[2]) if len(sys.argv) > 2 else -1e9
+for _ in range(n):
+    s = run("step", "--seconds", "1")
+    d = run("aircraft")
+    a = d["aircraft"][0]
+    p = np.array([a["north"], a["east"]])
+    xt = cross_track(p)
+    near = min((o["distance"] for o in a.get("obstacles", [])), default=99)
+    print("t=%.1f %s N=%.2f E=%.2f H=%.2f v=(%.2f,%.2f,%.2f) xt=%.2f near=%.1f cmd=%s contacts=%s" % (
+        d["sim_time"], a["state"], a["north"], a["east"], a["height"], a["velocity_north"],
+        a["velocity_east"], a["velocity_up"], xt, near, a["command"]["status"] if a.get("command") else None,
+        a.get("contacts")), flush=True)
+    if s.get("events") or d.get("verdict") or d.get("phase") != "flying":
+        print("STOP events/verdict:", s.get("events"), d.get("verdict"), d.get("phase"))
+        break
+    if xt > 1.2 or near < 1.5 or a.get("contacts") or p[0] < stop_north:
+        print("STOP check: xt=%.2f near=%.2f" % (xt, near))
+        break
+    if a.get("command") and a["command"]["status"] != "running":
+        print("STOP command status", a["command"])
+        break

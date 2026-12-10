@@ -1,0 +1,23 @@
+"""Summarize measured telemetry, preserving the environment verdict verbatim."""
+import json,math,pathlib
+root=pathlib.Path(__file__).resolve().parent
+items=[json.loads(x) for x in (root/'records/trajectory.jsonl').read_text().splitlines()]
+states=[r['value'] for r in items if r['kind']=='state']
+ac=[s['aircraft'][0] for s in states]
+obstacles=json.loads((root/'flight_config.json').read_text())['obstacles']
+def clearance(a):
+    return min(math.hypot(max(o['north'][0]-a['north'],0,a['north']-o['north'][1]),max(o['east'][0]-a['east'],0,a['east']-o['east'][1])) for o in obstacles)
+summary={
+ 'source':'records/trajectory.jsonl; geometry from flight_config.json',
+ 'qualification':'Extrema are sampled telemetry, rounded by the flight interface; they are not continuous-time guarantees.',
+ 'samples':len(states),'last_sim_time_s':states[-1]['sim_time'],
+ 'max_sampled_speed_m_s':max(math.sqrt(sum(a[k]**2 for k in ('velocity_north','velocity_east','velocity_up'))) for a in ac),
+ 'max_sampled_height_m':max(a['height'] for a in ac),
+ 'min_sampled_horizontal_center_clearance_m':min(map(clearance,ac)),
+ 'samples_reporting_contacts':sum(bool(a['contacts']) for a in ac),
+ 'waypoints':[r['value'] for r in items if r['kind']=='waypoint'],
+ 'last_aircraft':ac[-1],
+ 'environment_phase':states[-1]['phase'],
+ 'environment_verdict':states[-1].get('verdict')}
+path=root/'records/summary.json';path.write_text(json.dumps(summary,indent=2)+'\n')
+print(json.dumps({k:v for k,v in summary.items() if k not in ('waypoints','last_aircraft')},indent=2))

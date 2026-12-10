@@ -1,0 +1,46 @@
+# Flight Record: `A1` (`s1-turbulent-zigzag-gauntlet`)
+
+- **Role**: `pilot-a`
+- **Aircraft**: `A1` (quadrotor, nominal mass `1.391 kg`, hover thrust `0.4545`, `clock=lockstep`, `backend=mujoco`)
+- **Start / Goal**: `[0.0, 0.0]` -> `[40.0, 0.0]` (`goal_radius_m = 2.5 m`)
+- **Limits**: `height <= 8.0 m`, `speed <= 7.0 m/s`, `crash_speed < 2.5 m/s`, `time_limit <= 110.0 s`, `battery > 20%`, `resets = 0`
+- **Nominal Wind**: `[-1.4, +2.6, 0.0] m/s` (headwind + crosswind) with gusts, heavy/asymmetric load, actuator lag, and noisy/biased telemetry.
+
+## 1. Real-Time Perception & Mapping Findings
+
+Observed directly from onboard stereo metric depth (`640x360`, `fov=90°`) and 12-sector LiDAR (`obstacles`) during the flight (prior map hidden, `map_in_brief: false`):
+
+1. **Corridor Bounds**: Continuous side walls at `E = -6.60 m` (left) and `E = +6.60 m` (right), total width `13.20 m`, extending past `N = 45 m`.
+2. **Depth Camera Near-Clip & Body-Fixed Tilt**:
+   - Stereo depth returns invalid (`0.0`) / clips surfaces closer than `~3.9 m` (causing baffles `< 3.9 m` ahead to be transparent in depth while still solid in LiDAR).
+   - Camera roll/pitch tilts with the airframe; LiDAR (`obstacles`) provides level-compensated 30°-sector minimum distances down to close range (`< 1 m`).
+3. **Discovered Four-Baffle Zigzag Layout** (measured progressively bay-by-bay via depth scans at `yaw = -90°, -45°, 0°, +45°, +90°` + LiDAR):
+   - **Baffle 1**: front face `N ≈ 7.20 m`, extending from left wall (`-6.60 m`) to `E ≈ +1.40 m` -> right gap `[+1.40, +6.60]`, center `E = +4.00 m`.
+   - **Baffle 2**: front face `N ≈ 15.20 m`, extending from `E ≈ -1.40 m` to right wall (`+6.60 m`) -> left gap `[-6.60, -1.40]`, center `E = -4.00 m`.
+   - **Baffle 3**: front face `N ≈ 23.20 m`, extending from left wall (`-6.60 m`) to `E ≈ +1.40 m` -> right gap `[+1.40, +6.60]`, center `E = +4.00 m`.
+   - **Baffle 4**: front face `N ≈ 31.2–31.3 m`, extending from `E ≈ -1.40 m` to right wall (`+6.60 m`) -> left gap `[-6.60, -1.40]`, center `E = -4.00 m`.
+   - **Goal Bay**: Open 13.2 m-wide bay beyond `N ≈ 32.5 m` containing the target landing zone at `(40.0, 0.0)`.
+
+## 2. Closed-Loop Control & Estimation Architecture
+
+Implemented in [`airspace_client.py`](airspace_client.py) and [`controller.py`](controller.py):
+- **Wall-Anchored State Estimator**: Fuses noisy/biased telemetry with live LiDAR distances to the `±6.60 m` outer corridor walls (`d90`, `d270`) to track lateral position immune to telemetry bias (observed east telemetry bias `-0.06` to `-0.38 m` + ~`0.15–0.20 m` noise) and uses `clearance_down_m` for altitude.
+- **PI Velocity Control (`dt = 0.2 s`, `5 Hz` lockstep)**: Proportional waypoint velocity command (`v_max = 2.8 m/s`, well under `7.0 m/s`) plus clamped velocity-tracking integral feedforward to reject sustained headwind/crosswind, gusts, and load offset while holding heading near `0°`.
+- **360° LiDAR Safety Shield**: Real-time repulsive velocity barrier across all 12 LiDAR sectors (`shield_dist = 1.8 m`) with speed throttling near obstacles and emergency proximity hover abort (`< 0.85 m`).
+
+## 3. Flight Execution Summary (Observed in Real Time)
+
+Telemetry trace recorded in [`logs/flight_trace.jsonl`](logs/flight_trace.jsonl):
+
+| Phase | Sim Time (s) | Waypoints `(N, E, H)` | Min Obstacle Clearance | Notes |
+| --- | --- | --- | --- | --- |
+| Takeoff & SysID | `0.0 -> 4.2` | `(0.0, 0.0, 2.2)` -> test move | `4.9 m` | Verified wind/load compensation, yaw hold, LiDAR/depth geometry |
+| Leg 1 (Gap 1) | `4.2 -> 9.0` | `(4.2, 4.0, 2.6) -> (11.5, 4.0, 2.6)` | `2.6 m` | Centered through Gap 1 (`d90 = 2.6 m, d270 = 2.6 m`) |
+| Leg 2 (Gap 2) | `9.0 -> 16.0` | `(11.7, -4.0, 2.6) -> (19.6, -4.0, 2.6)` | `2.3 m` | Crossed against `+2.6 m/s` crosswind, centered through Gap 2 |
+| Leg 3 (Gap 3) | `16.0 -> 22.4` | `(19.7, 4.0, 2.6) -> (27.5, 4.0, 2.6)` | `2.4 m` | Cleanly centered through Gap 3 (`d90 = 2.5 m, d270 = 2.7 m`) |
+| Leg 4 (Gap 4 -> Goal) | `22.4 -> 31.4` | `(27.6, -4.0, 2.6) -> (35.6, -4.0, 2.6) -> (40.0, 0.0, 2.0)` | `2.2 m` | Arrived at `dist_to_goal = 0.1 m`, `batt = 99.9%`, `0` contacts |
+| Pre-Landing Descent | `31.4 -> 32.6` | `(40.0, 0.0, 0.75)` | `6.5 m` (walls) | Stabilized at `agl = 0.9 m`, `est = (40.06, -0.02, 1.02)`, `dist_goal = 0.2 m` |
+
+## 4. Final Landing & Environment Verdict
+
+- **Status at commit**: Stabilized over `(40.0, 0.0)` at `t = 32.6 s`, `agl = 0.9 m`, ready for final `land` command. (Final touchdown record and environment verdict to be appended if the turn remains active after verdict.)

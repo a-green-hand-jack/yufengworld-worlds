@@ -1,0 +1,224 @@
+#!/usr/bin/env python3
+"""Closed-loop privileged corridor flight; all flight time advances explicitly.
+
+The public map supplies a safe route, while every 0.5 s lidar, state and
+predicted clearance gate progress. Gimbal RGB/depth observations are retained
+at 1 s intervals; forward metric depth independently gates motion. Goto is the
+backend's 50 Hz position controller. This program stops in hover above the
+goal so that records can be reviewed before the final landing.
+"""
+import json
+import math
+import os
+import urllib.request
+from pathlib import Path
+import subprocess
+import sys
+import numpy as np
+
+ROOT = Path(__file__).resolve().parent
+OUT = ROOT / 'flight_records'
+OUT.mkdir(exist_ok=True)
+TRACE = OUT / 'telemetry.jsonl'
+HEIGHT, SPEED, DT = 5.0, 3.0, 0.5
+
+
+_BASE = None
+
+
+def request(path, payload=None, raw=False):
+    global _BASE
+    if _BASE is None:
+        _BASE = subprocess.check_output(['ht-resource', 'url', 'airspace'], text=True).strip()
+    req = urllib.request.Request(_BASE.rstrip('/')+path,
+        data=None if payload is None else json.dumps(payload).encode(),
+        headers={'Authorization':'Bearer '+os.environ.get('HT_RESOURCE_TOKEN',''),
+                 'Content-Type':'application/json'})
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    with opener.open(req, timeout=60) as response:
+        data = response.read()
+        return (data, dict(response.headers)) if raw else json.loads(data)
+
+
+def command(*args):
+    args = list(map(str,args))
+    action = args.pop(0)
+    if action == 'aircraft':
+        return request('/member/status')
+    options = dict(zip(args[1::2],args[2::2])) if action in ('fly','camera') else dict(zip(args[::2],args[1::2]))
+    if action == 'step':
+        return request('/member/step', {'seconds':float(options['--seconds'])})
+    if action == 'fly':
+        payload = {'aircraft':args[0], 'action':args[1]}
+        payload.update({args[i][2:].replace('-','_'):float(args[i+1]) for i in range(2,len(args),2)})
+        return request('/member/command',payload)
+    if action == 'camera':
+        aimed = request('/member/gimbal', {'aircraft':args[0],
+            'pitch_deg':float(options['--pitch']), 'yaw_deg':float(options['--yaw'])})
+        jpg, _ = request('/member/camera/'+args[0]+'.jpg',raw=True)
+        Path(options['--output']).write_bytes(jpg)
+        raw, headers = request('/member/camera/'+args[0]+'.depth',raw=True)
+        headers = {key.lower():val for key,val in headers.items()}
+        w,h = int(headers['x-depth-width']),int(headers['x-depth-height'])
+        np.save(options['--depth'],np.frombuffer(raw,dtype='<f4').reshape(h,w))
+        return {'bytes':len(jpg),'depth_bytes':len(raw),'width':w,'height':h,**aimed}
+    raise ValueError(action)
+
+
+def save(name, data):
+    (OUT / name).write_text(json.dumps(data, indent=2) + '\n')
+
+
+def record(kind, data):
+    with TRACE.open('a') as stream:
+        stream.write(json.dumps({'kind': kind, **data}) + '\n')
+
+
+FLIGHT = json.loads((OUT / 'flight.json').read_text())
+BOXES = FLIGHT['obstacles']
+
+
+def clearance(n, e):
+    return min(math.hypot(max(b['north'][0]-n, 0, n-b['north'][1]),
+                          max(b['east'][0]-e, 0, e-b['east'][1]))
+               for b in BOXES if b['bottom'] < HEIGHT < b['top'])
+
+
+def route():
+    start = FLIGHT['your_aircraft']['A1']['start']
+    goal = FLIGHT['your_aircraft']['A1']['goal']
+    sides = [b for b in BOXES if b['north'][0] <= start[0] and b['north'][1] >= goal[0]]
+    west = max(b['east'][1] for b in sides if b['east'][1] < start[1])
+    east = min(b['east'][0] for b in sides if b['east'][0] > start[1])
+    blockers = sorted((b for b in BOXES if start[0] < b['north'][0] < goal[0]), key=lambda b:b['north'][0])
+    points = []
+    for b in blockers:
+        gaps = [(b['east'][0]-west, (b['east'][0]+west)/2),
+                (east-b['east'][1], (east+b['east'][1])/2)]
+        width, middle = max(gaps)
+        if width < 8.0:
+            raise RuntimeError('No sufficiently wide interior gap')
+        points.extend([[b['north'][0]-5.0, middle], [b['north'][1]+5.0, middle]])
+    points.append(goal)
+    previous = start
+    for point in points:
+        for t in np.linspace(0, 1, 301):
+            n, e = np.array(previous)*(1-t)+np.array(point)*t
+            if clearance(n, e) < 4.4:
+                raise RuntimeError('Route has insufficient geometric clearance')
+        previous = point
+    return points
+
+
+def state():
+    s = command('aircraft')
+    record('state', s)
+    if s.get('verdict') or s['phase'] != 'flying':
+        save('environment_final.json', s)
+        raise RuntimeError('Environment has ended flight: ' + str(s.get('verdict')))
+    return s, s['aircraft'][0]
+
+
+def halt(reason, s):
+    record('safety_stop', {'reason':reason, 'sim_time':s['sim_time']})
+    command('fly', 'A1', 'hover')
+    save('controller_stop.json', {'reason':reason, 'state':s})
+    raise RuntimeError(reason)
+
+
+def observe(s, a, target, index):
+    dn, de = target[0]-a['north'], target[1]-a['east']
+    bearing = math.degrees(math.atan2(de, dn))
+    relative = (bearing-a['heading_deg']+180)%360-180
+    yaw = max(-90, min(90, relative))
+    stem = f"camera_{int(round(s['sim_time']*100)):05d}"
+    rgb, dep = OUT/(stem+'.jpg'), OUT/(stem+'.npy')
+    metadata = command('camera', 'A1', '--pitch', 0, '--yaw', yaw, '--output', rgb, '--depth', dep)
+    z = np.load(dep)
+    patch = z[165:195, 305:335]
+    valid = patch[patch>0]
+    forward = float(np.percentile(valid, 10)) if valid.size else None
+    # Reject blank RGB and depth frames; record source images for review.
+    valid_rgb = rgb.stat().st_size > 1000
+    record('camera', {'sim_time':s['sim_time'], 'target':index, 'yaw':yaw,
+                     'relative_bearing':relative, 'forward_z_p10':forward,
+                     'valid_fraction':float(np.mean(z>0)), 'rgb_nonempty':valid_rgb,
+                     'rgb':rgb.name, 'depth':dep.name, 'metadata':metadata})
+    if not valid_rgb or forward is None:
+        halt('Missing camera/depth evidence', s)
+    speed = math.hypot(a['velocity_north'], a['velocity_east'])
+    if abs(relative) <= 85 and math.hypot(dn,de)>1.5 and forward < max(2.8, 1.0+speed*speed/4):
+        halt('Forward depth entered braking envelope', s)
+
+
+def main():
+    points = route()
+    save('plan.json', {'height_m':HEIGHT, 'speed_m_s':SPEED, 'outer_dt_s':DT,
+                      'points_ne':points, 'map_margin_m':4.4,
+                      'mode':'privileged map planning with live state/lidar/depth guards'})
+    print('Plan:', points, flush=True)
+    s, a = state()
+    start = FLIGHT['your_aircraft']['A1']['start']
+    if math.hypot(a['north']-start[0],a['east']-start[1])>1.0:
+        raise RuntimeError('Transit entry requires aircraft near episode start')
+    if s['sim_time'] == 0:
+        command('fly','A1','takeoff','--height',HEIGHT)
+        record('step',command('step','--seconds',1.0))
+        s,a = state()
+    # This backend completes takeoff at its default ~2 m even when a height
+    # was supplied. Command explicit vertical position before transit.
+    climb_start = s['sim_time']
+    command('fly','A1','goto','--north',a['north'],'--east',a['east'],
+            '--height',HEIGHT,'--speed',2.0)
+    while a['height'] < 4.7 or abs(a['velocity_up']) > 0.4:
+        if s['sim_time']-climb_start > 15:
+            halt('Initial vertical position did not settle', s)
+        record('step', command('step','--seconds',DT))
+        s, a = state()
+    save('takeoff.json', s)
+    for index, target in enumerate(points):
+        active_speed = SPEED
+        command('fly','A1','goto','--north',target[0],'--east',target[1],
+                '--height',HEIGHT,'--speed',active_speed)
+        record('target', {'index':index, 'target':target, 'sim_time':s['sim_time']})
+        last_camera = -10
+        while True:
+            c = clearance(a['north'],a['east'])
+            predicted = clearance(a['north']+0.75*a['velocity_north'],
+                                  a['east']+0.75*a['velocity_east'])
+            lidar = min((x['distance'] for x in a['obstacles']), default=math.inf)
+            speed = math.sqrt(sum(a[k]**2 for k in ('velocity_north','velocity_east','velocity_up')))
+            record('guard', {'sim_time':s['sim_time'],'clearance_m':c,
+                             'predicted_clearance_m':predicted,'lidar_min_m':lidar,'speed_m_s':speed})
+            if c<3.1 or predicted<2.9 or lidar<2.6:
+                halt('Clearance guard', s)
+            if not 3.5<a['height']<7 or speed>6 or s['sim_time']>105:
+                halt('Flight envelope guard', s)
+            if a['contacts'] or a['battery_percent']<25:
+                halt('Contact/battery guard', s)
+            distance = math.hypot(target[0]-a['north'],target[1]-a['east'])
+            if distance < 0.65 and speed < 0.6:
+                print(f"Reached {index}: t={s['sim_time']:.1f}, position=({a['north']},{a['east']}), clearance={c:.2f}", flush=True)
+                save(f'waypoint_{index}.json',s)
+                break
+            if s['sim_time']-last_camera >= 1:
+                observe(s,a,target,index)
+                last_camera = s['sim_time']
+            desired_speed = 2.2 if min(c,predicted)<4.0 else SPEED
+            if desired_speed != active_speed:
+                command('fly','A1','goto','--north',target[0],'--east',target[1],
+                        '--height',HEIGHT,'--speed',desired_speed)
+                active_speed = desired_speed
+            record('step', command('step','--seconds',DT))
+            s,a = state()
+    command('fly','A1','hover')
+    save('goal_hover.json',s)
+    print('HUTIAN_WAKE: Goal hover reached; inspect record before landing.', flush=True)
+
+
+if __name__ == '__main__':
+    try:
+        main()
+    except Exception as error:
+        print('Controller stopped:', str(error), flush=True)
+        sys.exit(1)

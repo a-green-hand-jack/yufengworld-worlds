@@ -1,0 +1,40 @@
+# Flight Record — `A1` (`s1-turbulent-zigzag-gauntlet`)
+
+- **Role**: `pilot-a`
+- **Aircraft**: `A1` (quadrotor, nominal mass `1.22 kg`, `hover_thrust = 0.4545`)
+- **Mode**: `lockstep` (`control_dt = 0.02 s`, `control_hz = 50 Hz`, `physics_hz = 500 Hz`), privileged map truth
+- **Environment**:
+  - Start: `(0.0, 0.0)` -> Goal: `(40.0, 0.0)` (`goal_radius_m = 2.5 m`)
+  - Wind: `[-1.4, 2.6, 0.0] m/s` (headwind + east crosswind)
+  - Rules: `height_limit_m = 8.0 m`, `speed_limit_m_s = 7.0 m/s`, `crash_speed_m_s = 2.5 m/s`, `time_limit_s = 110.0 s`, `resets = 0`
+
+## Planned Path & Control Method
+
+Controller script: [`fly_corridor.py`](fly_corridor.py)  
+Telemetry log: [`flight_log.json`](flight_log.json)
+
+1. **Centerline Polyline** (`H_ref = 3.0 m`, verified minimum obstacle clearance `2.60 m` across all 6 obstacles — side walls at `E = ±6.6 m` and 4 alternating baffles at `N = 8, 16, 24, 32 m`):
+   - `(0.0, 0.0) -> (3.5, 4.0) -> (12.0, 4.0) -> (12.0, -4.0) -> (20.0, -4.0) -> (20.0, 4.0) -> (28.0, 4.0) -> (28.0, -4.0) -> (36.0, -4.0) -> (40.0, 0.0)`
+2. **Closed-Loop Lockstep Controller** (`dt_step = 0.25 s`, world-frame `velocity` commands):
+   - Along-track velocity profile (`v_cruise = 2.8 m/s`) with smooth corner deceleration and strict waypoint completion (no corner-cutting).
+   - Cross-track PD feedback (`kp = 1.45`, `kd = 0.30`) plus velocity-tracking wind-bias integral compensation.
+   - Altitude PD hold (`3.0 m` cruise, `1.0 m` pre-landing stabilization) and hard obstacle-repulsion safety guard (`< 1.8 m`).
+
+## Observed Telemetry Summary (Through Pre-Landing Hover Stabilization)
+
+- **Takeoff**: Completed at `t = 1.38 s` (`ht-role fly A1 takeoff --height 3.0`).
+- **Corridor Traversal (`t = 1.40 s` to `t = 28.80 s`)**:
+  - Passed all 4 baffle gaps cleanly on centerline (`E = +4.0, -4.0, +4.0, -4.0 m`):
+    - WP1 `(3.5, 4.0)` at `t = 4.10 s`, WP2 `(12.0, 4.0)` at `t = 7.40 s`
+    - WP3 `(12.0, -4.0)` at `t = 10.60 s`, WP4 `(20.0, -4.0)` at `t = 13.70 s`
+    - WP5 `(20.0, 4.0)` at `t = 16.80 s`, WP6 `(28.0, 4.0)` at `t = 19.90 s`
+    - WP7 `(28.0, -4.0)` at `t = 23.00 s`, WP8 `(36.0, -4.0)` at `t = 26.20 s`
+  - Entered goal zone at `t = 28.80 s` at `(39.9, -0.1, 3.0)`, horizontal error `0.14 m`.
+- **Pre-Landing Stabilization (`t = 31.60 s`)**:
+  - Position: `(40.0, -0.1, 1.1) m` (`0.10 m` from goal center `(40.0, 0.0)`)
+  - Velocity: `(-0.1, 0.0, -0.2) m/s`
+  - Peak speed: `2.997 m/s` (limit `7.0 m/s`)
+  - Peak height: `3.0 m` (limit `8.0 m`)
+  - Minimum obstacle clearance observed: `2.40 m` (`0` contacts)
+  - Battery remaining: `99.9%`
+- **Landing Status**: Stabilized at `1.1 m` directly over goal center `(40.0, 0.0)`; executing final low-speed descent and touchdown via `fly_corridor.py --phase land` (final verdict is recorded by the `airspace` environment upon touchdown).

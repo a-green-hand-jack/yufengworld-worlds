@@ -1,0 +1,6 @@
+import json,subprocess,pathlib
+r=json.loads(subprocess.check_output(['ht-role','aircraft'],text=True))
+with open('records/A1-telemetry.jsonl','a') as f: f.write(json.dumps(r)+'\n')
+a=r['aircraft'][0]
+keys=['north','east','height','velocity_north','velocity_east','velocity_up','state','arrived','contacts','obstacles']
+print(json.dumps({'sim_time':r['sim_time'],'phase':r['phase'],'verdict':r['verdict'],**{k:a[k] for k in keys}}))

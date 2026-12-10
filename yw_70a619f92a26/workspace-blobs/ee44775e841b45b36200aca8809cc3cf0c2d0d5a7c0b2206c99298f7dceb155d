@@ -1,0 +1,71 @@
+import json
+import math
+from flight_client import AirspaceClient, get_a1
+
+LOG_PATH = "/hutian/repo/telemetry.jsonl"
+
+
+def log_row(st, cmd_sent=None):
+    rec = {
+        "sim_time": st["sim_time"],
+        "step": st["step"],
+        "phase": st.get("phase"),
+        "verdict": st.get("verdict"),
+        "a1": get_a1(st),
+        "cmd": cmd_sent,
+    }
+    with open(LOG_PATH, "a") as f:
+        f.write(json.dumps(rec) + "\n")
+
+
+def main():
+    cli = AirspaceClient()
+    st = cli.status()
+    a = get_a1(st)
+    print(f"Pre-land state at t={st['sim_time']:.2f}: pos=({a['north']:.2f},{a['east']:.2f},{a['height']:.2f}) agl={a['agl_m']:.2f} goal={a['goal']} d={a['distance_to_goal']:.2f}")
+
+    # Issue land command!
+    cmd = {"aircraft": "A1", "action": "land", "step_seconds": 0.1}
+    cli.command(cmd)
+    st = cli.status()
+    log_row(st, cmd)
+
+    while st["sim_time"] < 35.0:
+        a = get_a1(st)
+        t = st["sim_time"]
+        vn, ve, vu = a["velocity_north"], a["velocity_east"], a["velocity_up"]
+        spd = math.sqrt(vn*vn + ve*ve + vu*vu)
+        gn, ge = a["goal"]
+        dist_h = math.hypot(gn - a["north"], ge - a["east"])
+        print(
+            f"t={t:5.2f} st={a['state']:8s} arr={a['arrived']} "
+            f"pos=({a['north']:5.2f},{a['east']:4.2f},{a['height']:4.2f}) agl={a['agl_m']:4.2f} "
+            f"vel=({vn:5.2f},{ve:5.2f},{vu:5.2f}) |v|={spd:4.2f} "
+            f"goal=({gn:5.2f},{ge:4.2f}) d_h={dist_h:4.2f} contacts={a['contacts']}"
+        )
+
+        if st.get("verdict") is not None or a.get("arrived") or st.get("phase") != "flying":
+            print("FLIGHT ENDED / ARRIVED!")
+            print("FINAL STATUS:", json.dumps({
+                "sim_time": st["sim_time"],
+                "step": st["step"],
+                "phase": st.get("phase"),
+                "verdict": st.get("verdict"),
+                "state": a["state"],
+                "arrived": a["arrived"],
+                "distance_to_goal": a["distance_to_goal"],
+            }, indent=2))
+            break
+
+        # Safety check: if somehow still airborne and drifting outside 1.6m, stop and let us inspect
+        if a["state"] == "flying" and a["agl_m"] > 0.45 and dist_h > 1.6:
+            print("WARNING: Drifting during land while airborne! Stopping to inspect.")
+            break
+
+        cli.step(0.1)
+        st = cli.status()
+        log_row(st, {"step": 0.1})
+
+
+if __name__ == "__main__":
+    main()

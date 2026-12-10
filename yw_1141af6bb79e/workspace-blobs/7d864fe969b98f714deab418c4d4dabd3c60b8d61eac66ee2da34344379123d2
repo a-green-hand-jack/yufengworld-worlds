@@ -1,0 +1,38 @@
+import os
+import sys
+import json
+import math
+import urllib.request
+import time
+
+URL_BASE = 'http://172.17.0.1:33373/r/airspace/member'
+TOKEN = os.environ.get('HT_RESOURCE_TOKEN', '')
+
+def ask(path, body=None):
+    url = URL_BASE + path
+    data = json.dumps(body).encode() if body is not None else None
+    req = urllib.request.Request(
+        url,
+        data=data,
+        headers={
+            'Authorization': 'Bearer ' + TOKEN,
+            'Content-Type': 'application/json'
+        }
+    )
+    with urllib.request.urlopen(req) as resp:
+        return json.loads(resp.read().decode())
+
+def get_status():
+    data = ask('/status')
+    a1 = [a for a in data['aircraft'] if a['aircraft'] == 'A1'][0]
+    return data['sim_time'], a1
+
+def step_sim(seconds=0.1):
+    return ask('/step', {'seconds': seconds})
+
+def send_fly(body):
+    return ask('/command', body)
+
+if __name__ == '__main__':
+    sim_time, a1 = get_status()
+    print(f"sim_time: {sim_time}, A1 pos: [{a1['north']:.2f}, {a1['east']:.2f}, {a1['height']:.2f}], state: {a1['state']}, cmd: {a1['command']['action']}")

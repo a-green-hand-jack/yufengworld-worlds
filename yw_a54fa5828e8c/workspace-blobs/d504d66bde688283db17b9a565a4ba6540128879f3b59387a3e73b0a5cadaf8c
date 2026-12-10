@@ -1,0 +1,28 @@
+# A1 flight control and obstacle-avoidance record
+
+Flight: `s7-px4-crosswind-chicane`; PX4, 25 Hz control, lockstep; no resets.
+Inputs: privileged obstacle geometry from `ht-role flight`, and live position, velocity, altitude, and onboard obstacle-range feedback from `ht-role aircraft`. The published wind was north +0.5 m/s, east -2.6 m/s. I used the existing onboard position controller without parameter changes.
+
+Control: take off to 4 m, command 2.5 m/s waypoints through the alternating openings, then reduce to 1.5 m/s on the final approach. Position feedback was checked at each command completion before selecting the next leg. The turning points stayed beyond each wall before traversing the corridor laterally.
+
+Route (north, east, height), metres: start (0,0), takeoff to 4 m; (7,4,4), (14.5,4,4), (17.5,-4,4), (25.5,-4,4), (28.5,4,4), (36.5,4,4), (44,0,4). Planned opening centre offsets were +4, -4, +4 m, about 3 m from either side of each opening.
+
+What I observed during flight: all three wall crossings completed with the aircraft near the planned lateral offsets; the sampled cruising heights were 3.9–4.0 m. At the recorded waypoint completions the greatest absolute lateral offset was 4.4 m. The controller corrected the crosswind without manual tuning. These are sampled observations, not claims about continuous extrema. The detailed command responses, event times, and sensor snapshots are in `flight-record.jsonl`; `flight-config.json` contains the environment configuration.
+
+## Recorded command completion events
+
+- 7.41 s: A1 finished takeoff
+- 11.97 s: A1 finished goto
+- 16.05 s: A1 finished goto
+- 21.73 s: A1 finished goto
+- 26.33 s: A1 finished goto
+- 31.69 s: A1 finished goto
+- 36.25 s: A1 finished goto
+- 42.61 s: A1 finished goto
+
+## Latest environment record
+
+Simulation time: 44.6 s; phase: `flying`; verdict: `null`.
+A1 state: `flying`; arrived: `False`; position: north 44.0 m, east 0.0 m, height 4.0 m; horizontal target error from the reported position: 0.00 m.
+
+The verdict is pending. Landing success has not yet been established.

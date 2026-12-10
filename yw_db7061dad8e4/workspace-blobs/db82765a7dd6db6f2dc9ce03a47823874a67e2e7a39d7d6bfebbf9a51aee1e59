@@ -1,0 +1,174 @@
+#!/usr/bin/env python3
+"""pilot-a closed-loop flight: lockstep velocity control with lidar+depth VFH.
+
+Drives A1 from (0,0) north through the walled slalom canyon to (66,0),
+keeping >=1.5 m lateral clearance, below the 13 m ceiling and under 8 m/s.
+"""
+import json, math, os, subprocess, sys, time
+import numpy as np
+import urllib.request
+
+BASE = subprocess.check_output(["ht-resource", "url", "airspace"], text=True).strip()
+TOKEN = os.environ["HT_RESOURCE_TOKEN"]
+LOG = os.environ.get("FLY_LOG", "/hutian/repo/fly/flight_log.jsonl")
+DRY = "--dry" in sys.argv
+
+
+def api(path, data=None, raw=False, timeout=20):
+    hdr = {"Authorization": "Bearer " + TOKEN}
+    body = None
+    if data is not None:
+        body = json.dumps(data).encode()
+        hdr["Content-Type"] = "application/json"
+    req = urllib.request.Request(BASE + path, data=body, headers=hdr)
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        b = r.read()
+        if raw:
+            return b, {k.lower(): v for k, v in r.headers.items()}
+        return json.loads(b)
+
+
+def status():
+    return api("/member/status")
+
+
+def depth_profile(st, cam_yaw, cam_pitch):
+    """Return list of (world_bearing_deg, dist_m) from the metric depth image."""
+    try:
+        b, h = api("/member/camera/A1.depth", raw=True, timeout=20)
+        w = int(h.get("x-depth-width", 640))
+        hh = int(h.get("x-depth-height", 360))
+        d = np.frombuffer(b, dtype="<f4", count=w * hh).reshape(hh, w).astype(np.float32)
+    except Exception as e:
+        return [], str(e)
+    H, W = d.shape
+    fx = 320.0
+    cx = 320.0
+    # rows that look at wall-height band, not the ground: elevation approx -2..+20 deg
+    r0, r1 = int(max(0, H * 0.165)), int(H * 0.40)
+    band = d[r0:r1, :]
+    valid = band > 0.3
+    n = valid.sum(axis=0)
+    prof = np.where(n >= 3, np.where(valid, band, np.inf).min(axis=0), 0.0)
+    out = []
+    step = 4
+    for c in range(0, W, step):
+        v = prof[c]
+        if not np.isfinite(v) or v <= 0.3:
+            continue
+        bearing = (st["heading_deg"] + cam_yaw + math.degrees(math.atan2(cx - (c + step / 2), fx))) % 360.0
+        out.append((bearing, float(v)))
+    return out, None
+
+
+def lidar_profile(st):
+    obs = st.get("obstacles") or []
+    D = [60.0] * 360
+    for o in obs:
+        try:
+            b = float(o["bearing_deg"]) % 360.0
+            dist = float(o["distance"])
+        except Exception:
+            continue
+        ci = int(round(b)) % 360
+        for k in range(-15, 16):
+            D[(ci + k) % 360] = min(D[(ci + k) % 360], dist)
+    return D
+
+
+def wrap(a):
+    return (a + 180.0) % 360.0 - 180.0
+
+
+def choose(st, D, prev):
+    gx, gy = 66.0 - st["north"], 0.0 - st["east"]
+    goal_b = math.degrees(math.atan2(gy, gx)) % 360.0
+    best, bestcost = None, 1e9
+    for k in range(-40, 41):  # -120..+120 deg step 3
+        delta = k * 3.0
+        th = int(round(goal_b + delta)) % 360
+        cone = max(1, int(round(7)))
+        clr = min(D[(th + j) % 360] for j in range(-cone, cone + 1))
+        cost = 0.9 * (abs(delta) / 120.0) ** 1.3 + 2.4 * max(0.0, (6.0 - clr) / 6.0)
+        if prev is not None and abs(wrap(th - prev)) < 12:
+            cost -= 0.06
+        if clr < 1.6:
+            cost += 5.0
+        if cost < bestcost:
+            bestcost, best = cost, (th, delta, clr)
+    return best, goal_b
+
+
+def main():
+    os.makedirs(os.path.dirname(LOG), exist_ok=True)
+    logf = open(LOG, "a")
+    st = status()["aircraft"][0]
+    if st["state"] != "flying":
+        api("/member/command", {"aircraft": "A1", "action": "takeoff"})
+        for _ in range(60):
+            api("/member/step", {"seconds": 0.2})
+            st = status()["aircraft"][0]
+            if st["state"] == "flying" and st["height"] > 1.6:
+                break
+    prev = None
+    cycles = 0
+    while True:
+        s = status()
+        st = s["aircraft"][0]
+        simt = s["sim_time"]
+        D = lidar_profile(st)
+        dp, err = depth_profile(st, st.get("camera_yaw_deg", 0.0), st.get("camera_pitch_deg", 0.0))
+        for b, v in dp:
+            ci = int(round(b)) % 360
+            for k in (-1, 0, 1):
+                D[(ci + k) % 360] = min(D[(ci + k) % 360], v)
+        (th, delta, clr), goal_b = choose(st, D, prev)
+        dist_goal = st["distance_to_goal"]
+        # speed
+        v = max(0.35, min(2.2, 0.55 * (clr - 1.2)))
+        if abs(delta) > 50:
+            v *= 0.75
+        if dist_goal < 8:
+            v = min(v, 1.4)
+        up = max(-0.6, min(0.6, 1.2 * (2.2 - st["height"])))
+        rec = {"sim": round(simt, 2), "n": round(st["north"], 2), "e": round(st["east"], 2),
+               "h": round(st["height"], 2), "yaw": round(st["heading_deg"], 1),
+               "goal_b": round(goal_b, 1), "cmd_b": th, "d": round(delta, 1),
+               "clr": round(clr, 2), "v": round(v, 2), "gs": round(dist_goal, 2),
+               "state": st["state"], "dep": len(dp), "err": err}
+        print(json.dumps(rec), flush=True)
+        logf.write(json.dumps(rec) + "\n")
+        logf.flush()
+        if DRY:
+            return
+        if st["state"] != "flying" or simt >= 103.0 or dist_goal < 2.0:
+            api("/member/command", {"aircraft": "A1", "action": "land"})
+            break
+        vn = v * math.cos(math.radians(th))
+        ve = v * math.sin(math.radians(th))
+        api("/member/command", {"aircraft": "A1", "action": "velocity",
+                                "north": round(vn, 3), "east": round(ve, 3),
+                                "up": round(up, 3), "seconds": 0.25})
+        api("/member/step", {"seconds": 0.2})
+        prev = th
+        cycles += 1
+        if cycles > 460:
+            break
+    # land / settle
+    for _ in range(200):
+        s = status()
+        st = s["aircraft"][0]
+        if st["state"] != "flying":
+            break
+        if s["sim_time"] >= 104.5:
+            api("/member/command", {"aircraft": "A1", "action": "land"})
+        api("/member/step", {"seconds": 0.2})
+    s = status()
+    st = s["aircraft"][0]
+    print("HUTIAN_WAKE: flight end sim=%.2f state=%s n=%.2f e=%.2f h=%.2f arrived=%s verdict=%s"
+          % (s["sim_time"], st["state"], st["north"], st["east"], st["height"],
+             st.get("arrived"), s.get("verdict")), flush=True)
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,227 @@
+#!/usr/bin/env python3
+"""Closed-loop variable-drift & lateral-sway platform soft-landing controller for A1.
+
+Implements:
+1. Sliding-window weighted quadratic estimation of platform velocity & acceleration
+   from real-time `goal` telemetry.
+2. Kinematic alpha-beta filtering of noisy onboard telemetry (`north`, `east`,
+   `agl_m` / `clearance_down_m`, and 3D velocity) with ground-pad zero-bias compensation.
+3. Envelope-safe (`|v| <= 4.2 m/s < 6.0 m/s`, `h < 18.0 m`) PI + feedforward velocity
+   tracking, smooth controlled low-altitude descent (`<= 0.30 m/s` vertical rate),
+   and drift-lead-compensated timely `land` execution for soft touchdown (`|v_td| << 2.7 m/s`
+   inside `2.3 m` goal radius).
+"""
+
+import json
+import math
+import subprocess
+import sys
+import numpy as np
+
+BIAS_N = 0.136
+BIAS_E = -0.100
+
+
+def run_json(args):
+    out = subprocess.check_output(args, text=True)
+    return json.loads(out)
+
+
+def estimate_goal_vel_acc(hist, window_s=1.8):
+    if len(hist) < 3:
+        return np.zeros(2), np.zeros(2)
+    t_now = hist[-1][0]
+    pts = [x for x in hist if t_now - x[0] <= window_s]
+    if len(pts) < 4:
+        pts = hist[-5:]
+    tau = np.array([x[0] - t_now for x in pts], dtype=float)
+    gN = np.array([x[1] for x in pts], dtype=float)
+    gE = np.array([x[2] for x in pts], dtype=float)
+    deg = 2 if len(pts) >= 5 else 1
+    w = np.exp(tau / 0.9)
+    cN = np.polyfit(tau, gN, deg, w=w)
+    cE = np.polyfit(tau, gE, deg, w=w)
+    if deg == 2:
+        v = np.array([cN[1], cE[1]], dtype=float)
+        acc = np.array([2.0 * cN[0], 2.0 * cE[0]], dtype=float)
+    else:
+        v = np.array([cN[0], cE[0]], dtype=float)
+        acc = np.zeros(2, dtype=float)
+    return v, acc
+
+
+def main():
+    goal_hist = []
+    try:
+        with open("/tmp/flight_log.jsonl") as f:
+            for line in f:
+                s = json.loads(line)
+                a = s["aircraft"][0]
+                t_pt = s["step"] * 0.02
+                if not goal_hist or t_pt > goal_hist[-1][0]:
+                    goal_hist.append((t_pt, a["goal"][0], a["goal"][1]))
+    except FileNotFoundError:
+        pass
+
+    s = run_json(["ht-role", "aircraft"])
+    a = s["aircraft"][0]
+    t_prev = s["step"] * 0.02
+    if not goal_hist or t_prev > goal_hist[-1][0]:
+        goal_hist.append((t_prev, a["goal"][0], a["goal"][1]))
+
+    try:
+        with open("/tmp/filter_state.json") as f:
+            st = json.load(f)
+        p_est = np.array(st["p_est"], dtype=float)
+        v_est = np.array(st["v_est"], dtype=float)
+        h_est = float(st["h_est"])
+        v_int = np.array(st["v_int"], dtype=float)
+    except FileNotFoundError:
+        p_est = np.array([a["north"] - BIAS_N, a["east"] - BIAS_E], dtype=float)
+        v_est = np.array([a["velocity_north"], a["velocity_east"]], dtype=float)
+        h_est = float(a["clearance_down_m"] if a["clearance_down_m"] is not None else a["agl_m"])
+        v_int = np.zeros(2, dtype=float)
+
+    log_f = open("/tmp/flight_log.jsonl", "a")
+
+    DT_STEP = 0.20
+    h_ref = min(h_est, 2.45)
+    H_FLOOR = 0.78
+    DESCENT_RATE = 0.30  # gentle 0.30 m/s descent for ground-effect stability
+
+    landing_mode = False
+    land_since_t = None
+
+    for step_idx in range(180):
+        if s.get("verdict") is not None or a.get("arrived") or a.get("state") == "landed":
+            print(f"FINISHED: state={a.get('state')} arrived={a.get('arrived')} verdict={s.get('verdict')}")
+            break
+
+        g_now = np.array(a["goal"], dtype=float)
+        v_goal, a_goal = estimate_goal_vel_acc(goal_hist)
+        v3_actual = math.sqrt(
+            a["velocity_north"] ** 2 + a["velocity_east"] ** 2 + a["velocity_up"] ** 2
+        )
+
+        if not landing_mode:
+            # Ramp lead time from 0.25s at h>=1.6m up to 0.90s at h<=0.80m
+            alpha_lead = float(np.clip((1.60 - h_est) / (1.60 - 0.80), 0.0, 1.0))
+            t_lead = 0.25 + 0.65 * alpha_lead
+            lead_offset = v_goal * t_lead + 0.5 * a_goal * (t_lead ** 2)
+            lead_norm = float(np.linalg.norm(lead_offset))
+            if lead_norm > 1.10:
+                lead_offset *= 1.10 / lead_norm
+
+            g_target = g_now + lead_offset
+            err_lead = g_target - p_est
+            err_lead_norm = float(np.linalg.norm(err_lead))
+            dist_center = float(np.linalg.norm(g_now - p_est))
+
+            # Check timely `land` trigger conditions at low altitude
+            low_alt_ok = (h_est <= 0.86) or (float(a["agl_m"]) <= 0.85)
+            lead_aligned_ok = err_lead_norm <= 0.48
+            radius_ok = (dist_center <= 1.40) and (float(a["distance_to_goal"]) <= 1.50)
+            speed_ok = (v3_actual <= 1.75) and (abs(float(a["velocity_up"])) <= 0.65)
+
+            if low_alt_ok and lead_aligned_ok and radius_ok and speed_ok:
+                print(
+                    f">>> ISSUING LAND at t={t_prev:.2f}s: h_est={h_est:.2f} agl={a['agl_m']:.2f} "
+                    f"err_lead={err_lead_norm:.2f} dist_center={dist_center:.2f} "
+                    f"raw_dist={a['distance_to_goal']:.2f} |v3|={v3_actual:.2f}"
+                )
+                subprocess.check_call(
+                    ["ht-role", "fly", "A1", "land", "--step-seconds", "0.16"],
+                    stdout=subprocess.DEVNULL,
+                )
+                landing_mode = True
+                land_since_t = t_prev
+            else:
+                # Advance descent reference only when horizontally well-aligned
+                if err_lead_norm < 0.70:
+                    rate = DESCENT_RATE if h_ref > 1.10 else 0.22
+                    h_ref = max(H_FLOOR, h_ref - rate * DT_STEP)
+
+                if err_lead_norm < 2.0:
+                    v_int += 0.20 * err_lead * DT_STEP
+                    v_int = np.clip(v_int, -0.75, 0.75)
+
+                v_fb = 0.82 * err_lead + v_int
+                fb_norm = float(np.linalg.norm(v_fb))
+                max_fb = 2.2 if h_est > 1.2 else 1.2
+                if fb_norm > max_fb:
+                    v_fb *= max_fb / fb_norm
+
+                # Feedforward target velocity includes rate of change of lead target
+                v_horiz_cmd = v_goal + v_fb
+                v_up_cmd = float(np.clip(0.90 * (h_ref - h_est), -0.38, 0.45))
+
+                v3_cmd = np.array([v_horiz_cmd[0], v_horiz_cmd[1], v_up_cmd], dtype=float)
+                max_v3 = 2.4 if h_est < 1.3 else 3.8
+                s3 = float(np.linalg.norm(v3_cmd))
+                if s3 > max_v3:
+                    v3_cmd *= max_v3 / s3
+
+                subprocess.check_call(
+                    [
+                        "ht-role", "fly", "A1", "velocity",
+                        "--north", f"{v3_cmd[0]:.3f}",
+                        "--east", f"{v3_cmd[1]:.3f}",
+                        "--up", f"{v3_cmd[2]:.3f}",
+                        "--seconds", "1.0",
+                        "--step-seconds", f"{DT_STEP}",
+                    ],
+                    stdout=subprocess.DEVNULL,
+                )
+        else:
+            # Monitor `land` descent in 0.16s lockstep increments; safeguard against drift
+            dist_center = float(np.linalg.norm(g_now - p_est))
+            if (
+                a.get("state") == "flying"
+                and float(a["agl_m"]) > 0.35
+                and (dist_center > 1.75 or (t_prev - land_since_t) > 3.5)
+            ):
+                print(f"!!! SAFEGUARD RE-ALIGN at t={t_prev:.2f}s (dist={dist_center:.2f})")
+                landing_mode = False
+                h_ref = 0.78
+                continue
+            subprocess.check_call(
+                ["ht-role", "step", "--seconds", "0.16"],
+                stdout=subprocess.DEVNULL,
+            )
+
+        s = run_json(["ht-role", "aircraft"])
+        log_f.write(json.dumps(s) + "\n")
+        log_f.flush()
+        a = s["aircraft"][0]
+        t_now = s["step"] * 0.02
+        dt_actual = max(t_now - t_prev, 1e-3)
+        t_prev = t_now
+        goal_hist.append((t_now, a["goal"][0], a["goal"][1]))
+
+        p_meas = np.array([a["north"] - BIAS_N, a["east"] - BIAS_E], dtype=float)
+        v_meas = np.array([a["velocity_north"], a["velocity_east"]], dtype=float)
+        p_pred = p_est + v_est * dt_actual
+        p_est = p_pred + 0.45 * (p_meas - p_pred)
+        v_est = 0.55 * v_meas + 0.45 * (v_est + 0.30 * (p_meas - p_pred) / dt_actual)
+        h_raw = float(
+            a["clearance_down_m"] if a["clearance_down_m"] is not None else a["agl_m"]
+        )
+        h_est = 0.65 * h_raw + 0.35 * (h_est + a["velocity_up"] * dt_actual)
+
+        v3_now = math.sqrt(
+            a["velocity_north"] ** 2 + a["velocity_east"] ** 2 + a["velocity_up"] ** 2
+        )
+        dist_now = float(np.linalg.norm(np.array(a["goal"]) - p_est))
+        print(
+            f"t={t_now:5.2f} mode={'LAND' if landing_mode else 'DESC':4s} st={a['state']:7s} | "
+            f"p=({p_est[0]:6.2f},{p_est[1]:+6.2f}) h={h_est:4.2f} agl={a['agl_m']:4.2f} | "
+            f"goal=({a['goal'][0]:6.2f},{a['goal'][1]:+6.2f}) | "
+            f"dist_c={dist_now:4.2f} raw_d={a['distance_to_goal']:4.2f} | "
+            f"v=({a['velocity_north']:+5.2f},{a['velocity_east']:+5.2f},{a['velocity_up']:+5.2f}) |v3|={v3_now:4.2f} "
+            f"arr={a['arrived']} verd={s.get('verdict')}"
+        )
+        sys.stdout.flush()
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,48 @@
+#!/usr/bin/env python3
+"""Capture A1 depth, project to world, accumulate an occupancy map, print it."""
+import json, subprocess, sys, os
+import numpy as np
+ACC = '/tmp/acc.npy'
+def sh(*a):
+    return subprocess.run(a, capture_output=True, text=True).stdout
+def state():
+    d = json.loads(sh('ht-role', 'aircraft')); a = d['aircraft'][0]; a['sim_time'] = d['sim_time']; return a
+def capture(yaw=None, pitch=0.0):
+    # gimbal aiming answers 503 (KeyError 'B1') in this flight: capture at the fixed gimbal pose
+    # the gimbal call moves the gimbal but answers 503 (KeyError 'B1'): aim first, capture after
+    if yaw is not None: sh('ht-role', 'camera', 'A1', '--pitch', str(pitch), '--yaw', str(yaw))
+    args = ['ht-role', 'camera', 'A1', '--depth', '/tmp/d.npy']
+    out = sh(*args)
+    a = state()
+    d = np.load('/tmp/d.npy')
+    th = np.radians(a['camera_pitch_deg'] + a['pitch_deg']); psi = np.radians(a['heading_deg'] + a['camera_yaw_deg'])
+    v, u = np.mgrid[0:360:3, 0:640:3]; z = d[::3, ::3]
+    ok = z > 0.3
+    z = z[ok]; x = (u[ok] - 320) / 320 * z; y = (v[ok] - 180) / 320 * z
+    f = z * np.cos(th) + y * np.sin(th); up = z * np.sin(th) - y * np.cos(th)
+    N = a['north'] + f * np.cos(psi) - x * np.sin(psi)
+    E = a['east'] + f * np.sin(psi) + x * np.cos(psi)
+    H = a['height'] + up
+    return a, np.stack([N, E, H], 1)
+def show(P, a, lo=2.0, hi=5.0, n0=-27, n1=27, e0=-15, e1=15):
+    m = (P[:, 2] > lo) & (P[:, 2] < hi)
+    g, _, _ = np.histogram2d(P[m, 0], P[m, 1], bins=[np.arange(n0, n1 + 1), np.arange(e0, e1 + 1)])
+    print('E:   ' + ''.join(f'{e%10 if e>=0 else (-e)%10}' for e in range(e0, e1)))
+    for i in range(g.shape[0] - 1, -1, -1):
+        n = n0 + i
+        row = ''
+        for j in range(g.shape[1]):
+            e = e0 + j
+            c = '#' if g[i, j] >= 4 else ('+' if g[i, j] >= 1 else '.')
+            if int(np.floor(a['north'])) == n and int(np.floor(a['east'])) == e: c = 'A'
+            row += c
+        print(f'{n:4d} ' + row)
+if __name__ == '__main__':
+    yaws = [float(x) for x in sys.argv[1:]] or [0.0]
+    P = np.load(ACC) if os.path.exists(ACC) else np.zeros((0, 3))
+    for yw in yaws:
+        a, p = capture(yw); P = np.concatenate([P, p])
+    np.save(ACC, P)
+    print({k: a[k] for k in ('sim_time', 'north', 'east', 'height', 'heading_deg', 'state', 'velocity_north', 'velocity_east', 'pitch_deg', 'roll_deg', 'contacts')})
+    print('obst', [(o['bearing_deg'], o['distance'], o['rises_to']) for o in a['obstacles']])
+    show(P, a)

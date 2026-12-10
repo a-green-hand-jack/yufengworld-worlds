@@ -1,0 +1,43 @@
+# A1 flight evidence — pilot-a
+
+Objective: `world/pilot-a#1`, scene `s5-capped-throat-crossflow`, clock `lockstep`,
+time limit 56.0 s, no resets, crash speed 2.5 m/s, goal radius 2.0 m, height limit 7.5 m.
+
+Aircraft: `A1` quadrotor, start `[-19, 0]`, goal `[19, 0]`, wind `[0.35, 1.55, 0]` m/s.
+
+## Environment event stream for A1 (the record)
+
+| sim t (s) | event |
+|---|---|
+| 6.10 | A1 finished goto (climb/staging waypoint) |
+| 9.80 | contact-1 (B1) came into view: 20 m at bearing 355 |
+| 11.02 | A1 finished goto |
+| 15.34 | A1 finished goto |
+| 20.18 | A1 finished goto |
+| 23.44 | A1 finished goto (north goal approach) |
+| 25.82 | **A1 finished land** |
+| 25.82 | **A1 has landed at its goal** (arrived = true) |
+
+## Final telemetry (file `a1-final-telemetry.json`)
+
+- north 19.52 m, east -0.61 m, height 0.44 m, agl 0.3 m
+- distance to goal 0.8 m (inside 2.0 m goal radius)
+- state `landed`, `arrived: true`
+- battery 99.9 %
+- no crash event; `crash_ends` never triggered
+
+## Throat geometry measured on board (recorded live in `world/pilot-b#2`)
+
+- South bay north wall at north ≈ -6, spanning east ≈ -7 … -1.
+- Midline block at north ≈ -4, east ≈ -2 … +0.5 (blocks the straight line).
+- Tall north-south wall at east ≈ +6.5.
+- Usable opening: east ≈ +1 … +5.5 at north ≈ -5.5.
+- Corridor axis east ≈ +2.5 … +3, from north -6 to north +3.
+- A1 reported **CLEAR** at t = 16.3 s at (north +4.8, east +2.9, 3.3 m).
+
+## Honest limits of this evidence
+
+These are environment status snapshots taken at the moments above, not a
+high-rate onboard log; the continuous record is the environment's own event
+stream quoted in the table. Camera depth/RGB was used for the geometry above
+and is summarised by its world-frame numbers, not archived frame-by-frame.

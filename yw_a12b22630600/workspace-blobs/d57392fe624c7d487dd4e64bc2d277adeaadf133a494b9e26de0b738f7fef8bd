@@ -1,0 +1,119 @@
+#!/usr/bin/env python3
+"""Closed-loop approach and gentle precision landing at goal [54.0, 0.0]."""
+import json
+import math
+import subprocess
+import sys
+import numpy as np
+from pilot_ctrl import (
+    capture_depth,
+    estimate_corridor_pose,
+    fly_velocity,
+    get_aircraft,
+    run_json,
+)
+
+
+def clip(x, lo, hi):
+    return max(lo, min(hi, x))
+
+
+def main():
+    goal_n, goal_e = 54.0, 0.0
+    target_h = 0.85
+    dt = 0.35
+
+    in_trim = 0.15
+    ie_trim = 0.38
+    iu_trim = 0.0
+
+    # Phase 1: Closed-loop approach & stabilize over [54.0, 0.0, 0.85]
+    for step_idx in range(45):
+        ac = get_aircraft()
+        if ac["_verdict"] is not None or ac["_phase"] != "flying":
+            print(f"[LAND] Flight ended early! phase={ac['_phase']} verdict={ac['_verdict']}")
+            return 0
+
+        depth, _ = capture_depth(pitch_deg=-10.0, yaw_deg=0.0, path="/tmp/depth_land.npy")
+        pose = estimate_corridor_pose(depth, ac, cam_pitch_deg=-10.0)
+        e_est = pose["e_est"]
+        h_est = pose["h_est"]
+
+        # Blend wall-calibrated E_true with telemetry E (prefer wall-calibrated when both walls seen!)
+        if pose["e_left_rel"] is not None and pose["e_right_rel"] is not None:
+            e_cur = e_est
+            e_src = "2W"
+        elif e_est is not None:
+            e_cur = 0.5 * e_est + 0.5 * ac["east"]
+            e_src = "1W"
+        else:
+            e_cur = ac["east"]
+            e_src = "TM"
+
+        h_cur = h_est if h_est is not None else ac["agl_m"]
+        n_cur = ac["north"]
+
+        n_err = goal_n - n_cur
+        e_err = goal_e - e_cur
+        h_err = target_h - h_cur
+        h_spd = math.hypot(ac["velocity_north"], ac["velocity_east"])
+
+        print(
+            f"[APP t={ac['_sim_time']:5.2f}s {e_src}] N={n_cur:5.2f}(err {n_err:+5.2f}) "
+            f"E={e_cur:5.2f}(t:{ac['east']:5.2f} err {e_err:+5.2f}) "
+            f"H={h_cur:4.2f}(agl:{ac['agl_m']:4.2f} err {h_err:+4.2f}) "
+            f"v=({ac['velocity_north']:+4.2f},{ac['velocity_east']:+4.2f},{ac['velocity_up']:+4.2f}) d2g={ac['distance_to_goal']}",
+            flush=True,
+        )
+
+        # Check ready-to-land condition: centered tightly over goal, low height, low speed!
+        if abs(n_err) < 0.40 and abs(e_err) < 0.35 and abs(h_err) < 0.30 and h_spd < 0.45 and abs(ac["velocity_up"]) < 0.40:
+            print(f"[LAND] >>> STABILIZED OVER GOAL! Initiating landing at t={ac['_sim_time']:.2f}s!", flush=True)
+            break
+
+        # Anti-windup integral trim
+        if abs(n_err) < 1.5:
+            in_trim = clip(in_trim + 0.30 * n_err * dt, -0.8, 1.0)
+        if abs(e_err) < 1.5:
+            ie_trim = clip(ie_trim + 0.35 * e_err * dt, -0.8, 1.5)
+        if abs(h_err) < 1.0:
+            iu_trim = clip(iu_trim + 0.25 * h_err * dt, -0.6, 0.6)
+
+        # Critically damped PD + wind trim
+        vn_cmd = clip(0.95 * n_err - 0.30 * ac["velocity_north"] + in_trim, -1.8, 2.8)
+        ve_cmd = clip(0.95 * e_err - 0.30 * ac["velocity_east"] + ie_trim, -2.4, 2.4)
+        vu_cmd = clip(0.90 * h_err - 0.25 * ac["velocity_up"] + iu_trim, -1.1, 1.2)
+
+        # Safety: don't descend below 0.75m while still far horizontally (>1.2m)
+        if math.hypot(n_err, e_err) > 1.2 and h_cur < 1.0:
+            vu_cmd = max(vu_cmd, 0.0)
+
+        fly_velocity(vn_cmd, ve_cmd, vu_cmd, seconds=1.5, step_seconds=dt)
+
+    # Phase 2: Command `land` and step until landed / verdict!
+    res = run_json(["ht-role", "fly", "A1", "land", "--step-seconds", "0.5"])
+    print(f"[LAND] land cmd result: {res}", flush=True)
+    for k in range(20):
+        ac = get_aircraft()
+        print(
+            f"[LAND t={ac['_sim_time']:5.2f}s] state={ac['state']} arrived={ac['arrived']} "
+            f"N={ac['north']:5.2f} E={ac['east']:5.2f} H={ac['height']:4.2f} agl={ac['agl_m']:4.2f} "
+            f"v=({ac['velocity_north']:+4.2f},{ac['velocity_east']:+4.2f},{ac['velocity_up']:+4.2f}) "
+            f"d2g={ac['distance_to_goal']} contacts={ac['contacts']} phase={ac['_phase']} verdict={ac['_verdict']}",
+            flush=True,
+        )
+        if ac["_verdict"] is not None or ac["arrived"] or ac["state"] == "landed":
+            print(f"[LAND] >>> DONE! phase={ac['_phase']} verdict={ac['_verdict']}", flush=True)
+            return 0
+        step_res = run_json(["ht-role", "step", "--seconds", "0.5"])
+        if step_res.get("verdict") is not None or step_res.get("phase") != "flying":
+            print(f"[LAND] step result: {step_res}", flush=True)
+            ac = get_aircraft()
+            print(f"[LAND] FINAL aircraft: phase={ac['_phase']} verdict={ac['_verdict']} arrived={ac['arrived']}", flush=True)
+            return 0
+
+    return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

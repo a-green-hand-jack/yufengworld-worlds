@@ -1,0 +1,77 @@
+#!/usr/bin/env python3
+"""Closed-loop telemetry, wall-clearance, and safety monitor for A1 (pilot-a)."""
+
+import json
+import math
+import subprocess
+import sys
+
+
+OBSTACLES = [
+    {"name": "west_outer", "east": [-44.0, -24.0], "north": [-42.0, 42.0], "top": 18.0},
+    {"name": "east_outer", "east": [24.0, 44.0], "north": [-42.0, 42.0], "top": 18.0},
+    {"name": "south_outer", "east": [-26.0, 26.0], "north": [-40.0, -36.0], "top": 18.0},
+    {"name": "north_outer", "east": [-26.0, 26.0], "north": [36.0, 40.0], "top": 18.0},
+    {"name": "canyon_west_block", "east": [-25.0, -12.4], "north": [-11.0, 11.0], "top": 18.0},
+    {"name": "canyon_se_block", "east": [-5.6, 25.0], "north": [-11.0, -3.4], "top": 18.0},
+    {"name": "canyon_nw_block", "east": [-25.0, 5.6], "north": [3.4, 11.0], "top": 18.0},
+    {"name": "canyon_ne_block", "east": [12.4, 25.0], "north": [3.4, 11.0], "top": 18.0},
+]
+
+
+def point_to_box_2d(n: float, e: float, box: dict) -> float:
+    dn = max(box["north"][0] - n, 0.0, n - box["north"][1])
+    de = max(box["east"][0] - e, 0.0, e - box["east"][1])
+    return math.hypot(dn, de)
+
+
+def min_wall_clearance(n: float, e: float):
+    best_d = float("inf")
+    best_name = None
+    for b in OBSTACLES:
+        d = point_to_box_2d(n, e, b)
+        if d < best_d:
+            best_d = d
+            best_name = b["name"]
+    return best_d, best_name
+
+
+def inspect():
+    data = json.loads(subprocess.check_output(["ht-role", "aircraft"]))
+    sim_t = data.get("sim_time", 0.0)
+    step = data.get("step", 0)
+    phase = data.get("phase")
+    verdict = data.get("verdict")
+    ac_list = data.get("aircraft", [])
+    a1 = next((a for a in ac_list if a.get("aircraft") == "A1"), None)
+    others = [a for a in ac_list if a.get("aircraft") != "A1"]
+
+    print(f"[t={sim_t:5.2f}s | step={step:4d} | phase={phase} | verdict={verdict}]")
+    if a1:
+        n, e, h = a1["north"], a1["east"], a1["height"]
+        vn, ve, vu = a1["velocity_north"], a1["velocity_east"], a1["velocity_up"]
+        spd_h = math.hypot(vn, ve)
+        spd_3d = math.sqrt(vn * vn + ve * ve + vu * vu)
+        clr, wname = min_wall_clearance(n, e)
+        goal_d = math.hypot(24.0 - n, 0.0 - e)
+        print(
+            f"  A1 state={a1['state']} arrived={a1['arrived']} "
+            f"pos=({n:6.2f}, {e:6.2f}, {h:5.2f}) "
+            f"vel=({vn:5.2f}, {ve:5.2f}, {vu:5.2f}) |v_h|={spd_h:4.2f} |v_3d|={spd_3d:4.2f} m/s"
+        )
+        print(
+            f"  A1 heading={a1['heading_deg']:5.1f}deg wall_clr={clr:5.2f}m ({wname}) "
+            f"goal_2d={goal_d:5.2f}m cmd={a1.get('command')}"
+        )
+        if a1.get("contacts"):
+            print(f"  WARNING contacts={a1['contacts']}")
+    for o in others:
+        print(
+            f"  TRAFFIC {o.get('aircraft')}: pos=({o.get('north')}, {o.get('east')}, {o.get('height')}) "
+            f"vel=({o.get('velocity_north')}, {o.get('velocity_east')}, {o.get('velocity_up')})"
+        )
+    return data
+
+
+if __name__ == "__main__":
+    inspect()

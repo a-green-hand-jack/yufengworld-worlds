@@ -1,0 +1,47 @@
+import json, subprocess, math, sys
+from pathlib import Path
+import numpy as np
+LOG=Path('flight/observations.jsonl')
+def cli(*args):
+ p=subprocess.run(['ht-role',*map(str,args)],capture_output=True,text=True)
+ if p.returncode: raise RuntimeError(p.stderr+p.stdout)
+ return json.loads(p.stdout)
+def observe():
+ s=cli('aircraft')
+ with LOG.open('a') as f: f.write(json.dumps({'observation':s})+'\n')
+ return s
+
+def run(end, height=3.5, cap=6.0, dt=.4, descend=False):
+ hist=[]
+ if LOG.exists():
+  for line in LOG.read_text().splitlines():
+   r=json.loads(line)
+   if 'observation' in r:
+    s=r['observation']; a=s['aircraft'][0]
+    if not hist or s['sim_time']>hist[-1][0]:hist.append((s['sim_time'],a['goal']))
+ while True:
+  s=observe(); a=s['aircraft'][0]; t=s['sim_time']
+  if not hist or t>hist[-1][0]:hist.append((t,a['goal']))
+  if s['phase']!='flying' or t>=end:
+   print(json.dumps(s));break
+  recent=[(t0,g) for t0,g in hist if t-t0<=1.6]
+  v=np.zeros(2); acc=np.zeros(2)
+  if len(recent)>=2:
+   ts=np.array([t0-t for t0,g in recent]); gs=np.array([g for t0,g in recent]); degree=2 if len(recent)>=4 else 1
+   poly=np.polynomial.polynomial.polyfit(ts,gs,degree)
+   v=poly[1]
+   if degree==2:acc=2*poly[2]
+  pos=np.array([a['north'],a['east']]); vel=np.array([a['velocity_north'],a['velocity_east']]); goal=np.array(a['goal']);err=goal-pos
+  # Predict short response delay and feed forward the local deck velocity.
+  vf=v+np.clip(acc*.35,-.6,.6)
+  cmd=vf+.8*(err+.25*v)
+  norm=np.linalg.norm(cmd)
+  if norm>cap:cmd*=cap/norm
+  up=float(np.clip((height-a['height'])*1.2,-.7,1.0))
+  if descend:up=float(np.clip((height-a['agl_m'])*1.0,-.30,.35))
+  r=cli('fly','A1','velocity','--north',cmd[0],'--east',cmd[1],'--up',up,'--seconds',max(.5,dt+.1),'--step-seconds',dt)
+  record={'t':t,'target_v':v.tolist(),'target_a':acc.tolist(),'error':err.tolist(),'command':[float(cmd[0]),float(cmd[1]),up],'result':r}
+  with LOG.open('a') as f:f.write(json.dumps(record)+'\n')
+  print(f't={t:.1f} p=({pos[0]:.2f},{pos[1]:.2f},{a["height"]:.2f}) err=({err[0]:.2f},{err[1]:.2f}) v=({vel[0]:.2f},{vel[1]:.2f}) goalv=({v[0]:.2f},{v[1]:.2f}) cmd=({cmd[0]:.2f},{cmd[1]:.2f},{up:.2f})',flush=True)
+  if r['phase']!='flying':print(json.dumps(r));break
+if __name__=='__main__':run(float(sys.argv[1]),float(sys.argv[2]) if len(sys.argv)>2 else 3.5,float(sys.argv[3]) if len(sys.argv)>3 else 6.0, float(sys.argv[4]) if len(sys.argv)>4 else .4, '--descend' in sys.argv)

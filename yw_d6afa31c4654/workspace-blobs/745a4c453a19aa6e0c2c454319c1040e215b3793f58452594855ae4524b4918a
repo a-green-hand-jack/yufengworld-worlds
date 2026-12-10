@@ -1,0 +1,92 @@
+#!/usr/bin/env python3
+"""Accumulate wall returns from several depth frames into a top-down occupancy map."""
+import json, math, os, subprocess, sys
+import numpy as np
+import urllib.request
+
+TOKEN = os.environ["HT_RESOURCE_TOKEN"]
+BASE = subprocess.check_output(["ht-resource", "url", "airspace"]).decode().strip()
+FX = FY = 320.0
+CX, CY = 320.0, 180.0
+
+
+def get(p):
+    r = urllib.request.Request(BASE + p, headers={"Authorization": "Bearer " + TOKEN})
+    return json.loads(urllib.request.urlopen(r).read())
+
+
+def depth(name):
+    r = urllib.request.Request(BASE + "/member/camera/%s.depth" % name,
+                               headers={"Authorization": "Bearer " + TOKEN})
+    resp = urllib.request.urlopen(r)
+    w = int(resp.headers["X-Depth-Width"]); h = int(resp.headers["X-Depth-Height"])
+    return np.frombuffer(resp.read(), dtype="<f4").reshape(h, w).astype(np.float64)
+
+
+def setcam(name, p, y):
+    subprocess.run(["ht-role", "camera", name, "--pitch", str(p), "--yaw", str(y)],
+                   capture_output=True)
+
+
+def frame(D, pitch, yaw, heading, north, east, height, vzmin=0.6, vzmax=12.0):
+    h, w = D.shape
+    us, vs = np.meshgrid(np.arange(w), np.arange(h))
+    dx = (us - CX) / FX; dy = (vs - CY) / FY
+    cam_fwd = D; cam_right = dx * D; cam_down = dy * D
+    p = math.radians(pitch)
+    f2 = cam_fwd * math.cos(p) + cam_down * math.sin(p)
+    d2 = -cam_fwd * math.sin(p) + cam_down * math.cos(p)
+    y = math.radians(yaw)
+    f3 = f2 * math.cos(y) + cam_right * math.sin(y)
+    r3 = -f2 * math.sin(y) + cam_right * math.cos(y)
+    up = -d2
+    ok = (D > 1.0) & (D < 70) & (up > vzmin - 0.2) & (up < vzmax)
+    # world z of the point = height + up - ground(0.15)
+    hd = math.radians(heading)
+    dn = f3 * math.cos(hd) - r3 * math.sin(hd)
+    de = f3 * math.sin(hd) + r3 * math.cos(hd)
+    zc = height + up
+    ok &= (zc > vzmin) & (zc < vzmax)
+    return north + dn[ok], east + de[ok], zc[ok]
+
+
+def main():
+    name = sys.argv[1]
+    pitch = float(sys.argv[2])
+    yaws = [float(v) for v in sys.argv[3].split(",")]
+    res = float(sys.argv[4]) if len(sys.argv) > 4 else 0.5
+    span = float(sys.argv[5]) if len(sys.argv) > 5 else 30.0
+    st = get("/member/status")
+    me = [a for a in st["aircraft"] if a["aircraft"] == name][0]
+    NN, EE, ZZ = [], [], []
+    for y in yaws:
+        setcam(name, pitch, y)
+        D = depth(name)
+        a, b, c = frame(D, pitch, y, me["heading_deg"], me["north"], me["east"], me["height"])
+        NN.append(a); EE.append(b); ZZ.append(c)
+    N = np.concatenate(NN); E = np.concatenate(EE); Z = np.concatenate(ZZ)
+    n0 = math.floor(me["north"] / 1.0) + 0.5
+    e0 = math.floor(me["east"] / 1.0) + 0.5
+    lo_n = n0 - span / 2; lo_e = e0 - span / 2
+    W = int(span / res); H = int(span / res)
+    grid = np.zeros((H, W), dtype=np.int32)
+    ii = ((N - lo_n) / res).astype(int); jj = ((E - lo_e) / res).astype(int)
+    ok = (ii >= 0) & (ii < H) & (jj >= 0) & (jj < W)
+    np.add.at(grid, (ii[ok], jj[ok]), 1)
+    print("pos n=%.2f e=%.2f h=%.2f hdg=%.1f t=%.2f pitch=%.0f  (x=aircraft)" % (
+        me["north"], me["east"], me["height"], me["heading_deg"], st["sim_time"], pitch))
+    print("     " + "".join(str(int(abs(lo_e + (k + 0.5) * res)) % 10) for k in range(W)))
+    chars = " .:-=+*#%@"
+    ai = int((me["north"] - lo_n) / res); aj = int((me["east"] - lo_e) / res)
+    for i in range(H - 1, -1, -1):
+        row = ""
+        for j in range(W):
+            if i == ai and j == aj:
+                row += "X"; continue
+            row += chars[min(9, int(math.log10(grid[i, j] + 1) * 2))]
+        print("%5d" % int(lo_n + (i + 0.5) * res) + row)
+    np.savez("/tmp/opencode/map_%s.npz" % name, N=N, E=E, Z=Z)
+
+
+if __name__ == "__main__":
+    main()

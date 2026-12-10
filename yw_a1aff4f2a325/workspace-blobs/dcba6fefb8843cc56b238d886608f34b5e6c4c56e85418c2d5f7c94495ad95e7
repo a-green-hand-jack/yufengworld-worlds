@@ -1,0 +1,133 @@
+import urllib.request
+import json
+import os
+import sys
+import math
+
+token = os.environ.get('HT_RESOURCE_TOKEN', '')
+base_url = 'http://172.17.0.1:43061/r/airspace'
+
+def post(path, body):
+    req = urllib.request.Request(
+        base_url + path,
+        data=json.dumps(body).encode(),
+        headers={'Authorization': 'Bearer ' + token, 'Content-Type': 'application/json'}
+    )
+    with urllib.request.urlopen(req) as resp:
+        return json.loads(resp.read().decode())
+
+def get(path):
+    req = urllib.request.Request(
+        base_url + path,
+        headers={'Authorization': 'Bearer ' + token}
+    )
+    with urllib.request.urlopen(req) as resp:
+        return json.loads(resp.read().decode())
+
+def step_until_finished(max_sim_seconds=30.0, step_dt=0.5):
+    t_start = None
+    while True:
+        res = post('/member/step', {'seconds': step_dt})
+        sim_time = res['sim_time']
+        if t_start is None:
+            t_start = sim_time
+        
+        st = get('/member/status')
+        a = st['aircraft'][0]
+        events = res.get('events', [])
+        
+        print(f"t={sim_time:.2f}s | pos=({a['north']:.2f}, {a['east']:.2f}, {a['height']:.2f}) | "
+              f"vel=({a['velocity_north']:.2f}, {a['velocity_east']:.2f}, {a['velocity_up']:.2f}) | "
+              f"head={a['heading_deg']:.1f}° | cmd={a['command'].get('action')}:{a['command'].get('status')}")
+        
+        for ev in events:
+            print(f"  [EVENT] {ev}")
+        
+        # Check verdict / arrived / crashed
+        if st.get('verdict') is not None:
+            print(f"VERDICT RECEIVED: {st['verdict']}")
+            return st
+        if a.get('arrived'):
+            print("A1 HAS ARRIVED!")
+            return st
+            
+        # Check if current command is finished
+        if any('finished' in ev.get('text', '') or 'done' in a['command'].get('status', '') for ev in events):
+            return st
+        if a['command'].get('status') == 'done':
+            return st
+            
+        if any('crash' in ev.get('text', '').lower() for ev in events):
+            print("CRASH DETECTED!")
+            return st
+            
+        if (sim_time - t_start) > max_sim_seconds:
+            print("Timeout for command!")
+            return st
+
+def run_mission():
+    st = get('/member/status')
+    a = st['aircraft'][0]
+    print(f"Starting mission continuation from t={st['sim_time']:.2f}s, pos=({a['north']}, {a['east']}, {a['height']})")
+
+    # Segment G3
+    points_g3 = [
+        [36.29, 0.92, 5.40],
+        [41.18, -2.56, 6.20],
+        [43.50, -3.50, 6.20],
+        [45.82, -4.44, 6.20]
+    ]
+    print("\n--- Executing Segment G3 ---")
+    post('/member/command', {'aircraft': 'A1', 'action': 'path', 'points': points_g3, 'speed': 3.0})
+    st = step_until_finished(max_sim_seconds=15.0)
+    if st.get('verdict') is not None or st['aircraft'][0].get('state') == 'crashed':
+        return
+
+    # Segment G4
+    points_g4 = [
+        [50.74, -0.90, 5.20],
+        [55.65, 2.65, 4.20],
+        [58.00, 3.50, 4.20],
+        [60.35, 4.35, 4.20]
+    ]
+    print("\n--- Executing Segment G4 ---")
+    post('/member/command', {'aircraft': 'A1', 'action': 'path', 'points': points_g4, 'speed': 3.0})
+    st = step_until_finished(max_sim_seconds=15.0)
+    if st.get('verdict') is not None or st['aircraft'][0].get('state') == 'crashed':
+        return
+
+    # Segment G5
+    points_g5 = [
+        [65.24, 0.81, 3.40],
+        [70.12, -2.73, 2.60],
+        [72.50, -3.50, 2.60],
+        [74.88, -4.27, 2.60]
+    ]
+    print("\n--- Executing Segment G5 ---")
+    post('/member/command', {'aircraft': 'A1', 'action': 'path', 'points': points_g5, 'speed': 3.0})
+    st = step_until_finished(max_sim_seconds=15.0)
+    if st.get('verdict') is not None or st['aircraft'][0].get('state') == 'crashed':
+        return
+
+    # Approach to goal
+    points_goal = [
+        [80.50, -1.80, 2.00],
+        [86.00, 0.00, 1.20]
+    ]
+    print("\n--- Executing Goal Approach ---")
+    post('/member/command', {'aircraft': 'A1', 'action': 'path', 'points': points_goal, 'speed': 2.5})
+    st = step_until_finished(max_sim_seconds=15.0)
+    if st.get('verdict') is not None or st['aircraft'][0].get('state') == 'crashed':
+        return
+
+    # Landing
+    print("\n--- Executing Landing ---")
+    post('/member/command', {'aircraft': 'A1', 'action': 'land'})
+    st = step_until_finished(max_sim_seconds=10.0, step_dt=0.2)
+    print("\n--- Final Status ---")
+    print("Verdict:", st.get('verdict'))
+    print("Sim time:", st.get('sim_time'))
+    print("Aircraft:", st['aircraft'][0])
+
+if __name__ == '__main__':
+    run_mission()

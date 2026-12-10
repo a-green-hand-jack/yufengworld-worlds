@@ -1,0 +1,347 @@
+#!/usr/bin/env python3
+"""Closed-loop lockstep flight controller for B1 (pilot-b) in s5-twin-lane-pillar-swap.
+
+Coordinates with pilot-a (A1 in East Corridor east=+11.25m, h=3.5m):
+- B1 flies West Corridor (east=-11.25m, 4.25m lateral clearance to both outer wall -15.5m
+  and central island -7.0m) at cruise altitude 4.8m.
+- Uses C1-continuous Hermite spline feedforward + PI position/wind-drift compensation
+  at 4 Hz (0.25s lockstep steps), hard obstacle/speed barriers, onboard LiDAR/radar/depth
+  perception logging, and wind-compensated low-altitude alignment prior to gentle landing.
+"""
+
+from __future__ import annotations
+
+import json
+import math
+import subprocess
+import sys
+import time
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+
+
+def run_ht_role(*args: str) -> dict[str, Any]:
+    cmd = ["ht-role", *args]
+    res = subprocess.run(cmd, capture_output=True, text=True, check=False)
+    out = res.stdout.strip()
+    if res.returncode != 0:
+        raise RuntimeError(f"Command {' '.join(cmd)} failed ({res.returncode}): {res.stderr.strip()} | {out}")
+    return json.loads(out) if out else {}
+
+
+def try_capture_perception(tag: str, yaw_deg: float = 0.0, pitch_deg: float = -5.0) -> dict[str, Any]:
+    """Capture onboard metric depth & RGB perception without advancing lockstep clock."""
+    depth_path = f"/tmp/b1_depth_{tag}.npy"
+    rgb_path = f"/tmp/b1_rgb_{tag}.jpg"
+    cmd = [
+        "ht-role", "camera", "B1",
+        "--pitch", f"{pitch_deg:.1f}",
+        "--yaw", f"{yaw_deg:.1f}",
+        "--output", rgb_path,
+        "--depth", depth_path,
+    ]
+    res = subprocess.run(cmd, capture_output=True, text=True, check=False)
+    if res.returncode != 0:
+        return {"tag": tag, "ok": False, "error": res.stdout.strip() or res.stderr.strip()}
+    arr = np.load(depth_path)
+    h, w = arr.shape
+    band = arr[int(h * 0.42):int(h * 0.58), :]
+    left_sector = band[:, :int(w * 0.33)]
+    center_sector = band[:, int(w * 0.38):int(w * 0.62)]
+    right_sector = band[:, int(w * 0.67):]
+
+    def sector_stat(s: np.ndarray) -> float:
+        valid = s[s > 0.2]
+        return float(np.median(valid)) if valid.size > 0 else -1.0
+
+    return {
+        "tag": tag,
+        "ok": True,
+        "yaw_deg": yaw_deg,
+        "pitch_deg": pitch_deg,
+        "shape": [int(h), int(w)],
+        "left_median_depth_m": round(sector_stat(left_sector), 2),
+        "center_median_depth_m": round(sector_stat(center_sector), 2),
+        "right_median_depth_m": round(sector_stat(right_sector), 2),
+    }
+
+
+def make_waypoints(side: float = -1.0, h_cruise: float = 4.8) -> list[tuple[float, ...]]:
+    """Build C1 Hermite spline waypoints starting from t_spline=0 (sim_time=0.5s, pos=(23,0,1.0)).
+
+    side = -1.0 -> West Corridor centerline (east = -11.25 m)
+    side = +1.0 -> East Corridor centerline (east = +11.25 m)
+    """
+    ec = 11.25 * side
+    return [
+        # (t_s,   north,  east,      height,   v_north, v_east,    v_up)
+        (0.0,     23.0,   0.0,       1.05,     -0.4,    0.15 * ec, 1.8),
+        (2.4,     18.8,   0.52 * ec, 3.90,     -3.2,    0.38 * ec, 0.65),
+        (4.6,     12.5,   ec,        h_cruise, -5.5,    0.0,       0.0),
+        (9.1,    -12.5,   ec,        h_cruise, -5.5,    0.0,       0.0),
+        (11.4,   -18.8,   0.52 * ec, 2.90,     -3.1,   -0.38 * ec, -0.80),
+        (14.2,   -23.0,   0.0,       1.20,      0.0,    0.0,       -0.25),
+        (16.0,   -23.0,   0.0,       0.62,      0.0,    0.0,       -0.25),
+    ]
+
+
+def eval_hermite(t: float, wps: list[tuple[float, ...]]) -> tuple[np.ndarray, np.ndarray]:
+    if t <= wps[0][0]:
+        _, n, e, h, vn, ve, vu = wps[0]
+        return np.array([n, e, h], dtype=float), np.array([vn, ve, vu], dtype=float)
+    if t >= wps[-1][0]:
+        _, n, e, h, _, _, _ = wps[-1]
+        return np.array([n, e, h], dtype=float), np.zeros(3, dtype=float)
+
+    for i in range(len(wps) - 1):
+        t0, n0, e0, h0, vn0, ve0, vu0 = wps[i]
+        t1, n1, e1, h1, vn1, ve1, vu1 = wps[i + 1]
+        if t0 <= t <= t1:
+            dt = t1 - t0
+            u = (t - t0) / dt
+            p0 = np.array([n0, e0, h0], dtype=float)
+            p1 = np.array([n1, e1, h1], dtype=float)
+            m0 = np.array([vn0, ve0, vu0], dtype=float) * dt
+            m1 = np.array([vn1, ve1, vu1], dtype=float) * dt
+
+            h00 = 2 * u**3 - 3 * u**2 + 1
+            h10 = u**3 - 2 * u**2 + u
+            h01 = -2 * u**3 + 3 * u**2
+            h11 = u**3 - u**2
+            pos = h00 * p0 + h10 * m0 + h01 * p1 + h11 * m1
+
+            dh00 = 6 * u**2 - 6 * u
+            dh10 = 3 * u**2 - 4 * u + 1
+            dh01 = -6 * u**2 + 6 * u
+            dh11 = 3 * u**2 - 2 * u
+            vel = (dh00 * p0 + dh10 * m0 + dh01 * p1 + dh11 * m1) / dt
+            return pos, vel
+
+    _, n, e, h, _, _, _ = wps[-1]
+    return np.array([n, e, h], dtype=float), np.zeros(3, dtype=float)
+
+
+def apply_safety_barriers(pos: np.ndarray, cmd_vel: np.ndarray, side: float = -1.0) -> np.ndarray:
+    """Enforce hard obstacle repulsion and strict speed ceiling (< 6.8 m/s << 9.0 m/s)."""
+    n, e, h = float(pos[0]), float(pos[1]), float(pos[2])
+    vn, ve, vu = float(cmd_vel[0]), float(cmd_vel[1]), float(cmd_vel[2])
+
+    # Outer arena walls: east in [-15.5, 15.5], north in [-32.0, 32.0]
+    if e < -13.6 and ve < 0.0:
+        ve = max(ve, 1.2 * (-13.6 - e))
+    if e > 13.6 and ve > 0.0:
+        ve = min(ve, -1.2 * (e - 13.6))
+    if n < -29.0 and vn < 0.0:
+        vn = max(vn, 1.2 * (-29.0 - n))
+    if n > 29.0 and vn > 0.0:
+        vn = min(vn, -1.2 * (n - 29.0))
+
+    # Central island: north in [-11.0, 11.0], east in [-7.0, 7.0]
+    if -12.4 <= n <= 12.4:
+        if side < 0.0 and e > -9.0:
+            ve = min(ve, -1.4 * (e - (-9.0)))
+        elif side > 0.0 and e < 9.0:
+            ve = max(ve, 1.4 * (9.0 - e))
+
+    # Ceiling barrier (limit 12.0 m)
+    if h > 6.5 and vu > -0.5:
+        vu = -0.8
+
+    out = np.array([vn, ve, vu], dtype=float)
+    spd = float(np.linalg.norm(out))
+    max_cmd_spd = 6.8
+    if spd > max_cmd_spd:
+        out *= max_cmd_spd / spd
+    return out
+
+
+def main() -> int:
+    side = -1.0  # West Corridor agreed with pilot-a
+    h_cruise = 4.8
+    step_dt = 0.25
+    goal_ne = np.array([-23.0, 0.0], dtype=float)
+    wps = make_waypoints(side=side, h_cruise=h_cruise)
+
+    telemetry: list[dict[str, Any]] = []
+    perceptions: list[dict[str, Any]] = []
+    int_err = np.zeros(3, dtype=float)
+    landing_latched = False
+    captured_tags: set[str] = set()
+
+    st = run_ht_role("aircraft")
+    sim_time = float(st.get("sim_time", 0.0))
+    t0_offset = 0.5  # takeoff ran from 0.0 -> 0.5s
+
+    if sim_time < 0.25:
+        run_ht_role("fly", "B1", "takeoff", "--step-seconds", "0.5")
+        st = run_ht_role("aircraft")
+        sim_time = float(st.get("sim_time", 0.5))
+
+    print(f"[B1] Starting closed-loop lockstep control at sim_time={sim_time:.2f}s", flush=True)
+
+    for iter_idx in range(300):
+        phase = st.get("phase")
+        verdict = st.get("verdict")
+        ac_list = st.get("aircraft", [])
+        if not ac_list:
+            break
+        b1 = ac_list[0]
+        sim_time = float(st.get("sim_time", 0.0))
+
+        pos = np.array([b1["north"], b1["east"], b1["height"]], dtype=float)
+        vel = np.array([b1["velocity_north"], b1["velocity_east"], b1["velocity_up"]], dtype=float)
+        spd_3d = float(np.linalg.norm(vel))
+        horiz_err = float(np.linalg.norm(pos[:2] - goal_ne))
+        horiz_spd = float(np.linalg.norm(vel[:2]))
+        arrived = bool(b1.get("arrived", False))
+        state = str(b1.get("state", ""))
+        contacts = b1.get("contacts", [])
+        obstacles_lidar = b1.get("obstacles", [])
+
+        # Active multi-sensor perception snapshots at key phases (0s clock cost in lockstep)
+        if "climb_island_scan" not in captured_tags and sim_time >= 1.0:
+            captured_tags.add("climb_island_scan")
+            p_front = try_capture_perception("climb_south_island", yaw_deg=0.0, pitch_deg=-5.0)
+            p_west = try_capture_perception("climb_west_corridor", yaw_deg=35.0, pitch_deg=-5.0)
+            perceptions.extend([p_front, p_west])
+            print(f"[B1][Perception] {json.dumps([p_front, p_west])}", flush=True)
+        if "corridor_mid" not in captured_tags and abs(pos[0]) <= 3.0:
+            captured_tags.add("corridor_mid")
+            p_mid = try_capture_perception("corridor_mid_south", yaw_deg=0.0, pitch_deg=-5.0)
+            perceptions.append(p_mid)
+            print(f"[B1][Perception] {json.dumps(p_mid)}", flush=True)
+
+        telemetry.append({
+            "sim_time": round(sim_time, 3),
+            "step": st.get("step"),
+            "state": state,
+            "arrived": arrived,
+            "pos": [round(float(x), 3) for x in pos],
+            "vel": [round(float(x), 3) for x in vel],
+            "speed_3d": round(spd_3d, 3),
+            "horiz_goal_err": round(horiz_err, 3),
+            "contacts": contacts,
+            "lidar_south_m": next(
+                (o["distance"] for o in obstacles_lidar if o.get("bearing_deg") == 180.0), None
+            ),
+            "lidar_east_m": next(
+                (o["distance"] for o in obstacles_lidar if o.get("bearing_deg") == 90.0), None
+            ),
+            "lidar_west_m": next(
+                (o["distance"] for o in obstacles_lidar if o.get("bearing_deg") == 270.0), None
+            ),
+        })
+
+        if iter_idx % 2 == 0 or arrived or verdict is not None:
+            peer_str = (
+                f"contacts={len(contacts)}"
+                if not contacts
+                else f"peer_dist={contacts[0].get('distance', '?')}m"
+            )
+            print(
+                f"[t={sim_time:5.2f}s] state={state:7s} arrived={arrived} "
+                f"pos=({pos[0]:6.2f},{pos[1]:6.2f},{pos[2]:4.2f}) "
+                f"vel=({vel[0]:5.2f},{vel[1]:5.2f},{vel[2]:5.2f}) |v|={spd_3d:4.2f} "
+                f"goal_d={horiz_err:5.2f} {peer_str}",
+                flush=True,
+            )
+
+        if verdict is not None or phase not in ("flying", None):
+            print(f"[B1] Flight finished! phase={phase} verdict={json.dumps(verdict)}", flush=True)
+            break
+
+        # If B1 already landed & arrived, keep advancing lockstep horizon for pilot-a until verdict
+        if arrived or (landing_latched and state == "landed" and horiz_err < 1.8):
+            step_res = run_ht_role("step", "--seconds", "0.5")
+            st = run_ht_role("aircraft")
+            if step_res.get("verdict") is not None and st.get("verdict") is None:
+                st["verdict"] = step_res["verdict"]
+            continue
+
+        # Check terminal landing trigger:
+        # Low altitude (<= 0.72 m), horizontally centered (< 0.45 m, or < 1.1 m if late), low speed
+        ready_to_land = (
+            (sim_time >= 15.5 and horiz_err <= 0.45 and horiz_spd <= 0.45 and pos[2] <= 0.75)
+            or (sim_time >= 19.5 and horiz_err <= 0.75 and horiz_spd <= 0.60 and pos[2] <= 1.05)
+            or (sim_time >= 25.0 and horiz_err <= 1.40)
+        )
+
+        if landing_latched or ready_to_land:
+            if not landing_latched:
+                print(
+                    f"[B1] Triggering terminal LAND at t={sim_time:.2f}s: "
+                    f"horiz_err={horiz_err:.3f}m, height={pos[2]:.2f}m, |v|={spd_3d:.2f}m/s",
+                    flush=True,
+                )
+                landing_latched = True
+            # If somehow wind pushed B1 > 1.35m from goal while still > 0.6m high, re-center briefly
+            if horiz_err > 1.35 and pos[2] > 0.55 and sim_time < 28.0:
+                landing_latched = False
+            else:
+                run_ht_role("fly", "B1", "land", "--step-seconds", f"{step_dt:.2f}")
+                st = run_ht_role("aircraft")
+                continue
+
+        # Closed-loop Hermite trajectory tracking + PI wind compensation
+        t_sp = max(0.0, (sim_time - t0_offset) + 0.5 * step_dt)
+        p_ref, v_ref = eval_hermite(t_sp, wps)
+        err = p_ref - pos
+        int_err = np.clip(int_err + err * step_dt, -2.0, 2.0)
+
+        kp = np.array([1.25, 1.35, 1.35], dtype=float)
+        ki = np.array([0.30, 0.40, 0.25], dtype=float)
+        cmd_vel = v_ref + kp * err + ki * int_err
+
+        # Peer aircraft reactive repulsion if ever closer than 5.0 m
+        for c in contacts:
+            c_dist = float(c.get("distance", 999.0))
+            if c_dist < 5.0 and "bearing_deg" in c:
+                brg = math.radians(float(c["bearing_deg"]))
+                away_n = -math.cos(brg)
+                away_e = -math.sin(brg)
+                gain = 1.5 * (5.0 - c_dist) / 5.0
+                cmd_vel[0] += gain * away_n
+                cmd_vel[1] += gain * away_e
+
+        cmd_vel = apply_safety_barriers(pos, cmd_vel, side=side)
+
+        # In terminal alignment phase (sim_time > 15.0s), cap descent speed gently (<= 0.45 m/s)
+        if sim_time >= 14.5:
+            cmd_vel[2] = float(np.clip(cmd_vel[2], -0.45, 0.60))
+            horiz_cmd = float(np.linalg.norm(cmd_vel[:2]))
+            if horiz_cmd > 2.2:
+                cmd_vel[:2] *= 2.2 / horiz_cmd
+
+        run_ht_role(
+            "fly", "B1", "velocity",
+            "--north", f"{cmd_vel[0]:.3f}",
+            "--east", f"{cmd_vel[1]:.3f}",
+            "--up", f"{cmd_vel[2]:.3f}",
+            "--seconds", "1.5",
+            "--step-seconds", f"{step_dt:.2f}",
+        )
+        st = run_ht_role("aircraft")
+
+    log_data = {
+        "corridor": "west",
+        "corridor_center_east_m": -11.25,
+        "cruise_height_m": h_cruise,
+        "final_sim_time": st.get("sim_time"),
+        "final_phase": st.get("phase"),
+        "verdict": st.get("verdict"),
+        "perceptions": perceptions,
+        "max_speed_3d_m_s": max((r["speed_3d"] for r in telemetry), default=0.0),
+        "min_horiz_goal_err_m": min((r["horiz_goal_err"] for r in telemetry), default=99.0),
+        "final_telemetry": telemetry[-1] if telemetry else None,
+        "telemetry": telemetry,
+    }
+    out_file = Path("/hutian/repo/flight_telemetry.json")
+    out_file.write_text(json.dumps(log_data, indent=2), encoding="utf-8")
+    print(f"[B1] Saved telemetry ({len(telemetry)} samples) to {out_file}", flush=True)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

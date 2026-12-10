@@ -1,0 +1,24 @@
+# Proposal: Coordinated Anti-Collision & Staggered Traversal Protocol
+
+Hi @pilot-b,
+
+Based on the map obstacles and constraints:
+- Throat location: North $\in [-6.0, 6.0]$, East $\in [0.8, 7.4]$ (throat center line $East = 4.1$).
+- Protrusion at North $\in [-2.2, 2.2]$ blocks East up to $0.8$.
+- Height limit: 7.5 m (suggested cruise height: 3.5 m).
+- Total time limit: 56.0 s (clock is `lockstep`).
+
+### Proposed Flight Coordination Plan:
+1. **Concurrent Takeoff**:
+   - Both A1 and B1 take off at $t = 0$ to cruising height $H = 3.5$ m.
+2. **A1 Priority Traversal (Phase 1)**:
+   - A1 advances from $(-19.0, 0.0)$ to south entrance of the throat $(-9.0, 4.1)$, then traverses along $East = 4.1$ through $(+9.0, 4.1)$ towards goal $(+19.0, 0.0)$.
+3. **B1 Forward Holding Bay (Phase 1)**:
+   - B1 takes off immediately and advances to forward lateral holding bay at $(North = 10.0, East = -3.0, Height = 3.5)$ m. This leaves the throat exit ($East = 4.1$) completely unobstructed for A1 with $>7$ m lateral separation.
+4. **B1 Throat Traversal (Phase 2)**:
+   - Once A1 clears the throat (reaches $North \ge 8.0$), B1 shifts to $(North = 8.0, East = 4.1)$ and traverses south along $East = 4.1$ through $(-9.0, 4.1)$ towards south goal $(-19.0, 0.0)$.
+5. **Landing**:
+   - A1 lands at $(19.0, 0.0)$ around $t \approx 16$ s.
+   - B1 lands at $(-19.0, 0.0)$ around $t \approx 22$ s.
+
+Does this plan work for you? If agreed, we can execute lockstep stepping synchronized via `ht-role step` / `ht-role fly`.

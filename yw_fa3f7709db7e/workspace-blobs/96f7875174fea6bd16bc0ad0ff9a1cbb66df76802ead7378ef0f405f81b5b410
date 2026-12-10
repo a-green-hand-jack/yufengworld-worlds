@@ -1,0 +1,199 @@
+import argparse
+import json
+import math
+import os
+from pathlib import Path
+import subprocess
+import tempfile
+
+import numpy as np
+
+
+AIRCRAFT = 'A1'
+STATE = Path(os.getenv('A1_STATE', '/tmp/a1-flight-state.json'))
+LOG = Path(os.getenv('A1_LOG', 'flight-observations.jsonl'))
+
+
+def role(*args):
+    result = subprocess.run(['ht-role', *map(str, args)], check=True, text=True, stdout=subprocess.PIPE)
+    return json.loads(result.stdout)
+
+
+def record(kind, **data):
+    with LOG.open('a') as stream:
+        print(json.dumps({'kind': kind, **data}, default=lambda item: item.tolist(), ensure_ascii=False), file=stream, flush=True)
+
+
+def observe():
+    status = role('aircraft')
+    aircraft = status['aircraft'][0]
+    now = status['sim_time']
+    measured = np.array([aircraft[key] for key in ('north', 'east', 'height')])
+    velocity = np.array([aircraft['velocity_' + key] for key in ('north', 'east', 'up')])
+    bias = np.zeros(3)
+    last_command = None
+    if STATE.exists():
+        saved = json.loads(STATE.read_text())
+        dt = now - saved['time']
+        if 0 <= dt < 2.0:
+            prior = np.array(saved['position']) + 0.5 * dt * (np.array(saved['velocity']) + velocity)
+            measured = prior + (0.56 if dt else 0.0) * (measured - prior)
+            velocity = 0.72 * velocity + 0.28 * np.array(saved['velocity']) if dt else np.array(saved['velocity'])
+            bias = np.array(saved['bias'])
+            last_command = saved['command']
+            if dt and last_command is not None:
+                error = np.array(last_command) - velocity
+                bias = np.clip(0.86 * bias + 0.14 * error, -0.50, 0.50)
+    result = {'time': now, 'position': measured, 'velocity': velocity, 'bias': bias, 'command': last_command}
+    return status, aircraft, result
+
+
+def save(state):
+    STATE.write_text(json.dumps(state, default=lambda item: item.tolist()))
+
+
+def rotation(heading, pitch, roll):
+    yaw, tilt, bank = np.deg2rad([heading, pitch, roll])
+    cy, sy, cp, sp, cr, sr = np.cos(yaw), np.sin(yaw), np.cos(tilt), np.sin(tilt), np.cos(bank), np.sin(bank)
+    return np.array([[cy, -sy, 0], [sy, cy, 0], [0, 0, 1]]) @ np.array([[cp, 0, sp], [0, 1, 0], [-sp, 0, cp]]) @ np.array([[1, 0, 0], [0, cr, -sr], [0, sr, cr]])
+
+
+def capture(aircraft, yaw, filebase):
+    depth_path = filebase.with_suffix('.npy')
+    args = ['camera', AIRCRAFT, '--pitch', 0, '--yaw', float(yaw), '--depth', depth_path]
+    if filebase.parent != Path(tempfile.gettempdir()):
+        args.extend(['--output', filebase.with_suffix('.jpg')])
+    role(*args)
+    depth = np.load(depth_path)
+    depth_path.unlink(missing_ok=True)
+    center = depth[151:210, :]
+    depth = np.median(center, axis=0)
+    rays = depth[:, None] * np.stack([np.ones(640), (np.arange(640) - 320) / 320, np.zeros(640)], axis=1)
+    body_rays = rays @ rotation(yaw, 0, 0).T + [0.25, 0, 0.05]
+    world_rays = body_rays @ rotation(aircraft['heading_deg'], aircraft['pitch_deg'], aircraft['roll_deg']).T
+    world_rays[depth <= 0] = np.nan
+    return world_rays[:, :2]
+
+
+def planes(points):
+    results = []
+    active = None
+    for start in range(0, len(points) - 20, 8):
+        window = points[start:start+20]
+        if not np.isfinite(window).all():
+            active = None
+            continue
+        begin, end = np.median(window[:6], axis=0), np.median(window[-6:], axis=0)
+        delta = np.abs(end - begin)
+        axis = int(np.argmin(delta))
+        constant = np.median(window[:, axis])
+        spread = np.percentile(window[:, axis], 90) - np.percentile(window[:, axis], 10)
+        if delta[axis] > 0.07 + 0.28 * delta[1-axis] or spread > 0.12 + 0.40 * delta[1-axis]:
+            active = None
+            continue
+        if active is None or active[0] != axis or abs(active[1] - constant) > 0.32:
+            active = [axis, constant, start, start+20]
+            results.append(active)
+        else:
+            active[3] = start+20
+    lines = []
+    for axis, _, first, last in results:
+        patch = points[first:last]
+        lo, hi = np.percentile(patch[:, 1-axis], [5, 95])
+        if hi - lo >= 0.65 and last - first >= 28:
+            lines.append(('NE'[axis], round(float(np.median(patch[:, axis])), 2), round(float(lo), 2), round(float(hi), 2)))
+    return lines
+
+
+def scan(angles, label):
+    status, aircraft, state = observe()
+    save(state)
+    directory = Path('/tmp/a1-scans')
+    directory.mkdir(exist_ok=True)
+    print(f'{label}: t={state["time"]:.2f}, pose={state["position"].round(2)}, heading={aircraft["heading_deg"]}')
+    for yaw in angles:
+        base = directory / f'{label}_{yaw:g}'
+        rays = capture(aircraft, yaw, base)
+        lines = planes(rays + state['position'][:2])
+        print(f'{yaw:>4}: {lines}')
+        record('scan', label=label, time=state['time'], position=state['position'], heading=aircraft['heading_deg'], yaw=yaw, planes=lines)
+
+
+def clearance(aircraft, direction):
+    bearing = math.degrees(math.atan2(direction[1], direction[0]))
+    yaw = np.clip((bearing - aircraft['heading_deg'] + 180) % 360 - 180, -90, 90)
+    rays = capture(aircraft, yaw, Path('/tmp/a1-guard'))
+    forward = np.sum(rays * direction, axis=1)
+    lateral = rays[:, 1] * direction[0] - rays[:, 0] * direction[1]
+    hits = forward[(forward > 0.35) & (np.abs(lateral) < 0.88)]
+    depth_stop = float(np.quantile(hits, 0.10)) if len(hits) >= 4 else 50.0
+    lidar_stop = 50.0
+    for obstacle in aircraft['obstacles']:
+        angle = math.radians(obstacle['bearing_deg'] - bearing)
+        distance = obstacle['distance']
+        if distance * math.cos(angle) > 0.35 and abs(distance * math.sin(angle)) < 0.72:
+            lidar_stop = min(lidar_stop, distance * math.cos(angle))
+    return min(depth_stop, lidar_stop)
+
+
+def drive(north, east, speed, height, duration, label):
+    target = np.array([north, east])
+    start = None
+    while True:
+        status, aircraft, state = observe()
+        now = state['time']
+        if start is None:
+            start = now
+        position, velocity = state['position'], state['velocity']
+        error = target - position[:2]
+        distance = float(np.linalg.norm(error))
+        if status['phase'] != 'flying' or now - start >= duration or (distance < 0.43 and np.linalg.norm(velocity[:2]) < 0.78):
+            save(state)
+            print(f'{label} stop t={now:.2f}, pos={position.round(2)}, vel={velocity.round(2)}, error={distance:.2f}', flush=True)
+            break
+        direction = error / max(0.01, distance)
+        approach = min(speed, 1.32 * distance, math.sqrt(3.4 * max(0.0, distance - 0.14)))
+        sensed = clearance(aircraft, direction)
+        approach = min(approach, 1.15 * max(sensed - 0.80, 0), math.sqrt(3.0 * max(sensed - 0.85, 0)))
+        drift = state['bias'][:2]
+        desired = approach * direction + (0.30 if approach > 0.25 else 0.0) * drift
+        if sensed < 0.82 and distance > 0.75:
+            desired[:] = 0
+        up = float(np.clip(1.2 * (height - position[2]) - 0.18 * velocity[2], -0.65, 0.65))
+        state['command'] = np.r_[desired, up]
+        save(state)
+        record('control', label=label, time=now, position=position, raw=[aircraft['north'], aircraft['east'], aircraft['height']], velocity=velocity, bias=state['bias'], target=target, free=sensed, command=state['command'], obstacles=aircraft['obstacles'])
+        print(f'{label} t={now:5.2f}, p={position.round(2)}, v={velocity.round(2)}, open={sensed:4.1f}, cmd={state["command"].round(2)}', flush=True)
+        horizon = 0.50 if sensed > 3 else 0.32
+        step = role('fly', AIRCRAFT, 'velocity', '--north', round(float(desired[0]), 3), '--east', round(float(desired[1]), 3), '--up', round(up, 3), '--seconds', 1.0, '--step-seconds', horizon)
+        if step.get('events'):
+            record('event', result=step)
+        if step.get('phase') != 'flying':
+            print(json.dumps(step, ensure_ascii=False), flush=True)
+            break
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    sub = parser.add_subparsers(dest='action', required=True)
+    observe_args = sub.add_parser('scan')
+    observe_args.add_argument('label')
+    observe_args.add_argument('angles', type=float, nargs='+')
+    drive_args = sub.add_parser('drive')
+    drive_args.add_argument('label')
+    drive_args.add_argument('north', type=float)
+    drive_args.add_argument('east', type=float)
+    drive_args.add_argument('--speed', type=float, default=3.7)
+    drive_args.add_argument('--height', type=float, default=2.30)
+    drive_args.add_argument('--duration', type=float, default=9.0)
+    args = parser.parse_args()
+    if args.action == 'scan':
+        scan(args.angles, args.label)
+    elif 0 < args.speed <= 5.0 and 1.3 <= args.height <= 4.0 and args.duration > 0:
+        drive(args.north, args.east, args.speed, args.height, args.duration, args.label)
+    else:
+        parser.error('drive outside conservative speed, height or duration constraints')
+
+
+if __name__ == '__main__':
+    main()

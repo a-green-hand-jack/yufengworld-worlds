@@ -1,0 +1,9 @@
+import sys,json,subprocess
+def state():
+    d=json.loads(subprocess.run(['ht-role','aircraft'],capture_output=True,text=True).stdout)
+    return d
+if __name__=='__main__':
+    d=state(); a=d['aircraft'][0]
+    print('t',d['sim_time'],'step',d['step'],a['state'],'N',a['north'],'E',a['east'],'H',a['height'],'hdg',a['heading_deg'],'v',a['velocity_north'],a['velocity_east'],a['velocity_up'],'cmd',(a['command'] or {}).get('action'),(a['command'] or {}).get('status'),'verdict',d['verdict'])
+    print('contacts',a['contacts'])
+    print(' '.join(f"{int(o['bearing_deg'])}:{o['distance']}/{o['rises_to']}" for o in a['obstacles']))

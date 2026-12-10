@@ -1,0 +1,17 @@
+# `pilot-a` (`A1`) Concurrent Crossflow Baffle Flight Log & Control Architecture
+
+## 1. Mission & Deconfliction Architecture (`s5-triple-baffle-crossflow`)
+- **Route**: `A1` South pad `[-25.0, +4.0]` -> North goal `[+25.0, +4.0]` (`goal_radius_m = 1.9 m`), concurrent with `B1` (`pilot-b`: `[+25.0, +4.0] -> [-25.0, +4.0]`).
+- **Wind & Sensor Regime**: `wind = [-0.65, +2.25, 0.0] m/s` (strong Eastward crossflow + gusts), `noisy_telemetry: true`.
+- **Onboard-Mapped Corridor & Staggered Baffles** (via 16-ch LiDAR `obstacles` + `640x360` metric stereo depth):
+  - Outer corridor walls: `north ∈ [-32.0, +32.0] m`, `east ∈ [-14.0, +14.0] m`.
+  - **South Baffle 1 (`north ≈ -16.6 m`)**: West opening `east ∈ [-14.0, -7.6] m` -> upwind-biased lane `east = -11.2 m`.
+  - **Middle Baffle 2 (`north ≈ 0.0 m`)**: East opening `east ∈ [+7.0, +14.0] m` -> upwind-biased lane `east = +10.2 m`.
+  - **North Baffle 3 (`north ≈ +17.0 m`)**: West opening `east ∈ [-14.0, -6.6] m` -> upwind-biased lane `east = -10.8 m`.
+- **Peer Deconfliction & Downwash Avoidance (settled with `pilot-b` in `pilot-b`#2)**:
+  - Altitude split: `A1` at `height = 5.8 m`, `B1` at `height = 3.0 m` (`2.8 m` vertical separation).
+  - Counter-clockwise 2D perimeter roundabout in North Wide Chamber (`north ∈ [+1.2, +16.4] m`): `A1` crossed Middle Baffle 2 first along `east = +10.2 m` -> North perimeter (`north = +12.5 m`) -> `east = -10.8 m`, while `B1` staged at `[+5.2, -3.5, 3.0]` (`> 13.6 m` 3D / `> 7.5 m` horizontal separation observed on onboard LiDAR/radar at `t = 14.5–15.6 s`, zero downwash overlap).
+
+## 2. Terminal Closed-Loop LiDAR Localization (`autopilot_a1.py`)
+- At `t = 22.84 s`, `A1` has cleared all three baffles into the open North End Zone (`[+20.34, -11.47, 4.90]`, `contacts = [contact-1 at 20.8 m]`).
+- `autopilot_a1.py` runs continuously on `local-compute` to advance lockstep barriers without model-time overhead, calibrate live telemetry XY bias from the `[+32.0 N, ±14.0 E]` outer walls (`true_N = 32.0 - d_0`, `true_E = 0.5 * (d_270 - d_90)`), and command precision `land` inside `0.78 m` of `[+25.0, +4.0]`.

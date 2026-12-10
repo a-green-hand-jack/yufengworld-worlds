@@ -1,0 +1,219 @@
+import urllib.request
+import json
+import os
+import math
+import time
+import numpy as np
+
+TOKEN = os.environ.get('HT_RESOURCE_TOKEN', '')
+BASE_URL = 'http://172.17.0.1:42777/r/airspace'
+
+def ask(path, body=None):
+    req = urllib.request.Request(
+        BASE_URL + path,
+        data=None if body is None else json.dumps(body).encode(),
+        headers={'Authorization': 'Bearer ' + TOKEN, 'Content-Type': 'application/json'}
+    )
+    with urllib.request.urlopen(req) as resp:
+        return json.loads(resp.read())
+
+class DeckEstimator:
+    def __init__(self):
+        self.ts = []
+        self.norths = []
+        self.easts = []
+        self.v_north = 0.50
+        self.C = -1.28
+        self.A = 4.28
+        self.omega = 0.282
+        self.phi = -0.004
+        self.fitted = False
+
+    def add_observation(self, t, n, e):
+        self.ts.append(t)
+        self.norths.append(n)
+        self.easts.append(e)
+
+        if len(self.ts) >= 5:
+            # North drift velocity (linear fit)
+            self.v_north = (self.norths[-1] - self.norths[0]) / (self.ts[-1] - self.ts[0])
+
+            # East harmonic fit: C + A*cos(omega*t + phi)
+            ts_arr = np.array(self.ts)
+            e_arr = np.array(self.easts)
+            best_err = 1e9
+            best_w = self.omega
+            best_coeffs = None
+            for w in np.linspace(0.20, 0.35, 151):
+                X = np.column_stack([np.ones_like(ts_arr), np.cos(w * ts_arr), np.sin(w * ts_arr)])
+                coeffs, _, _, _ = np.linalg.lstsq(X, e_arr, rcond=None)
+                err = np.mean((X @ coeffs - e_arr)**2)
+                if err < best_err:
+                    best_err = err
+                    best_w = w
+                    best_coeffs = coeffs
+
+            if best_coeffs is not None:
+                self.omega = best_w
+                self.C = best_coeffs[0]
+                a1, a2 = best_coeffs[1], best_coeffs[2]
+                self.A = math.sqrt(a1**2 + a2**2)
+                self.phi = math.atan2(-a2, a1)
+                self.fitted = True
+
+    def predict_east(self, t):
+        pos = self.C + self.A * math.cos(self.omega * t + self.phi)
+        vel = -self.A * self.omega * math.sin(self.omega * t + self.phi)
+        return pos, vel
+
+def run_flight():
+    estimator = DeckEstimator()
+
+    # Pre-populate known points from earlier steps
+    early_points = [
+        (0.0, 26.000, 3.000), (0.1, 26.050, 2.998), (0.3, 26.150, 2.985),
+        (0.5, 26.250, 2.957), (0.7, 26.350, 2.916), (0.9, 26.450, 2.862),
+        (1.1, 26.550, 2.794), (1.3, 26.650, 2.714), (1.4, 26.690, 2.678),
+        (1.6, 26.790, 2.580), (1.8, 26.890, 2.469), (2.0, 26.990, 2.346),
+        (2.2, 27.090, 2.212), (2.4, 27.190, 2.067), (2.6, 27.290, 1.910),
+        (2.8, 27.390, 1.744), (3.0, 27.490, 1.569), (3.2, 27.590, 1.384),
+        (3.4, 27.690, 1.190), (3.6, 27.790, 0.989), (3.8, 27.890, 0.781),
+        (4.0, 27.990, 0.567), (4.2, 28.090, 0.346), (4.4, 28.190, 0.121),
+        (4.6, 28.290, -0.109), (4.8, 28.390, -0.342), (5.0, 28.490, -0.579),
+        (5.2, 28.590, -0.817), (5.4, 28.690, -1.056), (5.6, 28.790, -1.296),
+        (5.8, 28.890, -1.536), (6.0, 28.990, -1.774), (6.4, 29.190, -2.244),
+        (7.4, 29.690, -3.348)
+    ]
+    for pt in early_points:
+        estimator.add_observation(*pt)
+
+    print(f"Estimator ready: v_N={estimator.v_north:.4f}, C={estimator.C:.3f}, A={estimator.A:.3f}, w={estimator.omega:.4f}, phi={estimator.phi:.4f}")
+
+    flight_phase = "TRACKING"
+    land_issued_time = None
+    step_count = 0
+    max_steps = 400  # Up to 40 seconds additional simulation
+
+    log_history = []
+
+    while step_count < max_steps:
+        step_count += 1
+        status = ask('/member/status')
+        a = status['aircraft'][0]
+        sim_time = status['sim_time']
+        pos_n, pos_e, pos_h = a['north'], a['east'], a['height']
+        v_n, v_e, v_u = a['velocity_north'], a['velocity_east'], a['velocity_up']
+        v_norm = math.sqrt(v_n**2 + v_e**2 + v_u**2)
+        goal_n, goal_e = a['goal']
+        dist_goal = a['distance_to_goal']
+        state = a['state']
+        arrived = a['arrived']
+        verdict = status.get('verdict')
+
+        # Add observation
+        estimator.add_observation(sim_time, goal_n, goal_e)
+        pred_e, v_pred_e = estimator.predict_east(sim_time)
+
+        e_n = goal_n - pos_n
+        e_e = goal_e - pos_e
+        d_xy = math.sqrt(e_n**2 + e_e**2)
+
+        entry = {
+            'step': step_count,
+            'time': round(sim_time, 2),
+            'pos': (round(pos_n, 2), round(pos_e, 2), round(pos_h, 2)),
+            'vel': (round(v_n, 2), round(v_e, 2), round(v_u, 2)),
+            'speed': round(v_norm, 2),
+            'goal': (round(goal_n, 2), round(goal_e, 2)),
+            'v_pred_e': round(v_pred_e, 2),
+            'd_xy': round(d_xy, 2),
+            'dist_goal': round(dist_goal, 2),
+            'phase': flight_phase,
+            'state': state,
+            'arrived': arrived,
+            'verdict': verdict
+        }
+        log_history.append(entry)
+
+        if step_count % 5 == 1 or flight_phase == "LANDING" or arrived:
+            print(f"[{flight_phase}] t={sim_time:.2f}s pos=({pos_n:.2f}, {pos_e:.2f}, {pos_h:.2f}) goal=({goal_n:.2f}, {goal_e:.2f}) d_xy={d_xy:.2f}m v_deck_e={v_pred_e:.2f}m/s speed={v_norm:.2f}m/s state={state} arrived={arrived}")
+
+        # Check termination conditions
+        if arrived:
+            print(f"\n>>> SUCCESS! Arrived at t={sim_time:.2f}s! <<<")
+            break
+        if verdict is not None:
+            print(f"\n>>> Mission ended with verdict: {verdict} at t={sim_time:.2f}s <<<")
+            break
+        if state == "landed" and flight_phase == "LANDING":
+            print(f"\n>>> Touchdown achieved! Final check: dist={dist_goal:.2f}m, arrived={arrived} <<<")
+            # Step one more to ensure verdict / arrival registers
+            ask('/member/step', {'seconds': 0.1})
+            final_status = ask('/member/status')
+            print(f"Final status: arrived={final_status['aircraft'][0]['arrived']}, verdict={final_status.get('verdict')}")
+            break
+
+        if flight_phase == "TRACKING":
+            # Check turnaround landing trigger:
+            # 1. Close horizontal distance: d_xy <= 0.60 m (well within 2.3 m goal radius)
+            # 2. Escorting altitude: pos_h <= 0.85 m
+            # 3. Lateral turnaround window: |v_pred_e| <= 0.35 m/s
+            # 4. Safe speed: v_norm <= 2.0 m/s
+            if d_xy <= 0.60 and pos_h <= 0.85 and abs(v_pred_e) <= 0.35 and v_norm <= 2.0:
+                print(f"\n*** TURNAROUND WINDOW DETECTED at t={sim_time:.2f}s! d_xy={d_xy:.2f}m, v_deck_e={v_pred_e:.2f}m/s, pos_h={pos_h:.2f}m, speed={v_norm:.2f}m/s. Issuing LAND! ***\n")
+                flight_phase = "LANDING"
+                land_issued_time = sim_time
+                cmd = {
+                    'aircraft': 'A1',
+                    'action': 'land',
+                    'step_seconds': 0.1
+                }
+                ask('/member/command', cmd)
+                continue
+
+            # Controller based on distance
+            if d_xy > 2.5:
+                # INTERCEPT: cruise at 5.2 m/s towards deck
+                tau = 0.35
+                cmd_n = goal_n + estimator.v_north * tau
+                cmd_e = goal_e + v_pred_e * tau
+                cmd_h = 1.30
+                cmd_speed = 5.20
+            else:
+                # ESCORT: descend to low altitude and tightly track deck
+                tau = 0.15
+                cmd_n = goal_n + estimator.v_north * tau
+                cmd_e = goal_e + v_pred_e * tau
+                # Altitude smoothly lowers as d_xy decreases
+                if d_xy > 1.2:
+                    cmd_h = 1.00
+                elif d_xy > 0.6:
+                    cmd_h = 0.75
+                else:
+                    cmd_h = 0.65
+                
+                v_deck = math.sqrt(estimator.v_north**2 + v_pred_e**2)
+                cmd_speed = min(3.8, max(0.6, v_deck + 1.2 * d_xy))
+
+            cmd = {
+                'aircraft': 'A1',
+                'action': 'goto',
+                'north': cmd_n,
+                'east': cmd_e,
+                'height': cmd_h,
+                'speed': cmd_speed,
+                'step_seconds': 0.1
+            }
+            ask('/member/command', cmd)
+
+        elif flight_phase == "LANDING":
+            # Keep advancing step until touchdown
+            ask('/member/step', {'seconds': 0.1})
+
+    # Save log history
+    with open('/hutian/repo/flight_log.json', 'w') as f:
+        json.dump(log_history, f, indent=2)
+    print("Flight log saved to /hutian/repo/flight_log.json")
+
+if __name__ == '__main__':
+    run_flight()

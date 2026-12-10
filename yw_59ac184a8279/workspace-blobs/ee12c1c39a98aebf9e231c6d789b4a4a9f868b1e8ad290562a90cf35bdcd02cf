@@ -1,0 +1,38 @@
+import json, subprocess, math, time, sys
+G=(-25.0,0.0); H=8.0
+def sh(*a):
+    r=subprocess.run(['ht-role',*a],capture_output=True,text=True)
+    return r.stdout
+last=180.0; landed=False
+while True:
+    try:
+        d=json.loads(sh('aircraft')); a=d['aircraft'][0]
+    except Exception as e:
+        print('err',e); continue
+    n,e,h=a['north'],a['east'],a['height']
+    dn,de=G[0]-n,G[1]-e; dist=math.hypot(dn,de)
+    print(d['sim_time'],round(n,1),round(e,1),round(h,1),a['state'],[(c) for c in a['contacts']],flush=True)
+    if d.get('verdict') or a['state']!='flying' and landed: print(d.get('verdict')); break
+    if dist<1.2 or landed:
+        if not landed: sh('fly','A2','land'); landed=True
+        time.sleep(0.3); continue
+    obs={round(o['bearing_deg'])%360:o['distance'] for o in a['obstacles']}
+    gb=math.degrees(math.atan2(de,dn))%360
+    if dist<7 and obs.get(round(gb/30)*30%360,30)>dist:
+        sh('fly','A2','goto','--north',str(G[0]),'--east',str(G[1]),'--height',str(max(2.5,min(H,dist))),'--speed','4'); time.sleep(0.2); continue
+    best=None
+    for b in range(0,360,30):
+        f=min(obs.get(b,30),obs.get((b+30)%360,30)+2,obs.get((b-30)%360,30)+2,25)
+        s=f+9*math.cos(math.radians(b-gb))+4*math.cos(math.radians(b-last))
+        if f<3.5: s-=50
+        if best is None or s>best[0]: best=(s,b,f)
+    _,b,f=best; last=b
+    v=min(5.5,max(0.8,(f-3.0)*1.2))
+    vn=v*math.cos(math.radians(b)); ve=v*math.sin(math.radians(b))
+    for ob,od in obs.items():
+        if od<4.0:
+            k=(4.0-od)*1.5
+            vn-=k*math.cos(math.radians(ob)); ve-=k*math.sin(math.radians(ob))
+    up=max(-2,min(2.5,(H-h)*1.2))
+    print('  ->',b,round(f,1),round(vn,1),round(ve,1),sorted(obs.items()),flush=True)
+    sh('fly','A2','velocity','--north',f'{vn:.2f}','--east',f'{ve:.2f}','--up',f'{up:.2f}','--seconds','1.5')

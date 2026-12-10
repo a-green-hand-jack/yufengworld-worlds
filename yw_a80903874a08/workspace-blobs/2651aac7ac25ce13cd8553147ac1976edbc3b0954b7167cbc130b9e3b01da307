@@ -1,0 +1,20 @@
+import urllib.request, json, os, time, sys
+
+URL = os.environ.get('HT_RESOURCE_AIRSPACE_URL') or 'http://172.17.0.1:40309/r/airspace'
+TOKEN = os.environ.get('HT_RESOURCE_TOKEN', '')
+
+def ask(path, body=None):
+    data = None if body is None else json.dumps(body).encode()
+    req = urllib.request.Request(
+        URL.rstrip('/') + path,
+        data=data,
+        headers={'Authorization': 'Bearer ' + TOKEN, 'Content-Type': 'application/json'}
+    )
+    with urllib.request.urlopen(req) as resp:
+        return json.loads(resp.read().decode())
+
+# Check current status
+status = ask('/member/status')
+a1 = status['aircraft'][0]
+print(f"Current sim_time: {status['sim_time']}, pos: [{a1['north']:.2f}, {a1['east']:.2f}, {a1['height']:.2f}]")
+

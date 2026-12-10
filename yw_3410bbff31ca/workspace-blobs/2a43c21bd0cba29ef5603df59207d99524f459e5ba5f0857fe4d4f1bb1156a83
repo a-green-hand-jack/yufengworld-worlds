@@ -1,0 +1,201 @@
+import json
+import os
+import subprocess
+import urllib.request
+import numpy as np
+
+url = subprocess.check_output(['ht-resource', 'url', 'airspace'], text=True).strip().rstrip('/')
+token = os.environ['HT_RESOURCE_TOKEN']
+opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+
+def api(path, body=None):
+    data = None if body is None else json.dumps(body).encode()
+    req = urllib.request.Request(
+        url + path,
+        data=data,
+        headers={'Authorization': f'Bearer {token}', 'Content-Type': 'application/json'},
+    )
+    with opener.open(req, timeout=30) as r:
+        return json.loads(r.read())
+
+
+def estimate_goal_pva(t_hist, g_hist, window=45):
+    t_now = t_hist[-1]
+    tw = t_hist[-window:] - t_now
+    gw = g_hist[-window:]
+    w = np.exp(tw / 0.35)
+    X = np.column_stack([np.ones_like(tw), tw, 0.5 * tw**2])
+    W = w[:, None]
+    coef, *_ = np.linalg.lstsq(X * W, gw * w, rcond=None)
+    return float(coef[0]), float(coef[1]), float(coef[2])
+
+
+def replay_observer(log, dt=0.02):
+    # Replay observer and integrators across steps 200..900 so state is warm & continuous
+    a200 = log[200]['aircraft'][0]
+    p_hat = np.array([a200['north'], a200['east'], a200['height']], dtype=float)
+    integ = np.zeros(2, dtype=float)
+    integ_z = 0.0
+    g_hist_t = [row['step'] * dt for row in log[:201]]
+    g_hist_n = [row['aircraft'][0]['goal'][0] for row in log[:201]]
+    g_hist_e = [row['aircraft'][0]['goal'][1] for row in log[:201]]
+
+    for idx in range(200, len(log)):
+        st = log[idx]
+        a = st['aircraft'][0]
+        p_meas = np.array([a['north'], a['east'], a['height']], dtype=float)
+        v_meas = np.array([a['velocity_north'], a['velocity_east'], a['velocity_up']], dtype=float)
+        if idx > 200:
+            p_hat = p_hat + v_meas * dt
+            p_hat = p_hat + 0.25 * (p_meas - p_hat)
+            p_hat = np.clip(p_hat, p_meas - 0.12, p_meas + 0.12)
+            g_hist_t.append(st['step'] * dt)
+            g_hist_n.append(a['goal'][0])
+            g_hist_e.append(a['goal'][1])
+
+        t_arr = np.array(g_hist_t[-45:])
+        pn, _, _ = estimate_goal_pva(t_arr, np.array(g_hist_n[-45:]))
+        pe, _, _ = estimate_goal_pva(t_arr, np.array(g_hist_e[-45:]))
+        ep = np.array([pn, pe]) - p_hat[:2]
+        dist = float(np.linalg.norm(ep))
+        if dist < 2.2 and idx < len(log) - 1:
+            integ = np.clip(integ + ep * dt, -1.5, 1.5)
+        alpha = np.clip((dist - 1.0) / 2.5, 0.0, 1.0)
+        h_ref = 1.15 + alpha * (2.40 - 1.15)
+        ez = h_ref - p_hat[2]
+        if abs(ez) < 0.6 and idx < len(log) - 1:
+            integ_z = float(np.clip(integ_z + ez * dt, -0.5, 0.5))
+
+    return p_hat, integ, integ_z, g_hist_t, g_hist_n, g_hist_e
+
+
+def main():
+    dt = 0.02
+    log = json.load(open('/tmp/phase2_log.json'))
+    st = api('/member/status')
+    assert st['step'] == log[-1]['step'], f"Unexpected step {st['step']} vs {log[-1]['step']}"
+
+    p_hat, integ, integ_z, g_hist_t, g_hist_n, g_hist_e = replay_observer(log, dt)
+    print(f"Warm observer at t={st['step']*dt:.2f}s: p_hat={np.round(p_hat,3)}, integ={np.round(integ,3)}, integ_z={integ_z:.3f}")
+
+    landing_triggered = False
+    for k in range(500):  # up to 10.0s (t = 18.00 -> 28.00s)
+        t = st['step'] * dt
+        a = st['aircraft'][0]
+        p_meas = np.array([a['north'], a['east'], a['height']], dtype=float)
+        v_meas = np.array([a['velocity_north'], a['velocity_east'], a['velocity_up']], dtype=float)
+        spd_meas = float(np.linalg.norm(v_meas))
+
+        if k > 0:
+            p_hat = p_hat + v_meas * dt
+            p_hat = p_hat + 0.25 * (p_meas - p_hat)
+            p_hat = np.clip(p_hat, p_meas - 0.12, p_meas + 0.12)
+
+        t_arr = np.array(g_hist_t[-45:])
+        pn, vn_g, an_g = estimate_goal_pva(t_arr, np.array(g_hist_n[-45:]))
+        pe, ve_g, ae_g = estimate_goal_pva(t_arr, np.array(g_hist_e[-45:]))
+        pg = np.array([pn, pe])
+        vg = np.array([vn_g, ve_g])
+        ag = np.array([an_g, ae_g])
+
+        horiz_err_raw = float(np.hypot(a['goal'][0] - p_meas[0], a['goal'][1] - p_meas[1]))
+
+        if not landing_triggered:
+            # Check landing window trigger
+            if t >= 24.45 and p_meas[2] <= 0.55 and horiz_err_raw <= 0.45 and spd_meas <= 1.25:
+                print(f">>> TRIGGERING LAND at t={t:.2f}s! pos={p_meas}, goal={a['goal']}, "
+                      f"err={horiz_err_raw:.3f}m, |v|={spd_meas:.3f}m/s, |vg|={np.linalg.norm(vg):.3f}m/s")
+                api('/member/command', {
+                    'aircraft': 'A1',
+                    'action': 'land',
+                    'step_seconds': dt,
+                })
+                landing_triggered = True
+            else:
+                # Small lead bias (+0.07m North) after t=24.0s to center touchdown during land settle
+                lead = np.array([0.07, 0.0]) if t >= 24.0 else np.zeros(2)
+                ep = (pg + lead) - p_hat[:2]
+                integ = np.clip(integ + ep * dt, -1.5, 1.5)
+                fb = 1.55 * ep + 0.35 * (vg - v_meas[:2]) + 0.55 * integ
+                fb_norm = float(np.linalg.norm(fb))
+                if fb_norm > 3.5:
+                    fb = fb * (3.5 / fb_norm)
+                v_horiz = vg + 0.35 * ag + fb
+
+                # Smooth altitude descent schedule into low-speed window
+                if t <= 21.5:
+                    h_ref = 1.15
+                    vh_ff = 0.0
+                elif t < 24.5:
+                    s = (t - 21.5) / 3.0
+                    h_ref = 1.15 - (1.15 - 0.45) * 0.5 * (1.0 - np.cos(np.pi * s))
+                    vh_ff = -(1.15 - 0.45) * 0.5 * (np.pi / 3.0) * np.sin(np.pi * s)
+                else:
+                    h_ref = max(0.36, 0.45 - 0.15 * (t - 24.5))
+                    vh_ff = -0.15
+
+                ez = h_ref - p_hat[2]
+                integ_z = float(np.clip(integ_z + ez * dt, -0.5, 0.5))
+                vu_cmd = float(np.clip(vh_ff + 1.4 * ez - 0.25 * (v_meas[2] - vh_ff) + 0.40 * integ_z, -0.7, 0.7))
+
+                v_cmd = np.array([v_horiz[0], v_horiz[1], vu_cmd], dtype=float)
+                spd_cmd = float(np.linalg.norm(v_cmd))
+                if spd_cmd > 5.0:
+                    v_cmd = v_cmd * (5.0 / spd_cmd)
+
+                api('/member/command', {
+                    'aircraft': 'A1',
+                    'action': 'velocity',
+                    'north': round(float(v_cmd[0]), 4),
+                    'east': round(float(v_cmd[1]), 4),
+                    'up': round(float(v_cmd[2]), 4),
+                    'seconds': 0.5,
+                    'step_seconds': dt,
+                })
+        else:
+            # Safeguard go-around if drifting too far before touchdown
+            if a['state'] == 'flying' and horiz_err_raw > 1.25 and p_meas[2] > 0.35:
+                print(f"!!! SAFEGUARD GO-AROUND at t={t:.2f}s, err={horiz_err_raw:.3f}m")
+                landing_triggered = False
+                api('/member/command', {
+                    'aircraft': 'A1',
+                    'action': 'velocity',
+                    'north': float(vg[0]),
+                    'east': float(vg[1]),
+                    'up': 0.8,
+                    'seconds': 0.5,
+                    'step_seconds': dt,
+                })
+            else:
+                api('/member/step', {'seconds': dt})
+
+        st = api('/member/status')
+        log.append(st)
+        a_new = st['aircraft'][0]
+        t_new = st['step'] * dt
+        g_hist_t.append(t_new)
+        g_hist_n.append(a_new['goal'][0])
+        g_hist_e.append(a_new['goal'][1])
+
+        err_new = float(np.hypot(a_new['goal'][0] - a_new['north'], a_new['goal'][1] - a_new['east']))
+        spd_new = float(np.linalg.norm([a_new['velocity_north'], a_new['velocity_east'], a_new['velocity_up']]))
+
+        if landing_triggered or (st['step'] % 25 == 0):
+            if (not landing_triggered) or (st['step'] % 5 == 0) or st.get('verdict') is not None or a_new['arrived'] or a_new['state'] != 'flying':
+                print(f"t={t_new:5.2f}s st={a_new['state']:8s} arr={a_new['arrived']} "
+                      f"pos=({a_new['north']:6.2f},{a_new['east']:6.2f},{a_new['height']:4.2f}) agl={a_new['agl_m']} "
+                      f"goal=({a_new['goal'][0]:6.3f},{a_new['goal'][1]:6.3f}) err={err_new:.3f}m |v|={spd_new:.2f} "
+                      f"phase={st.get('phase')} verdict={st.get('verdict')}")
+
+        if st.get('verdict') is not None or st.get('phase') != 'flying' or a_new['arrived'] or a_new['state'] == 'landed':
+            print('=== FLIGHT CONCLUDED ===')
+            print(json.dumps(st, indent=2))
+            break
+
+    with open('/tmp/full_flight_log.json', 'w') as f:
+        json.dump(log, f)
+
+
+if __name__ == '__main__':
+    main()

@@ -1,0 +1,353 @@
+#!/usr/bin/env python3
+"""
+Closed-loop 3D Depth + LiDAR Corridor Localization & Gate Perception for A1.
+Uses only numpy (from yufeng-packages) + standard library.
+"""
+import json
+import os
+import subprocess
+import sys
+import numpy as np
+
+CORRIDOR_HALF_WIDTH = 7.00  # Outer walls at East = -7.00 m and +7.00 m
+SOUTH_WALL_NORTH = -10.00   # Back wall at North = -10.00 m
+CAM_MOUNT_FWD = 0.25        # m forward in body frame
+CAM_MOUNT_UP = 0.05         # m up in body frame
+
+
+def run_json(cmd):
+    out = subprocess.check_output(cmd, text=True)
+    for line in reversed(out.strip().splitlines()):
+        line = line.strip()
+        if line.startswith("{"):
+            return json.loads(line)
+    raise RuntimeError(f"No JSON in output of {cmd}: {out}")
+
+
+def get_aircraft(name="A1"):
+    data = run_json(["ht-role", "aircraft", name])
+    return data, data["aircraft"][0]
+
+
+def capture_depth(depth_path, pitch_deg=-5.0, yaw_deg=0.0, rgb_path=None, name="A1"):
+    cmd = [
+        "ht-role", "camera", name,
+        "--pitch", f"{pitch_deg:.2f}",
+        "--yaw", f"{yaw_deg:.2f}",
+        "--depth", depth_path,
+    ]
+    if rgb_path:
+        cmd.extend(["--output", rgb_path])
+    run_json(cmd)
+    return np.load(depth_path)
+
+
+def fit_floor_plane(depth):
+    """
+    Fit floor plane U_world = 0 in camera coordinates (X=right, Y=down, Z=forward).
+    Returns (u_world_in_cam, h_cam, rmse_m, inlier_count).
+    """
+    H, W = depth.shape
+    u = (np.arange(W) + 0.5)[None, :]
+    v = (np.arange(H) + 0.5)[:, None]
+    # Candidate floor pixels: lower third of image, near/mid range
+    m = (v > 235) & (depth > 0.8) & (depth < 14.0)
+    if np.sum(m) < 200:
+        m = (v > 190) & (depth > 0.5) & (depth < 18.0)
+    Z = depth[m]
+    X = (u - 320.0).repeat(H, axis=0)[m] / 320.0 * Z
+    Y = (v - 180.0).repeat(W, axis=1)[m] / 320.0 * Z
+    A = np.stack([X, Y, Z], axis=-1)
+
+    # Iterative robust plane fit (3 rounds trimming lower/ floor points)
+    keep = np.ones(len(Z), dtype=bool)
+    for it in range(4):
+        w, _, _, _ = np.linalg.lstsq(A[keep], np.ones(np.sum(keep)), rcond=None)
+        norm_w = np.linalg.norm(w)
+        n_down = w / norm_w
+        if n_down[1] < 0:
+            n_down = -n_down
+        h_cam = 1.0 / norm_w
+        # Signed distance above candidate floor: floor has max downward projection A @ n_down == h_cam
+        proj = A @ n_down
+        #Note: obstacles stick UP (proj < h_cam), floor has proj ~= h_cam (largest proj!)
+        if it == 0:
+            h_est = np.percentile(proj, 92)
+            keep = np.abs(proj - h_est) < 0.12
+        else:
+            keep = np.abs(proj - h_cam) < (0.06 if it < 3 else 0.035)
+        if np.sum(keep) < 100:
+            break
+
+    w, _, _, _ = np.linalg.lstsq(A[keep], np.ones(np.sum(keep)), rcond=None)
+    norm_w = np.linalg.norm(w)
+    n_down = w / norm_w
+    if n_down[1] < 0:
+        n_down = -n_down
+    h_cam = 1.0 / norm_w
+    rmse = float(np.sqrt(np.mean((A[keep] @ n_down - h_cam) ** 2)))
+    u_world = -n_down
+    return u_world, float(h_cam), rmse, int(np.sum(keep))
+
+
+def localize_and_unproject(depth, cam_yaw_deg, ac, ref_baffle_north=None, ref_baffle_e_range=None, n_bias_prior=0.0):
+    """
+    Localize camera & drone CG in TRUE world coordinates using:
+      1) Floor plane U = 0 in depth image (or agl_m fallback)
+      2) Outer corridor walls E = -7.0 and/or E = +7.0 in depth image + obstacles 90/270
+      3) Reference baffle North (if visible) or 180/0 obstacle lidar + telemetry North - bias
+    Returns (pose_dict, pts_world_NEU).
+    """
+    H, W = depth.shape
+    u = (np.arange(W) + 0.5)[None, :]
+    v = (np.arange(H) + 0.5)[:, None]
+    valid = (depth > 0.35) & (depth < 48.5)
+    Z_all = depth[valid]
+    P_cam = np.stack([
+        (u - 320.0).repeat(H, axis=0)[valid] / 320.0 * Z_all,
+        (v - 180.0).repeat(W, axis=1)[valid] / 320.0 * Z_all,
+        Z_all,
+    ], axis=-1)
+
+    u_w, h_cam, floor_rmse, floor_inliers = fit_floor_plane(depth)
+    # Sanity check h_cam against agl_m
+    agl = float(ac.get("agl_m", h_cam))
+    if floor_inliers < 150 or abs((h_cam - CAM_MOUNT_UP) - agl) > 0.45:
+        # Fallback using reported roll/pitch + agl_m
+        cp = np.deg2rad(float(ac.get("camera_pitch_deg", 0.0)) + float(ac.get("pitch_deg", 0.0)))
+        cr = np.deg2rad(float(ac.get("roll_deg", 0.0)))
+        n_down = np.array([np.sin(cr), np.cos(cp) * np.cos(cr), -np.sin(cp)])
+        n_down /= np.linalg.norm(n_down)
+        u_w = -n_down
+        h_cam = agl + CAM_MOUNT_UP
+
+    # Horizontal basis in camera frame: f_h (forward horizontal), r_h (right horizontal)
+    f_h = np.array([0.0, 0.0, 1.0]) - u_w[2] * u_w
+    f_h /= np.linalg.norm(f_h)
+    r_h = np.cross(f_h, u_w)
+
+    U_pts = P_cam @ u_w + h_cam
+    Fh = P_cam @ f_h
+    Rh = P_cam @ r_h
+
+    # Estimate East from obstacles 90 & 270 first as prior
+    obs = {int(round(o["bearing_deg"])) % 360: float(o["distance"]) for o in ac.get("obstacles", [])}
+    e_obs_list = []
+    if 90 in obs and 270 in obs and abs((obs[90] + obs[270]) - 14.0) < 0.6:
+        e_obs_list.append(0.5 * (obs[270] - obs[90]))
+    else:
+        if 270 in obs and obs[270] < 14.0:
+            # Might hit a baffle if baffle is on west, only outer wall if consistent
+            pass
+    e_prior = e_obs_list[0] if e_obs_list else float(ac["east"])
+
+    # Sweep camera world yaw around reported (heading + cam_yaw) +- 15 deg to lock onto outer walls E = +-7.0
+    rep_cam_yaw = (float(ac["heading_deg"]) + cam_yaw_deg + 180.0) % 360.0 - 180.0
+    wall_mask = (U_pts > 0.8) & (U_pts < 8.5) & (Fh > 1.0) & (Fh < 32.0)
+    Fw, Rw = Fh[wall_mask], Rh[wall_mask]
+    # Subsample for fast sweep
+    if len(Fw) > 12000:
+        step = len(Fw) // 12000
+        Fw_s, Rw_s = Fw[::step], Rw[::step]
+    else:
+        Fw_s, Rw_s = Fw, Rw
+
+    best_score = -1
+    best_yaw = rep_cam_yaw
+    best_e_cam = e_prior
+
+    for dy in np.linspace(-12.0, 12.0, 241):
+        yw = rep_cam_yaw + dy
+        yr = np.deg2rad(yw)
+        E_rel = Fw_s * np.sin(yr) + Rw_s * np.cos(yr)
+        # Check left outer wall (E_cam + E_rel = -7.0 => E_rel = -7.0 - E_cam)
+        # and right outer wall (E_rel = +7.0 - E_cam)
+        e_min = np.percentile(E_rel, 1.5)
+        e_max = np.percentile(E_rel, 98.5)
+        # Candidate E_cam from left wall or right wall
+        cands = []
+        cands.append(-CORRIDOR_HALF_WIDTH - e_min)
+        cands.append(CORRIDOR_HALF_WIDTH - e_max)
+        for ec in cands:
+            if abs(ec - e_prior) > 0.9:
+                continue
+            inl_L = np.sum(np.abs((E_rel + ec) - (-CORRIDOR_HALF_WIDTH)) < 0.04)
+            inl_R = np.sum(np.abs((E_rel + ec) - CORRIDOR_HALF_WIDTH) < 0.04)
+            score = inl_L + inl_R
+            if score > best_score:
+                best_score = int(score)
+                best_yaw = float(yw)
+                best_e_cam = float(ec)
+
+    # Refine E_cam using median of inliers on outer walls
+    yr = np.deg2rad(best_yaw)
+    E_rel_all = Fh * np.sin(yr) + Rh * np.cos(yr)
+    N_rel_all = Fh * np.cos(yr) - Rh * np.sin(yr)
+
+    wall_inliers_e = []
+    mL = wall_mask & (np.abs((E_rel_all + best_e_cam) + CORRIDOR_HALF_WIDTH) < 0.08)
+    mR = wall_mask & (np.abs((E_rel_all + best_e_cam) - CORRIDOR_HALF_WIDTH) < 0.08)
+    if np.sum(mL) > 80:
+        wall_inliers_e.append(-CORRIDOR_HALF_WIDTH - float(np.median(E_rel_all[mL])))
+    if np.sum(mR) > 80:
+        wall_inliers_e.append(CORRIDOR_HALF_WIDTH - float(np.median(E_rel_all[mR])))
+    if wall_inliers_e:
+        best_e_cam = float(np.mean(wall_inliers_e))
+
+    drone_heading_true = (best_yaw - cam_yaw_deg) % 360.0
+    hd_rad = np.deg2rad(drone_heading_true)
+    e_cg_true = best_e_cam - CAM_MOUNT_FWD * np.sin(hd_rad)
+    u_cg_true = h_cam - CAM_MOUNT_UP
+
+    # North localization:
+    n_cg_est = float(ac["north"]) - n_bias_prior
+    n_source = "telemetry_debiased"
+    # 1) If South wall (bearing 180) has clear line of sight (only reliable near start before G1/Baffle1 blocks 180)
+    if 180 in obs and n_cg_est < 12.0 and abs((obs[180] - 10.0) - n_cg_est) < 0.8:
+        n_cg_est = obs[180] + SOUTH_WALL_NORTH
+        n_source = "south_wall_lidar"
+
+    # 2) If reference baffle North is provided and visible in depth
+    n_cam_est = n_cg_est + CAM_MOUNT_FWD * np.cos(hd_rad)
+    if ref_baffle_north is not None and ref_baffle_e_range is not None:
+        E_abs_tmp = E_rel_all + best_e_cam
+        N_abs_tmp = N_rel_all + n_cam_est
+        bm = (
+            (U_pts > 1.5) & (U_pts < 6.5)
+            & (E_abs_tmp >= ref_baffle_e_range[0]) & (E_abs_tmp <= ref_baffle_e_range[1])
+            & (np.abs(N_abs_tmp - ref_baffle_north) < 1.2)
+        )
+        if np.sum(bm) > 150:
+            n_cam_est = float(ref_baffle_north - np.median(N_rel_all[bm]))
+            n_cg_est = n_cam_est - CAM_MOUNT_FWD * np.cos(hd_rad)
+            n_source = f"baffle@{ref_baffle_north:.2f}"
+
+    pts_world = np.stack([
+        N_rel_all + n_cam_est,
+        E_rel_all + best_e_cam,
+        U_pts,
+    ], axis=-1)
+
+    pose = {
+        "N_cg": round(float(n_cg_est), 3),
+        "E_cg": round(float(e_cg_true), 3),
+        "U_cg": round(float(u_cg_true), 3),
+        "heading_deg": round(float(drone_heading_true), 2),
+        "cam_yaw_world_deg": round(float(best_yaw), 2),
+        "N_cam": round(float(n_cam_est), 3),
+        "E_cam": round(float(best_e_cam), 3),
+        "U_cam": round(float(h_cam), 3),
+        "bias_N": round(float(ac["north"]) - float(n_cg_est), 3),
+        "bias_E": round(float(ac["east"]) - float(e_cg_true), 3),
+        "bias_H": round(float(ac["height"]) - float(u_cg_true), 3),
+        "floor_rmse_mm": round(floor_rmse * 1000.0, 1),
+        "wall_inliers": best_score,
+        "n_source": n_source,
+    }
+    return pose, pts_world
+
+
+def inspect_corridor_band(pts_world, n_min, n_max, u_slice=(1.5, 4.0)):
+    """Print ASCII top-down and front-elevation views of [n_min, n_max] to inspect baffles & gates."""
+    sub = pts_world[(pts_world[:, 0] >= n_min) & (pts_world[:, 0] <= n_max) & (pts_world[:, 2] > 0.35)]
+    print(f"=== BAND North [{n_min:.1f}, {n_max:.1f}] (points={len(sub)}) ===")
+    if len(sub) == 0:
+        return
+
+    # 1. Top-down in u_slice
+    td = sub[(sub[:, 2] >= u_slice[0]) & (sub[:, 2] <= u_slice[1])]
+    n_bins = int(round((n_max - n_min) / 0.25))
+    n_edges = np.linspace(n_min, n_max, n_bins + 1)
+    e_edges = np.linspace(-7.0, 7.0, 57)  # 0.25m bins
+    grid = np.zeros((n_bins, 56), dtype=int)
+    if len(td) > 0:
+        ni = np.clip(np.searchsorted(n_edges, td[:, 0]) - 1, 0, n_bins - 1)
+        ei = np.clip(np.searchsorted(e_edges, td[:, 1]) - 1, 0, 55)
+        np.add.at(grid, (ni, ei), 1)
+    print(f"Top-Down (U in [{u_slice[0]:.1f},{u_slice[1]:.1f}], cols E=-7..+7 step 0.25m):")
+    print("       " + "".join([f"{int(round(abs(e))):1d}" if abs(e - round(e)) < 0.05 else " " for e in e_edges[:-1]]))
+    for r in range(n_bins - 1, -1, -1):
+        if np.any(grid[r] > 1):
+            print(f"N={n_edges[r]:4.1f}: " + "".join(["#" if grid[r, c] > 1 else "." for c in range(56)]))
+
+    # 2. Elevation U in [0.0, 8.0], E in [-7.0, +7.0]
+    u_edges = np.linspace(0.0, 8.0, 33)  # 0.25m bins
+    el = np.zeros((32, 56), dtype=int)
+    valid_u = (sub[:, 2] >= 0.0) & (sub[:, 2] <= 8.0) & (sub[:, 1] >= -7.0) & (sub[:, 1] <= 7.0)
+    ui = np.clip(np.searchsorted(u_edges, sub[valid_u, 2]) - 1, 0, 31)
+    ei = np.clip(np.searchsorted(e_edges, sub[valid_u, 1]) - 1, 0, 55)
+    np.add.at(el, (ui, ei), 1)
+    print("Front-Elevation (rows U=7.75..0.0 step 0.25m, cols E=-7..+7 step 0.25m):")
+    print("       " + "".join([f"{int(round(abs(e))):1d}" if abs(e - round(e)) < 0.05 else " " for e in e_edges[:-1]]))
+    for r in range(31, -1, -1):
+        print(f"U={u_edges[r]:4.2f}: " + "".join(["#" if el[r, c] > 1 else "." for c in range(56)]))
+
+
+def fit_gate_frame(pts_world, n_range, e_range, u_range, frame_half_thick=0.18):
+    """
+    Precision 3D gate frame extractor inside bounding box (n_range, e_range, u_range).
+    Computes exact front-face & geometric center (N_c, E_c, U_c), clear opening width & height,
+    and forward normal vector (n_N, n_E).
+    """
+    g = pts_world[
+        (pts_world[:, 0] >= n_range[0]) & (pts_world[:, 0] <= n_range[1])
+        & (pts_world[:, 1] >= e_range[0]) & (pts_world[:, 1] <= e_range[1])
+        & (pts_world[:, 2] >= u_range[0]) & (pts_world[:, 2] <= u_range[1])
+    ]
+    if len(g) < 100:
+        raise ValueError(f"Too few gate points ({len(g)}) in box {n_range}, {e_range}, {u_range}")
+
+    e_mid_guess = 0.5 * (np.percentile(g[:, 1], 5) + np.percentile(g[:, 1], 95))
+    u_mid_guess = 0.5 * (np.percentile(g[:, 2], 5) + np.percentile(g[:, 2], 95))
+
+    # Middle height band isolates Left & Right pillars
+    mid_u = g[(g[:, 2] >= u_mid_guess - 0.65) & (g[:, 2] <= u_mid_guess + 0.65)]
+    left_pil = mid_u[mid_u[:, 1] < e_mid_guess]
+    right_pil = mid_u[mid_u[:, 1] > e_mid_guess]
+    pL = np.median(left_pil, axis=0)
+    pR = np.median(right_pil, axis=0)
+    e_inner_L = float(np.percentile(left_pil[:, 1], 93))
+    e_inner_R = float(np.percentile(right_pil[:, 1], 7))
+
+    # Middle East band isolates Bottom & Top crossbars
+    e_center = 0.5 * (pL[1] + pR[1])
+    mid_e = g[(g[:, 1] >= e_center - 0.65) & (g[:, 1] <= e_center + 0.65)]
+    bot_cb = mid_e[mid_e[:, 2] < u_mid_guess]
+    top_cb = mid_e[mid_e[:, 2] > u_mid_guess]
+    u_inner_bot = float(np.percentile(bot_cb[:, 2], 93))
+    u_inner_top = float(np.percentile(top_cb[:, 2], 7))
+
+    dN = float(pR[0] - pL[0])
+    dE = float(pR[1] - pL[1])
+    n_vec = np.array([dE, -dN], dtype=float)
+    n_vec /= np.linalg.norm(n_vec)
+    if n_vec[0] < 0:
+        n_vec = -n_vec
+    normal_heading = float(np.rad2deg(np.arctan2(n_vec[1], n_vec[0])))
+
+    front_N = 0.5 * float(pL[0] + pR[0])
+    front_E = 0.5 * float(pL[1] + pR[1])
+    center_U = 0.5 * (u_inner_bot + u_inner_top)
+    center_N = front_N + frame_half_thick * float(n_vec[0])
+    center_E = front_E + frame_half_thick * float(n_vec[1])
+
+    # Opening width along gate tangent
+    tangent = np.array([dN, dE]) / np.hypot(dN, dE)
+    proj_L = np.percentile((left_pil[:, :2] - np.array([front_N, front_E])) @ tangent, 93)
+    proj_R = np.percentile((right_pil[:, :2] - np.array([front_N, front_E])) @ tangent, 7)
+    open_width = float(proj_R - proj_L)
+    open_height = float(u_inner_top - u_inner_bot)
+
+    return {
+        "center": [round(center_N, 3), round(center_E, 3), round(center_U, 3)],
+        "front_center": [round(front_N, 3), round(front_E, 3), round(center_U, 3)],
+        "normal": [round(float(n_vec[0]), 4), round(float(n_vec[1]), 4)],
+        "normal_heading_deg": round(normal_heading, 2),
+        "opening_width_m": round(open_width, 3),
+        "opening_height_m": round(open_height, 3),
+        "u_inner_range": [round(u_inner_bot, 3), round(u_inner_top, 3)],
+        "e_inner_range": [round(e_inner_L, 3), round(e_inner_R, 3)],
+        "pillar_L_NE": [round(float(pL[0]), 3), round(float(pL[1]), 3)],
+        "pillar_R_NE": [round(float(pR[0]), 3), round(float(pR[1]), 3)],
+        "num_points": int(len(g)),
+    }

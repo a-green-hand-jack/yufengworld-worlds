@@ -1,0 +1,53 @@
+#!/usr/bin/env python3
+"""Sweep A2's depth camera, accumulate a top-down wall map, print state + map.
+usage: look.py [yaw ...]   (gimbal yaws to capture; default -90 -45 0 45 90)"""
+import json, subprocess, sys, os
+import numpy as np
+W = '/tmp/w'; G = W + '/grid.npz'
+N0, N1, E0, E1 = -36, 36, -26, 26
+def sh(*a):
+    return subprocess.run(a, capture_output=True, text=True).stdout
+def state():
+    d = json.loads(sh('ht-role', 'aircraft')); return d, d['aircraft'][0]
+def main():
+    yaws = [float(y) for y in sys.argv[1:]] or [-90, -45, 0, 45, 90]
+    if os.path.exists(G):
+        z = np.load(G); occ, free = z['occ'], z['free']
+    else:
+        occ = np.zeros((N1 - N0, E1 - E0), int); free = occ.copy()
+    d, a = state()
+    n, e, h, hd = a['north'], a['east'], a['height'], np.radians(a['heading_deg'])
+    for y in yaws:
+        f = f'{W}/d.npy'
+        sh('ht-role', 'camera', 'A2', '--pitch', '0', '--yaw', str(y))  # aiming answers 503 but takes effect
+        if os.path.exists(f): os.remove(f)
+        sh('ht-role', 'camera', 'A2', '--depth', f)
+        if not os.path.exists(f): print('camera error', y); continue
+        D = np.load(f)[::4, ::4]
+        v, u = np.mgrid[0:360:4, 0:640:4]
+        ok = D > 0.3
+        Z = D[ok]; xr = (u[ok] - 320) / 320 * Z; yd = (v[ok] - 180) / 320 * Z
+        c = hd + np.radians(y)
+        pn = n + Z * np.cos(c) - xr * np.sin(c); pe = e + Z * np.sin(c) + xr * np.cos(c); ph = h - yd
+        wall = (ph > 2.0) & (ph < 12.0)
+        i = np.floor(pn[wall] - N0).astype(int); j = np.floor(pe[wall] - E0).astype(int)
+        m = (i >= 0) & (i < N1 - N0) & (j >= 0) & (j < E1 - E0)
+        np.add.at(occ, (i[m], j[m]), 1)
+        # free cells along rays in the level band
+        lvl = np.abs(yd) < 0.15 * Z
+        for t in np.linspace(0.05, 0.9, 18):
+            i = np.floor(n + (pn[lvl] - n) * t - N0).astype(int); j = np.floor(e + (pe[lvl] - e) * t - E0).astype(int)
+            m = (i >= 0) & (i < N1 - N0) & (j >= 0) & (j < E1 - E0)
+            np.add.at(free, (i[m], j[m]), 1)
+    np.savez(G, occ=occ, free=free)
+    print(f"t={d['sim_time']} N={n} E={e} H={h} hd={a['heading_deg']} v=({a['velocity_north']},{a['velocity_east']},{a['velocity_up']}) state={a['state']} contacts={a['contacts']}")
+    print('obst', [(int(o['bearing_deg']), o['distance']) for o in a['obstacles']])
+    print('     E:' + ''.join(f'{x:<5d}' for x in range(E0, E1, 5)))
+    for i in range(N1 - N0 - 1, -1, -1):
+        row = ''
+        for j in range(E1 - E0):
+            ch = '#' if occ[i, j] >= 6 else ('.' if free[i, j] >= 2 else ' ')
+            if i == int(np.floor(n - N0)) and j == int(np.floor(e - E0)): ch = 'A'
+            row += ch
+        if row.strip(): print(f'N{i + N0:>4d} ' + row)
+main()

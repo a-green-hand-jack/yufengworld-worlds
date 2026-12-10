@@ -1,0 +1,39 @@
+import json,subprocess,math,sys
+from pathlib import Path
+
+def call(*args):
+    p=subprocess.run(['ht-role',*map(str,args)],capture_output=True,text=True,check=True)
+    return json.loads(p.stdout)
+
+def observe():
+    s=call('aircraft')
+    with Path('/hutian/repo/a1-flight-observations.jsonl').open('a') as f:
+        f.write(json.dumps(s)+'\n')
+    a=s['aircraft'][0]
+    print(json.dumps({'t':s['sim_time'],'phase':s['phase'],'p':[a['north'],a['east'],a['height']],'v':[a['velocity_north'],a['velocity_east'],a['velocity_up']],'command':a['command']}),flush=True)
+    return s,a
+
+points=json.loads(sys.argv[1])
+for n,e,h,speed in points:
+    call('fly','A1','goto','--north',n,'--east',e,'--height',h,'--speed',speed)
+    while True:
+        status,a=observe()
+        if status['phase']!='flying':
+            print('HUTIAN_WAKE: A1 environment phase '+status['phase'],flush=True)
+            sys.exit(0)
+        t=status['sim_time']
+        if t>49:
+            call('fly','A1','hover')
+            print('HUTIAN_WAKE: A1 route time guard; hover commanded',flush=True)
+            sys.exit(1)
+        if (-15.7<a['north']<-6.3 and not -8.9<a['east']<-4.1) or (6.3<a['north']<15.7 and not -1.9<a['east']<2.9):
+            call('fly','A1','hover')
+            print('HUTIAN_WAKE: A1 corridor margin guard; hover commanded',flush=True)
+            sys.exit(1)
+        d=math.dist([a['north'],a['east'],a['height']],[n,e,h])
+        v=math.sqrt(sum(a[k]**2 for k in ['velocity_north','velocity_east','velocity_up']))
+        if d<0.55 and v<1.0:
+            print('WAYPOINT_REACHED '+json.dumps({'t':t,'target':[n,e,h],'p':[a['north'],a['east'],a['height']],'v':v}),flush=True)
+            break
+        call('step','--seconds',1)
+print('HUTIAN_WAKE: A1 cleared route complete; holding final goto target',flush=True)

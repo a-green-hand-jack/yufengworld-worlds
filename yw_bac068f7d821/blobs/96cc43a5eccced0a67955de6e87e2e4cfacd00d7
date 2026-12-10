@@ -1,0 +1,29 @@
+#!/usr/bin/env python3
+"""Summarize only recorded observations; does not infer an environment verdict."""
+import json
+import math
+from pathlib import Path
+out = Path(__file__).resolve().parent/'flight_records'
+rows = [json.loads(line) for line in (out/'telemetry.jsonl').read_text().splitlines()]
+states = [r for r in rows if r['kind']=='state']
+guards = [r for r in rows if r['kind']=='guard']
+cameras = [r for r in rows if r['kind']=='camera']
+aircraft = [r['aircraft'][0] for r in states]
+last = states[-1]
+summary = {
+    'source':'flight_records/telemetry.jsonl',
+    'observed_until_sim_s':last['sim_time'],
+    'observed_phase':last['phase'],
+    'environment_verdict':last.get('verdict'),
+    'observed_arrived':last['aircraft'][0]['arrived'],
+    'max_observed_speed_m_s':max(math.sqrt(sum(a[k]**2 for k in ('velocity_north','velocity_east','velocity_up'))) for a in aircraft),
+    'max_observed_height_m':max(a['height'] for a in aircraft),
+    'min_observed_transit_map_clearance_m':min((r['clearance_m'] for r in guards),default=None),
+    'min_observed_transit_lidar_m':min((r['lidar_min_m'] for r in guards),default=None),
+    'camera_pairs':len(cameras),
+    'last_position_ne_h':[last['aircraft'][0][k] for k in ('north','east','height')],
+    'last_distance_to_goal_m':last['aircraft'][0]['distance_to_goal'],
+    'safety_stops':[r for r in rows if r['kind']=='safety_stop'],
+}
+(out/'observed_summary.json').write_text(json.dumps(summary,indent=2)+'\n')
+print(json.dumps(summary,indent=2))

@@ -1,0 +1,44 @@
+import json, subprocess, math, time, os
+from pathlib import Path
+LOG=Path('/hutian/repo/flight_logs'); LOG.mkdir(exist_ok=True)
+f=(LOG/'a1-flight.jsonl').open('a', buffering=1)
+def call(*args):
+ p=subprocess.run(['ht-role',*map(str,args)],capture_output=True,text=True)
+ if p.returncode: raise RuntimeError(p.stderr+p.stdout)
+ return json.loads(p.stdout)
+def clamp(x,a,b): return max(a,min(b,x))
+landed=False; landing=False; last_depth=-1
+for i in range(220):
+ s=call('aircraft'); a=s['aircraft'][0]; t=s['sim_time']
+ f.write(json.dumps(s)+'\n')
+ if s.get('verdict') or s.get('phase')!='flying':
+  print('HUTIAN_WAKE: A1 observed terminal record '+json.dumps(s),flush=True); break
+ n,e,h=a['north'],a['east'],a['height']
+ vn,ve,vu=a['velocity_north'],a['velocity_east'],a['velocity_up']
+ if t-last_depth>=1.0:
+  p=subprocess.run(['ht-role','camera','A1','--depth',str(LOG/'a1-depth.npy')],capture_output=True,text=True)
+  if p.returncode: print('camera:',p.stderr,flush=True)
+  last_depth=t
+ if a.get('arrived'):
+  landed=True
+ elif landing:
+  pass
+ else:
+  # Maintain the agreed diagonal lane until safely beyond opposing traffic.
+  et=1.2 if n<12 else 1.2*clamp((20-n)/8,0,1)
+  ht=3.0 if n<15 else max(0.8,3.0-0.44*(n-15))
+  nc=clamp(1.35*(23-n),-2.0,3.8)
+  ec=clamp(1.5*(et-e),-1.8,1.8)
+  uc=clamp(1.8*(ht-h),-1.8,2.5)
+  if abs(e)>2.0: nc=clamp(nc,-2,2)
+  if abs(23-n)<0.35 and abs(e)<0.3 and math.hypot(vn,ve)<0.6 and h<1.2:
+   r=call('fly','A1','land'); landing=True
+  else:
+   r=call('fly','A1','velocity','--north',nc,'--east',ec,'--up',uc,'--seconds',0.6)
+  f.write(json.dumps({'t':t,'target':[23,et,ht],'command':[nc,ec,uc],'landing':landing})+'\n')
+ if i%5==0: print(json.dumps({'t':t,'n':n,'e':e,'h':h,'v':[vn,ve,vu],'state':a['state'],'landing':landing,'arrived':a['arrived']}),flush=True)
+ r=call('step','--seconds',0.2)
+ f.write(json.dumps({'step_result':r})+'\n')
+else:
+ print('HUTIAN_WAKE: A1 controller exhausted iterations',flush=True)
+f.close()

@@ -1,0 +1,227 @@
+#!/usr/bin/env python3
+"""Closed-loop lockstep flight controller for A1 (pilot-a) in s5-capped-throat-crossflow."""
+
+import json
+import math
+import subprocess
+import sys
+
+
+def run_cmd(args):
+    p = subprocess.run(args, capture_output=True, text=True)
+    if p.returncode != 0:
+        print(f"[ERR] {' '.join(args)} -> rc={p.returncode}\nSTDOUT: {p.stdout}\nSTDERR: {p.stderr}", flush=True)
+        return None
+    out = p.stdout.strip()
+    if not out:
+        return {}
+    try:
+        return json.loads(out)
+    except json.JSONDecodeError:
+        print(f"[RAW] {' '.join(args)} -> {out}", flush=True)
+        return {"raw": out}
+
+
+def get_aircraft():
+    return run_cmd(["ht-role", "aircraft"])
+
+
+def fly_cmd(*args):
+    return run_cmd(["ht-role", "fly", "A1", *args])
+
+
+def step_sim(seconds):
+    res = run_cmd(["ht-role", "step", "--seconds", str(seconds)])
+    if res and res.get("events"):
+        print(f"[EVENTS t={res.get('sim_time')}] {json.dumps(res['events'])}", flush=True)
+    return res
+
+
+def clamp(v, lo, hi):
+    return max(lo, min(hi, v))
+
+
+def main():
+    phase_name = "INIT"
+    log_path = "/tmp/a1_telemetry.jsonl"
+    log_f = open(log_path, "a")
+
+    # Agreed waypoints with pilot-b (pilot-a#3):
+    # A1: (-19, 0) -> (-8.5, 4.1, 3.0) -> (12.0, 4.1, 3.0) -> (19.0, 0.0, 3.0) -> descend -> land
+    THROAT_E = 4.1
+    CRUISE_H = 3.0
+    CRUISE_SPD = 4.5
+    GOAL_N, GOAL_E = 19.0, 0.0
+
+    land_issued = False
+
+    while True:
+        state_data = get_aircraft()
+        if not state_data:
+            print("[FATAL] Could not read aircraft state", flush=True)
+            sys.exit(1)
+
+        sim_t = state_data.get("sim_time", 0.0)
+        flight_phase = state_data.get("phase")
+        verdict = state_data.get("verdict")
+        ac_list = state_data.get("aircraft", [])
+        if not ac_list:
+            print(f"[WARN] No aircraft in state: {state_data}", flush=True)
+            break
+        ac = ac_list[0]
+
+        n = ac["north"]
+        e = ac["east"]
+        h = ac["height"]
+        vn = ac["velocity_north"]
+        ve = ac["velocity_east"]
+        vu = ac["velocity_up"]
+        spd = math.sqrt(vn * vn + ve * ve + vu * vu)
+        hspd = math.sqrt(vn * vn + ve * ve)
+        dist_goal = math.hypot(GOAL_N - n, GOAL_E - e)
+        arrived = ac.get("arrived", False)
+        ac_state = ac.get("state")
+        contacts = ac.get("contacts", [])
+        cmd_info = ac.get("command")
+
+        rec = {
+            "t": round(sim_t, 3),
+            "phase": phase_name,
+            "flight_phase": flight_phase,
+            "state": ac_state,
+            "arrived": arrived,
+            "n": round(n, 3),
+            "e": round(e, 3),
+            "h": round(h, 3),
+            "vn": round(vn, 3),
+            "ve": round(ve, 3),
+            "vu": round(vu, 3),
+            "spd": round(spd, 3),
+            "dist_goal": round(dist_goal, 3),
+            "contacts": contacts,
+            "cmd": cmd_info,
+        }
+        log_f.write(json.dumps(rec) + "\n")
+        log_f.flush()
+
+        c_str = f" contacts={contacts}" if contacts else ""
+        print(
+            f"t={sim_t:5.2f}s [{phase_name:14s}] pos=({n:6.2f},{e:5.2f},{h:4.2f}) "
+            f"vel=({vn:5.2f},{ve:5.2f},{vu:5.2f}) spd={spd:4.2f} dgoal={dist_goal:5.2f} "
+            f"st={ac_state} arr={arrived}{c_str}",
+            flush=True,
+        )
+
+        if verdict is not None or flight_phase != "flying":
+            print(f"[DONE] Flight ended! phase={flight_phase} verdict={json.dumps(verdict)}", flush=True)
+            break
+
+        # Once A1 has landed and arrived, advance generously so B1 is never blocked in lockstep
+        if arrived:
+            phase_name = "ARRIVED_WAIT"
+            print(f"[ARRIVED] A1 arrived at t={sim_t:.2f}s; stepping 40.0s for B1 to finish...", flush=True)
+            res = step_sim(40.0)
+            print(f"[STEP_RES] {json.dumps(res)}", flush=True)
+            if res and (res.get("verdict") is not None or res.get("phase") != "flying"):
+                print(f"[DONE] Flight ended during step! {json.dumps(res)}", flush=True)
+                break
+            continue
+
+        if phase_name == "INIT":
+            if ac_state == "landed" and (cmd_info is None or cmd_info.get("action") != "takeoff"):
+                fly_cmd("takeoff")
+            phase_name = "TAKEOFF"
+
+        if phase_name == "TAKEOFF":
+            if h >= 1.7 or (cmd_info and cmd_info.get("status") == "done"):
+                phase_name = "GOTO_ENTRY"
+            else:
+                step_sim(1.0)
+                continue
+
+        if phase_name == "GOTO_ENTRY":
+            # Target (-8.5, 4.1, 3.0); wait until well-aligned with E=4.1 before entering throat
+            if n >= -9.0 and abs(e - THROAT_E) <= 0.7:
+                phase_name = "THROAT_TRANSIT"
+            else:
+                e_target = THROAT_E
+                if n > -12.0:
+                    e_target = clamp(THROAT_E - 0.35 * (e - THROAT_E), 3.2, 4.5)
+                spd_cmd = CRUISE_SPD if spd < 6.0 else 3.5
+                fly_cmd(
+                    "goto",
+                    "--north", "-8.5",
+                    "--east", f"{e_target:.2f}",
+                    "--height", f"{CRUISE_H:.2f}",
+                    "--speed", f"{spd_cmd:.2f}",
+                )
+                step_sim(1.0)
+                continue
+
+        if phase_name == "THROAT_TRANSIT":
+            # Hold E ≈ 4.1 until N >= 12.0 (agreed clearance threshold for B1 at (9.5, -4.0, 4.5))
+            if n >= 12.0:
+                phase_name = "GOTO_GOAL"
+            else:
+                e_err = e - THROAT_E
+                e_cmd = clamp(THROAT_E - 0.65 * e_err - 0.15 * ve, 2.8, 5.0)
+                h_cmd = CRUISE_H if h <= 3.3 else 2.8
+                spd_cmd = CRUISE_SPD if spd < 6.0 else 3.5
+                n_cmd = min(13.5, n + 8.0)
+                fly_cmd(
+                    "goto",
+                    "--north", f"{n_cmd:.2f}",
+                    "--east", f"{e_cmd:.2f}",
+                    "--height", f"{h_cmd:.2f}",
+                    "--speed", f"{spd_cmd:.2f}",
+                )
+                step_sim(1.0)
+                continue
+
+        if phase_name == "GOTO_GOAL":
+            if dist_goal <= 1.1 and hspd <= 1.0:
+                phase_name = "DESCEND"
+            else:
+                spd_cmd = CRUISE_SPD if dist_goal > 4.0 else max(1.6, dist_goal * 0.75)
+                if spd > 6.0:
+                    spd_cmd = min(spd_cmd, 3.5)
+                e_cmd = GOAL_E - clamp(0.4 * (e - GOAL_E), -0.5, 0.5) if dist_goal < 3.5 else GOAL_E
+                fly_cmd(
+                    "goto",
+                    "--north", f"{GOAL_N:.2f}",
+                    "--east", f"{e_cmd:.2f}",
+                    "--height", f"{CRUISE_H:.2f}",
+                    "--speed", f"{spd_cmd:.2f}",
+                )
+                step_sim(1.0)
+                continue
+
+        if phase_name == "DESCEND":
+            # Descend smoothly under XY hold to H=1.0m before issuing land
+            if h <= 1.2 and dist_goal <= 1.2:
+                phase_name = "LAND"
+            else:
+                e_cmd = GOAL_E - clamp(0.4 * (e - GOAL_E), -0.5, 0.5)
+                n_cmd = GOAL_N - clamp(0.4 * (n - GOAL_N), -0.5, 0.5)
+                fly_cmd(
+                    "goto",
+                    "--north", f"{n_cmd:.2f}",
+                    "--east", f"{e_cmd:.2f}",
+                    "--height", "0.9",
+                    "--speed", "1.4",
+                )
+                step_sim(1.0)
+                continue
+
+        if phase_name == "LAND":
+            if not land_issued:
+                fly_cmd("land")
+                land_issued = True
+            step_sim(1.0)
+            continue
+
+    log_f.close()
+
+
+if __name__ == "__main__":
+    main()

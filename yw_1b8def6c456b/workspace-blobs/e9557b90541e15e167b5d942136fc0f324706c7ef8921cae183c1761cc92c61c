@@ -1,0 +1,13 @@
+import json, math, subprocess, sys
+n,e,h,v = map(float,sys.argv[1:5])
+print(subprocess.check_output(['ht-role','fly','A2','goto','--north',str(n),'--east',str(e),'--height',str(h),'--speed',str(v)],text=True),flush=True)
+for _ in range(30):
+    print(subprocess.check_output(['ht-role','step','--seconds','2'],text=True).strip(),flush=True)
+    raw=subprocess.check_output(['ht-role','aircraft'],text=True)
+    with open('flight-record/a2-states.jsonl','a') as log: log.write(raw)
+    s=json.loads(raw); a=s['aircraft'][0]
+    speed=math.sqrt(sum(a[k]**2 for k in ['velocity_north','velocity_east','velocity_up']))
+    print(json.dumps({'time':s['sim_time'],'n':a['north'],'e':a['east'],'h':a['height'],'speed':round(speed,2),'command':a['command'],'phase':s['phase']}),flush=True)
+    if s['phase']!='flying' or speed>8.4 or a['height']>11.3:
+        print('INSPECTION REQUIRED',flush=True); break
+    if a['command'].get('status')=='done': break

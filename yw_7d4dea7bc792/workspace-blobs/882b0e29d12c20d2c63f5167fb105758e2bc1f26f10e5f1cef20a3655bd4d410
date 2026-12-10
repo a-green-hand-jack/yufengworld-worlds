@@ -1,0 +1,11 @@
+# A1 moving-deck flight
+
+Objective: pilot-a#1. Commitment: pilot-a#2.
+
+The privileged lockstep backend reports exact moving-goal coordinates, no obstacles, wind north -1.2 m/s and east 2.8 m/s, 50 Hz control, 500 Hz physics, and zero resets. Limits are 7 m/s three-dimensional speed, 16 m height, 46 s elapsed simulation time, and a 1.7 m landing radius.
+
+`fly_closed_loop.py` records each live state and command in `flight-record.jsonl`. It updates a rolling quadratic motion estimate at 25 Hz, adds acceleration feedforward and bounded integral position correction, and limits requested horizontal velocity to 6.1 m/s. The initial pursuit height is 2 m, reducing to 1.2 m in close formation. Flight conclusions must cite the environment's final record and verdict.
+
+At simulation step 600 (12.00 s), A1 was observed in formation at 1.2 m height, approximately 0.5 m from the goal. The largest recorded observed 3D speed through that point was 6.004 m/s. These are live observations, not the final verdict.
+
+`land_closed_loop.py` continues the same predictor, requires position and relative-velocity convergence, waits for decreasing target speed below 2.05 m/s, then descends toward 0.38 m at at most 0.5 m/s. Below 0.46 m, with position error below 0.85 m and actual speed below 2.1 m/s, it commands the backend landing mode. The terminal environment state and verdict remain authoritative.

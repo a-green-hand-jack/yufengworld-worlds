@@ -1,0 +1,328 @@
+#!/usr/bin/env python3
+"""Closed-loop lockstep corridor navigator with crosswind disturbance observer
+and LiDAR + stereo-depth multi-sensor perception verification for A1.
+
+Scene: s1-walled-wind-corridor (lockstep privileged mode)
+ Phase 1 (`--mode traverse`): flies A1 from current airborne state through all
+three staggered corridor gaps to a steady low-altitude wind-compensated hover
+at [64.0, 0.0, 0.60] without triggering touchdown/verdict, saving full telemetry
+and perception logs so the repository summary can be committed before final landing.
+ Phase 2 (`--mode land`): executes gentle touchdown right over [64.0, 0.0].
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import math
+import pathlib
+import subprocess
+from typing import Any
+
+import numpy as np
+
+
+REPO_ROOT = pathlib.Path("/hutian/repo")
+LOG_DIR = REPO_ROOT / "logs"
+TELEMETRY_PATH = LOG_DIR / "flight_telemetry.jsonl"
+PERCEPTION_PATH = LOG_DIR / "perception_checkpoints.json"
+
+
+WAYPOINTS = [
+    {"name": "W0_climb_cruise_alt", "pos": [0.0, 0.0, 3.5], "cam_pitch": 0.0, "cam_yaw": 0.0},
+    {"name": "W1_align_gap1_entry", "pos": [4.5, 9.0, 3.5], "cam_pitch": 0.0, "cam_yaw": 63.4},
+    {"name": "W2_traverse_gap1_north", "pos": [24.5, 9.0, 3.5], "cam_pitch": 0.0, "cam_yaw": 0.0},
+    {"name": "W3_transverse1_west_upwind", "pos": [24.5, -9.3, 3.5], "cam_pitch": 0.0, "cam_yaw": -90.0},
+    {"name": "W4_traverse_gap2_north", "pos": [43.5, -9.3, 3.5], "cam_pitch": 0.0, "cam_yaw": 0.0},
+    {"name": "W5_transverse2_east_downwind", "pos": [43.5, 9.0, 3.5], "cam_pitch": 0.0, "cam_yaw": 90.0},
+    {"name": "W6_traverse_gap3_north", "pos": [61.5, 9.0, 3.5], "cam_pitch": 0.0, "cam_yaw": 0.0},
+    {"name": "W7_align_goal_overhead", "pos": [64.0, 0.0, 3.5], "cam_pitch": 0.0, "cam_yaw": -74.5},
+    {"name": "W8_pre_landing_low_hover", "pos": [64.0, 0.0, 0.60], "cam_pitch": -90.0, "cam_yaw": 0.0},
+]
+
+
+def run_ht_role(args: list[str]) -> dict[str, Any]:
+    out = subprocess.check_output(["ht-role", *args], text=True)
+    return json.loads(out)
+
+
+def min_true_wall_clearance(north: float, east: float, obstacles: list[dict[str, Any]]) -> float:
+    dmin = 1e9
+    for ob in obstacles:
+        dn = max(ob["north"][0] - north, 0.0, north - ob["north"][1])
+        de = max(ob["east"][0] - east, 0.0, east - ob["east"][1])
+        d = math.hypot(dn, de)
+        if d < dmin:
+            dmin = d
+    return dmin
+
+
+def capture_perception_checkpoint(seg_idx: int, wp: dict[str, Any], sim_time: float, ac: dict[str, Any]) -> dict[str, Any]:
+    jpg_path = f"/tmp/cam_seg{seg_idx}.jpg"
+    npy_path = f"/tmp/depth_seg{seg_idx}.npy"
+    pitch = float(wp["cam_pitch"])
+    yaw = float(wp["cam_yaw"])
+    cam_meta = run_ht_role([
+        "camera", "A1",
+        "--pitch", f"{pitch:.1f}",
+        "--yaw", f"{yaw:.1f}",
+        "--output", jpg_path,
+        "--depth", npy_path,
+    ])
+    depth = np.load(npy_path)
+    band = depth[165:195, :]
+    valid = np.where(band > 0.1, band, 50.0)
+    col_med = np.median(valid, axis=0)
+    left_med = float(np.median(col_med[40:200]))
+    center_med = float(np.median(col_med[240:400]))
+    right_med = float(np.median(col_med[440:600]))
+    best_u = int(np.argmax(col_med))
+    open_offset_deg = float(math.degrees(math.atan2(best_u - 320.0, 320.0)))
+
+    lidar_obs = ac.get("obstacles", [])
+    wall_obs = [o for o in lidar_obs if o.get("rises_to", 0.0) > ac["height"] - 0.5]
+    min_lidar_m = min((o["distance"] for o in wall_obs), default=60.0)
+
+    record = {
+        "segment_index": seg_idx,
+        "target_waypoint": wp["name"],
+        "sim_time_s": round(sim_time, 2),
+        "aircraft_pos_neh": [round(ac["north"], 3), round(ac["east"], 3), round(ac["height"], 3)],
+        "camera_pitch_deg": pitch,
+        "camera_yaw_deg": yaw,
+        "depth_left_sector_m": round(left_med, 2),
+        "depth_center_sector_m": round(center_med, 2),
+        "depth_right_sector_m": round(right_med, 2),
+        "depth_max_open_m": round(float(np.max(col_med)), 2),
+        "open_corridor_azimuth_offset_deg": round(open_offset_deg, 1),
+        "lidar_min_wall_distance_m": round(float(min_lidar_m), 2),
+        "rgb_bytes": cam_meta.get("bytes", 0),
+    }
+    print(
+        f"[PERCEPTION seg={seg_idx} {wp['name']}] t={sim_time:.2f}s "
+        f"cam_yaw={yaw:.1f}deg depth(L/C/R)=({left_med:.1f}/{center_med:.1f}/{right_med:.1f})m "
+        f"lidar_min={min_lidar_m:.2f}m"
+    )
+    return record
+
+
+def lidar_repulsive_velocity(ac: dict[str, Any], safety_radius: float = 2.3) -> np.ndarray:
+    rep = np.zeros(3, dtype=float)
+    h = float(ac["height"])
+    # Below h=1.8m, a body-fixed 16-ch LiDAR (-25 deg lower beam) banked ~11 deg
+    # against crosswind intersects the flat ground ring at d = h / tan(25 + |roll|).
+    if h < 1.8:
+        return rep
+    for ob in ac.get("obstacles", []):
+        if ob.get("rises_to", 0.0) <= h - 0.5:
+            continue
+        dist = float(ob["distance"])
+        if 0.05 < dist < safety_radius:
+            brg_rad = math.radians(float(ob["bearing_deg"]))
+            away_n = -math.cos(brg_rad)
+            away_e = -math.sin(brg_rad)
+            mag = 1.1 * (safety_radius - dist)
+            rep[0] += mag * away_n
+            rep[1] += mag * away_e
+    rep_norm = float(np.linalg.norm(rep[:2]))
+    if rep_norm > 1.5:
+        rep[:2] = rep[:2] / rep_norm * 1.5
+    return rep
+
+
+def run_traverse() -> None:
+    LOG_DIR.mkdir(parents=True, exist_ok=True)
+    flight_info = run_ht_role(["flight"])
+    true_obstacles = flight_info.get("obstacles", [])
+
+    state_top = run_ht_role(["aircraft"])
+    sim_time = float(state_top["sim_time"])
+    ac = state_top["aircraft"][0]
+
+    pos = np.array([ac["north"], ac["east"], ac["height"]], dtype=float)
+    vel = np.array([ac["velocity_north"], ac["velocity_east"], ac["velocity_up"]], dtype=float)
+
+    dt_step = 0.30
+    tau_v = 0.32
+    d_est = np.array([0.03, 0.34, 0.0], dtype=float)
+    v_hat = vel - d_est
+
+    e_int = np.zeros(3, dtype=float)
+    seg_idx = 0
+    seg_start_pos = pos.copy()
+    perception_records: list[dict[str, Any]] = []
+    captured_segments: set[int] = set()
+    hover_stable_count = 0
+
+    with TELEMETRY_PATH.open("w", encoding="utf-8") as log_f:
+        while sim_time < 82.0:
+            if state_top.get("verdict") is not None or state_top.get("phase") != "flying":
+                print(f"[STOP] phase={state_top.get('phase')} verdict={state_top.get('verdict')}")
+                break
+
+            wp = WAYPOINTS[seg_idx]
+            p1 = np.array(wp["pos"], dtype=float)
+            p0 = seg_start_pos if seg_idx == 0 else np.array(WAYPOINTS[seg_idx - 1]["pos"], dtype=float)
+
+            if seg_idx not in captured_segments:
+                rec = capture_perception_checkpoint(seg_idx, wp, sim_time, ac)
+                perception_records.append(rec)
+                captured_segments.add(seg_idx)
+
+            seg_vec = p1 - p0
+            seg_len = float(np.linalg.norm(seg_vec))
+            u_t = seg_vec / max(seg_len, 1e-6)
+            s = float(np.dot(pos - p0, u_t))
+            s_clamped = float(np.clip(s, 0.0, seg_len))
+            p_proj = p0 + s_clamped * u_t
+            e_cross = p_proj - pos
+            d_rem = float(np.linalg.norm(p1 - pos))
+            s_rem = max(0.0, seg_len - s)
+
+            is_last = (seg_idx == len(WAYPOINTS) - 1)
+            switch_r = 0.55 if seg_idx == 0 else 0.75
+            if not is_last and (d_rem < switch_r or s_rem < 0.35):
+                print(
+                    f"[WAYPOINT] Reached {wp['name']} at t={sim_time:.2f}s "
+                    f"pos=({pos[0]:.2f}, {pos[1]:.2f}, {pos[2]:.2f}) "
+                    f"d_est=({d_est[0]:.2f}, {d_est[1]:.2f}, {d_est[2]:.2f})"
+                )
+                seg_idx += 1
+                e_int[:] = 0.0
+                continue
+
+            if is_last:
+                horiz_err = float(np.linalg.norm(p1[:2] - pos[:2]))
+                spd_3d = float(np.linalg.norm(vel))
+                if horiz_err < 0.35 and abs(pos[2] - p1[2]) < 0.10 and spd_3d < 0.30:
+                    hover_stable_count += 1
+                else:
+                    hover_stable_count = 0
+                if hover_stable_count >= 2:
+                    print(
+                        f"[READY_FOR_LAND] Stabilized at pre-landing hover W8 at t={sim_time:.2f}s: "
+                        f"pos=({pos[0]:.3f}, {pos[1]:.3f}, {pos[2]:.3f}) "
+                        f"vel=({vel[0]:.3f}, {vel[1]:.3f}, {vel[2]:.3f}) "
+                        f"d_est=({d_est[0]:.3f}, {d_est[1]:.3f}, {d_est[2]:.3f})"
+                    )
+                    break
+
+            if is_last:
+                v_xy = 1.35 * (p1[:2] - pos[:2])
+                v_xy_norm = float(np.linalg.norm(v_xy))
+                if v_xy_norm > 1.4:
+                    v_xy = v_xy / v_xy_norm * 1.4
+                vz = float(np.clip(0.85 * (p1[2] - pos[2]), -0.70, 0.70))
+                v_des = np.array([v_xy[0], v_xy[1], vz], dtype=float)
+                e_int = np.clip(e_int + (p1 - pos) * dt_step, -1.5, 1.5)
+                v_int_term = 0.30 * e_int
+            else:
+                v_max_seg = 1.8 if seg_idx == 0 else 4.4
+                a_dec = 1.6
+                v_along = min(v_max_seg, max(0.75, math.sqrt(2.0 * a_dec * s_rem)))
+                xtrack_xy = float(np.linalg.norm(e_cross[:2]))
+                v_along *= 1.0 / (1.0 + 0.65 * xtrack_xy)
+                e_int = np.clip(e_int + e_cross * dt_step, -1.5, 1.5)
+                v_cross = 1.45 * e_cross + 0.25 * e_int
+                vc_norm = float(np.linalg.norm(v_cross))
+                if vc_norm > 2.5:
+                    v_cross = v_cross / vc_norm * 2.5
+                v_des = v_along * u_t + v_cross
+                v_int_term = np.zeros(3, dtype=float)
+
+            v_rep = lidar_repulsive_velocity(ac)
+            v_cmd = v_des + v_rep - d_est + v_int_term
+
+            v_cmd_norm = float(np.linalg.norm(v_cmd))
+            if v_cmd_norm > 5.2:
+                v_cmd = v_cmd / v_cmd_norm * 5.2
+
+            if pos[2] > 9.0 and v_cmd[2] > 0.0:
+                v_cmd[2] = -0.5
+
+            run_ht_role([
+                "fly", "A1", "velocity",
+                "--north", f"{v_cmd[0]:.4f}",
+                "--east", f"{v_cmd[1]:.4f}",
+                "--up", f"{v_cmd[2]:.4f}",
+                "--seconds", "1.0",
+                "--step-seconds", f"{dt_step:.2f}",
+            ])
+
+            state_top = run_ht_role(["aircraft"])
+            new_time = float(state_top["sim_time"])
+            actual_dt = max(0.02, new_time - sim_time)
+            sim_time = new_time
+            ac = state_top["aircraft"][0]
+            pos = np.array([ac["north"], ac["east"], ac["height"]], dtype=float)
+            vel = np.array([ac["velocity_north"], ac["velocity_east"], ac["velocity_up"]], dtype=float)
+
+            alpha_m = 1.0 - math.exp(-actual_dt / tau_v)
+            v_hat_pred = v_hat + alpha_m * (v_cmd - v_hat)
+            d_meas = vel - v_hat_pred
+            d_est = np.clip(0.75 * d_est + 0.25 * d_meas, -2.5, 2.5)
+            v_hat = vel - d_est
+
+            true_clr = min_true_wall_clearance(float(pos[0]), float(pos[1]), true_obstacles)
+            wall_obs = [o for o in ac.get("obstacles", []) if o.get("rises_to", 0.0) > ac["height"] - 0.5]
+            lidar_clr = min((float(o["distance"]) for o in wall_obs), default=60.0) if pos[2] >= 1.8 else true_clr
+
+            telemetry_row = {
+                "sim_time": round(sim_time, 3),
+                "step": state_top.get("step"),
+                "segment_index": seg_idx,
+                "waypoint": wp["name"],
+                "north": round(float(pos[0]), 4),
+                "east": round(float(pos[1]), 4),
+                "height": round(float(pos[2]), 4),
+                "vn": round(float(vel[0]), 4),
+                "ve": round(float(vel[1]), 4),
+                "vu": round(float(vel[2]), 4),
+                "speed_3d": round(float(np.linalg.norm(vel)), 4),
+                "cmd_vn": round(float(v_cmd[0]), 4),
+                "cmd_ve": round(float(v_cmd[1]), 4),
+                "cmd_vu": round(float(v_cmd[2]), 4),
+                "wind_drift_est_n": round(float(d_est[0]), 4),
+                "wind_drift_est_e": round(float(d_est[1]), 4),
+                "wind_drift_est_u": round(float(d_est[2]), 4),
+                "cross_track_err_m": round(float(np.linalg.norm(e_cross[:2])), 4),
+                "true_wall_clearance_m": round(true_clr, 3),
+                "lidar_min_wall_m": round(lidar_clr, 3),
+                "roll_deg": ac.get("roll_deg"),
+                "pitch_deg": ac.get("pitch_deg"),
+                "battery_percent": ac.get("battery_percent"),
+                "contacts": ac.get("contacts", []),
+            }
+            log_f.write(json.dumps(telemetry_row) + "\n")
+            log_f.flush()
+
+    PERCEPTION_PATH.write_text(json.dumps(perception_records, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    print(f"[DONE] Saved telemetry to {TELEMETRY_PATH} and perception checkpoints to {PERCEPTION_PATH}")
+
+
+def run_land() -> None:
+    state_top = run_ht_role(["aircraft"])
+    print(f"[LAND] Starting final landing from t={state_top['sim_time']}s: {state_top['aircraft'][0]}")
+    res = run_ht_role(["fly", "A1", "land", "--step-seconds", "1.5"])
+    print(f"[LAND STEP 1] {json.dumps(res)}")
+    for idx in range(2, 10):
+        st = run_ht_role(["aircraft"])
+        print(f"[LAND CHECK {idx}] phase={st.get('phase')} verdict={st.get('verdict')} ac={st['aircraft'][0]}")
+        if st.get("verdict") is not None or st["aircraft"][0].get("arrived") or st["aircraft"][0].get("state") == "landed":
+            break
+        res = run_ht_role(["step", "--seconds", "1.0"])
+        print(f"[LAND STEP {idx}] {json.dumps(res)}")
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--mode", choices=["traverse", "land"], required=True)
+    args = parser.parse_args()
+    if args.mode == "traverse":
+        run_traverse()
+    else:
+        run_land()
+
+
+if __name__ == "__main__":
+    main()

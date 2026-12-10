@@ -1,0 +1,33 @@
+import numpy as np, api
+
+
+def scan(yaws=(-60, 0, 60), pitch=0.0):
+    """Horizontal range profile from the depth camera: arrays of (bearing_deg, range, north, east)."""
+    s, a = api.status()
+    out = []
+    for y in yaws:
+        api.gimbal(pitch=pitch, yaw=y)
+        d = api.depth()
+        row = np.median(d[176:185], axis=0)
+        u = np.arange(d.shape[1])
+        ok = row > 0.3
+        x = (u - 320.0) / 320.0 * row
+        az = np.radians(a['heading_deg'] + y)
+        n = a['north'] + row * np.cos(az) - x * np.sin(az)
+        e = a['east'] + row * np.sin(az) + x * np.cos(az)
+        brg = (np.degrees(np.arctan2(e - a['east'], n - a['north'])) + 180) % 360 - 180
+        rng = np.hypot(n - a['north'], e - a['east'])
+        out.append(np.c_[brg, rng, n, e][ok])
+    api.gimbal(pitch=pitch, yaw=0)
+    return a, np.vstack(out)
+
+
+if __name__ == '__main__':
+    a, p = scan()
+    print('pos', a['north'], a['east'], a['height'], 'hdg', a['heading_deg'], 'roll', a['roll_deg'], 'pitch', a['pitch_deg'])
+    p = p[np.argsort(p[:, 0])]
+    for b in range(-105, 106, 5):
+        m = np.abs(p[:, 0] - b) < 2.5
+        if m.any():
+            q = p[m]
+            print(f'{b:5d} rng {np.median(q[:,1]):6.2f}  N {np.median(q[:,2]):6.2f} E {np.median(q[:,3]):6.2f}')

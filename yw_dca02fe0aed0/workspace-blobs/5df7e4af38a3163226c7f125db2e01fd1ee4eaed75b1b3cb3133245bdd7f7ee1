@@ -1,0 +1,16 @@
+# A1 contemporaneous flight observations
+
+Flight: s5-offset-throat-relay, pybullet, privileged lockstep. These are local observations, not an environment verdict.
+
+- t0: A1 takeoff accepted. B1 owner agreed concurrent launch and forward staging; A1 priority through throat E7.
+- t1.38: environment reported A1 takeoff finished. Started path (-7,7,4), (7,7,4), (12,0,4), (18,-7,4), speed 5 m/s.
+- t3.4: A1 N-12.9 E0.3 H4, velocity (3.3,3.5,0).
+- t4.1: radar saw contact-1 N12.7 E7.6 H4, 23.7m away. Depth camera failed HTTP503 RuntimeError KeyError B1; exact map and live lidar/radar status remained available.
+- t6.1: A1 N-3.9 E6.8 H4, vN5.1 vE0.1; lidar west2.8m/east3.2m. Continued centerline path.
+- t8.1: A1 N5.4 E7 H4. Lidar observed contact-1 at N5.3 E15.9 H4, 9m separation. B1 remained staged; no release yet.
+- t9.1: A1 N8.6 E4.8 H4, vN3.2 vE-4.0, clear and moving northwest. Lidar contact at N5.6 E16 H3.9, 10.7m separation. Explicit release posted to pilot-a#3 for B1 to enter southbound.
+
+Shared sequencing and handoff: world/pilot-a issue #3. Commitment: world/pilot-a issue #2. Environment record/verdict pending.
+- t11.1: A1 N14 E-2.2 H4; contact-1 at N5.6 E11.4 H3.8, moving west, separation15m.
+- t13.1: A1 N18.1 E-7 H4, 0.1m goal error, horizontal velocity (0.2,-0.3). Land command accepted. Lidar contact-1 N1.5 E7.1 H4, moving south vN-3.7 vE-0.7, separation21.8m.
+- Received later from B1 owner: staging path completed t7.56; pocket hold ended t9.56 and B1 immediately began west approach on release. B1 independently observed A1 northwest separation. These are peer reports, not my own observations.

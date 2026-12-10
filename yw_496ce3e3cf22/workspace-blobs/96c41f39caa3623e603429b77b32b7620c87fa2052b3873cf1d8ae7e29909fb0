@@ -1,0 +1,62 @@
+# `pilot-a` Flight Guidance & Execution Report (`s3-variable-drift-platform`)
+
+## 1. Mission Overview & Role Ownership
+- **Role**: `pilot-a` (`pilot` function: `flying`, quadrotor `A1`)
+- **Scene**: `s3-variable-drift-platform` (`mujoco` backend, `lockstep` clock, `control_dt = 0.02 s`, `physics_hz = 500`)
+- **Wind & Disturbances**: steady crosswind `[0.9, 2.7, 0.0] m/s`, `ground_effect = 1.0`, `motor_tau_s = 0.02 s`
+- **Envelope & Constraints**:
+  - Speed limit: `< 6.0 m/s`
+  - Altitude limit: `< 18.0 m`
+  - Duration limit: `< 90.0 s` (`resets_left = 0`)
+  - Soft-landing 3D touchdown speed: `< 2.7 m/s`
+  - Moving platform effective landing radius: `2.3 m`
+
+## 2. Online Platform Motion Identification
+During closed-loop flight (`t = 0.0 s` to `t = 20.88 s`), `PlatformMotionEstimator` in [`fly_controller.py`](fly_controller.py) continuously sampled `goal(t)` and identified the platform's diagonal drift + lateral periodic oscillation model (RMS residual `0.00039 m`):
+
+$$g_N(t) \approx 24.000 + 0.520\,t + 0.800\sin(0.300\,t)\ \text{m}$$
+
+$$g_E(t) \approx -6.400 + 0.120\,t + 3.400\cos(0.300\,t)\ \text{m}$$
+
+- Mean diagonal drift velocity: $(+0.520, +0.120)\ \text{m/s}$
+- Oscillation angular frequency: $\omega \approx 0.300\ \text{rad/s}$ (period $T \approx 20.94\ \text{s}$)
+
+## 3. Closed-Loop Guidance Phases (Live Sensor Observations)
+1. **Takeoff (`0.00 s – 3.00 s`)**:
+   - Climbed smoothly from `(0.0, 0.0, 0.3) m` to `2.1 m` height (`max 3D speed = 2.11 m/s`) while collecting initial platform trajectory samples.
+2. **Closed-Loop Pursuit & Overhead Lock (`3.00 s – 16.08 s`)**:
+   - 10 Hz velocity feedforward + proportional-integral wind-compensated tracking at `2.8 m` cruise altitude (`<= 3.8 m/s` command clamp; observed peak 3D speed `3.79 m/s < 6.0 m/s`).
+   - Achieved steady overhead lock at `t = 16.08 s` with `dist_2d = 0.14 m`, `height = 2.8 m`, `3D speed = 1.30 m/s`.
+   - Verified surface clearance (`agl_m = 2.7 m`, `clearance_down_m = 2.8 m`, `goal_ground_m = 0.0 m`).
+3. **Synchronized Damped Descent & Drift-Lead Alignment (`16.08 s – 20.88 s`)**:
+   - Descended at `-0.42 m/s` reference rate near the platform's lateral sway turning point (`t ≈ 21 s`, where East sway velocity approaches `0 m/s`) while blending in a `0.55 s` drift-lead offset.
+   - Reached pre-landing gate at `t = 20.88 s`: `height = 0.70 m` (`0.40 m` above landed CG height), `dist_to_goal = 0.42 m` (ahead along drift vector, well within `2.3 m` radius), `dist_to_lead_target = 0.16 m`, `3D speed = 0.99 m/s` (`<< 2.7 m/s`).
+4. **Final `land` Command Execution (`>= 20.88 s`)**:
+   - Executing `land` from `height = 0.70 m` with `+0.42 m` drift lead (final touchdown telemetry and environment verdict appended upon completion).
+
+## 5. Final Touchdown Record & Environment Verdict
+
+### What `pilot-a` Observed Live via Onboard Status (`telemetry.jsonl`)
+- **`land` Command Issued**: `sim_time = 20.88 s` (`step = 1044`) at `height = 0.70 m`, `dist_to_goal = 0.42 m` (drift-lead offset ahead of platform center), `3D speed = 0.99 m/s`.
+- **Peak Envelope Values Observed Across Flight**:
+  - Peak 3D speed: `3.81 m/s` (limit `< 6.0 m/s`)
+  - Peak altitude: `2.80 m` (limit `< 18.0 m`)
+  - Pre-touchdown / landing-phase 3D speed: `0.20 m/s` (soft-landing limit `< 2.7 m/s`)
+- **Final Aircraft State Observed**:
+  - `sim_time = 22.0 s` (`step = 1102`), `state = landed`, `arrived = True`
+  - Aircraft position: `(35.5, -0.2, 0.4) m`
+  - Moving platform `goal`: `[35.706, -0.518]`, `distance_to_goal = 0.4 m` (effective radius `2.3 m`)
+
+### Environment Verdict (Ground-Truth Record)
+```json
+{
+  "outcome": "arrived",
+  "sim_time": 22.0,
+  "aircraft": {
+    "A1": {
+      "outcome": "arrived",
+      "distance_to_goal": 0.3
+    }
+  }
+}
+```

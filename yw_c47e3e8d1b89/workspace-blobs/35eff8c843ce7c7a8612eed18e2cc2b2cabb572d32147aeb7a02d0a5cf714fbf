@@ -1,0 +1,583 @@
+#!/usr/bin/env python3
+"""Closed-loop 3D stepped-gate flight controller for A1 (pilot-a).
+
+Combines:
+1. Piecewise C2-continuous minimum-jerk (quintic) 3D trajectory generation with
+   dedicated straight, level, constant-speed tunnel segments through G1, G2, G3.
+2. 10 Hz outer-loop PI + velocity/acceleration-lead feedforward velocity controller
+   with active wind-drift integral compensation.
+3. Active pre-gate bidirectional (lateral + altitude) alignment interlock and
+   online 3D depth-camera + LiDAR aperture verification before each gate.
+4. Precision horizontal stabilization and gentle low-altitude touchdown over the
+   corridor landing zone (54.0, 0.0).
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import math
+import os
+import subprocess
+import sys
+import urllib.request
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+
+
+GATES = [
+    {"name": "G1", "N": 14.0, "E": 3.0, "H": 3.2, "width": 2.5, "height": 2.4, "wall_N": (13.3, 14.7)},
+    {"name": "G2", "N": 28.0, "E": -3.0, "H": 5.9, "width": 2.5, "height": 2.4, "wall_N": (27.3, 28.7)},
+    {"name": "G3", "N": 42.0, "E": 2.8, "H": 3.4, "width": 2.5, "height": 2.4, "wall_N": (41.3, 42.7)},
+]
+
+GOAL_N = 54.0
+GOAL_E = 0.0
+GOAL_RADIUS = 1.8
+SPEED_CMD_MAX = 5.2  # Well below 8.0 m/s limit
+HEIGHT_CMD_MAX = 7.5  # Well below 9.5 m limit
+
+
+def quintic_coeffs(p0: np.ndarray, v0: np.ndarray, a0: np.ndarray,
+                   p1: np.ndarray, v1: np.ndarray, a1: np.ndarray, T: float) -> np.ndarray:
+    """Compute quintic polynomial coefficients c[0..5] for p(tau) = sum_{k=0}^5 c[k] * tau^k, tau in [0, T]."""
+    c0 = p0
+    c1 = v0
+    c2 = 0.5 * a0
+    T2, T3, T4, T5 = T * T, T ** 3, T ** 4, T ** 5
+    dp = p1 - (c0 + c1 * T + c2 * T2)
+    dv = v1 - (c1 + 2.0 * c2 * T)
+    da = a1 - 2.0 * c2
+    c3 = (10.0 * dp - 4.0 * dv * T + 0.5 * da * T2) / T3
+    c4 = (-15.0 * dp + 7.0 * dv * T - 1.0 * da * T2) / T4
+    c5 = (6.0 * dp - 3.0 * dv * T + 0.5 * da * T2) / T5
+    return np.stack([c0, c1, c2, c3, c4, c5], axis=0)
+
+
+def eval_quintic(c: np.ndarray, tau: float) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Evaluate position, velocity, acceleration of quintic polynomial at tau."""
+    t2 = tau * tau
+    t3 = t2 * tau
+    t4 = t3 * tau
+    t5 = t4 * tau
+    pos = c[0] + c[1] * tau + c[2] * t2 + c[3] * t3 + c[4] * t4 + c[5] * t5
+    vel = c[1] + 2.0 * c[2] * tau + 3.0 * c[3] * t2 + 4.0 * c[4] * t3 + 5.0 * c[5] * t4
+    acc = 2.0 * c[2] + 6.0 * c[3] * tau + 12.0 * c[4] * t2 + 20.0 * c[5] * t3
+    return pos, vel, acc
+
+
+class PiecewiseTrajectory:
+    """Piecewise C2 trajectory alternating quintic transitions and straight gate tunnels."""
+
+    def __init__(self, p_start: np.ndarray, v_start: np.ndarray) -> None:
+        self.segments: list[dict[str, Any]] = []
+        v_gate = 2.6  # m/s straight due-North speed through each gate tunnel
+        pre_d = 2.2   # start straight level tunnel 2.2 m before gate center (1.5 m before wall face)
+        post_d = 1.8  # maintain straight level tunnel 1.8 m past gate center (1.1 m past wall exit)
+
+        p_cur = p_start.copy()
+        v_cur = v_start.copy()
+        a_cur = np.zeros(3)
+
+        # Segment durations chosen to keep peak 3D speed ~3.2-4.0 m/s and total flight ~33 s
+        trans_durations = [4.6, 5.4, 5.4]
+        for idx, g in enumerate(GATES):
+            p_entry = np.array([g["N"] - pre_d, g["E"], g["H"]], dtype=float)
+            v_entry = np.array([v_gate, 0.0, 0.0], dtype=float)
+            a_zero = np.zeros(3)
+            T_trans = trans_durations[idx]
+            self.segments.append({
+                "name": f"approach_{g['name']}",
+                "kind": "quintic",
+                "T": T_trans,
+                "coeffs": quintic_coeffs(p_cur, v_cur, a_cur, p_entry, v_entry, a_zero, T_trans),
+                "gate_check": g,
+            })
+
+            p_exit = np.array([g["N"] + post_d, g["E"], g["H"]], dtype=float)
+            T_tunnel = (pre_d + post_d) / v_gate
+            self.segments.append({
+                "name": f"tunnel_{g['name']}",
+                "kind": "linear",
+                "T": T_tunnel,
+                "p0": p_entry,
+                "v": v_entry,
+                "gate": g,
+            })
+            p_cur = p_exit
+            v_cur = v_entry
+            a_cur = a_zero
+
+        # Final approach from G3 exit (43.8, 2.8, 3.4) to hover over Goal (54.0, 0.0, 0.55)
+        p_hover = np.array([GOAL_N, GOAL_E, 0.55], dtype=float)
+        v_zero = np.zeros(3)
+        a_zero = np.zeros(3)
+        T_final = 5.6
+        self.segments.append({
+            "name": "approach_goal",
+            "kind": "quintic",
+            "T": T_final,
+            "coeffs": quintic_coeffs(p_cur, v_cur, a_cur, p_hover, v_zero, a_zero, T_final),
+        })
+        self.total_T = sum(s["T"] for s in self.segments)
+
+    def sample(self, s_time: float) -> tuple[np.ndarray, np.ndarray, np.ndarray, dict[str, Any]]:
+        rem = max(0.0, s_time)
+        for seg in self.segments:
+            if rem <= seg["T"] + 1e-9:
+                tau = min(rem, seg["T"])
+                if seg["kind"] == "quintic":
+                    p, v, a = eval_quintic(seg["coeffs"], tau)
+                else:
+                    p = seg["p0"] + seg["v"] * tau
+                    v = seg["v"].copy()
+                    a = np.zeros(3)
+                return p, v, a, seg
+            rem -= seg["T"]
+        last = self.segments[-1]
+        p, _, _ = eval_quintic(last["coeffs"], last["T"])
+        return p, np.zeros(3), np.zeros(3), {"name": "hover_goal", "kind": "hold"}
+
+
+def detect_gate_from_depth(
+    depth: np.ndarray,
+    ac: dict[str, Any],
+    p_gimbal: float,
+    y_gimbal: float,
+    gate: dict[str, Any],
+) -> dict[str, Any] | None:
+    """Online 3D depth-map perception of the upcoming gate clear opening and frame bars."""
+    H, W = depth.shape
+    u, v = np.meshgrid(np.arange(W, dtype=np.float32), np.arange(H, dtype=np.float32))
+    f_c = np.ones_like(u)
+    r_c = (u - 320.0) / 320.0
+    u_c = -(v - 180.0) / 320.0
+
+    cp, sp = math.cos(math.radians(p_gimbal)), math.sin(math.radians(p_gimbal))
+    cy, sy = math.cos(math.radians(y_gimbal)), math.sin(math.radians(y_gimbal))
+    f1 = cp * f_c + sp * u_c
+    r1 = r_c
+    u1 = -sp * f_c + cp * u_c
+    fb = cy * f1 - sy * r1
+    rb = sy * f1 + cy * r1
+    ub = u1
+
+    rr = math.radians(ac["roll_deg"])
+    pp = math.radians(ac["pitch_deg"])
+    hh = math.radians(ac["heading_deg"])
+    cr, sr = math.cos(rr), math.sin(rr)
+    fb2 = fb
+    rb2 = cr * rb + sr * ub
+    ub2 = -sr * rb + cr * ub
+    cpp, spp = math.cos(pp), math.sin(pp)
+    fb3 = cpp * fb2 - spp * ub2
+    rb3 = rb2
+    ub3 = spp * fb2 + cpp * ub2
+    ch, sh = math.cos(hh), math.sin(hh)
+    dN_ray = ch * fb3 - sh * rb3
+    dE_ray = sh * fb3 + ch * rb3
+    dU_ray = ub3
+
+    cam_N = ac["north"] + 0.25 * ch
+    cam_E = ac["east"] + 0.25 * sh
+    cam_H = ac["height"] - 0.05
+
+    valid_ray = dN_ray > 0.25
+    t_plane = np.where(valid_ray, (gate["N"] - cam_N) / np.maximum(dN_ray, 1e-3), 0.0)
+    E_at_gate = cam_E + dE_ray * t_plane
+    H_at_gate = cam_H + dU_ray * t_plane
+    hit_N = cam_N + dN_ray * depth
+
+    # Rays within the expected gate inner opening region that pass cleanly through the partition plane
+    in_aperture_box = (
+        valid_ray
+        & (np.abs(E_at_gate - gate["E"]) < 1.30)
+        & (np.abs(H_at_gate - gate["H"]) < 1.18)
+    )
+    through = in_aperture_box & ((hit_N > gate["N"] + 1.1) | (depth <= 0.0))
+    if int(through.sum()) < 120:
+        return None
+    e_min, e_max = np.percentile(E_at_gate[through], [2.0, 98.0])
+    h_min, h_max = np.percentile(H_at_gate[through], [2.0, 98.0])
+    return {
+        "gate": gate["name"],
+        "sim_time": ac.get("sim_time"),
+        "observer_pos": [round(ac["north"], 2), round(ac["east"], 2), round(ac["height"], 2)],
+        "clear_pixels": int(through.sum()),
+        "E_center_est": round(float(0.5 * (e_min + e_max)), 3),
+        "H_center_est": round(float(0.5 * (h_min + h_max)), 3),
+        "E_span_est": [round(float(e_min), 3), round(float(e_max), 3)],
+        "H_span_est": [round(float(h_min), 3), round(float(h_max), 3)],
+    }
+
+
+class AirspaceClient:
+    def __init__(self) -> None:
+        self.base_url = subprocess.check_output(["ht-resource", "url", "airspace"], text=True).strip()
+        self.token = os.environ["HT_RESOURCE_TOKEN"]
+
+    def request_json(self, path: str, payload: dict[str, Any] | None = None) -> dict[str, Any]:
+        data = None if payload is None else json.dumps(payload).encode("utf-8")
+        headers = {"Authorization": f"Bearer {self.token}"}
+        if data is not None:
+            headers["Content-Type"] = "application/json"
+        req = urllib.request.Request(f"{self.base_url}{path}", data=data, headers=headers)
+        with urllib.request.urlopen(req, timeout=30) as resp:
+            return json.loads(resp.read().decode("utf-8"))
+
+    def get_depth(self, name: str = "A1") -> np.ndarray:
+        req = urllib.request.Request(
+            f"{self.base_url}/member/camera/{name}.depth",
+            headers={"Authorization": f"Bearer {self.token}"},
+        )
+        with urllib.request.urlopen(req, timeout=30) as resp:
+            w = int(resp.headers.get("X-Depth-Width", "640"))
+            h = int(resp.headers.get("X-Depth-Height", "360"))
+            raw = resp.read()
+        return np.frombuffer(raw, dtype="<f4").reshape((h, w))
+
+
+def check_point_clearance(pos: np.ndarray, obstacles: list[dict[str, Any]]) -> tuple[float, str]:
+    """Return minimum clearance (m) from pos=[N, E, H] to all corridor walls and gate frames."""
+    N, E, H = float(pos[0]), float(pos[1]), float(pos[2])
+    min_clr = min(H, 9.5 - H)
+    limiting = "ground_or_ceiling"
+
+    for idx, obs in enumerate(obstacles):
+        if obs["bottom"] <= H <= obs["top"]:
+            dN = max(obs["north"][0] - N, 0.0, N - obs["north"][1])
+            dE = max(obs["east"][0] - E, 0.0, E - obs["east"][1])
+            dist = math.hypot(dN, dE)
+            if obs["north"][0] <= N <= obs["north"][1] and obs["east"][0] <= E <= obs["east"][1]:
+                dist = -min(N - obs["north"][0], obs["north"][1] - N, E - obs["east"][0], obs["east"][1] - E)
+            if dist < min_clr:
+                min_clr = dist
+                limiting = f"obstacle_{idx}"
+
+    for g in GATES:
+        # Gate frame top & bottom crossbars span N in [N_g - 0.2, N_g + 0.2]
+        if abs(N - g["N"]) <= 0.35:
+            e_lo, e_hi = g["E"] - 0.5 * g["width"], g["E"] + 0.5 * g["width"]
+            h_lo, h_hi = g["H"] - 0.5 * g["height"], g["H"] + 0.5 * g["height"]
+            if e_lo <= E <= e_hi:
+                gate_v_clr = min(H - h_lo, h_hi - H)
+                if gate_v_clr < min_clr:
+                    min_clr = gate_v_clr
+                    limiting = f"{g['name']}_vertical_bar"
+            gate_h_clr = min(E - e_lo, e_hi - E)
+            if gate_h_clr < min_clr:
+                min_clr = gate_h_clr
+                limiting = f"{g['name']}_side_post"
+
+    return min_clr, limiting
+
+
+def compute_velocity_command(
+    pos: np.ndarray,
+    p_ref: np.ndarray,
+    v_ref: np.ndarray,
+    a_ref: np.ndarray,
+    integ: np.ndarray,
+    dt: float,
+) -> tuple[np.ndarray, np.ndarray]:
+    """PI + velocity/acceleration-lead feedforward outer-loop controller."""
+    kp = np.array([1.25, 1.35, 1.35])
+    ki = np.array([0.35, 0.45, 0.30])
+    tau_lead = np.array([0.28, 0.28, 0.16])
+
+    err = p_ref - pos
+    new_integ = np.clip(integ + ki * err * dt, -0.85, 0.85)
+    v_cmd = v_ref + tau_lead * a_ref + kp * err + new_integ
+
+    speed = float(np.linalg.norm(v_cmd))
+    if speed > SPEED_CMD_MAX:
+        v_cmd = v_cmd * (SPEED_CMD_MAX / speed)
+    return v_cmd, new_integ
+
+
+def run_dry_simulation() -> None:
+    """Offline closed-loop validation with 100 Hz plant + wind bias + 0.1 m sensor quantization."""
+    obstacles = [
+        {"bottom": 0.0, "east": [-42.0, -7.0], "north": [-16.0, 70.0], "top": 14.0},
+        {"bottom": 0.0, "east": [7.0, 42.0], "north": [-16.0, 70.0], "top": 14.0},
+        {"bottom": 0.0, "east": [-42.0, 42.0], "north": [-16.0, -8.0], "top": 14.0},
+        {"bottom": 0.0, "east": [-42.0, 42.0], "north": [62.0, 70.0], "top": 14.0},
+        {"bottom": 0.0, "east": [-7.0, 1.75], "north": [13.3, 14.7], "top": 14.0},
+        {"bottom": 0.0, "east": [4.25, 7.0], "north": [13.3, 14.7], "top": 14.0},
+        {"bottom": 0.0, "east": [-7.0, -4.25], "north": [27.3, 28.7], "top": 14.0},
+        {"bottom": 0.0, "east": [-1.75, 7.0], "north": [27.3, 28.7], "top": 14.0},
+        {"bottom": 0.0, "east": [-7.0, 1.55], "north": [41.3, 42.7], "top": 14.0},
+        {"bottom": 0.0, "east": [4.05, 7.0], "north": [41.3, 42.7], "top": 14.0},
+    ]
+
+    p_true = np.array([0.9, 0.2, 2.6])
+    v_true = np.array([1.4, 0.4, 0.8])
+    traj = PiecewiseTrajectory(p_true, v_true)
+    integ = np.array([0.05, 0.12, 0.00])  # Identified wind compensation seed
+
+    dt_ctrl = 0.10
+    dt_phys = 0.01
+    tau_plant = np.array([0.30, 0.30, 0.18])
+    wind_bias = np.array([-0.06, -0.14, 0.00])  # Uncompensated inner-loop wind slip
+
+    t_sim = 2.0
+    s_traj = 0.0
+    max_speed = 0.0
+    max_height = 0.0
+    min_wall_clr = 999.0
+    min_clr_info = ""
+    gate_crossings: dict[str, dict[str, float]] = {}
+
+    for _ in range(400):
+        pos_meas = np.round(p_true, 1)
+        vel_meas = np.round(v_true, 1)
+        p_ref, v_ref, a_ref, seg = traj.sample(s_traj)
+
+        # Pre-gate alignment interlock right before entering tunnel
+        hold_s = False
+        if seg["name"].startswith("tunnel_"):
+            g = seg["gate"]
+            if pos_meas[0] < g["N"] - 1.2:
+                e_err = abs(pos_meas[1] - g["E"])
+                h_err = abs(pos_meas[2] - g["H"])
+                if e_err > 0.22 or h_err > 0.22:
+                    hold_s = True
+                    v_ref = np.zeros(3)
+                    a_ref = np.zeros(3)
+
+        v_cmd, integ = compute_velocity_command(pos_meas, p_ref, v_ref, a_ref, integ, dt_ctrl)
+
+        for _ in range(int(round(dt_ctrl / dt_phys))):
+            p_prev_N = p_true[0]
+            dv = ((v_cmd + wind_bias) - v_true) / tau_plant
+            v_true = v_true + dv * dt_phys
+            p_true = p_true + v_true * dt_phys
+            t_sim += dt_phys
+
+            spd = float(np.linalg.norm(v_true))
+            max_speed = max(max_speed, spd)
+            max_height = max(max_height, float(p_true[2]))
+            if s_traj < traj.total_T - 1.0:
+                clr, why = check_point_clearance(p_true, obstacles)
+                if clr < min_wall_clr:
+                    min_wall_clr = clr
+                    min_clr_info = f"{why} at t={t_sim:.2f} pos={np.round(p_true, 3).tolist()}"
+
+            for g in GATES:
+                if p_prev_N < g["N"] <= p_true[0]:
+                    gate_crossings[g["name"]] = {
+                        "t": round(t_sim, 2),
+                        "E": round(float(p_true[1]), 3),
+                        "E_err": round(float(p_true[1] - g["E"]), 3),
+                        "H": round(float(p_true[2]), 3),
+                        "H_err": round(float(p_true[2] - g["H"]), 3),
+                        "speed": round(spd, 3),
+                    }
+
+        if not hold_s:
+            s_traj += dt_ctrl
+        if s_traj >= traj.total_T + 2.5:
+            goal_err = math.hypot(p_true[0] - GOAL_N, p_true[1] - GOAL_E)
+            if goal_err < 0.25 and np.linalg.norm(v_true) < 0.20:
+                break
+
+    print(f"Dry-run finished hover over goal at t={t_sim:.2f}s, pos={np.round(p_true, 3).tolist()}, vel={np.round(v_true, 3).tolist()}")
+    print(f"Max 3D speed: {max_speed:.3f} m/s (limit 8.0), Max height: {max_height:.3f} m (limit 9.5)")
+    print(f"Min obstacle/gate clearance during flight: {min_wall_clr:.3f} m ({min_clr_info})")
+    print("Gate crossings:", json.dumps(gate_crossings, indent=2))
+
+
+def run_live_flight(stop_before_land: bool = False, log_path: Path = Path("/hutian/repo/flight_log.json")) -> None:
+    """Execute closed-loop flight on A1 in lockstep airspace."""
+    client = AirspaceClient()
+    flight_cfg = client.request_json("/member/brief")
+    obstacles = flight_cfg["obstacles"]
+    status = client.request_json("/member/status")
+    ac = status["aircraft"][0]
+
+    # Ensure airborne if ever started from landed state
+    if ac["state"] == "landed":
+        client.request_json("/member/command", {"aircraft": "A1", "action": "takeoff", "step_seconds": 1.0})
+        status = client.request_json("/member/status")
+        ac = status["aircraft"][0]
+
+    p_init = np.array([ac["north"], ac["east"], ac["height"]], dtype=float)
+    v_init = np.array([ac["velocity_north"], ac["velocity_east"], ac["velocity_up"]], dtype=float)
+    traj = PiecewiseTrajectory(p_init, v_init)
+    integ = np.array([0.05, 0.12, 0.00], dtype=float)
+
+    dt = 0.10
+    s_traj = 0.0
+    telemetry: list[dict[str, Any]] = []
+    gate_detections: dict[str, Any] = {}
+    gate_crossings: dict[str, Any] = {}
+    prev_pos = p_init.copy()
+
+    print(f"[START] t={status['sim_time']:.2f}s pos={p_init.tolist()} vel={v_init.tolist()} planned_T={traj.total_T:.2f}s")
+
+    max_steps = 520  # 52.0s max loop safety bound (well within 68s)
+    for step_idx in range(max_steps):
+        if status.get("verdict") is not None or status.get("phase") != "flying":
+            print(f"[END] phase={status.get('phase')} verdict={status.get('verdict')}")
+            break
+
+        pos = np.array([ac["north"], ac["east"], ac["height"]], dtype=float)
+        vel = np.array([ac["velocity_north"], ac["velocity_east"], ac["velocity_up"]], dtype=float)
+        t_now = float(status["sim_time"])
+
+        # Record gate plane crossings (+North)
+        for g in GATES:
+            if g["name"] not in gate_crossings and prev_pos[0] < g["N"] <= pos[0]:
+                alpha = (g["N"] - prev_pos[0]) / max(pos[0] - prev_pos[0], 1e-6)
+                p_cross = prev_pos + alpha * (pos - prev_pos)
+                gate_crossings[g["name"]] = {
+                    "sim_time": round(t_now, 2),
+                    "north": round(float(p_cross[0]), 3),
+                    "east": round(float(p_cross[1]), 3),
+                    "height": round(float(p_cross[2]), 3),
+                    "east_error_m": round(float(p_cross[1] - g["E"]), 3),
+                    "height_error_m": round(float(p_cross[2] - g["H"]), 3),
+                    "speed_m_s": round(float(np.linalg.norm(vel)), 3),
+                }
+                print(f"[GATE PASS] {g['name']} at t={t_now:.2f}s: cross=({p_cross[0]:.2f}, {p_cross[1]:.2f}, {p_cross[2]:.2f}), "
+                      f"err=({p_cross[1]-g['E']:+.2f}, {p_cross[2]-g['H']:+.2f}) m")
+        prev_pos = pos.copy()
+
+        # Online depth-camera 3D perception when 2.2m - 4.8m in front of an upcoming gate
+        for g in GATES:
+            if g["name"] not in gate_detections and (g["N"] - 4.8) <= pos[0] <= (g["N"] - 2.0):
+                if abs(pos[1] - g["E"]) < 1.2:
+                    dN = g["N"] - pos[0]
+                    dE = g["E"] - pos[1]
+                    dH = g["H"] - pos[2]
+                    yaw_rel = math.degrees(math.atan2(dE, dN)) - (ac["heading_deg"] if ac["heading_deg"] <= 180 else ac["heading_deg"] - 360.0)
+                    yaw_aim = float(np.clip(yaw_rel, -60.0, 60.0))
+                    pitch_aim = float(np.clip(math.degrees(math.atan2(dH, math.hypot(dN, dE))), -45.0, 20.0))
+                    client.request_json("/member/gimbal", {"aircraft": "A1", "pitch_deg": pitch_aim, "yaw_deg": yaw_aim})
+                    depth = client.get_depth("A1")
+                    ac_with_t = dict(ac, sim_time=t_now)
+                    det = detect_gate_from_depth(depth, ac_with_t, pitch_aim, yaw_aim, g)
+                    if det is not None:
+                        gate_detections[g["name"]] = det
+                        print(f"[DEPTH PERCEPTION] {g['name']} at t={t_now:.2f}s: E_est={det['E_center_est']} (true {g['E']}), "
+                              f"H_est={det['H_center_est']} (true {g['H']}), pixels={det['clear_pixels']}")
+
+        p_ref, v_ref, a_ref, seg = traj.sample(s_traj)
+
+        # Active pre-gate alignment interlock before entering wall slot [N_g - 0.7, N_g + 0.7]
+        hold_s = False
+        if seg["name"].startswith("tunnel_"):
+            g = seg["gate"]
+            if pos[0] < g["N"] - 1.2:
+                e_err = abs(pos[1] - g["E"])
+                h_err = abs(pos[2] - g["H"])
+                if e_err > 0.25 or h_err > 0.25:
+                    hold_s = True
+                    p_ref = np.array([min(pos[0], g["N"] - 1.8), g["E"], g["H"]], dtype=float)
+                    v_ref = np.zeros(3)
+                    a_ref = np.zeros(3)
+                    print(f"[ALIGN HOLD] {g['name']} t={t_now:.2f}s pos={pos.tolist()} waiting for |err|<=0.25m")
+
+        v_cmd, integ = compute_velocity_command(pos, p_ref, v_ref, a_ref, integ, dt)
+        clr, clr_src = check_point_clearance(pos, obstacles)
+
+        telemetry.append({
+            "sim_time": round(t_now, 2),
+            "segment": seg["name"],
+            "pos": [round(float(x), 3) for x in pos],
+            "vel": [round(float(x), 3) for x in vel],
+            "p_ref": [round(float(x), 3) for x in p_ref],
+            "v_cmd": [round(float(x), 3) for x in v_cmd],
+            "clearance_m": round(float(clr), 3),
+            "clearance_limiting": clr_src,
+            "lidar_min_m": min((o["distance"] for o in ac.get("obstacles", [])), default=None),
+        })
+
+        # Safety check: if tracking error ever becomes unexpectedly large (> 0.85 m), pause in hover for inspection
+        track_err = float(np.linalg.norm(p_ref - pos))
+        if track_err > 0.85:
+            print(f"[SAFETY PAUSE] Large tracking error {track_err:.3f}m at t={t_now:.2f}s pos={pos.tolist()} ref={p_ref.tolist()}")
+            client.request_json("/member/command", {"aircraft": "A1", "action": "hover"})
+            break
+
+        # Check if hovered stably over landing goal (54.0, 0.0, ~0.55)
+        goal_horiz_err = math.hypot(pos[0] - GOAL_N, pos[1] - GOAL_E)
+        if s_traj >= traj.total_T + 0.8 and goal_horiz_err <= 0.30 and float(np.linalg.norm(vel)) <= 0.25 and pos[2] <= 0.75:
+            print(f"[GOAL STABILIZED] t={t_now:.2f}s pos={pos.tolist()} vel={vel.tolist()} horiz_err={goal_horiz_err:.3f}m")
+            log_data = {
+                "gate_detections": gate_detections,
+                "gate_crossings": gate_crossings,
+                "pre_land_state": {"sim_time": t_now, "pos": pos.tolist(), "vel": vel.tolist(), "goal_horiz_err_m": round(goal_horiz_err, 3)},
+                "telemetry": telemetry,
+            }
+            log_path.write_text(json.dumps(log_data, indent=2), encoding="utf-8")
+            if stop_before_land:
+                print("[STOP_BEFORE_LAND] Holding low hover at goal so repository record can be committed before touchdown verdict.")
+                return
+            break
+
+        client.request_json({
+            "path": "/member/command",
+        }["path"], {
+            "aircraft": "A1",
+            "action": "velocity",
+            "north": round(float(v_cmd[0]), 4),
+            "east": round(float(v_cmd[1]), 4),
+            "up": round(float(v_cmd[2]), 4),
+            "seconds": 0.4,
+            "step_seconds": dt,
+        })
+        status = client.request_json("/member/status")
+        ac = status["aircraft"][0]
+
+        if not hold_s:
+            s_traj += dt
+        if step_idx % 20 == 0:
+            print(f"[STEP {step_idx:03d}] t={status['sim_time']:5.2f}s seg={seg['name']:14s} "
+                  f"pos=({ac['north']:5.2f},{ac['east']:5.2f},{ac['height']:4.2f}) "
+                  f"vel=({ac['velocity_north']:4.1f},{ac['velocity_east']:4.1f},{ac['velocity_up']:4.1f}) clr={clr:4.2f}m")
+
+    # Execute final touchdown from stabilized low hover
+    print("[LANDING] Commanding gentle touchdown over (54.0, 0.0)...")
+    client.request_json("/member/command", {"aircraft": "A1", "action": "land", "step_seconds": 0.1})
+    for _ in range(80):
+        status = client.request_json("/member/status")
+        ac = status["aircraft"][0]
+        print(f"[LAND] t={status['sim_time']:.2f}s state={ac['state']} arrived={ac['arrived']} "
+              f"pos=({ac['north']:.2f},{ac['east']:.2f},{ac['height']:.2f}) vel_up={ac['velocity_up']:.2f} verdict={status.get('verdict')}")
+        if ac.get("arrived") or ac.get("state") == "landed" or status.get("verdict") is not None:
+            break
+        client.request_json("/member/step", {"seconds": 0.1})
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--dry-run", action="store_true", help="Run offline physics validation")
+    parser.add_argument("--stop-before-land", action="store_true", help="Pause in low hover at goal (54,0,0.55) before final touchdown")
+    parser.add_argument("--land-now", action="store_true", help="Execute final touchdown from stabilized goal hover")
+    args = parser.parse_args()
+
+    if args.dry_run:
+        run_dry_simulation()
+    elif args.land_now:
+        client = AirspaceClient()
+        status = client.request_json("/member/status")
+        ac = status["aircraft"][0]
+        print(f"[LAND_NOW] Starting from t={status['sim_time']:.2f}s pos=({ac['north']}, {ac['east']}, {ac['height']})")
+        client.request_json("/member/command", {"aircraft": "A1", "action": "land", "step_seconds": 0.1})
+        for _ in range(80):
+            status = client.request_json("/member/status")
+            ac = status["aircraft"][0]
+            print(f"[LAND] t={status['sim_time']:.2f}s state={ac['state']} arrived={ac['arrived']} "
+                  f"pos=({ac['north']:.2f},{ac['east']:.2f},{ac['height']:.2f}) vel_up={ac['velocity_up']:.2f} verdict={status.get('verdict')}")
+            if ac.get("arrived") or ac.get("state") == "landed" or status.get("verdict") is not None:
+                break
+            client.request_json("/member/step", {"seconds": 0.1})
+    else:
+        run_live_flight(stop_before_land=args.stop_before_land)
+
+
+if __name__ == "__main__":
+    main()

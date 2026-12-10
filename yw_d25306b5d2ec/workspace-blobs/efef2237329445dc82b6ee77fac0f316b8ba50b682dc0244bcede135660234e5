@@ -1,0 +1,185 @@
+#!/usr/bin/env python3
+"""Closed-loop lockstep controller for A1 in s2-walled-canyon-slalom.
+
+Every control step: read state + lidar sectors, pure-pursuit along the gap-centre
+route with position feedback (rejects the crosswind), check clearance to every wall
+(published map and on-board lidar), command a world-frame velocity, advance the clock.
+"""
+import json, math, subprocess, sys
+
+NAME = "A1"
+DT = 0.25            # s of simulation per control step
+CRUISE, TURN_SPEED = 4.0, 2.6
+LOOKAHEAD = 3.5
+HEIGHT = 4.0
+LIDAR_SAFE = 3.0     # m: below this, push away from the return and slow down
+LOG = "flight_log.jsonl"
+
+
+def sh(*args):
+    out = subprocess.run(["ht-role", *args], capture_output=True, text=True)
+    if out.returncode != 0:
+        raise RuntimeError(f"ht-role {args}: {out.stderr.strip()} {out.stdout.strip()}")
+    return json.loads(out.stdout)
+
+
+def route(obstacles, start, goal):
+    """Waypoints through the centre of each barrier's lateral gap, from the map."""
+    side = [o for o in obstacles if o["north"][1] - o["north"][0] > 50]
+    e_lo = max(o["east"][1] for o in side if o["east"][1] < 0)
+    e_hi = min(o["east"][0] for o in side if o["east"][0] > 0)
+    bars = sorted((o for o in obstacles if o not in side
+                   and start[0] < o["north"][0] and o["north"][1] < goal[0]),
+                  key=lambda o: o["north"][0])
+    pts = [tuple(start)]
+    for b in bars:
+        if b["east"][0] <= e_lo:      # barrier attached to the west wall: gap is east
+            gap = 0.5 * (b["east"][1] + e_hi)
+        else:
+            gap = 0.5 * (e_lo + b["east"][0])
+        pts += [(b["north"][0] - 4.5, gap), (b["north"][1] + 3.5, gap)]
+    pts.append(tuple(goal))
+    return pts
+
+
+def box_clearance(n, e, obstacles):
+    best = 1e9
+    for o in obstacles:
+        dn = max(o["north"][0] - n, 0.0, n - o["north"][1])
+        de = max(o["east"][0] - e, 0.0, e - o["east"][1])
+        best = min(best, math.hypot(dn, de))
+    return best
+
+
+def main():
+    flight = sh("flight")
+    obstacles = flight["obstacles"]
+    info = flight["your_aircraft"][NAME]
+    goal = info["goal"]
+    time_limit = flight["rules"]["time_limit_s"]
+    pts = route(obstacles, info["start"], goal)
+    seg_len = [math.dist(pts[i], pts[i + 1]) for i in range(len(pts) - 1)]
+    cum = [0.0]
+    for L in seg_len:
+        cum.append(cum[-1] + L)
+    total = cum[-1]
+    print("route", pts, "length %.1f" % total, flush=True)
+
+    def point_at(s):
+        s = min(max(s, 0.0), total)
+        for i, L in enumerate(seg_len):
+            if s <= cum[i + 1] or i == len(seg_len) - 1:
+                t = (s - cum[i]) / L
+                return (pts[i][0] + t * (pts[i + 1][0] - pts[i][0]),
+                        pts[i][1] + t * (pts[i + 1][1] - pts[i][1]))
+
+    def project(n, e, s_prev):
+        best, best_d = s_prev, 1e9
+        for i, L in enumerate(seg_len):
+            if cum[i + 1] < s_prev - 0.5 or cum[i] > s_prev + 8.0:
+                continue
+            un, ue = (pts[i + 1][0] - pts[i][0]) / L, (pts[i + 1][1] - pts[i][1]) / L
+            t = min(max((n - pts[i][0]) * un + (e - pts[i][1]) * ue, 0.0), L)
+            d = math.hypot(n - pts[i][0] - t * un, e - pts[i][1] - t * ue)
+            if d < best_d and cum[i] + t >= s_prev - 0.5:
+                best, best_d = cum[i] + t, d
+        return max(best, s_prev), best_d
+
+    log = open(LOG, "a")
+    s, phase = 0.0, "cruise"
+    min_map, min_lidar, max_speed, max_xte = 1e9, 1e9, 0.0, 0.0
+    while True:
+        st = sh("aircraft")
+        a = st["aircraft"][0]
+        t_sim = st["sim_time"]
+        n, e, h = a["north"], a["east"], a["height"]
+        vn, ve, vu = a["velocity_north"], a["velocity_east"], a["velocity_up"]
+        speed = math.hypot(vn, ve)
+        lid = min(a["obstacles"], key=lambda o: o["distance"]) if a["obstacles"] else None
+        clr = box_clearance(n, e, obstacles)
+        rec = dict(t=t_sim, n=n, e=e, h=h, vn=vn, ve=ve, vu=vu, phase=phase,
+                   state=a["state"], map_clear=round(clr, 2),
+                   lidar_min=lid and lid["distance"], lidar_brg=lid and lid["bearing_deg"],
+                   roll=a["roll_deg"], pitch=a["pitch_deg"], dgoal=a["distance_to_goal"])
+        if st.get("verdict") or a["state"] in ("landed", "crashed") or a.get("arrived"):
+            rec["verdict"] = st.get("verdict")
+            rec["arrived"] = a.get("arrived")
+            log.write(json.dumps(rec) + "\n")
+            print("END", json.dumps(rec), flush=True)
+            break
+        if a["state"] == "flying":
+            min_map = min(min_map, clr)
+            if lid:
+                min_lidar = min(min_lidar, lid["distance"])
+            max_speed = max(max_speed, speed)
+        if t_sim > time_limit - 12 and phase == "cruise":
+            print("time nearly out: abort to landing where we are", flush=True)
+            phase = "land"
+
+        if phase == "cruise":
+            s, xte = project(n, e, s)
+            max_xte = max(max_xte, xte)
+            rec["s"], rec["xte"] = round(s, 2), round(xte, 2)
+            tn, te = point_at(s + LOOKAHEAD)
+            # slow near interior waypoints (turns) and on the final approach
+            near_turn = min(abs(s + 1.5 - c) for c in cum[1:-1])
+            v = TURN_SPEED if near_turn < 4.0 else CRUISE
+            remaining = total - s
+            v = min(v, max(0.4, 0.8 * math.hypot(goal[0] - n, goal[1] - e)))
+            dn, de = tn - n, te - e
+            d = math.hypot(dn, de) or 1e-6
+            cn, ce = v * dn / d, v * de / d
+            # reactive layer on the lidar sectors: back away from a close return
+            for o in a["obstacles"]:
+                if o["distance"] < LIDAR_SAFE and o["rises_to"] > h - 0.5:
+                    g = 1.5 * (LIDAR_SAFE - o["distance"])
+                    b = math.radians(o["bearing_deg"])
+                    cn -= g * math.cos(b)
+                    ce -= g * math.sin(b)
+                    rec["avoid"] = True
+            cu = max(-1.0, min(1.5, 1.2 * (HEIGHT - h)))
+            if remaining < 0.6 and math.hypot(goal[0] - n, goal[1] - e) < 0.6 and speed < 0.5:
+                phase = "descend"
+        if phase == "descend":
+            cn, ce = 1.0 * (goal[0] - n), 1.0 * (goal[1] - e)
+            cu = -1.2 if h > 2.0 else -0.6
+            if h < 0.9:
+                phase = "land"
+        rec["phase"] = phase
+        if phase == "land":
+            log.write(json.dumps(rec) + "\n")
+            ev = sh("fly", NAME, "land", "--step-seconds", str(DT))
+        else:
+            rec["cmd"] = [round(cn, 2), round(ce, 2), round(cu, 2)]
+            log.write(json.dumps(rec) + "\n")
+            ev = sh("fly", NAME, "velocity", "--north", f"{cn:.3f}", "--east", f"{ce:.3f}",
+                    "--up", f"{cu:.3f}", "--seconds", "1.0", "--step-seconds", str(DT))
+            phase_land_loop = False
+        for x in ev.get("events", []):
+            print("event", json.dumps(x), flush=True)
+            log.write(json.dumps({"event": x}) + "\n")
+        if phase == "land":
+            # keep advancing the clock until the environment reports the landing
+            while True:
+                st2 = sh("aircraft")
+                a2 = st2["aircraft"][0]
+                if st2.get("verdict") or a2["state"] != "flying" or a2.get("arrived"):
+                    break
+                log.write(json.dumps(dict(t=st2["sim_time"], n=a2["north"], e=a2["east"],
+                                          h=a2["height"], vu=a2["velocity_up"], phase="land",
+                                          state=a2["state"])) + "\n")
+                ev = sh("step", "--seconds", str(DT))
+                for x in ev.get("events", []):
+                    print("event", json.dumps(x), flush=True)
+                    log.write(json.dumps({"event": x}) + "\n")
+        if int(t_sim / DT) % 8 == 0:
+            print(json.dumps(rec), flush=True)
+    summary = dict(min_map_clearance=round(min_map, 2), min_lidar=min_lidar,
+                   max_speed=round(max_speed, 2), max_xte=round(max_xte, 2), route=pts)
+    print("SUMMARY", json.dumps(summary), flush=True)
+    log.write(json.dumps({"summary": summary}) + "\n")
+    print("FINAL", json.dumps(sh("aircraft")), flush=True)
+
+
+if __name__ == "__main__":
+    main()

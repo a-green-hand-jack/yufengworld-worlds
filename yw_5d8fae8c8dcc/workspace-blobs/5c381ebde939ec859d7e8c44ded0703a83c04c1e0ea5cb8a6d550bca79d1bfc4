@@ -1,0 +1,14 @@
+import api, numpy as np
+st = api.status()
+pts = api.scan(st, yaws=(-90, -45, 0, 45, 90), stride=3)
+np.save('/tmp/scan0.npy', pts)
+p = pts[(pts[:, 2] > 0.8) & (pts[:, 2] < 12)]
+print(len(pts), len(p), 'hmax', pts[:, 2].max())
+N0, N1, E0, E1 = -10, 76, -17, 17
+g = np.zeros((N1 - N0, E1 - E0), int)
+ni = np.floor(p[:, 0] - N0).astype(int); ei = np.floor(p[:, 1] - E0).astype(int)
+ok = (ni >= 0) & (ni < g.shape[0]) & (ei >= 0) & (ei < g.shape[1])
+np.add.at(g, (ni[ok], ei[ok]), 1)
+for i in range(g.shape[0] - 1, -1, -1):
+    print('%3d ' % (i + N0) + ''.join('#' if c > 60 else ('+' if c > 15 else ('.' if c > 3 else ' ')) for c in g[i]))
+print('    ' + ''.join(str(abs(e) % 10) for e in range(E0, E1)))

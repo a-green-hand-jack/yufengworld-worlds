@@ -1,0 +1,138 @@
+#!/usr/bin/env python3
+"""Log A1 telemetry+LiDAR and build a 2D free-space/wall occupancy map from 12-sector LiDAR."""
+import json
+import math
+import os
+import subprocess
+import numpy as np
+
+LOG_PATH = "/tmp/flight_log.jsonl"
+
+
+def fetch_and_log():
+    out = subprocess.check_output(["ht-role", "aircraft"], text=True)
+    data = json.loads(out)
+    a1 = data["aircraft"][0]
+    rec = {
+        "sim_time": data["sim_time"],
+        "step": data["step"],
+        "phase": data["phase"],
+        "north": a1["north"],
+        "east": a1["east"],
+        "height": a1["height"],
+        "vn": a1["velocity_north"],
+        "ve": a1["velocity_east"],
+        "vu": a1["velocity_up"],
+        "heading_deg": a1["heading_deg"],
+        "roll_deg": a1["roll_deg"],
+        "pitch_deg": a1["pitch_deg"],
+        "state": a1["state"],
+        "command": a1.get("command"),
+        "contacts": a1.get("contacts", []),
+        "obstacles": a1.get("obstacles", []),
+        "others": a1.get("others", []),
+    }
+    # Avoid duplicating same step
+    existing_steps = set()
+    if os.path.exists(LOG_PATH):
+        with open(LOG_PATH) as f:
+            for line in f:
+                if line.strip():
+                    existing_steps.add(json.loads(line)["step"])
+    if rec["step"] not in existing_steps and rec["height"] > 1.0:
+        with open(LOG_PATH, "a") as f:
+            f.write(json.dumps(rec) + "\n")
+    return rec
+
+
+def load_log():
+    recs = []
+    if os.path.exists(LOG_PATH):
+        with open(LOG_PATH) as f:
+            for line in f:
+                if line.strip():
+                    recs.append(json.loads(line))
+    return recs
+
+
+def summarize(rec):
+    spd = math.sqrt(rec["vn"]**2 + rec["ve"]**2 + rec["vu"]**2)
+    print(f"t={rec['sim_time']:.2f}s (step {rec['step']}): N={rec['north']:.2f} E={rec['east']:.2f} H={rec['height']:.2f} "
+          f"v=({rec['vn']:+.2f},{rec['ve']:+.2f},{rec['vu']:+.2f}) |v|={spd:.2f} "
+          f"hdg={rec['heading_deg']:.1f} r={rec['roll_deg']:.1f} p={rec['pitch_deg']:.1f}")
+    obs = {int(round(o["bearing_deg"])): (o["distance"], o["rises_to"]) for o in rec["obstacles"]}
+    parts = []
+    for b in range(0, 360, 30):
+        if b in obs:
+            d, h = obs[b]
+            parts.append(f"{b:3d}°:{d:4.1f}m(h{h:.0f})")
+        else:
+            parts.append(f"{b:3d}°:FREE")
+    print("  LiDAR:", "  ".join(parts[:6]))
+    print("        ", "  ".join(parts[6:]))
+    if rec["others"]:
+        print("  Others:", rec["others"])
+    if rec["contacts"]:
+        print("  CONTACTS:", rec["contacts"])
+
+
+def build_map(recs, n_min=-22, n_max=22, e_min=-16, e_max=16, res=0.5):
+    ns = np.arange(n_min, n_max, res) + res / 2.0
+    es = np.arange(e_min, e_max, res) + res / 2.0
+    NN, EE = np.meshgrid(ns, es, indexing="ij")
+    free_cnt = np.zeros_like(NN, dtype=np.int32)
+    hit_cnt = np.zeros_like(NN, dtype=np.int32)
+
+    for rec in recs:
+        an, ae = rec["north"], rec["east"]
+        obs = {int(round(o["bearing_deg"])) % 360: o["distance"] for o in rec["obstacles"]}
+        dn = NN - an
+        de = EE - ae
+        dist = np.hypot(dn, de)
+        ang = (np.degrees(np.arctan2(de, dn)) + 360.0) % 360.0
+        sector = (np.floor((ang + 15.0) / 30.0).astype(np.int32) * 30) % 360
+        for b in range(0, 360, 30):
+            m = sector == b
+            d_obs = obs.get(b, 55.0)
+            # Definitely free inside d_obs - 0.35
+            free_cnt[m & (dist < d_obs - 0.35)] += 1
+            if b in obs:
+                hit_cnt[m & (np.abs(dist - d_obs) <= 0.45)] += 1
+
+    # Print coarse 1.0m ASCII map by downsampling 2x2
+    print(f"Carved Free-Space Map ('.'=free, '#'=possible wall/arc, ' '=unknown, 'A'=current):")
+    cur = recs[-1]
+    an_i = int((cur["north"] - n_min) / (res * 2))
+    ae_i = int((cur["east"] - e_min) / (res * 2))
+    H2 = len(ns) // 2
+    W2 = len(es) // 2
+    hdr = [" "] * W2
+    for c in range(0, W2, 5):
+        s = str(int(e_min + c * res * 2))
+        for k, ch in enumerate(s):
+            if c + k < W2:
+                hdr[c + k] = ch
+    print("  N\\E " + "".join(hdr))
+    for r in range(H2 - 1, -1, -1):
+        n_val = n_min + r * res * 2
+        row = []
+        for c in range(W2):
+            f = free_cnt[2*r:2*r+2, 2*c:2*c+2].max()
+            h = hit_cnt[2*r:2*r+2, 2*c:2*c+2].max()
+            if r == an_i and c == ae_i:
+                row.append("A")
+            elif f > 0:
+                row.append(".")
+            elif h > 0:
+                row.append("#")
+            else:
+                row.append(" ")
+        print(f"{n_val:5.1f} " + "".join(row))
+
+
+if __name__ == "__main__":
+    rec = fetch_and_log()
+    summarize(rec)
+    recs = load_log()
+    if recs:
+        build_map(recs)

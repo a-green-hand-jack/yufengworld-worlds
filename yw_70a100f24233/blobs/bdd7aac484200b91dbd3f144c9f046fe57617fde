@@ -1,0 +1,198 @@
+#!/usr/bin/env python3
+"""Closed-loop perception and telemetry diagnostic helper for pilot-a (A1)."""
+import json
+import math
+import subprocess
+import sys
+import numpy as np
+
+FX, FY, CX, CY = 320.0, 320.0, 320.0, 180.0
+
+
+def run_json(cmd):
+    out = subprocess.check_output(cmd, text=True)
+    return json.loads(out)
+
+
+def get_aircraft():
+    data = run_json(["ht-role", "aircraft"])
+    ac = data["aircraft"][0]
+    return data, ac
+
+
+def rot_body_to_ned_or_neu(hdg_deg, pitch_deg, roll_deg):
+    """
+    Body frame: X_b = forward, Y_b = right, Z_b = up.
+    World frame: N = north, E = east, U = up.
+    heading: clockwise from North (+yaw rotates X_b from N toward E).
+    pitch: +nose up (rotates X_b toward +U, Z_b toward -forward).
+    roll: +right wing down (rotates Y_b toward -U, Z_b toward +right).
+    """
+    psi = math.radians(hdg_deg)
+    theta = math.radians(pitch_deg)
+    phi = math.radians(roll_deg)
+
+    # Yaw around U by -psi? Let's write basis vectors directly at phi=0, theta=0:
+    # forward0 = [cos(psi), sin(psi), 0]
+    # right0   = [-sin(psi), cos(psi), 0]
+    # up0      = [0, 0, 1]
+    c_psi, s_psi = math.cos(psi), math.sin(psi)
+    R_yaw = np.array([
+        [c_psi, -s_psi, 0.0],
+        [s_psi,  c_psi, 0.0],
+        [0.0,    0.0,   1.0],
+    ])
+    # Pitch (+nose up): X' = cos(th)*X + sin(th)*Z_up, Z' = -sin(th)*X + cos(th)*Z_up
+    c_th, s_th = math.cos(theta), math.sin(theta)
+    R_pitch = np.array([
+        [ c_th, 0.0, -s_th],
+        [ 0.0,  1.0,  0.0],
+        [ s_th, 0.0,  c_th],
+    ])
+    # Roll (+right wing down): Y' = cos(phi)*Y - sin(phi)*Z_up, Z' = sin(phi)*Y + cos(phi)*Z_up
+    c_ph, s_ph = math.cos(phi), math.sin(phi)
+    R_roll = np.array([
+        [1.0,  0.0,   0.0],
+        [0.0,  c_ph,  s_ph],
+        [0.0, -s_ph,  c_ph],
+    ])
+    return R_yaw @ R_pitch @ R_roll
+
+
+def scan_depth(ac, yaws=(-90, -45, 0, 45, 90), cam_pitch=0.0, show_map=False):
+    R_wb = rot_body_to_ned_or_neu(ac["heading_deg"], ac["pitch_deg"], ac["roll_deg"])
+    pos_w = np.array([ac["north"], ac["east"], ac["height"]])
+    mount_b = np.array([0.25, 0.0, -0.05])
+    cam_pos_w = pos_w + R_wb @ mount_b
+
+    u = np.arange(0, 640, 2)
+    v = np.arange(20, 340, 2)
+    UU, VV = np.meshgrid(u, v)
+
+    pts_list = []
+    for y in yaws:
+        depth_path = f"/tmp/scan_y{y}.npy"
+        subprocess.check_call(
+            ["ht-role", "camera", "A1", "--pitch", str(cam_pitch), "--yaw", str(y), "--depth", depth_path],
+            stdout=subprocess.DEVNULL,
+        )
+        d = np.load(depth_path)[20:340:2, 0:640:2]
+        valid = (d > 0.4) & (d < 49.0)
+        if not np.any(valid):
+            continue
+        Z = d[valid]
+        X_c = (UU[valid] - CX) / FX * Z  # right
+        Y_c = (VV[valid] - CY) / FY * Z  # down
+        # Camera vector in gimbal frame (forward=Z, right=X_c, up=-Y_c)
+        P_gim = np.stack([Z, X_c, -Y_c], axis=0)  # (3, K)
+
+        cy_rad = math.radians(y)
+        cp_rad = math.radians(cam_pitch)
+        R_cy = np.array([
+            [math.cos(cy_rad), -math.sin(cy_rad), 0.0],
+            [math.sin(cy_rad),  math.cos(cy_rad), 0.0],
+            [0.0,               0.0,              1.0],
+        ])
+        R_cp = np.array([
+            [math.cos(cp_rad), 0.0, -math.sin(cp_rad)],
+            [0.0,              1.0,  0.0],
+            [math.sin(cp_rad), 0.0,  math.cos(cp_rad)],
+        ])
+        P_w = cam_pos_w[:, None] + (R_wb @ R_cy @ R_cp) @ P_gim
+        pts_list.append(P_w)
+
+    # Reset camera forward
+    subprocess.check_call(
+        ["ht-role", "camera", "A1", "--pitch", "0", "--yaw", "0"],
+        stdout=subprocess.DEVNULL,
+    )
+
+    if not pts_list:
+        return
+    P = np.concatenate(pts_list, axis=1)
+    N, E, H = P[0], P[1], P[2]
+    # Filter to flight altitude band [1.2, 6.0] so floor/ceiling don't pollute horizontal walls
+    band = (H >= 1.2) & (H <= 6.0)
+    Nb, Eb = N[band], E[band]
+
+    # Estimate local distance to West wall and East wall near current N (+/- 4m)
+    near_n = np.abs(Nb - ac["north"]) <= 4.0
+    west_pts = Eb[near_n & (Eb < ac["east"] - 1.5)]
+    east_pts = Eb[near_n & (Eb > ac["east"] + 1.5)]
+    e_true_est = None
+    if len(west_pts) > 50 and len(east_pts) > 50:
+        # True walls are at E = -10.50 and E = +10.50
+        # Measured wall E in telemetry frame = ac["east"] + delta_E
+        # Wait: d_west = ac["east"] - median(west_pts), d_east = median(east_pts) - ac["east"]
+        d_west = ac["east"] - float(np.percentile(west_pts, 50))
+        d_east = float(np.percentile(east_pts, 50)) - ac["east"]
+        e_true_est = 0.5 * (d_west - d_east)
+        print(f"[WALL-LOC] d_west={d_west:.2f}m, d_east={d_east:.2f}m (sum={d_west+d_east:.2f}m) => E_true≈{e_true_est:.2f}m (telem E={ac['east']:.2f}m, bias_E≈{ac['east']-e_true_est:+.2f}m)")
+    elif len(west_pts) > 50:
+        d_west = ac["east"] - float(np.percentile(west_pts, 50))
+        e_true_est = -10.50 + d_west
+        print(f"[WALL-LOC] West wall only: d_west={d_west:.2f}m => E_true≈{e_true_est:.2f}m (telem E={ac['east']:.2f}m)")
+    elif len(east_pts) > 50:
+        d_east = float(np.percentile(east_pts, 50)) - ac["east"]
+        e_true_est = 10.50 - d_east
+        print(f"[WALL-LOC] East wall only: d_east={d_east:.2f}m => E_true≈{e_true_est:.2f}m (telem E={ac['east']:.2f}m)")
+
+    # Check North wall if visible (N > 45, |E| < 8)
+    nwall_pts = Nb[(Nb > 45.0) & (np.abs(Eb) < 8.0)]
+    if len(nwall_pts) > 50:
+        d_north_wall = float(np.percentile(nwall_pts, 50)) - ac["north"]
+        print(f"[WALL-LOC] North end-wall dist={d_north_wall:.2f}m (telem N_wall={np.percentile(nwall_pts, 50):.2f}m)")
+
+    if show_map:
+        n_bins = np.arange(max(-6, int(ac["north"]) - 6), min(54, int(ac["north"]) + 34), 1.0)
+        e_bins = np.arange(-12, 13, 1.0)
+        grid, _, _ = np.histogram2d(Nb, Eb, bins=[n_bins, e_bins])
+        print("N \\ E:" + "".join(f"{int(e):3d}" for e in e_bins[:-1]))
+        ac_ni = int(round(ac["north"]))
+        ac_ei = int(round(ac["east"]))
+        for i in range(grid.shape[0] - 1, -1, -1):
+            n_val = int(n_bins[i])
+            chars = []
+            for j in range(grid.shape[1]):
+                e_val = int(e_bins[j])
+                if n_val == ac_ni and e_val == ac_ei:
+                    chars.append(" A1")
+                elif n_val == 44 and e_val == 0:
+                    chars.append(" GL")
+                elif grid[i, j] >= 8:
+                    chars.append(" ##")
+                elif grid[i, j] > 0:
+                    chars.append("  .")
+                else:
+                    chars.append("   ")
+            row_s = "".join(chars)
+            if row_s.strip():
+                print(f"{n_val:4d} :" + row_s)
+
+
+def main():
+    data, ac = get_aircraft()
+    vn, ve, vu = ac["velocity_north"], ac["velocity_east"], ac["velocity_up"]
+    spd3d = math.sqrt(vn*vn + ve*ve + vu*vu)
+    spd2d = math.sqrt(vn*vn + ve*ve)
+    print(
+        f"t={data['sim_time']:.2f}s step={data['step']} phase={data['phase']} verdict={data['verdict']} | "
+        f"state={ac['state']} arrived={ac['arrived']} bat={ac['battery_percent']:.1f}%"
+    )
+    print(
+        f"pos=({ac['north']:.2f}, {ac['east']:.2f}, H={ac['height']:.2f}, agl={ac['agl_m']:.2f}) "
+        f"vel=({vn:.2f}, {ve:.2f}, {vu:.2f}) spd2d={spd2d:.2f} spd3d={spd3d:.2f}m/s "
+        f"att=(hdg={ac['heading_deg']:.1f}, pitch={ac['pitch_deg']:.1f}, roll={ac['roll_deg']:.1f}) "
+        f"dist_goal={ac['distance_to_goal']:.2f}m contacts={ac['contacts']}"
+    )
+    obs = ac.get("obstacles") or []
+    if obs:
+        obs_sorted = sorted(obs, key=lambda o: o["distance"])
+        top = ", ".join(f"{o['bearing_deg']:.0f}°:{o['distance']:.1f}m(h{o['rises_to']:.1f})" for o in obs_sorted[:6])
+        print(f"lidar_nearest: {top}")
+    if "--scan" in sys.argv:
+        scan_depth(ac, show_map=("--map" in sys.argv))
+
+
+if __name__ == "__main__":
+    main()

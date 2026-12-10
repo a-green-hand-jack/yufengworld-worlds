@@ -1,0 +1,76 @@
+"""Closed-loop platform tracking for A1 (lockstep, 0.2 s control steps).
+
+usage: ctl.py HEIGHT MAX_SIM_SECONDS [--until-close N] [--until-height]
+Each step: read A1 and the platform (goal) position, estimate the platform
+velocity by regression over the recent readings, command
+v = v_platform + Kp*err + I (speed-capped), advance DT.  State persists in
+state.json between invocations.
+"""
+import json, math, os, sys
+import numpy as np
+import fl
+
+ST = "/hutian/repo/flight/state.json"
+DT = 0.2
+KP, KI, VMAX, WIN, LEAD = 1.3, 0.3, 4.3, 0.6, 0.4
+
+h_t = float(sys.argv[1]); t_max = float(sys.argv[2])
+until_close = int(sys.argv[sys.argv.index("--until-close") + 1]) if "--until-close" in sys.argv else None
+until_height = "--until-height" in sys.argv
+land_at = float(sys.argv[sys.argv.index("--land-at") + 1]) if "--land-at" in sys.argv else None
+vdown = float(sys.argv[sys.argv.index("--vdown") + 1]) if "--vdown" in sys.argv else 1.0
+
+st = json.load(open(ST)) if os.path.exists(ST) else {"hist": [], "I": [0.0, 0.0]}
+close = 0
+t0 = None
+while True:
+    a = fl.state()
+    t = a["sim_time"]
+    if t0 is None:
+        t0 = t
+    if a["verdict"] is not None or a["phase"] != "flying" or a["state"] not in ("flying",):
+        print("STOP", a["phase"], a["state"], a["verdict"]); break
+    g = a["goal"]; p = [a["north"], a["east"]]
+    st["hist"].append([t, g[0], g[1]])
+    h = np.array([x for x in st["hist"] if x[0] >= t - WIN - 1e-6])
+    if len(h) >= 3:
+        vp = [float(np.polyfit(h[:, 0], h[:, 1], 1)[0]), float(np.polyfit(h[:, 0], h[:, 2], 1)[0])]
+    else:
+        vp = [0.0, 0.0]
+    err = [g[0] + vp[0] * LEAD - p[0], g[1] + vp[1] * LEAD - p[1]]
+    d = math.hypot(*err)
+    if d < 1.5:
+        st["I"] = [float(np.clip(st["I"][i] + KI * err[i] * DT, -1.5, 1.5)) for i in range(2)]
+    v = [vp[i] + KP * err[i] + st["I"][i] for i in range(2)]
+    s = math.hypot(*v)
+    if s > VMAX:
+        v = [x * VMAX / s for x in v]
+    up = float(np.clip(1.2 * (h_t - a["height"]), -vdown, 1.5))
+    raw = [g[0] - p[0], g[1] - p[1]]
+    print(f"t={t:6.2f} p=({p[0]:6.2f},{p[1]:6.2f},{a['height']:5.2f}) agl={a['agl_m']} cd={a['clearance_down_m']} "
+          f"g=({g[0]:6.2f},{g[1]:6.2f}) vp=({vp[0]:5.2f},{vp[1]:5.2f}) rel=({raw[0]:5.2f},{raw[1]:5.2f}) "
+          f"v=({a['velocity_north']:5.2f},{a['velocity_east']:5.2f},{a['velocity_up']:5.2f}) cmd=({v[0]:5.2f},{v[1]:5.2f},{up:5.2f}) "
+          f"att=({a['roll_deg']},{a['pitch_deg']})", flush=True)
+    if land_at is not None and min(a["height"], a["agl_m"]) <= land_at and math.hypot(*raw) < 1.0:
+        json.dump(st, open(ST, "w"))
+        r = fl.fly("land", step=DT)
+        print("LAND issued", json.dumps(r)[:600], flush=True)
+        for _ in range(40):
+            a = fl.state()
+            print({k: a[k] for k in ["sim_time", "north", "east", "height", "goal", "distance_to_goal", "velocity_north",
+                                     "velocity_east", "velocity_up", "state", "arrived", "phase", "verdict"]}, flush=True)
+            if a["state"] != "flying" or a["phase"] != "flying" or a["verdict"] is not None:
+                break
+            r = fl.step(DT)
+            if r.get("events"):
+                print("EV", json.dumps(r)[:800], flush=True)
+        break
+    close = close + 1 if math.hypot(*raw) < 0.5 else 0
+    done = (t - t0 >= t_max - 1e-6) or (until_close and close >= until_close) or \
+           (until_height and abs(a["height"] - h_t) < 0.15 and math.hypot(*raw) < 0.6)
+    json.dump(st, open(ST, "w"))
+    if done:
+        print("DONE"); break
+    r = fl.fly("velocity", step=DT, north=round(v[0], 3), east=round(v[1], 3), up=round(up, 3), seconds=1.0)
+    if not r.get("accepted") or r.get("events"):
+        print("FLY", json.dumps(r)[:600], flush=True)

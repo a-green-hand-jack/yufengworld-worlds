@@ -1,0 +1,9 @@
+# A1 flight notes
+
+Objective: traverse the enclosed corridor and land at north 52, east 0 within 56 seconds, with speed at most 7 m/s and height at most 8.5 m. No resets are available.
+
+Observed directly before takeoff: RGB showed a tall forward wall and a narrow opening to its right. Stereo depth was approximately 11.75 m across the central wall and 24.6 m through the right opening. Telemetry reported landed AGL 0.2 m while reported height varied from 0.35 to 0.62 m, supporting use of AGL for vertical feedback. Simulation time advanced before takeoff; takeoff was accepted at 22.48 s.
+
+The online controller in fly.py uses a conservative percentile of stereo depth across a window, chooses a forward free-space ray, scales forward velocity with range, and corrects vertical speed from AGL. Target AGL is 1.45 m. It logs sensor states and commands to flight.jsonl. The coarse lidar obstacle returns at startup were uniformly 0.9 m, so were not sufficient to localize the distant wall. This controller does not establish a complete fused three-dimensional map or a measured beam clearance; those requirements remain unverified.
+
+The environment's final verdict is pending; no successful traversal or landing is claimed. The job will write its final environment response when available.

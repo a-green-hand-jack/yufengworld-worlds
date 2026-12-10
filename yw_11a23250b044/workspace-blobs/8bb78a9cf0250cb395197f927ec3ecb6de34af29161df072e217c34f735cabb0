@@ -1,0 +1,21 @@
+"""Execute the observed landing and immediately persist the environment verdict."""
+import json,subprocess,pathlib
+import fly_online as f
+root=pathlib.Path('/hutian/repo')
+before=f.observe()
+f.log('landing_start',before)
+r=f.cli('fly','A1','land','--step-seconds',5)
+f.log('step',r)
+s=f.observe()
+(root/'flight/final-step.json').write_text(json.dumps(r,ensure_ascii=False,indent=2)+'\n')
+(root/'flight/final-state.json').write_text(json.dumps(s,ensure_ascii=False,indent=2)+'\n')
+subprocess.run(['python3',str(root/'summarize.py')],check=True)
+a=s['aircraft'][0]
+p=root/'flight-summary.md'
+text=p.read_text().replace('目前仍在飞行，尚无最终 verdict；不能据航点达成推断着陆成功。最终结论以环境返回的 phase、verdict、arrived 与着陆状态为准。',
+ '环境最终记录见 `flight/final-step.json` 与 `flight/final-state.json`。下面是环境直接返回的结果；上文的墙面位置和净空均为飞行中本机带噪观测，并非事后真值。\n\n```json\n'+json.dumps({'phase':s['phase'],'verdict':s['verdict'],'sim_time':s['sim_time'],'state':a['state'],'arrived':a['arrived'],'north':a['north'],'east':a['east'],'height':a['height'],'distance_to_goal':a['distance_to_goal']},ensure_ascii=False,indent=2)+'\n```')
+p.write_text(text)
+subprocess.run(['git','add','flight','flight-summary.md','summarize.py','finalize.py'],cwd=root,check=True)
+subprocess.run(['git','commit','-m','Record environment landing verdict and flight sensor evidence'],cwd=root,check=True)
+subprocess.run(['git','push','origin','HEAD'],cwd=root,check=True)
+print(json.dumps(s,ensure_ascii=False),flush=True)

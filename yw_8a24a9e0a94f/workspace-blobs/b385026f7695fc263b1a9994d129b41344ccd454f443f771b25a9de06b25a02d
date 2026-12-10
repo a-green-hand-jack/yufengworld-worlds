@@ -1,0 +1,8 @@
+import json,subprocess,sys
+def st():
+    d=json.loads(subprocess.run(["ht-role","aircraft"],capture_output=True,text=True).stdout)
+    a=d["aircraft"][0]
+    print("t=%.2f N=%.2f E=%.2f H=%.2f vN=%.2f vE=%.2f vU=%.2f hdg=%.0f state=%s cmd=%s dgoal=%.1f verdict=%s"%(d["sim_time"],a["north"],a["east"],a["height"],a["velocity_north"],a["velocity_east"],a["velocity_up"],a["heading_deg"],a["state"],json.dumps(a["command"])[:80],a["distance_to_goal"],d["verdict"]))
+    if "-o" in sys.argv: print(" ".join("%d:%.1f"%(o["bearing_deg"],o["distance"]) for o in a["obstacles"]))
+    return d
+if __name__=="__main__": st()

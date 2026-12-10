@@ -1,0 +1,316 @@
+#!/usr/bin/env python3
+"""Online closed-loop 3D perception & wind-compensated flight controller for A1."""
+
+import math
+import numpy as np
+from airspace_client import AirspaceClient
+from perception import unproject_depth_to_world
+
+
+class FlightController:
+    """Closed-loop lockstep controller fusing LiDAR, stereo depth, AGL, and IMU/telemetry."""
+
+    CORRIDOR_HALF_WIDTH = 9.0
+
+    def __init__(self, client: AirspaceClient):
+        self.client = client
+        self.bias_e = 0.0
+        self.bias_h = 0.0
+        self.bias_n = 0.0
+        self.n_est = 0.0
+        self.e_est = 0.0
+        self.agl_est = 0.3
+        self.vn_est = 0.0
+        self.ve_est = 0.0
+        self.vu_est = 0.0
+        # Integral wind / lag compensation terms (m/s offset added to velocity command)
+        self.ff_vn = 0.0
+        self.ff_ve = 0.0
+        self.ff_vu = 0.0
+        self.last_cmd_v = None
+        self.initialized = False
+
+    def update_state(self, ac: dict, dt: float = 0.2) -> dict:
+        """Fuse noisy telemetry with drift-free AGL/clearances and corridor wall LiDAR."""
+        raw_n = float(ac["north"])
+        raw_e = float(ac["east"])
+        raw_h = float(ac["height"])
+        vn = float(ac["velocity_north"])
+        ve = float(ac["velocity_east"])
+        vu = float(ac["velocity_up"])
+
+        # 1. Drift-free vertical AGL estimate
+        agl = ac.get("agl_m")
+        clr_dn = ac.get("clearance_down_m")
+        if clr_dn is not None and agl is not None:
+            true_agl = min(float(agl), float(clr_dn))
+        elif agl is not None:
+            true_agl = float(agl)
+        else:
+            true_agl = raw_h - self.bias_h
+        self.bias_h = 0.85 * self.bias_h + 0.15 * (raw_h - true_agl)
+
+        # 2. Drift-free East estimate from parallel outer corridor walls (East = +-9.0 m)
+        obs_by_bearing = {int(round(o["bearing_deg"])) % 360: float(o["distance"]) for o in ac.get("obstacles", [])}
+        d90 = obs_by_bearing.get(90)
+        d270 = obs_by_bearing.get(270)
+
+        if not self.initialized:
+            if d90 is not None and d270 is not None and 17.2 <= (d90 + d270) <= 18.8:
+                e_lidar = 0.5 * (d270 - d90)
+                self.bias_e = raw_e - e_lidar
+                self.e_est = e_lidar
+            else:
+                self.e_est = raw_e
+            self.n_est = raw_n
+            self.agl_est = true_agl
+            self.vn_est, self.ve_est, self.vu_est = vn, ve, vu
+            self.initialized = True
+        else:
+            # Predict with velocity
+            n_pred = self.n_est + 0.5 * (self.vn_est + vn) * dt
+            e_pred = self.e_est + 0.5 * (self.ve_est + ve) * dt
+
+            if d90 is not None and d270 is not None and 17.3 <= (d90 + d270) <= 18.7:
+                e_lidar = 0.5 * (d270 - d90)
+                self.bias_e = 0.85 * self.bias_e + 0.15 * (raw_e - e_lidar)
+                self.e_est = 0.45 * e_pred + 0.45 * e_lidar + 0.10 * (raw_e - self.bias_e)
+            else:
+                # Even if a baffle blocks one side, check whichever side hits the outer wall (~consistent with e_pred)
+                e_candidates = []
+                if d90 is not None and abs((self.CORRIDOR_HALF_WIDTH - d90) - e_pred) < 0.75:
+                    e_candidates.append(self.CORRIDOR_HALF_WIDTH - d90)
+                if d270 is not None and abs((-self.CORRIDOR_HALF_WIDTH + d270) - e_pred) < 0.75:
+                    e_candidates.append(-self.CORRIDOR_HALF_WIDTH + d270)
+                if e_candidates:
+                    e_wall = float(np.mean(e_candidates))
+                    self.bias_e = 0.90 * self.bias_e + 0.10 * (raw_e - e_wall)
+                    self.e_est = 0.55 * e_pred + 0.35 * e_wall + 0.10 * (raw_e - self.bias_e)
+                else:
+                    self.e_est = 0.65 * e_pred + 0.35 * (raw_e - self.bias_e)
+
+            # North fusion: prediction + de-biased telemetry (bias_n can also be anchored by known wall X if desired)
+            self.n_est = 0.65 * n_pred + 0.35 * (raw_n - self.bias_n)
+            self.agl_est = true_agl
+
+        # Update wind/disturbance velocity feedforward integral when actively flying
+        if self.last_cmd_v is not None:
+            cmd_vn, cmd_ve, cmd_vu = self.last_cmd_v
+            # Subtle integral action on steady-state tracking error, clamped safely
+            self.ff_vn = float(np.clip(self.ff_vn + 0.12 * (cmd_vn - vn) * dt, -1.2, 1.2))
+            self.ff_ve = float(np.clip(self.ff_ve + 0.15 * (cmd_ve - ve) * dt, -1.5, 1.5))
+            self.ff_vu = float(np.clip(self.ff_vu + 0.15 * (cmd_vu - vu) * dt, -0.8, 0.8))
+
+        self.vn_est, self.ve_est, self.vu_est = vn, ve, vu
+        return {
+            "n": round(self.n_est, 3),
+            "e": round(self.e_est, 3),
+            "agl": round(self.agl_est, 3),
+            "bias_n": round(self.bias_n, 3),
+            "bias_e": round(self.bias_e, 3),
+            "bias_h": round(self.bias_h, 3),
+            "ff_v": [round(self.ff_vn, 3), round(self.ff_ve, 3), round(self.ff_vu, 3)],
+        }
+
+    def anchor_north_from_wall(self, measured_wall_dist_n: float, known_wall_n: float) -> None:
+        """Anchor North localization bias using stereo/LiDAR distance to a surveyed transverse wall."""
+        true_n = known_wall_n - measured_wall_dist_n
+        err = (self.n_est - true_n)
+        self.n_est = 0.4 * self.n_est + 0.6 * true_n
+        self.bias_n += 0.6 * err
+
+    def apply_safety_shield(
+        self,
+        ac: dict,
+        vn_cmd: float,
+        ve_cmd: float,
+        vu_cmd: float,
+        min_agl: float = 1.0,
+        max_agl: float = 5.5,
+        warn_dist: float = 2.1,
+        hard_dist: float = 1.4,
+        depth_pts_world: tuple[np.ndarray, np.ndarray, np.ndarray] | None = None,
+    ) -> tuple[float, float, float, list[str]]:
+        """3D safety shield using 12-sector LiDAR, vertical clearances, and stereo 3D point cloud."""
+        notes = []
+
+        # 1. Horizontal 12-sector LiDAR obstacle repulsion & inward velocity projection
+        for obs in ac.get("obstacles", []):
+            dist = float(obs["distance"])
+            rises = float(obs.get("rises_to", 8.5))
+            # Only repel if obstacle rises near or above our altitude band
+            if rises < self.agl_est - 0.6:
+                continue
+            if dist < warn_dist:
+                b_rad = math.radians(float(obs["bearing_deg"]))
+                ux, uy = math.cos(b_rad), math.sin(b_rad)  # unit vector toward obstacle (North, East)
+                v_toward = vn_cmd * ux + ve_cmd * uy
+                if dist <= hard_dist:
+                    # Strip all inward motion and push away
+                    if v_toward > -0.3:
+                        vn_cmd -= (v_toward + 0.4) * ux
+                        ve_cmd -= (v_toward + 0.4) * uy
+                    notes.append(f"HARD_LIDAR_{int(obs['bearing_deg'])}@{dist:.2f}m")
+                else:
+                    # Attenuate inward motion linearly
+                    alpha = (dist - hard_dist) / (warn_dist - hard_dist)
+                    max_inward = 0.8 * alpha
+                    if v_toward > max_inward:
+                        vn_cmd -= (v_toward - max_inward) * ux
+                        ve_cmd -= (v_toward - max_inward) * uy
+                    notes.append(f"WARN_LIDAR_{int(obs['bearing_deg'])}@{dist:.2f}m")
+
+        # 2. Stereo 3D point cloud forward collision & overhead beam check
+        if depth_pts_world is not None:
+            pn, pe, pu = depth_pts_world
+            if len(pn) > 0:
+                dn = pn - self.n_est
+                de = pe - self.e_est
+                du = pu - self.agl_est
+                # Points directly in front within +-1.1m East and +-0.60m vertical
+                in_box = (dn > 0.5) & (dn < 4.3) & (np.abs(de) < 1.10) & (np.abs(du) < 0.60)
+                if np.sum(in_box) >= 12:
+                    min_dn = float(np.percentile(dn[in_box], 5))
+                    if min_dn < 4.2 and vn_cmd > 0.5:
+                        cap_vn = max(0.0, 0.7 * (min_dn - 2.0))
+                        if vn_cmd > cap_vn:
+                            vn_cmd = cap_vn
+                            notes.append(f"DEPTH_FWD_CAP@{min_dn:.2f}m")
+
+        # 3. Overhead beam / ceiling and floor vertical protection
+        clr_up = ac.get("clearance_up_m")
+        if clr_up is not None:
+            clr_up = float(clr_up)
+            if clr_up < 0.85 and vu_cmd > -0.2:
+                vu_cmd = -0.35
+                notes.append(f"CEIL_PUSH@{clr_up:.2f}m")
+            elif clr_up < 1.25 and vu_cmd > 0.0:
+                vu_cmd = 0.0
+                notes.append(f"CEIL_HOLD@{clr_up:.2f}m")
+
+        if self.agl_est < min_agl and vu_cmd < 0.2:
+            vu_cmd = max(vu_cmd, 0.8 * (min_agl - self.agl_est))
+            notes.append(f"FLOOR_GUARD@{self.agl_est:.2f}m")
+        if self.agl_est > max_agl and vu_cmd > -0.2:
+            vu_cmd = min(vu_cmd, -0.8 * (self.agl_est - max_agl))
+            notes.append(f"MAXH_GUARD@{self.agl_est:.2f}m")
+
+        # 4. Outer corridor wall soft fences (East in [-7.4, +7.4])
+        if self.e_est > 7.4 and ve_cmd > 0.0:
+            ve_cmd = min(ve_cmd, -0.6 * (self.e_est - 7.4))
+            notes.append("EAST_FENCE")
+        elif self.e_est < -7.4 and ve_cmd < 0.0:
+            ve_cmd = max(ve_cmd, -0.6 * (self.e_est + 7.4))
+            notes.append("WEST_FENCE")
+
+        # 5. Speed envelope clamp (strictly <= 4.6 m/s, well under 7.0 m/s rule limit)
+        spd = math.sqrt(vn_cmd**2 + ve_cmd**2 + vu_cmd**2)
+        if spd > 4.6:
+            scale = 4.6 / spd
+            vn_cmd *= scale
+            ve_cmd *= scale
+            vu_cmd *= scale
+
+        return vn_cmd, ve_cmd, vu_cmd, notes
+
+    def fly_segment(
+        self,
+        target_n: float,
+        target_e: float,
+        target_agl: float,
+        max_speed: float = 3.6,
+        tol_pos: float = 0.65,
+        tol_agl: float = 0.22,
+        min_agl: float = 0.95,
+        max_agl: float = 4.5,
+        warn_dist: float = 2.0,
+        hard_dist: float = 1.35,
+        max_steps: int = 40,
+        dt: float = 0.2,
+        use_depth_every: int = 3,
+        cam_pitch: float = 0.0,
+    ) -> dict:
+        """Closed-loop waypoint tracking segment with online wind compensation & 3D shield."""
+        ac, full = self.client.get_aircraft()
+        if not self.initialized:
+            self.update_state(ac, dt=0.0)
+
+        depth_pts = None
+        for step_idx in range(max_steps):
+            if full.get("phase") != "flying" or full.get("verdict") is not None:
+                break
+
+            err_n = target_n - self.n_est
+            err_e = target_e - self.e_est
+            err_u = target_agl - self.agl_est
+            dist_horiz = math.hypot(err_n, err_e)
+
+            if dist_horiz <= tol_pos and abs(err_u) <= tol_agl:
+                break
+
+            # Aim camera toward horizontal travel direction periodically for active 3D depth check
+            if use_depth_every > 0 and (step_idx % use_depth_every == 0):
+                desired_az = math.degrees(math.atan2(err_e, max(0.5, err_n)))
+                cam_yaw = float(np.clip(desired_az - float(ac["heading_deg"]), -65.0, 65.0))
+                d_img = self.client.get_depth(pitch_deg=cam_pitch, yaw_deg=cam_yaw)
+                depth_pts = unproject_depth_to_world(
+                    d_img,
+                    self.n_est,
+                    self.e_est,
+                    self.agl_est,
+                    float(ac["heading_deg"]),
+                    cam_pitch,
+                    cam_yaw,
+                    stride=4,
+                )
+
+            # Smooth proportional-saturating velocity law + wind integral feedforward
+            kp_xy = 1.35
+            vn_des = kp_xy * err_n
+            ve_des = kp_xy * err_e
+            horiz_spd = math.hypot(vn_des, ve_des)
+            if horiz_spd > max_speed:
+                vn_des *= max_speed / horiz_spd
+                ve_des *= max_speed / horiz_spd
+
+            vu_des = float(np.clip(1.4 * err_u, -1.6, 1.6))
+
+            vn_cmd = vn_des + 0.55 * self.ff_vn
+            ve_cmd = ve_des + 0.55 * self.ff_ve
+            vu_cmd = vu_des + 0.50 * self.ff_vu
+
+            vn_cmd, ve_cmd, vu_cmd, notes = self.apply_safety_shield(
+                ac,
+                vn_cmd,
+                ve_cmd,
+                vu_cmd,
+                min_agl=min_agl,
+                max_agl=max_agl,
+                warn_dist=warn_dist,
+                hard_dist=hard_dist,
+                depth_pts_world=depth_pts,
+            )
+
+            self.last_cmd_v = (vn_des, ve_des, vu_des)
+            self.client.command(
+                "velocity",
+                north=round(vn_cmd, 3),
+                east=round(ve_cmd, 3),
+                up=round(vu_cmd, 3),
+                seconds=0.8,
+            )
+            full = self.client.step(dt)
+            ac = full["aircraft"][0]
+            est = self.update_state(ac, dt=dt)
+            self.client.log_event(
+                "ctrl_step",
+                {
+                    "sim_time": full["sim_time"],
+                    "target": [target_n, target_e, target_agl],
+                    "est": est,
+                    "cmd_v": [round(vn_cmd, 3), round(ve_cmd, 3), round(vu_cmd, 3)],
+                    "notes": notes,
+                },
+            )
+
+        return {"sim_time": full.get("sim_time"), "est": self.update_state(ac, dt=0.0), "aircraft": ac, "full": full}

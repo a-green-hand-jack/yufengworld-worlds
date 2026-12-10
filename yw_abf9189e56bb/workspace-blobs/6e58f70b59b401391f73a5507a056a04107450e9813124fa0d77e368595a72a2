@@ -1,0 +1,183 @@
+#!/usr/bin/env python3
+"""Tower ATC Radar Monitor & Lockstep Stepper for s6-boxed-dogleg-radar-atc."""
+
+import argparse
+import json
+import math
+import subprocess
+import time
+from pathlib import Path
+
+LOG_PATH = Path("/hutian/repo/radar_log.jsonl")
+STATE_PATH = Path("/hutian/repo/.atc_state.json")
+
+OBSTACLES = [
+    {"bottom": 0.0, "east": [-44.0, -24.0], "north": [-42.0, 42.0], "top": 18.0},
+    {"bottom": 0.0, "east": [24.0, 44.0], "north": [-42.0, 42.0], "top": 18.0},
+    {"bottom": 0.0, "east": [-26.0, 26.0], "north": [-40.0, -36.0], "top": 18.0},
+    {"bottom": 0.0, "east": [-26.0, 26.0], "north": [36.0, 40.0], "top": 18.0},
+    {"bottom": 0.0, "east": [-25.0, -12.4], "north": [-11.0, 11.0], "top": 18.0},
+    {"bottom": 0.0, "east": [-5.6, 25.0], "north": [-11.0, -3.4], "top": 18.0},
+    {"bottom": 0.0, "east": [-25.0, 5.6], "north": [3.4, 11.0], "top": 18.0},
+    {"bottom": 0.0, "east": [12.4, 25.0], "north": [3.4, 11.0], "top": 18.0},
+]
+
+
+def min_wall_clearance(north: float, east: float) -> float:
+    best = 999.0
+    for o in OBSTACLES:
+        dn = max(o["north"][0] - north, 0.0, north - o["north"][1])
+        de = max(o["east"][0] - east, 0.0, east - o["east"][1])
+        best = min(best, math.hypot(dn, de))
+    return best
+
+
+def run_json(cmd: list[str]) -> dict | list | str:
+    res = subprocess.run(cmd, capture_output=True, text=True, check=False)
+    out = res.stdout.strip()
+    try:
+        return json.loads(out)
+    except Exception:
+        return {"raw_stdout": out, "raw_stderr": res.stderr.strip(), "returncode": res.returncode}
+
+
+def get_radio_comments(issue_num: int = 3) -> list[dict]:
+    data = run_json(["forge", "api", f"repos/world/tower/issues/{issue_num}/comments"])
+    if isinstance(data, list):
+        return data
+    return []
+
+
+def load_state() -> dict:
+    if STATE_PATH.exists():
+        try:
+            return json.loads(STATE_PATH.read_text())
+        except Exception:
+            pass
+    return {"last_comment_id": 0}
+
+
+def save_state(state: dict) -> None:
+    STATE_PATH.write_text(json.dumps(state, indent=2))
+
+
+def num_or_default(val, default: float = 0.0) -> float:
+    return float(val) if val is not None else default
+
+
+def extract_track_coords(t: dict) -> tuple[str, float, float, float, float, float | None, float]:
+    acid = str(t.get("aircraft") or t.get("id") or t.get("callsign") or t.get("name") or "?")
+    pos = t.get("position")
+    if isinstance(pos, list) and len(pos) >= 2:
+        north = num_or_default(pos[0])
+        east = num_or_default(pos[1])
+        height = num_or_default(t.get("height", pos[2] if len(pos) > 2 else 0.0))
+    else:
+        north = num_or_default(t.get("north"))
+        east = num_or_default(t.get("east"))
+        height = num_or_default(t.get("height"))
+    speed = num_or_default(t.get("speed") if t.get("speed") is not None else t.get("speed_m_s"))
+    raw_hdg = t.get("heading_deg") if t.get("heading_deg") is not None else t.get("heading")
+    heading = float(raw_hdg) if raw_hdg is not None else None
+    seen_ago = num_or_default(t.get("seen_seconds_ago"), 0.0)
+    return acid, north, east, height, speed, heading, seen_ago
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--step", type=float, default=2.0, help="Lockstep step seconds")
+    parser.add_argument("--max-steps", type=int, default=1, help="Max steps before returning")
+    parser.add_argument("--issue", type=int, default=3, help="Radio frequency issue number")
+    parser.add_argument("--ignore-radio", action="store_true", help="Print new radio comments without breaking loop")
+    args = parser.parse_args()
+
+    state = load_state()
+    last_cid = int(state.get("last_comment_id", 0))
+
+    initial_comments = get_radio_comments(args.issue)
+    for c in initial_comments:
+        last_cid = max(last_cid, int(c.get("id", 0)))
+    state["last_comment_id"] = last_cid
+    save_state(state)
+
+    for idx in range(args.max_steps):
+        step_res = run_json(["ht-role", "step", "--seconds", str(args.step)])
+        tracks_res = run_json(["ht-role", "tracks"])
+
+        sim_time = tracks_res.get("sim_time") if isinstance(tracks_res, dict) else None
+        phase = tracks_res.get("phase") if isinstance(tracks_res, dict) else None
+        verdict = tracks_res.get("verdict") if isinstance(tracks_res, dict) else None
+        tower_tracks = (
+            tracks_res.get("stations", {}).get("tower", [])
+            if isinstance(tracks_res, dict)
+            else []
+        )
+
+        record = {
+            "wall_ts": time.time(),
+            "sim_time": sim_time,
+            "phase": phase,
+            "verdict": verdict,
+            "tracks": tower_tracks,
+            "step_res": step_res,
+        }
+        with LOG_PATH.open("a", encoding="utf-8") as f:
+            f.write(json.dumps(record, ensure_ascii=False) + "\n")
+
+        wait_for = step_res.get("waiting_for") if isinstance(step_res, dict) else None
+        print(f"[STEP {idx+1}/{args.max_steps}] sim_time={sim_time} phase={phase} verdict={verdict} waiting_for={wait_for}")
+        if isinstance(step_res, dict) and step_res.get("events"):
+            print(f"  step_events: {json.dumps(step_res.get('events'), ensure_ascii=False)}")
+
+        live_tracks = []
+        for t in tower_tracks:
+            if isinstance(t, dict):
+                acid, n, e, h, spd, hdg, seen_ago = extract_track_coords(t)
+                clr = min_wall_clearance(n, e)
+                hdg_str = f"{hdg:.1f}deg" if hdg is not None else "hover"
+                status_tag = "LIVE" if seen_ago == 0.0 else f"STALE({seen_ago:.1f}s)"
+                print(
+                    f"  TRACK {acid} [{status_tag}]: N={n:+.2f}m E={e:+.2f}m Z={h:.2f}m "
+                    f"spd={spd:.2f}m/s hdg={hdg_str} wall_clr={clr:.2f}m"
+                )
+                if seen_ago == 0.0:
+                    live_tracks.append((acid, n, e, h, spd, hdg, clr))
+
+        if len(live_tracks) >= 2:
+            _, n1, e1, h1, _, _, _ = live_tracks[0]
+            _, n2, e2, h2, _, _, _ = live_tracks[1]
+            horiz_sep = math.hypot(n1 - n2, e1 - e2)
+            vert_sep = abs(h1 - h2)
+            sep3d = math.hypot(horiz_sep, vert_sep)
+            print(f"  LIVE SEPARATION: horiz={horiz_sep:.2f}m vert={vert_sep:.2f}m 3D={sep3d:.2f}m")
+
+        comments = get_radio_comments(args.issue)
+        new_pilot_comments = [
+            c for c in comments
+            if int(c.get("id", 0)) > last_cid and c.get("user", {}).get("login") != "tower"
+        ]
+        for c in comments:
+            last_cid = max(last_cid, int(c.get("id", 0)))
+        state["last_comment_id"] = last_cid
+        save_state(state)
+
+        if new_pilot_comments:
+            print(f"=== NEW RADIO COMMENTS ({len(new_pilot_comments)}) ===")
+            for c in new_pilot_comments:
+                cid = int(c.get("id", 0))
+                author = c.get("user", {}).get("login", "?")
+                print(f"[comment #{cid} by {author}]:\n{c.get('body', '').strip()}\n---")
+            if not args.ignore_radio:
+                break
+
+        if verdict is not None or (phase is not None and phase != "flying"):
+            print("=== FLIGHT ENDED / VERDICT REACHED ===")
+            break
+
+        if any(clr < 1.8 or spd > 7.8 or h > 10.5 for _, _, _, h, spd, _, clr in live_tracks):
+            print("=== STOPPING: LIVE SAFETY THRESHOLD ALERT ===")
+            break
+
+
+if __name__ == "__main__":
+    main()

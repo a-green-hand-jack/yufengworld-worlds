@@ -1,0 +1,283 @@
+import argparse
+import heapq
+import json
+import math
+import subprocess
+from pathlib import Path
+
+import numpy as np
+
+
+CELL = 0.5
+ALTITUDE = 4.5
+CLEARANCE = 1.9
+MAX_SPEED = 2.65
+HORIZON = 1.25
+EVIDENCE = Path('/hutian/flight-evidence')
+MOVES = tuple((dn, de, math.hypot(dn, de)) for dn in (-1, 0, 1)
+              for de in (-1, 0, 1) if dn or de)
+
+
+def role(*arguments):
+    result = subprocess.check_output(['ht-role', *map(str, arguments)], timeout=25)
+    return json.loads(result)
+
+
+def direction(vector):
+    return float(np.degrees(np.arctan2(vector[1], vector[0])) % 360)
+
+
+def signed_angle(angle):
+    return (angle + 180) % 360 - 180
+
+
+def rotation(yaw, pitch, roll):
+    yaw, pitch, roll = np.radians([yaw, pitch, roll])
+    cyaw, cpitch, croll = np.cos([yaw, pitch, roll])
+    syaw, spitch, sroll = np.sin([yaw, pitch, roll])
+    around_down = np.asarray([[cyaw, -syaw, 0], [syaw, cyaw, 0], [0, 0, 1]])
+    around_right = np.asarray([[cpitch, 0, spitch], [0, 1, 0], [-spitch, 0, cpitch]])
+    around_forward = np.asarray([[1, 0, 0], [0, croll, -sroll], [0, sroll, croll]])
+    return around_down @ around_right @ around_forward
+
+
+class LocalMap:
+    def __init__(self, start, goal, camera):
+        self.origin = np.minimum(start, goal) - 32.0
+        limit = np.maximum(start, goal) + 32.0
+        size = np.ceil((limit - self.origin) / CELL).astype(int) + 1
+        self.north, self.east = np.meshgrid(
+            self.origin[0] + CELL * np.arange(size[0]),
+            self.origin[1] + CELL * np.arange(size[1]), indexing='ij')
+        self.free = np.zeros(size, dtype=bool)
+        self.hit = np.zeros(size, dtype=bool)
+        self.mount = np.asarray(camera['mount_xyz'], dtype=float) * [1, 1, -1]
+        intrinsic = np.asarray(camera['intrinsic_cv'])
+        image_col, image_row = np.meshgrid(np.arange(3, camera['width'] - 3, 3),
+                                           np.arange(22, camera['height'] - 22, 4))
+        self.pixels = (image_row, image_col)
+        self.rays = np.stack([np.ones_like(image_col),
+                              (image_col - intrinsic[0, 2]) / intrinsic[0, 0],
+                              (image_row - intrinsic[1, 2]) / intrinsic[1, 1]], axis=-1)
+
+    def index(self, point):
+        return tuple(np.rint((point - self.origin) / CELL).astype(int))
+
+    def point(self, index):
+        return self.origin + CELL * np.asarray(index)
+
+    def integrate(self, aircraft, camera_yaw, camera_pitch, depth):
+        body = rotation(aircraft['heading_deg'], aircraft['pitch_deg'], aircraft['roll_deg'])
+        camera = body @ rotation(camera_yaw, camera_pitch, 0)
+        center = np.asarray([aircraft['north'], aircraft['east'], -aircraft['height']]) + body @ self.mount
+        samples = depth[self.pixels]
+        vectors = (self.rays * samples[..., None]) @ camera.T
+        endpoint_height = -(vectors[..., 2] + center[2])
+        valid = (samples > 0.6) & (samples < 37.0) & (np.abs(endpoint_height - ALTITUDE) < 1.25)
+        offsets = vectors[valid, :2]
+        if not len(offsets):
+            return 0
+        distance = np.linalg.norm(offsets, axis=1)
+        bearing = np.rint(np.degrees(np.arctan2(offsets[:, 1], offsets[:, 0]))).astype(int) % 360
+        reach = np.zeros(360)
+        ordered = np.argsort(bearing)
+        for angle, group in enumerate(np.split(ordered, np.cumsum(np.bincount(bearing, minlength=360))[:-1])):
+            if len(group) >= 5:
+                reach[angle] = np.quantile(distance[group], 0.35)
+        north_offset, east_offset = self.north - center[0], self.east - center[1]
+        cell_bearing = np.rint(np.degrees(np.arctan2(east_offset, north_offset))).astype(int) % 360
+        cell_range = np.hypot(north_offset, east_offset)
+        surface = reach[cell_bearing]
+        margin = 0.43 + 0.0007 * surface ** 2
+        self.free |= (surface > 1) & (cell_range < surface - margin)
+        self.hit |= (surface > 1) & (surface < 26) & (np.abs(cell_range - surface) <= margin)
+        return int(np.count_nonzero(reach))
+
+    def safe_grid(self):
+        padding = math.ceil(CLEARANCE / CELL)
+        expanded = np.pad(self.hit, padding, constant_values=True)
+        rows, cols = self.hit.shape
+        safe = np.ones(self.hit.shape, dtype=bool)
+        for dn in range(-padding, padding + 1):
+            for de in range(-padding, padding + 1):
+                if math.hypot(dn, de) * CELL <= CLEARANCE:
+                    safe &= ~expanded[padding + dn:padding + dn + rows,
+                                      padding + de:padding + de + cols]
+        return safe
+
+    def plan(self, position, goal, safe):
+        start, finish = self.index(position), self.index(goal)
+        if not safe[start] or not safe[finish]:
+            return []
+        def heuristic(index):
+            return math.hypot(index[0] - finish[0], index[1] - finish[1])
+        frontier = [(heuristic(start), 0.0, start)]
+        costs = {start: 0.0}
+        parent = {}
+        rows, cols = safe.shape
+        while frontier:
+            _, cost, current = heapq.heappop(frontier)
+            if current == finish:
+                path = [current]
+                while path[-1] != start:
+                    path.append(parent[path[-1]])
+                return [self.point(index) for index in reversed(path)]
+            if cost > costs[current]:
+                continue
+            row, col = current
+            for dn, de, length in MOVES:
+                cell = row + dn, col + de
+                if not (0 <= cell[0] < rows and 0 <= cell[1] < cols and safe[cell]):
+                    continue
+                if dn and de and not (safe[row + dn, col] and safe[row, col + de]):
+                    continue
+                candidate = cost + length * (1.0 if self.free[cell] else 3.6)
+                if candidate < costs.get(cell, math.inf):
+                    costs[cell], parent[cell] = candidate, current
+                    heapq.heappush(frontier, (candidate + heuristic(cell), candidate, cell))
+        return []
+
+    def verified(self, start, end, safe):
+        distance = np.linalg.norm(end - start)
+        for point in np.linspace(start, end, max(2, math.ceil(distance / 0.15)))[1:]:
+            index = self.index(point)
+            if not safe[index] or (np.linalg.norm(point - start) > 0.65 and not self.free[index]):
+                return False
+        return True
+
+    def lookahead(self, position, goal, path, safe):
+        target = None
+        if np.linalg.norm(goal - position) < 5.5 and self.verified(position, goal, safe):
+            return goal
+        for waypoint in path[1:]:
+            if np.linalg.norm(waypoint - position) > 5.5:
+                break
+            if self.verified(position, waypoint, safe):
+                target = waypoint
+        return target
+
+    def show(self, aircraft, goal, path, safe):
+        path_cells = {self.index(point) for point in path}
+        here, finish = self.index(aircraft), self.index(goal)
+        for row in range(self.index(goal + [9, 0])[0], self.index(aircraft - [5, 0])[0] - 1, -2):
+            line = []
+            for col in range(self.index(np.asarray([0, -16]))[1], self.index(np.asarray([0, 16]))[1] + 1, 2):
+                cell = row, col
+                adjacent = {(row + dn, col + de) for dn in (0, 1) for de in (0, 1)}
+                symbol = ('A' if here in adjacent else 'G' if finish in adjacent else
+                          '*' if adjacent & path_cells else '#' if self.hit[cell] else
+                          '+' if not safe[cell] else '.' if self.free[cell] else ' ')
+                line.append(symbol)
+            print(f'{self.point((row, 0))[0]:5.1f} {"".join(line)}')
+
+
+def scan(world_map, aircraft, name, step, offsets):
+    for offset in offsets:
+        yaw = float(np.clip(signed_angle(offset - aircraft['heading_deg']), -90, 90))
+        rgb_file = EVIDENCE / f'{step:05d}_{offset:+03d}.jpg'
+        depth_file = EVIDENCE / 'current.npy'
+        camera = role('camera', name, '--pitch', 0, '--yaw', yaw,
+                      '--output', rgb_file, '--depth', depth_file)
+        depth = np.load(depth_file, allow_pickle=False)
+        world_map.integrate(aircraft, camera['camera_yaw_deg'], camera['camera_pitch_deg'], depth)
+
+
+def lidar_range(aircraft, vector):
+    angle = direction(vector)
+    ranges = [return_['distance'] for return_ in aircraft['obstacles']
+              if abs(signed_angle(return_['bearing_deg'] - angle)) <= 22]
+    return min(ranges, default=0.0)
+
+
+def command_velocity(name, vector, height_error):
+    return role('fly', name, 'velocity', '--north', round(float(vector[0]), 3),
+                '--east', round(float(vector[1]), 3), '--up', round(float(np.clip(height_error, -0.65, 0.65)), 3),
+                '--seconds', HORIZON + 0.5, '--step-seconds', HORIZON)
+
+
+def save_log(record):
+    with (EVIDENCE / 'observations.jsonl').open('a') as output:
+        output.write(json.dumps(record) + '\n')
+    print(json.dumps({key: value for key, value in record.items() if key != 'aircraft'}), flush=True)
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument('--aircraft', default='A1')
+    parser.add_argument('--inspect', action='store_true')
+    parser.add_argument('--until', type=float, default=105.0)
+    args = parser.parse_args()
+    EVIDENCE.mkdir(exist_ok=True)
+    name = args.aircraft
+    specs = role('flight')['your_aircraft'][name]
+    goal = np.asarray(specs['goal'])
+    world_map = LocalMap(np.asarray(specs['start']), goal, specs['sensors']['camera'])
+    history = EVIDENCE / 'map.npz'
+    if history.exists() and not args.inspect:
+        with np.load(history, allow_pickle=False) as checkpoint:
+            world_map.hit[:] = checkpoint['hit']
+            world_map.free[:] = checkpoint['free']
+    stopped = 0
+    previous_goal_error = math.inf
+    first_scan = True
+    while True:
+        update = role('aircraft')
+        aircraft = next(candidate for candidate in update['aircraft'] if candidate['aircraft'] == name)
+        position = np.asarray([aircraft['north'], aircraft['east']])
+        speed = np.asarray([aircraft['velocity_north'], aircraft['velocity_east']])
+        step, sim_time = update['step'], update['sim_time']
+        if update['phase'] != 'flying' or aircraft['arrived']:
+            save_log(update)
+            return
+        if aircraft['state'] != 'flying' or not 3.0 < aircraft['height'] < 6.0:
+            raise RuntimeError(f'Cruise precondition failed at t={sim_time}: {aircraft["state"]}, {aircraft["height"]} m')
+        full_scan = first_scan or stopped > 0
+        first_scan = False
+        scan(world_map, aircraft, name, step, (-88, -45, 0, 45, 88) if full_scan else (-86, 0, 86))
+        safe = world_map.safe_grid()
+        path = world_map.plan(position, goal, safe)
+        target = world_map.lookahead(position, goal, path, safe) if path else None
+        if args.inspect:
+            world_map.show(position, goal, path, safe)
+            print(f'First target: {target}; route length: {len(path)} cells')
+            return
+        np.savez_compressed(history, hit=world_map.hit, free=world_map.free)
+        error = np.linalg.norm(goal - position)
+        if error < 0.85 and np.linalg.norm(speed) < 0.42 and abs(aircraft['velocity_up']) < 0.45:
+            hold = role('fly', name, 'hover')
+            save_log(dict(action='ready_to_land', sim_time=sim_time, position=position.tolist(),
+                          speed=float(np.linalg.norm(speed)), aircraft=aircraft, response=hold))
+            return
+        if sim_time >= args.until or stopped >= 4:
+            hold = role('fly', name, 'hover')
+            save_log(dict(action='paused', sim_time=sim_time, position=position.tolist(),
+                          aircraft=aircraft, response=hold))
+            world_map.show(position, goal, path, safe)
+            return
+        vector = np.zeros(2)
+        lidar = None
+        if target is not None and world_map.verified(position, position + speed * 0.52, safe):
+            displacement = target - position
+            distance = np.linalg.norm(displacement)
+            if distance > 0.14:
+                lidar = lidar_range(aircraft, displacement)
+                cap = min(MAX_SPEED, max(0.0, (lidar - 1.9) / (HORIZON + 0.5)))
+                if error < 5.0:
+                    cap = min(cap, 0.72 * error)
+                elif not np.array_equal(target, goal):
+                    cap = min(cap, max(0.0, (distance - 0.55) / HORIZON))
+                vector = displacement * (min(cap, distance / HORIZON) / distance)
+        stopped = stopped + 1 if np.linalg.norm(vector) < 0.12 and error >= 0.85 else 0
+        if error < 1.25 and error <= previous_goal_error and np.linalg.norm(vector) < 0.12:
+            vector = (goal - position) * 0.35 if target is not None else vector
+        previous_goal_error = error
+        save_log(dict(action='velocity', sim_time=sim_time, step=step, position=position.tolist(),
+                      speed=float(np.linalg.norm(speed)), height=aircraft['height'], command=vector.tolist(),
+                      target=None if target is None else target.tolist(), lidar_m=lidar, aircraft=aircraft))
+        result = command_velocity(name, vector, ALTITUDE - aircraft['height'])
+        if result.get('phase') != 'flying' or result.get('events'):
+            save_log(result)
+
+
+if __name__ == '__main__':
+    main()

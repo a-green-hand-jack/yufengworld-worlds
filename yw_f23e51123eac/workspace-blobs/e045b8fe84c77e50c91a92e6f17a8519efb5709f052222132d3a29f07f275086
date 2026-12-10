@@ -1,0 +1,127 @@
+"""Onboard depth-grid replanning and continuous PX4 velocity guidance.
+Only /member sensor/command routes; all obstacle information comes from depth.
+"""
+from sense import ask,cmd
+import numpy as np, math,time,json,heapq,os
+ROOT='/hutian/repo'
+RES=.4; N0=-10.; E0=-22.; SH=(190,110)
+occ=np.zeros(SH,dtype=np.float32)
+log=open(ROOT+'/flight.jsonl','a',buffering=1)
+def record(kind,**kw):log.write(json.dumps(dict(kind=kind,wall=time.time(),**kw))+'\n')
+def idx(p):return (int(round((p[0]-N0)/RES)),int(round((p[1]-E0)/RES)))
+def xy(q):return np.array([N0+q[0]*RES,E0+q[1]*RES])
+def rotation(a):
+ y,p,r=np.radians([a['heading_deg'],a['pitch_deg'],a['roll_deg']]); cy,sy=np.cos(y),np.sin(y);cp,sp=np.cos(p),np.sin(p);cr,sr=np.cos(r),np.sin(r)
+ return np.array([[cy,-sy,0],[sy,cy,0],[0,0,1]])@np.array([[cp,0,-sp],[0,1,0],[sp,0,cp]])@np.array([[1,0,0],[0,cr,sr],[0,-sr,cr]])
+def map_depth(a,raw):
+ z=np.frombuffer(raw,'<f4').reshape(360,640)
+ # Upper image rows avoid ground returns. Gimbal is fixed to the horizon.
+ v,u=np.mgrid[60:161:20,8:633:8];d=z[v,u]
+ p=np.stack([d,(u-320)*d/320,-(v-180)*d/320],axis=-1).reshape(-1,3)
+ R=rotation(a); p=p@R.T+np.array([a['north'],a['east'],a['height']])+np.array([.25,0,0])@R.T
+ valid=(d.reshape(-1)>1)&(d.reshape(-1)<32)&(p[:,2]>1)&(p[:,2]<12.5)
+ p=p[valid,:2]; origin=np.array([a['north'],a['east']]); dv=p-origin
+ if not len(p):return
+ # Carve free rays up to a short distance before every surface.
+ ts=np.linspace(0,.96,48)
+ free=(origin+dv[:,None,:]*ts[None,:,None]).reshape(-1,2)
+ q=np.rint((free-np.array([N0,E0]))/RES).astype(int); q=q[(q[:,0]>=0)&(q[:,0]<SH[0])&(q[:,1]>=0)&(q[:,1]<SH[1])];q=np.unique(q,axis=0)
+ occ[q[:,0],q[:,1]]-=.3
+ q=np.rint((p-np.array([N0,E0]))/RES).astype(int);q=q[(q[:,0]>=0)&(q[:,0]<SH[0])&(q[:,1]>=0)&(q[:,1]<SH[1])];q=np.unique(q,axis=0)
+ occ[q[:,0],q[:,1]]+=1.0
+ np.clip(occ,-5,6,out=occ)
+def inflated(radius=1.4):
+ b=occ>.75;out=b.copy();k=int(np.ceil(radius/RES))
+ for i in range(-k,k+1):
+  for j in range(-k,k+1):
+   if math.hypot(i,j)*RES>radius:continue
+   x0=max(0,i);x1=min(SH[0],SH[0]+i);y0=max(0,j);y1=min(SH[1],SH[1]+j)
+   out[x0:x1,y0:y1]|=b[x0-i:x1-i,y0-j:y1-j]
+ return out
+def astar(start,goal,blocked):
+ s=idx(start);g=idx(goal);blocked=blocked.copy();blocked[s]=False
+ h=lambda q:math.hypot(q[0]-g[0],q[1]-g[1]); heap=[(h(s),0,s)];cost={s:0};parent={}
+ moves=[(i,j,math.hypot(i,j)) for i,j in [(1,0),(-1,0),(0,1),(0,-1),(1,1),(1,-1),(-1,1),(-1,-1)]]
+ while heap:
+  _,c,q=heapq.heappop(heap)
+  if c>cost[q]+1e-5:continue
+  if q==g:
+   path=[q]
+   while q!=s:q=parent[q];path.append(q)
+   return [xy(q) for q in path[::-1]]
+  for i,j,dc in moves:
+   v=(q[0]+i,q[1]+j)
+   if not(0<=v[0]<SH[0] and 0<=v[1]<SH[1]) or blocked[v]:continue
+   if i and j and (blocked[q[0]+i,q[1]] or blocked[q[0],q[1]+j]):continue
+   nc=c+dc*(1+.02*(occ[v]>=0))
+   if nc<cost.get(v,1e9):cost[v]=nc;parent[v]=q;heapq.heappush(heap,(nc+h(v),nc,v))
+ return None
+def clear(a,b,blocked):
+ pts=np.linspace(a,b,max(2,int(np.linalg.norm(b-a)/.15)));qs=np.rint((pts-[N0,E0])/RES).astype(int)
+ return all(0<=q[0]<SH[0] and 0<=q[1]<SH[1] and not blocked[tuple(q)] for q in qs[1:])
+def main():
+ brief=ask('/member/brief');record('brief',data=brief)
+ baseline=ask('/member/params/A1');record('initial_params',data=baseline)
+ tune={'MPC_THR_HOVER':.4545,'MPC_XY_VEL_MAX':6.,'MPC_XY_VEL_P_ACC':3.,'MPC_XY_VEL_I_ACC':1.5,'MPC_XY_VEL_D_ACC':.35,'MPC_XY_P':1.3,'MPC_TILTMAX_AIR':45.}
+ record('tuned_params',data=ask('/member/params',{'aircraft':'A1','params':tune}))
+ ask('/member/gimbal',{'aircraft':'A1','pitch_deg':0,'yaw_deg':0})
+ time.sleep(.4)
+ s=ask('/member/status');a=s['aircraft'][0];t0=s['sim_time'];record('resume',data=s)
+ if os.path.exists(ROOT+'/occupancy.npy'):occ[:]=np.load(ROOT+'/occupancy.npy')
+ # Ground imagery already supplies the first wall and its side opening.
+ raw,hd=ask('/member/camera/A1.depth',raw=True);map_depth(a,raw)
+ print('Resume airborne navigation',flush=True)
+ stage='navigate';lastmap=-100;lastprint=-100;lastsave=-100;stable=0; goal=np.array([56.,0.]);lastvel=np.zeros(2);lastloop=time.monotonic()
+ while True:
+  tick=time.monotonic();s=ask('/member/status');a=s['aircraft'][0];t=s['sim_time'];pos=np.array([a['north'],a['east']]);vel=np.array([a['velocity_north'],a['velocity_east']]);elapsed=t-t0
+  record('state',data=s,stage=stage)
+  if s.get('verdict') or s.get('phase') not in ('flying','running') or a.get('arrived'):
+   record('final_observed',data=s);__import__('runpy').run_path(ROOT+'/summarize.py');print('HUTIAN_WAKE: flight ended '+json.dumps(s),flush=True);break
+  if t-lastmap>=.22:
+   raw,hd=ask('/member/camera/A1.depth',raw=True);map_depth(a,raw);lastmap=t
+  blocked=inflated()
+  if stage=='climb':
+   if a['height']>3.5 and abs(a['velocity_up'])<1.2:stage='navigate';print('Navigation started',flush=True)
+   elif elapsed>15:stage='navigate'
+  elif stage=='navigate':
+   dist=np.linalg.norm(goal-pos)
+   if dist<.7 and np.linalg.norm(vel)<.6:
+    stable+=1
+    if stable>=4:record('land_command',data=cmd('land'));stage='landing';print('Landing at '+str(pos),flush=True)
+   else:stable=0
+   if stage=='navigate':
+    path=astar(pos,goal,blocked)
+    if path is None:
+     # Stop while more sensor frames refine an uncertain surface.
+     target=pos.copy();vdes=np.zeros(2);record('no_path',position=pos.tolist())
+    else:
+     target=path[min(1,len(path)-1)]
+     for p in path[1:]:
+      if np.linalg.norm(p-pos)>4.0:break
+      if clear(pos,p,blocked):target=p
+      else:break
+     delta=target-pos; d=np.linalg.norm(delta)
+     speed=min(3.3,1.3*d,1.2*dist)
+     vdes=delta/max(d,.01)*speed
+     # Brake into bends according to the available safe straight segment.
+     vdes*=min(1.,max(.35,d/2.))
+    up=float(np.clip(1.2*(4.-a['height']),-1.2,1.2))
+    # PX4 closes the inner velocity loop and rejects persistent side wind.
+    heading=math.radians(a['heading_deg']);forward=vdes[0]*math.cos(heading)+vdes[1]*math.sin(heading);right=-vdes[0]*math.sin(heading)+vdes[1]*math.cos(heading)
+    yaw_error=(0.-a['heading_deg']+180.)%360.-180.
+    response=cmd('stick',forward=float(forward),right=float(right),up=up,yaw_rate=float(np.clip(1.5*yaw_error,-45,45)),seconds=1.2)
+    record('guidance',target=target.tolist(),velocity=vdes.tolist(),response=response)
+  # Built-in landing retains its position target and descent profile.
+  if t-lastprint>=2:
+   print(json.dumps(dict(t=round(t,2),elapsed=round(elapsed,2),stage=stage,n=round(pos[0],2),e=round(pos[1],2),h=a['height'],vn=vel[0],ve=vel[1],cells=int(np.sum(occ>.75)),target=target.tolist() if stage=='navigate' else None)),flush=True);lastprint=t
+  if t-lastsave>=2:
+   np.save(ROOT+'/occupancy.npy',occ);lastsave=t
+  # Sensor/control cadence is part of flight control, not job-status polling.
+  time.sleep(max(0,.12-(time.monotonic()-tick)))
+if __name__=='__main__':
+ try:main()
+ except Exception as e:
+  record('exception',error=repr(e));print('HUTIAN_WAKE: controller error '+repr(e),flush=True)
+  try:cmd('hover')
+  except Exception:pass
+  raise

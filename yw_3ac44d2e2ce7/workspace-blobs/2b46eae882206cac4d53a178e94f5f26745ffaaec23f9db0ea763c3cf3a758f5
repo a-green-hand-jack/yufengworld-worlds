@@ -1,0 +1,6 @@
+import json,sys
+d=json.load(sys.stdin)
+a=d['aircraft'][0]
+print('t',d['sim_time'],'N %.2f E %.2f H %.2f agl %.2f'%(a['north'],a['east'],a['height'],a['agl_m']),'v %.1f %.1f %.1f'%(a['velocity_north'],a['velocity_east'],a['velocity_up']),'hdg',a['heading_deg'],a['state'],'dgoal',a['distance_to_goal'],'cmd',a['command'],'verdict',d['verdict'])
+print(' obs',[(o['bearing_deg'],o['distance'],o['rises_to']) for o in a['obstacles']])
+print(' contacts',a['contacts'])

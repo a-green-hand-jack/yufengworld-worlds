@@ -1,0 +1,187 @@
+import heapq
+import json
+import math
+import os
+import subprocess
+import time
+from urllib.request import Request, urlopen
+
+import numpy as np
+
+BASE = subprocess.check_output(['ht-resource', 'url', 'airspace'], text=True).strip() + '/member/'
+HEADERS = {'Authorization': 'Bearer ' + os.environ['HT_RESOURCE_TOKEN'], 'Content-Type': 'application/json'}
+NAME = 'A1'
+ORIGIN = np.array([-4., -9.])
+CELL = .25
+SHAPE = (221, 73)
+GRID = np.indices(SHAPE)
+XPIX = (np.arange(4, 640, 6)[None, :] - 320.) / 320.
+YPIX = (180. - np.arange(44, 317, 6)[:, None]) / 320.
+MAP = np.zeros(SHAPE)
+DELTAS = [(dn, de, math.hypot(dn, de)) for dn in (-1, 0, 1) for de in (-1, 0, 1) if dn or de]
+OFFSETS = [(dn, de, math.hypot(dn, de)*CELL) for dn in range(-7, 8) for de in range(-7, 8) if math.hypot(dn, de)*CELL <= 1.75]
+
+
+def get(route, payload=None, raw=False):
+    request = Request(BASE + route, data=None if payload is None else json.dumps(payload).encode(), headers=HEADERS)
+    with urlopen(request, timeout=.95) as reply:
+        data = reply.read()
+        return (data, reply.headers) if raw else json.loads(data)
+
+
+def command(action, **kwargs):
+    return get('command', dict(aircraft=NAME, action=action, **kwargs))
+
+
+def position(state):
+    return np.array([state['north'], state['east']])
+
+
+def basis(yaw, pitch, roll):
+    yaw, pitch, roll = np.deg2rad([yaw, pitch, roll])
+    cf, sf, cp, sp, cr, sr = np.cos(yaw), np.sin(yaw), np.cos(pitch), np.sin(pitch), np.cos(roll), np.sin(roll)
+    forward = np.array([cp*cf, cp*sf, sp])
+    right = np.array([-sf, cf, 0.])
+    up = np.array([-sp*cf, -sp*sf, cp])
+    return np.stack((forward, cr*right-sr*up, sr*right+cr*up), axis=1)
+
+
+def update_map(state):
+    raw, headers = get(f'camera/{NAME}.depth', raw=True)
+    depth = np.frombuffer(raw, '<f4').reshape(360, 640)[44:317:6, 4:640:6]
+    body = basis(state['heading_deg'], state['pitch_deg'], state['roll_deg'])
+    camera = body @ basis(state['camera_yaw_deg'], state['camera_pitch_deg'], 0.)
+    offset = np.array([state['north'], state['east'], state['height']]) + body @ np.array([.25, 0., -.05])
+    points = offset + np.stack((depth, depth*XPIX, depth*YPIX), axis=-1) @ camera.T
+    terrain = state['height'] - state['agl_m']
+    valid = (depth > .25) & (depth < 25.) & (points[:, :, 2] > terrain + .85) & (points[:, :, 2] < max(4.5, state['height'] + 1.4))
+    points = points[valid]
+    cells = np.floor((points[:, :2] - ORIGIN)/CELL).astype(int)
+    keep = np.all((cells >= 0) & (cells < SHAPE), axis=1)
+    cells = cells[keep]
+    linear = cells[:, 0]*SHAPE[1] + cells[:, 1]
+    count = np.bincount(linear, minlength=math.prod(SHAPE)).reshape(SHAPE)
+    MAP[:] *= .977
+    MAP[:] = np.minimum(8., MAP + np.where(count >= 3, np.minimum(count/4., 2.4), 0.))
+    return int(np.count_nonzero(count >= 3))
+
+
+def plan(pos, target):
+    occupied = MAP > 1.55
+    clearance = np.full(SHAPE, 1.8)
+    solid_n, solid_e = np.where(occupied)
+    for dn, de, distance in OFFSETS:
+        cand_n, cand_e = solid_n + dn, solid_e + de
+        good = (cand_n >= 0) & (cand_n < SHAPE[0]) & (cand_e >= 0) & (cand_e < SHAPE[1])
+        coords = (cand_n[good], cand_e[good])
+        clearance[coords] = np.minimum(clearance[coords], distance)
+    start = tuple(np.clip(np.floor((pos-ORIGIN)/CELL).astype(int), 0, np.array(SHAPE)-1))
+    dest = tuple(np.clip(np.floor((target-ORIGIN)/CELL).astype(int), 0, np.array(SHAPE)-1))
+    def heuristic(cell):
+        return math.hypot(cell[0]-dest[0], cell[1]-dest[1])
+    weights = 1. + 2.4*np.maximum(0., 1.65-clearance)**2
+    queue = [(heuristic(start), 0., start)]
+    costs, prev = {start: 0.}, {}
+    nearest = start
+    while queue:
+        _, cost, node = heapq.heappop(queue)
+        if cost != costs[node]:
+            continue
+        if heuristic(node) < heuristic(nearest):
+            nearest = node
+        if node == dest:
+            break
+        for dn, de, dist in DELTAS:
+            nxt = node[0]+dn, node[1]+de
+            if not (0 <= nxt[0] < SHAPE[0] and 0 <= nxt[1] < SHAPE[1]):
+                continue
+            clear = clearance[nxt]
+            if clear < .68 and not (heuristic(node) > 8 and clear > clearance[node]):
+                continue
+            new_cost = cost + dist*weights[nxt]
+            if new_cost < costs.get(nxt, math.inf):
+                costs[nxt], prev[nxt] = new_cost, node
+                heapq.heappush(queue, (new_cost + 1.15*heuristic(nxt), new_cost, nxt))
+    path = [nearest]
+    while path[-1] in prev:
+        path.append(prev[path[-1]])
+    path = ORIGIN + (np.asarray(path[::-1]) + .5)*CELL
+    return path, clearance[start]
+
+
+def main():
+    record = get('status')
+    print('INITIAL', record['sim_time'], record['phase'], flush=True)
+    if record['verdict'] is not None or record['phase'] != 'flying':
+        print(record, flush=True)
+        return
+    state = record['aircraft'][0]
+    target = np.array(state['goal'])
+    takeoff_pos = position(state)
+    if state['state'] == 'landed':
+        print(command('takeoff', height=3.1), flush=True)
+    last_map, last_note = -1., -1.
+    aim = takeoff_pos
+    path = np.array([takeoff_pos])
+    nearby = 2.
+    clean_frames = 0
+    last_depth = -1.
+    mode = 'climb'
+    while True:
+        timer = time.monotonic()
+        try:
+            record = get('status')
+            now = record['sim_time']
+            state = record['aircraft'][0]
+            if record['verdict'] is not None or state['arrived'] or record['phase'] != 'flying':
+                print('FLIGHT RECORD', json.dumps(record), flush=True)
+                return
+            pos = position(state)
+            goal_distance = np.linalg.norm(target-pos)
+            speed = math.hypot(state['velocity_north'], state['velocity_east'])
+            if mode == 'landing':
+                time.sleep(.15)
+                continue
+            if state['agl_m'] < 1.45 and mode == 'climb':
+                time.sleep(.12)
+                continue
+            mode = 'route'
+            if now-last_map >= .23:
+                hits = update_map(state)
+                if hits >= 5:
+                    clean_frames += 1
+                    last_depth = now
+                path, nearby = plan(pos, target)
+                aim = path[min(len(path)-1, 8)]
+                if goal_distance < 1.7:
+                    aim = target
+                last_map = now
+            error = aim-pos
+            speed_limit = 3.7 if nearby >= 1.25 else 1.65
+            if len(path) <= 4:
+                speed_limit = min(speed_limit, .7)
+            if goal_distance < 3.:
+                speed_limit = min(speed_limit, 1.15)
+            velocity = error*1.4
+            velocity *= min(1., speed_limit/max(.001, np.linalg.norm(velocity)))
+            if clean_frames < 2 or now-last_depth > 1.25:
+                velocity *= 0.
+            agl = state['agl_m']
+            desired_height = max(3.1, state['height'] - agl + 2.3)
+            up = float(np.clip(1.5*(desired_height-state['height']), -1.0, 1.35))
+            if (goal_distance < 1.07 and speed < .7) or (now > 85. and goal_distance < 1.85 and speed < .85):
+                print('LAND', now, pos.tolist(), speed, flush=True)
+                command('land')
+                mode = 'landing'
+            else:
+                command('velocity', north=float(velocity[0]), east=float(velocity[1]), up=up, seconds=.65)
+            if now-last_note >= .8:
+                print(f'{now:5.1f} pos={pos.round(2)} h={state["height"]:.2f} speed={speed:.2f} aim={aim.round(2)} vel={velocity.round(2)} clear={nearby:.2f} nodes={len(path)}', flush=True)
+                last_note = now
+        except (OSError, ValueError, KeyError) as error:
+            print('IO', str(error), flush=True)
+        time.sleep(max(0., .10-(time.monotonic()-timer)))
+
+
+if __name__ == '__main__':
+    main()

@@ -1,0 +1,330 @@
+#!/usr/bin/env python3
+"""Closed-loop lockstep corridor flight controller for A1 (s1-crosswind-choke-reversal)."""
+
+import argparse
+import json
+import math
+import subprocess
+import sys
+
+OBSTACLES = [
+    {"name": "west_wall",  "n0": -7.5, "n1": 49.5, "e0": -12.0, "e1": -10.0},
+    {"name": "east_wall",  "n0": -7.5, "n1": 49.5, "e0":  10.0, "e1":  12.0},
+    {"name": "south_wall", "n0": -7.5, "n1": -5.5, "e0": -12.0, "e1":  12.0},
+    {"name": "north_wall", "n0": 47.5, "n1": 49.5, "e0": -12.0, "e1":  12.0},
+    {"name": "baffle_1",   "n0":  9.0, "n1": 11.0, "e0": -10.0, "e1":   3.8},
+    {"name": "baffle_2",   "n0": 20.0, "n1": 22.0, "e0":  -3.8, "e1":  10.0},
+    {"name": "baffle_3",   "n0": 31.0, "n1": 33.0, "e0": -10.0, "e1":   3.8},
+]
+
+WAYPOINTS = [
+    (0.4,  0.6),   # Current start after probe
+    (6.0,  6.9),   # Align before Gap 1
+    (14.0, 6.9),   # Exit Gap 1
+    (15.5, 0.0),   # Mid channel 1->2
+    (17.0, -6.9),  # Align before Gap 2
+    (25.0, -6.9),  # Exit Gap 2
+    (26.5, 0.0),   # Mid channel 2->3
+    (28.0, 6.9),   # Align before Gap 3
+    (36.0, 6.9),   # Exit Gap 3
+    (42.0, 0.0),   # Goal
+]
+
+GOAL = (42.0, 0.0)
+CRUISE_Z = 3.0
+LAND_PRE_Z = 1.4
+MAX_CMD_SPEED = 4.5
+TURN_CMD_SPEED = 3.0
+MAX_VERT_SPEED = 1.5
+LOOKAHEAD_M = 2.5
+
+
+def min_obstacle_clearance(n, e):
+    best_d = 1e9
+    best_name = None
+    best_vec = (0.0, 0.0)
+    for b in OBSTACLES:
+        cn = min(max(n, b["n0"]), b["n1"])
+        ce = min(max(e, b["e0"]), b["e1"])
+        d = math.hypot(n - cn, e - ce)
+        if d < best_d:
+            best_d = d
+            best_name = b["name"]
+            if d > 1e-6:
+                best_vec = ((n - cn) / d, (e - ce) / d)
+            else:
+                best_vec = (0.0, 0.0)
+    return best_d, best_name, best_vec
+
+
+def build_dense_path(waypoints, ds=0.2):
+    pts = []
+    cum = [0.0]
+    for i in range(len(waypoints) - 1):
+        n0, e0 = waypoints[i]
+        n1, e1 = waypoints[i + 1]
+        seg_len = math.hypot(n1 - n0, e1 - e0)
+        steps = max(1, int(math.ceil(seg_len / ds)))
+        for k in range(steps):
+            t = k / steps
+            pts.append((n0 + t * (n1 - n0), e0 + t * (e1 - e0)))
+    pts.append(waypoints[-1])
+    for i in range(1, len(pts)):
+        cum.append(cum[-1] + math.hypot(pts[i][0] - pts[i - 1][0], pts[i][1] - pts[i - 1][1]))
+    return pts, cum
+
+
+def run_json(cmd):
+    r = subprocess.run(cmd, capture_output=True, text=True)
+    if r.returncode != 0:
+        raise RuntimeError(f"Command failed ({r.returncode}): {' '.join(cmd)}\nstdout={r.stdout}\nstderr={r.stderr}")
+    return json.loads(r.stdout)
+
+
+def get_aircraft_state():
+    data = run_json(["ht-role", "aircraft"])
+    ac = data["aircraft"][0]
+    return data, ac
+
+
+def send_velocity(vn, ve, vu, step_s, hold_s=1.0):
+    return run_json([
+        "ht-role", "fly", "A1", "velocity",
+        "--north", f"{vn:.3f}",
+        "--east", f"{ve:.3f}",
+        "--up", f"{vu:.3f}",
+        "--seconds", f"{hold_s:.2f}",
+        "--step-seconds", f"{step_s:.2f}",
+    ])
+
+
+def clamp(v, lo, hi):
+    return max(lo, min(hi, v))
+
+
+def fly():
+    pts, cum = build_dense_path(WAYPOINTS, ds=0.2)
+    total_len = cum[-1]
+    progress_idx = 0
+
+    log_rows = []
+    max_speed_seen = 0.0
+    min_clear_seen = 1e9
+    max_height_seen = 0.0
+
+    phase = "cruise"
+    hover_stable_steps = 0
+    int_n = 0.0
+    int_e = 0.0
+    final_world = None
+
+    while True:
+        try:
+            world, ac = get_aircraft_state()
+        except Exception as exc:
+            print(f"[GET_STATE_ERR] {exc}", flush=True)
+            break
+
+        final_world = world
+        sim_t = world["sim_time"]
+        n, e, h = ac["north"], ac["east"], ac["height"]
+        vn_cur, ve_cur, vu_cur = ac["velocity_north"], ac["velocity_east"], ac["velocity_up"]
+        spd3d = math.sqrt(vn_cur**2 + ve_cur**2 + vu_cur**2)
+        spd2d = math.hypot(vn_cur, ve_cur)
+        clr, clr_obs, clr_vec = min_obstacle_clearance(n, e)
+        dist_goal = math.hypot(GOAL[0] - n, GOAL[1] - e)
+
+        max_speed_seen = max(max_speed_seen, spd3d)
+        min_clear_seen = min(min_clear_seen, clr)
+        max_height_seen = max(max_height_seen, h)
+
+        log_rows.append({
+            "t": sim_t, "phase": phase, "n": n, "e": e, "h": h,
+            "vn": vn_cur, "ve": ve_cur, "vu": vu_cur, "spd3d": round(spd3d, 3),
+            "clr": round(clr, 3), "clr_obs": clr_obs, "dist_goal": round(dist_goal, 3),
+            "bat": ac["battery_percent"], "state": ac["state"], "arrived": ac["arrived"],
+        })
+
+        print(
+            f"t={sim_t:5.2f}s [{phase:9s}] pos=({n:5.2f},{e:6.2f},{h:4.2f}) "
+            f"vel=({vn_cur:5.2f},{ve_cur:5.2f},{vu_cur:5.2f}) |v|={spd3d:4.2f} "
+            f"clr={clr:4.2f}({clr_obs}) dgoal={dist_goal:5.2f} bat={ac['battery_percent']:.1f}% st={ac['state']}",
+            flush=True,
+        )
+
+        if world.get("verdict") is not None or world.get("phase") != "flying" or ac.get("arrived"):
+            print(f"[END] sim_t={sim_t:.2f} phase={world.get('phase')} arrived={ac.get('arrived')} verdict={world.get('verdict')}", flush=True)
+            break
+
+        if phase == "cruise":
+            best_i = progress_idx
+            best_d = 1e9
+            search_end = min(len(pts), progress_idx + 60)
+            for i in range(progress_idx, search_end):
+                d = math.hypot(pts[i][0] - n, pts[i][1] - e)
+                if d < best_d:
+                    best_d = d
+                    best_i = i
+            progress_idx = best_i
+
+            if dist_goal < 2.2 and progress_idx > len(pts) - 25:
+                phase = "stabilize"
+                hover_stable_steps = 0
+                int_n = 0.0
+                int_e = 0.0
+                continue
+
+            s_cur = cum[progress_idx]
+            rem = total_len - s_cur
+
+            la_idx = progress_idx
+            while la_idx < len(pts) - 1 and (cum[la_idx] - s_cur) < LOOKAHEAD_M:
+                la_idx += 1
+
+            mid_idx = progress_idx
+            while mid_idx < len(pts) - 1 and (cum[mid_idx] - s_cur) < 3.5:
+                mid_idx += 1
+
+            far_idx = progress_idx
+            while far_idx < len(pts) - 1 and (cum[far_idx] - s_cur) < 6.0:
+                far_idx += 1
+
+            dn_near = pts[la_idx][0] - n
+            de_near = pts[la_idx][1] - e
+            d_near = math.hypot(dn_near, de_near)
+
+            i_next = min(len(pts) - 1, progress_idx + 5)
+            t1n = pts[i_next][0] - pts[progress_idx][0]
+            t1e = pts[i_next][1] - pts[progress_idx][1]
+            t2n = pts[far_idx][0] - pts[mid_idx][0]
+            t2e = pts[far_idx][1] - pts[mid_idx][1]
+            n1 = math.hypot(t1n, t1e)
+            n2 = math.hypot(t2n, t2e)
+            cos_turn = 1.0
+            if n1 > 1e-3 and n2 > 1e-3:
+                cos_turn = (t1n * t2n + t1e * t2e) / (n1 * n2)
+
+            v_des = TURN_CMD_SPEED if cos_turn < 0.88 else MAX_CMD_SPEED
+
+            if rem < 7.5:
+                v_des = min(v_des, max(1.2, 0.7 * rem))
+
+            if clr < 2.3:
+                v_des = min(v_des, 2.5)
+
+            if d_near > 1e-3:
+                vn_cmd = v_des * (dn_near / d_near)
+                ve_cmd = v_des * (de_near / d_near)
+            else:
+                vn_cmd, ve_cmd = 0.0, 0.0
+
+            # Repulsive safety barrier if clearance < 2.1 m
+            if clr < 2.1:
+                push = 2.2 * (2.1 - clr)
+                vn_cmd += push * clr_vec[0]
+                ve_cmd += push * clr_vec[1]
+
+            # Active tailwind/overspeed guard
+            if spd3d > 5.2:
+                scale = max(0.35, (5.2 / spd3d) ** 2)
+                vn_cmd *= scale
+                ve_cmd *= scale
+
+            vu_cmd = clamp(1.2 * (CRUISE_Z - h), -MAX_VERT_SPEED, MAX_VERT_SPEED)
+
+            cmd_spd = math.sqrt(vn_cmd**2 + ve_cmd**2 + vu_cmd**2)
+            if cmd_spd > MAX_CMD_SPEED + 0.15:
+                s = (MAX_CMD_SPEED + 0.15) / cmd_spd
+                vn_cmd *= s
+                ve_cmd *= s
+                vu_cmd *= s
+
+            res = send_velocity(vn_cmd, ve_cmd, vu_cmd, step_s=0.25, hold_s=1.0)
+            if res.get("events"):
+                print(f"  [EVENT] {res['events']}", flush=True)
+            if res.get("phase") != "flying":
+                print(f"  [FLY-END] {res}", flush=True)
+                break
+
+        elif phase == "stabilize":
+            dt = 0.20
+            en = GOAL[0] - n
+            ee = GOAL[1] - e
+            eh = LAND_PRE_Z - h
+
+            int_n = clamp(int_n + en * dt, -2.0, 2.0)
+            int_e = clamp(int_e + ee * dt, -2.0, 2.0)
+
+            vn_cmd = clamp(1.1 * en + 0.35 * int_n - 0.25 * vn_cur, -2.0, 2.0)
+            ve_cmd = clamp(1.1 * ee + 0.35 * int_e - 0.25 * ve_cur, -2.0, 2.0)
+            vu_cmd = clamp(1.0 * eh - 0.20 * vu_cur, -1.2, 1.0)
+
+            if dist_goal < 0.35 and spd2d < 0.30 and abs(eh) < 0.25 and abs(vu_cur) < 0.30:
+                hover_stable_steps += 1
+            else:
+                hover_stable_steps = 0
+
+            if hover_stable_steps >= 2:
+                print(
+                    f"  [STABILIZED] dist_goal={dist_goal:.2f}m spd2d={spd2d:.2f}m/s h={h:.2f}m -> LAND!",
+                    flush=True,
+                )
+                phase = "landing"
+                res = run_json(["ht-role", "fly", "A1", "land", "--step-seconds", "0.5"])
+                if res.get("events"):
+                    print(f"  [EVENT] {res['events']}", flush=True)
+                if res.get("phase") != "flying":
+                    print(f"  [LAND-END] {res}", flush=True)
+                    break
+                continue
+
+            res = send_velocity(vn_cmd, ve_cmd, vu_cmd, step_s=dt, hold_s=1.0)
+            if res.get("events"):
+                print(f"  [EVENT] {res['events']}", flush=True)
+            if res.get("phase") != "flying":
+                print(f"  [STAB-END] {res}", flush=True)
+                break
+
+        elif phase == "landing":
+            if dist_goal > 0.95 and h > 0.55:
+                print(f"  [LAND-GUARD] drift {dist_goal:.2f}m > 0.95m at h={h:.2f}m -> re-stabilize!", flush=True)
+                phase = "stabilize"
+                hover_stable_steps = 0
+                int_n = 0.0
+                int_e = 0.0
+                continue
+            res = run_json(["ht-role", "step", "--seconds", "0.5"])
+            if res.get("events"):
+                print(f"  [EVENT] {res['events']}", flush=True)
+            if res.get("phase") != "flying":
+                print(f"  [STEP-END] {res}", flush=True)
+                break
+
+        if sim_t > 68.0:
+            print("[ABORT] Approaching time limit!", flush=True)
+            break
+
+    summary = {
+        "max_speed_seen_m_s": round(max_speed_seen, 3),
+        "min_clearance_seen_m": round(min_clear_seen, 3),
+        "max_height_seen_m": round(max_height_seen, 3),
+        "steps_logged": len(log_rows),
+        "verdict": final_world.get("verdict") if final_world else None,
+        "phase": final_world.get("phase") if final_world else None,
+        "last": log_rows[-1] if log_rows else None,
+    }
+    with open("/hutian/repo/flight_log.json", "w") as f:
+        json.dump({"summary": summary, "trace": log_rows}, f, indent=2)
+    print("SUMMARY:", json.dumps(summary, indent=2), flush=True)
+
+
+if __name__ == "__main__":
+    p = argparse.ArgumentParser()
+    p.add_argument("--dry-run", action="store_true")
+    args = p.parse_args()
+    if args.dry_run:
+        pts, cum = build_dense_path(WAYPOINTS, ds=0.1)
+        min_c = min(min_obstacle_clearance(n, e)[0] for n, e in pts)
+        print(f"Length={cum[-1]:.2f}m, MinClearance={min_c:.2f}m")
+    else:
+        fly()

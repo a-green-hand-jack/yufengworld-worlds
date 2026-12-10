@@ -1,0 +1,17 @@
+# A1 flight observations and control
+
+Objective: pilot-a #1. Commitment: pilot-a #2. Scene reported by flight brief: s1-shear-step-dogleg; lockstep MuJoCo, no resets. Limits: 10 m height, 7.5 m/s speed, 55 s duration; landing goal (north 41, east 0), radius 2.2 m.
+
+## Observed during flight
+
+The briefing supplied no obstacle coordinates. The aircraft's obstacle-range summaries, empty radar contact lists, RGB camera frames and metric stereo depth were read during flight. Depth was projected using the reported noisy aircraft attitude, gimbal angles and camera calibration. Surface estimates are approximate, not authoritative ground truth: first wall front near north 12 m and back near 16 m, east tip near 5 m; second wall front near north 25 m and back near 29 m, west tip near -5.5 m; outer walls near east +/-11 m. The route was chosen sequentially as surfaces became visible. Camera files and their matching telemetry preserve the observations.
+
+Takeoff and initial approach used the onboard takeoff/goto modes. At 5.38 s, switched to a velocity outer loop with 0.2 s lockstep feedback, position/velocity filtering, cross-track proportional damping and bounded integral wind correction: lateral command = 1.4 * cross_error + 0.18 * integral - 0.2 * lateral_velocity, capped at 1.5 m/s; integral bounded to +/-1.5. Along-track command tapers with remaining distance and is capped at 2.5–3 m/s during transit, 1.4 m/s during final approach. Altitude feedback capped at 0.8 m/s vertical speed. The onboard velocity controller performs the inner stabilization.
+
+Observed route: first gap near east 8 m; north 18 m turn; transverse passage toward (20.5, -8.2); second gap toward north 32 m; final approach toward (41, 0). The control log records each sampled state and the commands after 5.38 s. The outer loop was run in short foreground batches with intervening depth checks while simulation time was paused. No external aircraft contacts were reported.
+
+At simulation time 26.2 s, before landing: noisy position (40.99, 0.00, 1.64) m; reported velocity (-0.05, -0.12, -0.05) m/s; state flying. Both gaps had been passed and the target marker had been seen on final approach. No collision events had been received. This is an in-flight observation, not a final verdict. The environment's terminal record is authoritative for outcome, actual path and compliance.
+
+## Files
+
+`flight_control.py`: executed feedback and capture helper. `depth_map.py`: executed depth projection and surface summaries. `flight.jsonl`: sensor and control records. Matching RGB, depth and JSON snapshot files: gap1, mid1, turn1, between, gap2, exit2, final_approach, landing_alignment. Early start/rise/approach camera images and depth maps are also preserved.

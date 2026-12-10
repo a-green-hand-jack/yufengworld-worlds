@@ -1,0 +1,13 @@
+"""Summarize recorded observations without inventing an environment verdict."""
+import json, math
+from pathlib import Path
+root=Path('/hutian/repo/flight_records')
+rows=[json.loads(s) for s in (root/'b1-telemetry.jsonl').read_text().splitlines() if s]
+f=json.loads((root/'b1-flight.json').read_text())
+a=[r['aircraft'][0] for r in rows]
+last=rows[-1]; end=a[-1]
+clearance=min(math.hypot(max(o['north'][0]-s['north'],0,s['north']-o['north'][1]),max(o['east'][0]-s['east'],0,s['east']-o['east'][1])) for s in a for o in f['obstacles'])
+max_speed=max(math.sqrt(sum(s[k]**2 for k in ('velocity_north','velocity_east','velocity_up'))) for s in a)
+summary={'evidence':'flight_records/b1-telemetry.jsonl (sampled own-aircraft observations)','samples':len(rows),'last_sim_time':last['sim_time'],'last_position':[end[k] for k in ('north','east','height')],'state':end['state'],'arrived':end['arrived'],'phase':last['phase'],'environment_verdict':last['verdict'],'sampled_max_height_m':max(s['height'] for s in a),'sampled_max_speed_m_s':round(max_speed,3),'sampled_min_center_to_wall_horizontal_m':round(clearance,3),'goal_horizontal_error_m':round(math.hypot(end['north']+23.5,end['east']),3),'camera_limitation':'RGB/depth unavailable: HTTP503 KeyError A1','traffic_agreement':'pilot-a coordinates; A1 H8 west side; B1 H4 east side; B1 crosses at N-5.5 after A1 passes'}
+(root/'b1-observed-summary.json').write_text(json.dumps(summary,indent=2)+'\n')
+print(json.dumps(summary,indent=2))

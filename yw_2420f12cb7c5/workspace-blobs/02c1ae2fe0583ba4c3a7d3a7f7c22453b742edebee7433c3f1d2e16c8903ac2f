@@ -1,0 +1,48 @@
+#!/usr/bin/env python3
+import json, math, subprocess, sys
+
+def get_status():
+    out = subprocess.check_output(["ht-role", "aircraft"], text=True)
+    data = json.loads(out)
+    print(f"=== SIM t={data.get('sim_time')} step={data.get('step')} phase={data.get('phase')} verdict={data.get('verdict')} ===")
+    for ac in data.get("aircraft", []):
+        vn = ac.get("velocity_north", 0.0)
+        ve = ac.get("velocity_east", 0.0)
+        vu = ac.get("velocity_up", 0.0)
+        spd2 = math.hypot(vn, ve)
+        spd3 = math.sqrt(vn*vn + ve*ve + vu*vu)
+        n, e, h = ac.get("north", 0.0), ac.get("east", 0.0), ac.get("height", 0.0)
+        gn, ge = ac.get("goal", [0.0, 0.0])
+        true_dist_est = math.hypot(n - gn, e - ge)
+        print(f"[{ac.get('aircraft')}] state={ac.get('state')} arrived={ac.get('arrived')} pos=({n:.2f}, {e:.2f}, h={h:.2f}, agl={ac.get('agl_m')}) "
+              f"vel=({vn:.2f}, {ve:.2f}, {vu:.2f} | 2D={spd2:.2f}, 3D={spd3:.2f} m/s) hdg={ac.get('heading_deg')} "
+              f"dist_goal={ac.get('distance_to_goal')} (calc={true_dist_est:.2f}) clr_up={ac.get('clearance_up_m')} clr_dn={ac.get('clearance_down_m')} cmd={ac.get('command')}")
+        if ac.get("contacts"):
+            print(f"  WARNING CONTACTS: {ac.get('contacts')}")
+        other = [k for k in ac.keys() if k not in {
+            "agl_m","aircraft","airframe","angular_velocity_body","arrived","battery_percent",
+            "camera_pitch_deg","camera_yaw_deg","clearance_down_m","clearance_up_m","command",
+            "contacts","distance_to_goal","east","goal","goal_ground_m","heading_deg","height",
+            "north","obstacles","pitch_deg","roll_deg","specific_force_body","state",
+            "velocity_east","velocity_north","velocity_up"
+        }]
+        for k in other:
+            if ac[k]:
+                print(f"  EXTRA[{k}]: {ac[k]}")
+        obs = ac.get("obstacles", [])
+        obs_strs = []
+        for o in sorted(obs, key=lambda x: x["bearing_deg"]):
+            b = o["bearing_deg"]
+            d = o["distance"]
+            r = o["rises_to"]
+            rad = math.radians(b)
+            on = n + d * math.cos(rad)
+            oe = e + d * math.sin(rad)
+            obs_strs.append(f"{int(b):03d}°:{d:.1f}m(h≤{r:.1f}@N{on:.1f},E{oe:.1f})")
+        print("  OBS:", " | ".join(obs_strs))
+    for k, v in data.items():
+        if k not in {"aircraft", "phase", "sim_time", "step", "verdict"} and v:
+            print(f"TOP[{k}]: {v}")
+
+if __name__ == "__main__":
+    get_status()

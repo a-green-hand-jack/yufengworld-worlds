@@ -1,0 +1,151 @@
+#!/opt/hutian/venv/bin/python
+import json
+import math
+import subprocess
+import time
+import sys
+
+def run_json(args):
+    out = subprocess.check_output(args, text=True)
+    return json.loads(out.strip().splitlines()[-1])
+
+history = []
+landing_sent = False
+log_rows = []
+
+print("Starting closed-loop barge tracker...", flush=True)
+while True:
+    try:
+        st = run_json(["ht-role", "aircraft"])
+    except Exception as e:
+        print(f"Error reading aircraft: {e}", flush=True)
+        time.sleep(0.1)
+        continue
+
+    sim_t = st.get("sim_time", 0.0)
+    phase = st.get("phase")
+    verdict = st.get("verdict")
+    ac_list = st.get("aircraft", [])
+    if not ac_list:
+        print(f"t={sim_t:.2f} no aircraft, phase={phase}, verdict={verdict}", flush=True)
+        break
+    a = ac_list[0]
+    north = a["north"]
+    east = a["east"]
+    height = a["height"]
+    agl = a["agl_m"]
+    cdown = a.get("clearance_down_m")
+    eff_agl = min(agl, cdown) if cdown is not None else agl
+    gn, ge = a["goal"]
+    vn = a["velocity_north"]
+    ve = a["velocity_east"]
+    vu = a["velocity_up"]
+    state = a["state"]
+    arrived = a["arrived"]
+
+    history.append((sim_t, gn, ge))
+    # Keep last 3.0s of history
+    history = [h for h in history if sim_t - h[0] <= 3.0]
+
+    # Linear regression for barge velocity
+    vn_barge, ve_barge = 0.50, 0.0
+    if len(history) >= 3 and (history[-1][0] - history[0][0]) >= 0.35:
+        t0 = history[0][0]
+        ts = [h[0] - t0 for h in history]
+        ns = [h[1] for h in history]
+        es = [h[2] for h in history]
+        mt = sum(ts) / len(ts)
+        mn = sum(ns) / len(ns)
+        me = sum(es) / len(es)
+        denom = sum((t - mt) ** 2 for t in ts)
+        if denom > 1e-6:
+            vn_barge = sum((t - mt) * (n - mn) for t, n in zip(ts, ns)) / denom
+            ve_barge = sum((t - mt) * (e - me) for t, e in zip(ts, es)) / denom
+            vn_barge = max(0.1, min(0.9, vn_barge))
+            ve_barge = max(-0.85, min(0.85, ve_barge))
+
+    dist_now = math.hypot(gn - north, ge - east)
+    t_land_est = max(0.9, eff_agl / 0.8)
+    pred_gn = gn + t_land_est * vn_barge
+    pred_ge = ge + t_land_est * ve_barge
+    dist_pred = math.hypot(pred_gn - north, pred_ge - east)
+    hspeed = math.hypot(vn, ve)
+
+    row = {
+        "t": round(sim_t, 2),
+        "pos": [round(north, 2), round(east, 2), round(height, 2)],
+        "eff_agl": round(eff_agl, 2),
+        "goal": [round(gn, 2), round(ge, 2)],
+        "vbarge": [round(vn_barge, 3), round(ve_barge, 3)],
+        "dist_now": round(dist_now, 2),
+        "dist_pred": round(dist_pred, 2),
+        "vel": [round(vn, 2), round(ve, 2), round(vu, 2)],
+        "state": state,
+        "arrived": arrived,
+        "landing_sent": landing_sent,
+        "obstacles": a.get("obstacles", [])[:3],
+    }
+    log_rows.append(row)
+    print(json.dumps(row), flush=True)
+
+    if arrived or state == "landed" or phase != "flying" or verdict is not None:
+        print(f"FINISHED: state={state} arrived={arrived} phase={phase} verdict={verdict}", flush=True)
+        break
+
+    if landing_sent:
+        # Abort landing only if drifting dangerously outside goal radius while still above 0.7m
+        if eff_agl > 0.75 and dist_pred > 2.35 and sim_t < 110.0:
+            print("Aborting land to re-center!", flush=True)
+            landing_sent = False
+        else:
+            time.sleep(0.12)
+            continue
+
+    # Check landing trigger
+    ready_normal = (dist_now < 1.85 and dist_pred < 1.15 and eff_agl <= 1.45 and hspeed < 1.6)
+    ready_urgent = (sim_t > 104.0 and dist_now < 2.3 and dist_pred < 1.8 and eff_agl <= 2.2)
+    if ready_normal or ready_urgent:
+        print(f"TRIGGERING LAND at t={sim_t:.2f}, dist_now={dist_now:.2f}, dist_pred={dist_pred:.2f}, agl={eff_agl:.2f}", flush=True)
+        subprocess.run(["ht-role", "fly", "A1", "land"], check=False)
+        landing_sent = True
+        time.sleep(0.12)
+        continue
+
+    # Compute lead target
+    lead_t = 1.35
+    target_n = gn + lead_t * vn_barge
+    target_e = ge + lead_t * ve_barge
+    err_n = target_n - north
+    err_e = target_e - east
+
+    cmd_vn = vn_barge + 0.85 * err_n
+    cmd_ve = ve_barge + 0.85 * err_e
+    cmd_hspeed = math.hypot(cmd_vn, cmd_ve)
+    max_hspeed = 3.6
+    if cmd_hspeed > max_hspeed:
+        scale = max_hspeed / cmd_hspeed
+        cmd_vn *= scale
+        cmd_ve *= scale
+
+    # Altitude control: stay safe height until horizontally over the barge, then descend to 1.15m AGL
+    if dist_now > 2.4:
+        target_agl = 2.6
+        err_z = target_agl - eff_agl
+        cmd_vu = max(-0.9, min(0.9, 0.8 * err_z))
+    else:
+        target_agl = 1.15
+        err_z = target_agl - eff_agl
+        cmd_vu = max(-0.85, min(0.8, 0.85 * err_z))
+
+    subprocess.run([
+        "ht-role", "fly", "A1", "velocity",
+        "--north", f"{cmd_vn:.3f}",
+        "--east", f"{cmd_ve:.3f}",
+        "--up", f"{cmd_vu:.3f}",
+        "--seconds", "1.2"
+    ], stdout=subprocess.DEVNULL, check=False)
+
+    time.sleep(0.08)
+
+with open("/tmp/flight_trace.json", "w") as f:
+    json.dump(log_rows, f, indent=2)

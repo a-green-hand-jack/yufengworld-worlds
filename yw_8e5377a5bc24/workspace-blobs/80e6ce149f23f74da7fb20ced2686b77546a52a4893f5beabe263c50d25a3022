@@ -1,0 +1,468 @@
+#!/usr/bin/env python3
+"""Closed-loop lockstep chicane traversal & anti-wind precision landing for A1 (PX4)."""
+
+import argparse
+import json
+import math
+import subprocess
+import sys
+from pathlib import Path
+from typing import Dict, List, Tuple
+
+import numpy as np
+
+# Exact scene obstacles from `ht-role flight`: (n_min, n_max, e_min, e_max)
+OBSTACLES: List[Tuple[float, float, float, float]] = [
+    (-8.0, 55.0, -37.2, -7.2),  # West outer wall (E <= -7.2)
+    (-8.0, 55.0, 7.2, 37.2),    # East outer wall (E >= +7.2)
+    (-8.0, -6.0, -7.2, 7.2),    # South outer wall (N <= -6.0)
+    (53.0, 55.0, -7.2, 7.2),    # North outer wall (N >= 53.0)
+    (11.0, 13.0, -7.2, 2.0),    # Baffle 1 (Gap 1: E in [2.0, 7.2])
+    (23.0, 25.0, -2.0, 7.2),    # Baffle 2 (Gap 2: E in [-7.2, -2.0])
+    (35.0, 37.0, -7.2, 2.0),    # Baffle 3 (Gap 3: E in [2.0, 7.2])
+]
+
+GOAL_N = 47.0
+GOAL_E = 0.0
+GOAL_RADIUS = 2.4
+SPEED_LIMIT = 7.0
+HEIGHT_LIMIT = 11.0
+TIME_LIMIT = 45.0
+
+
+def path_east(n: float) -> float:
+    """Smooth C1/C2 cosine centerline through all three gaps (min clearance 2.212 m)."""
+    if n <= 0.0:
+        return 0.0
+    if n < 12.0:
+        u = n / 12.0
+        return 4.6 * 0.5 * (1.0 - math.cos(math.pi * u))
+    if n <= 36.0:
+        return 4.6 * math.cos(math.pi * (n - 12.0) / 12.0)
+    if n < 47.0:
+        u = (n - 36.0) / 11.0
+        return 4.6 * 0.5 * (1.0 + math.cos(math.pi * u))
+    return 0.0
+
+
+def build_reference_path(dn: float = 0.02) -> Dict[str, np.ndarray]:
+    """Precompute dense centerline points, arc lengths, unit tangents, and curvature."""
+    n_samples = int(round(GOAL_N / dn)) + 1
+    ns = np.linspace(0.0, GOAL_N, n_samples)
+    es = np.array([path_east(float(n)) for n in ns], dtype=float)
+    pts = np.column_stack([ns, es])
+
+    diffs = np.diff(pts, axis=0)
+    ds = np.linalg.norm(diffs, axis=1)
+    s_arr = np.concatenate([[0.0], np.cumsum(ds)])
+
+    ep = np.gradient(es, dn)
+    epp = np.gradient(ep, dn)
+    kappa = np.abs(epp) / np.power(1.0 + ep * ep, 1.5)
+
+    tangents = np.column_stack([np.ones_like(ep), ep])
+    tangents /= np.linalg.norm(tangents, axis=1, keepdims=True)
+
+    return {
+        "pts": pts,
+        "s": s_arr,
+        "tangents": tangents,
+        "kappa": kappa,
+        "length": float(s_arr[-1]),
+    }
+
+
+def nearest_obstacle(n: float, e: float) -> Tuple[float, np.ndarray]:
+    """Return (min_signed_distance, unit_outward_normal_from_nearest_obstacle)."""
+    best_dist = 1e9
+    best_normal = np.array([0.0, 0.0], dtype=float)
+    for n0, n1, e0, e1 in OBSTACLES:
+        cn = min(max(n, n0), n1)
+        ce = min(max(e, e0), e1)
+        dn = n - cn
+        de = e - ce
+        d = math.hypot(dn, de)
+        if d > 1e-9:
+            if d < best_dist:
+                best_dist = d
+                best_normal = np.array([dn / d, de / d], dtype=float)
+        else:
+            # Inside obstacle (should never happen)
+            pen = min(n - n0, n1 - n, e - e0, e1 - e)
+            if -pen < best_dist:
+                best_dist = -pen
+                best_normal = np.array([0.0, 0.0], dtype=float)
+    return best_dist, best_normal
+
+
+def clamp_norm(vec: np.ndarray, max_norm: float) -> np.ndarray:
+    norm = float(np.linalg.norm(vec))
+    if norm > max_norm and norm > 1e-9:
+        return vec * (max_norm / norm)
+    return vec
+
+
+class ChicaneController:
+    def __init__(self, dt: float = 0.25):
+        self.dt = dt
+        self.ref = build_reference_path(dn=0.02)
+        self.pts = self.ref["pts"]
+        self.s_arr = self.ref["s"]
+        self.tangents = self.ref["tangents"]
+        self.kappa = self.ref["kappa"]
+        self.total_len = self.ref["length"]
+
+        self.phase = "cruise"  # cruise -> align_descend -> land
+        self.idx_prev = 0
+        self.int_ct = np.zeros(2, dtype=float)
+        self.int_goal = np.zeros(2, dtype=float)
+        self.cruise_h = 2.6
+
+    def compute_command(self, state: dict, sim_time: float) -> Tuple[str, Dict[str, float], Dict[str, float]]:
+        n = float(state["north"])
+        e = float(state["east"])
+        h = float(state["height"])
+        vn = float(state["velocity_north"])
+        ve = float(state["velocity_east"])
+        vu = float(state["velocity_up"])
+        pos = np.array([n, e], dtype=float)
+        vel_xy = np.array([vn, ve], dtype=float)
+        speed_3d = math.sqrt(vn * vn + ve * ve + vu * vu)
+
+        d_obs, n_out = nearest_obstacle(n, e)
+        goal_err = np.array([GOAL_N - n, GOAL_E - e], dtype=float)
+        dist_goal = float(np.linalg.norm(goal_err))
+
+        # Phase transition: cruise -> align_descend
+        if self.phase == "cruise" and n >= 44.5 and dist_goal <= 2.6:
+            self.phase = "align_descend"
+            # Seed goal integral gently from cross-track integral
+            self.int_goal = clamp_norm(self.int_ct.copy(), 0.8)
+
+        # Phase: land
+        if self.phase == "land":
+            return "step_only", {}, {
+                "phase": self.phase,
+                "d_obs": d_obs,
+                "dist_goal": dist_goal,
+                "speed_3d": speed_3d,
+            }
+
+        # Phase: align_descend
+        if self.phase == "align_descend":
+            # Decide whether to trigger PX4 land
+            time_left = TIME_LIMIT - sim_time
+            xy_speed = float(np.linalg.norm(vel_xy))
+            ready_to_land = (
+                (h <= 0.75 and dist_goal <= 1.0 and xy_speed <= 0.7)
+                or (h <= 0.95 and dist_goal <= 1.5 and time_left <= 6.0)
+                or (dist_goal <= 1.8 and time_left <= 4.0)
+            )
+            if ready_to_land:
+                self.phase = "land"
+                return "land", {}, {
+                    "phase": self.phase,
+                    "d_obs": d_obs,
+                    "dist_goal": dist_goal,
+                    "speed_3d": speed_3d,
+                }
+
+            # Tight XY P+I+D hold over (47.0, 0.0)
+            self.int_goal = clamp_norm(self.int_goal + goal_err * self.dt, 1.5)
+            v_xy = 1.45 * goal_err + 0.50 * self.int_goal - 0.15 * vel_xy
+            v_xy = clamp_norm(v_xy, 2.4)
+
+            # Descend smoothly once reasonably aligned (or if time is tight)
+            if dist_goal <= 1.3 or time_left <= 10.0:
+                # Faster descent above 1.2 m, gentler close to ground
+                vz = -1.0 if h > 1.2 else -0.65
+            else:
+                vz = float(np.clip(1.2 * (self.cruise_h - h) - 0.2 * vu, -0.8, 1.0))
+
+            v_cmd = np.array([v_xy[0], v_xy[1], vz], dtype=float)
+            v_cmd = clamp_norm(v_cmd, 3.0)
+            return "velocity", {
+                "north": float(v_cmd[0]),
+                "east": float(v_cmd[1]),
+                "up": float(v_cmd[2]),
+            }, {
+                "phase": self.phase,
+                "d_obs": d_obs,
+                "dist_goal": dist_goal,
+                "speed_3d": speed_3d,
+            }
+
+        # Phase: cruise (smooth chicane path following)
+        # Local monotonic-biased projection onto reference path
+        lo = max(0, self.idx_prev - 80)
+        hi = min(len(self.pts), self.idx_prev + 300)
+        window = self.pts[lo:hi]
+        dists = np.linalg.norm(window - pos, axis=1)
+        idx_closest = lo + int(np.argmin(dists))
+        self.idx_prev = idx_closest
+
+        s_now = float(self.s_arr[idx_closest])
+        p_closest = self.pts[idx_closest]
+        err_xy = p_closest - pos
+        ct_err = float(np.linalg.norm(err_xy))
+
+        # Lookahead index for smooth tangent anticipation (~1.0 m ahead)
+        s_look = min(s_now + 1.0, self.total_len)
+        idx_look = int(np.searchsorted(self.s_arr, s_look))
+        idx_look = min(idx_look, len(self.pts) - 1)
+        t_ref = self.tangents[idx_look]
+
+        # Preview curvature over [s_now, s_now + 2.6 m] so we slow BEFORE apexes
+        s_prev_end = min(s_now + 2.6, self.total_len)
+        idx_prev_end = min(int(np.searchsorted(self.s_arr, s_prev_end)), len(self.pts) - 1)
+        kappa_max = float(np.max(self.kappa[idx_closest : max(idx_closest + 1, idx_prev_end + 1)]))
+
+        v_cruise = 4.3
+        a_lat_max = 2.7
+        v_curv = math.sqrt(a_lat_max / max(kappa_max, 1e-6))
+
+        dist_rem = max(self.total_len - s_now, 0.0)
+        v_brake = math.sqrt(2.0 * 1.15 * dist_rem + 0.4 * 0.4)
+
+        v_ref = min(v_cruise, v_curv, v_brake)
+
+        # Slow down if cross-track error grows, so we prioritize re-centering
+        if ct_err > 0.7:
+            v_ref /= 1.0 + 1.4 * (ct_err - 0.7)
+
+        # Slow down if close to any wall
+        if d_obs < 1.7:
+            v_ref = min(v_ref, max(1.2, 3.0 * (d_obs / 1.7)))
+
+        # Cross-track integral (bounded) to cancel persistent crosswind/headwind bias
+        self.int_ct = clamp_norm(self.int_ct + err_xy * self.dt, 1.2)
+
+        v_xy = v_ref * t_ref + 1.40 * err_xy + 0.35 * self.int_ct
+
+        # Repulsive obstacle safety barrier
+        if d_obs < 1.55:
+            v_xy = v_xy + 2.6 * (1.55 - d_obs) * n_out
+            if d_obs < 1.20:
+                # Project out any inward velocity toward the wall
+                inward = float(np.dot(v_xy, -n_out))
+                if inward > 0.0:
+                    v_xy = v_xy + inward * n_out
+
+        # Hard horizontal speed cap
+        v_xy = clamp_norm(v_xy, 4.5)
+
+        # Altitude control (climb cleanly from liftoff to cruise_h and hold)
+        vz = 1.35 * (self.cruise_h - h) - 0.25 * vu
+        vz = float(np.clip(vz, -1.2, 1.8))
+        if h > 8.5:
+            vz = -1.5
+        elif h < 1.4:
+            vz = max(vz, 1.0)
+
+        v_cmd = np.array([v_xy[0], v_xy[1], vz], dtype=float)
+        v_cmd = clamp_norm(v_cmd, 4.9)
+
+        # Extra safety brake if actual measured 3D speed approaches speed limit
+        if speed_3d > 5.6:
+            scale = max(0.4, 5.2 / speed_3d)
+            v_cmd *= scale
+
+        return "velocity", {
+            "north": float(v_cmd[0]),
+            "east": float(v_cmd[1]),
+            "up": float(v_cmd[2]),
+        }, {
+            "phase": self.phase,
+            "s": s_now,
+            "ct_err": ct_err,
+            "d_obs": d_obs,
+            "dist_goal": dist_goal,
+            "v_ref": v_ref,
+            "speed_3d": speed_3d,
+        }
+
+
+def run_dry_simulation() -> None:
+    """Offline sanity check with simulated PX4 lag (tau=0.45s) + steady wind drift."""
+    ctrl = ChicaneController(dt=0.25)
+    pos = np.array([0.0, 0.2, 0.9], dtype=float)
+    vel = np.array([0.4, 0.1, 0.4], dtype=float)
+    t = 5.2
+    tau = 0.45
+    wind_drift = np.array([-0.25, 0.65, 0.0], dtype=float)  # residual uncompensated drift
+    min_cl = 1e9
+    max_spd = 0.0
+    max_h = 0.0
+
+    for _ in range(200):
+        st = {
+            "north": round(float(pos[0]), 1),
+            "east": round(float(pos[1]), 1),
+            "height": round(float(pos[2]), 1),
+            "velocity_north": round(float(vel[0]), 1),
+            "velocity_east": round(float(vel[1]), 1),
+            "velocity_up": round(float(vel[2]), 1),
+        }
+        action, cmd, dbg = ctrl.compute_command(st, t)
+        min_cl = min(min_cl, dbg["d_obs"])
+        max_spd = max(max_spd, dbg["speed_3d"])
+        max_h = max(max_h, float(pos[2]))
+
+        if action == "land" or action == "step_only":
+            # Simulate gentle landing
+            for _sub in range(5):
+                vel[0] *= 0.85
+                vel[1] *= 0.85
+                vel[2] = -0.6
+                pos += vel * 0.05
+                t += 0.05
+                if pos[2] <= 0.0:
+                    pos[2] = 0.0
+                    break
+            if pos[2] <= 0.0:
+                print(
+                    f"[DRY-RUN LANDED] t={t:.2f}s pos=({pos[0]:.2f}, {pos[1]:.2f}, {pos[2]:.2f}) "
+                    f"dist_goal={math.hypot(GOAL_N - pos[0], GOAL_E - pos[1]):.3f}m "
+                    f"min_cl={min_cl:.3f}m max_spd={max_spd:.2f}m/s max_h={max_h:.2f}m"
+                )
+                return
+        else:
+            v_tgt = np.array([cmd["north"], cmd["east"], cmd["up"]], dtype=float) + wind_drift
+            for _sub in range(5):
+                vel += (v_tgt - vel) * (0.05 / tau)
+                pos += vel * 0.05
+                pos[2] = max(0.0, pos[2])
+                t += 0.05
+    print(f"[DRY-RUN TIMEOUT] t={t:.2f} pos={pos}")
+
+
+def get_aircraft_status() -> dict:
+    out = subprocess.check_output(["ht-role", "aircraft"], text=True)
+    return json.loads(out)
+
+
+def run_live(dt: float = 0.25, log_path: str = "/hutian/repo/flight_log.jsonl") -> None:
+    ctrl = ChicaneController(dt=dt)
+    log_file = Path(log_path)
+    min_cl = 1e9
+    max_spd = 0.0
+    max_h = 0.0
+    land_sent = False
+
+    with log_file.open("w", encoding="utf-8") as lf:
+        for tick in range(250):
+            data = get_aircraft_status()
+            sim_time = float(data["sim_time"])
+            verdict = data.get("verdict")
+            phase_env = data.get("phase")
+            a = data["aircraft"][0]
+
+            d_obs_now, _ = nearest_obstacle(float(a["north"]), float(a["east"]))
+            spd_now = math.sqrt(
+                float(a["velocity_north"]) ** 2
+                + float(a["velocity_east"]) ** 2
+                + float(a["velocity_up"]) ** 2
+            )
+            min_cl = min(min_cl, d_obs_now)
+            max_spd = max(max_spd, spd_now)
+            max_h = max(max_h, float(a["height"]))
+
+            record = {
+                "tick": tick,
+                "sim_time": sim_time,
+                "env_phase": phase_env,
+                "ctrl_phase": ctrl.phase,
+                "state": a["state"],
+                "arrived": a["arrived"],
+                "north": a["north"],
+                "east": a["east"],
+                "height": a["height"],
+                "vn": a["velocity_north"],
+                "ve": a["velocity_east"],
+                "vu": a["velocity_up"],
+                "speed_3d": round(spd_now, 3),
+                "d_obs": round(d_obs_now, 3),
+                "dist_goal": a["distance_to_goal"],
+                "contacts": a["contacts"],
+                "roll_deg": a["roll_deg"],
+                "pitch_deg": a["pitch_deg"],
+                "battery": a["battery_percent"],
+                "verdict": verdict,
+            }
+
+            if verdict is not None or phase_env == "ended" or a["arrived"]:
+                lf.write(json.dumps(record) + "\n")
+                lf.flush()
+                print(
+                    f"[DONE] t={sim_time:.2f}s phase={phase_env} state={a['state']} "
+                    f"arrived={a['arrived']} pos=({a['north']:+.2f},{a['east']:+.2f},{a['height']:.2f}) "
+                    f"dist_goal={a['distance_to_goal']:.2f}m min_cl={min_cl:.2f}m "
+                    f"max_spd={max_spd:.2f}m/s max_h={max_h:.2f}m verdict={verdict}"
+                )
+                return
+
+            action, cmd, dbg = ctrl.compute_command(a, sim_time)
+            record["action"] = action
+            record["cmd"] = cmd
+            lf.write(json.dumps(record) + "\n")
+            lf.flush()
+
+            print(
+                f"t={sim_time:5.2f} [{ctrl.phase:13s}] "
+                f"N={a['north']:+6.2f} E={a['east']:+6.2f} H={a['height']:4.2f} "
+                f"v=({a['velocity_north']:+4.1f},{a['velocity_east']:+4.1f},{a['velocity_up']:+4.1f}) "
+                f"spd={spd_now:4.2f} cl={d_obs_now:4.2f} dg={a['distance_to_goal']:5.2f} "
+                f"act={action}"
+                + (f"({cmd['north']:+.2f},{cmd['east']:+.2f},{cmd['up']:+.2f})" if action == "velocity" else ""),
+                flush=True,
+            )
+
+            if action == "velocity":
+                res = subprocess.check_output(
+                    [
+                        "ht-role",
+                        "fly",
+                        "A1",
+                        "velocity",
+                        "--north",
+                        f"{cmd['north']:.3f}",
+                        "--east",
+                        f"{cmd['east']:.3f}",
+                        "--up",
+                        f"{cmd['up']:.3f}",
+                        "--seconds",
+                        "1.5",
+                        "--step-seconds",
+                        f"{dt:.2f}",
+                    ],
+                    text=True,
+                )
+            elif action == "land" and not land_sent:
+                land_sent = True
+                res = subprocess.check_output(
+                    ["ht-role", "fly", "A1", "land", "--step-seconds", f"{dt:.2f}"],
+                    text=True,
+                )
+            else:
+                res = subprocess.check_output(
+                    ["ht-role", "step", "--seconds", f"{dt:.2f}"],
+                    text=True,
+                )
+
+            res_j = json.loads(res)
+            if res_j.get("phase") == "ended" or any(
+                ev.get("kind") in ("ended", "crash", "arrived") for ev in res_j.get("events", [])
+            ):
+                # Do one final status read & exit cleanly on next check
+                pass
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--dry-run", action="store_true")
+    parser.add_argument("--dt", type=float, default=0.25)
+    args = parser.parse_args()
+    if args.dry_run:
+        run_dry_simulation()
+    else:
+        run_live(dt=args.dt)

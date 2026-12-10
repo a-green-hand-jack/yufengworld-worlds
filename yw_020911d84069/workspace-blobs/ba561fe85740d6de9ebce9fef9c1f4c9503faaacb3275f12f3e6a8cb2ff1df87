@@ -1,0 +1,109 @@
+#!/usr/bin/env python3
+"""Helper utilities for pilot-a (A1) canyon transit, sensor checks, and telemetry."""
+
+import json
+import math
+import subprocess
+import sys
+import numpy as np
+
+
+def get_flight():
+    return json.loads(subprocess.check_output(["ht-role", "flight"]))
+
+
+def get_aircraft():
+    return json.loads(subprocess.check_output(["ht-role", "aircraft"]))
+
+
+def min_wall_clearance(north: float, east: float, obstacles: list) -> float:
+    """Compute minimum horizontal distance from (north, east) to any obstacle box."""
+    best = float("inf")
+    for o in obstacles:
+        n0, n1 = o["north"]
+        e0, e1 = o["east"]
+        dn = max(n0 - north, 0.0, north - n1)
+        de = max(e0 - east, 0.0, east - e1)
+        d = math.hypot(dn, de)
+        if d < best:
+            best = d
+    return best
+
+
+def capture_depth_summary(pitch: float = 0.0, yaw: float = 0.0, path: str = "/tmp/a1_depth.npy"):
+    """Aim camera gimbal and capture metric depth map to verify corridor clearance ahead."""
+    subprocess.check_call(
+        ["ht-role", "camera", "A1", "--pitch", str(pitch), "--yaw", str(yaw), "--depth", path],
+        stdout=subprocess.DEVNULL,
+    )
+    arr = np.load(path)
+    h, w = arr.shape
+    center = arr[h // 3 : 2 * h // 3, w // 3 : 2 * w // 3]
+    left = arr[h // 3 : 2 * h // 3, : w // 4]
+    right = arr[h // 3 : 2 * h // 3, 3 * w // 4 :]
+
+    def stats(region):
+        valid = region[region > 0.1]
+        if valid.size == 0:
+            return ">50m"
+        return f"min={valid.min():.1f}m med={np.median(valid):.1f}m"
+
+    print(f"  depth(p={pitch},y={yaw}): L[{stats(left)}] C[{stats(center)}] R[{stats(right)}]")
+
+
+def print_telemetry(with_depth: bool = False, pitch: float = 0.0, yaw: float = 0.0):
+    st = get_aircraft()
+    ac = st["aircraft"][0]
+    vn, ve, vu = ac["velocity_north"], ac["velocity_east"], ac["velocity_up"]
+    spd3d = math.sqrt(vn * vn + ve * ve + vu * vu)
+    spd2d = math.hypot(vn, ve)
+    print(
+        f"t={st['sim_time']:.2f}s step={st['step']} phase={st['phase']} verdict={st['verdict']} | "
+        f"A1 state={ac['state']} arrived={ac['arrived']} "
+        f"pos=({ac['north']:.2f}, {ac['east']:.2f}, h={ac['height']:.2f}m) "
+        f"vel=({vn:.2f}, {ve:.2f}, {vu:.2f}) |v3d|={spd3d:.2f}m/s |v2d|={spd2d:.2f}m/s "
+        f"hdg={ac['heading_deg']:.1f}deg goal_dist={ac['distance_to_goal']:.2f}m "
+        f"cmd={ac['command']} contacts={ac['contacts']}"
+    )
+    if ac["obstacles"]:
+        nearest = min(ac["obstacles"], key=lambda x: x["distance"])
+        print(
+            f"  lidar_min: dist={nearest['distance']:.2f}m brg={nearest['bearing_deg']:.1f}deg | "
+            + ", ".join(f"{o['bearing_deg']:.0f}°:{o['distance']:.1f}m" for o in ac["obstacles"][::2])
+        )
+    if with_depth:
+        capture_depth_summary(pitch=pitch, yaw=yaw)
+
+
+if __name__ == "__main__":
+    if len(sys.argv) > 1 and sys.argv[1] == "check_path":
+        obs = get_flight()["obstacles"]
+        pts = [
+            (-26.0, 0.0),
+            (-14.5, -7.25),
+            (-6.8, -7.25),
+            (-1.8, -7.25),
+            (0.0, 0.0),
+            (1.8, 7.25),
+            (14.0, 7.25),
+            (26.0, 0.0),
+        ]
+        print("Tower-cleared Phase 1+2 waypoints clearance:")
+        for i in range(len(pts) - 1):
+            p0, p1 = pts[i], pts[i + 1]
+            seg_min = min(
+                min_wall_clearance(
+                    p0[0] + (p1[0] - p0[0]) * k / 50.0,
+                    p0[1] + (p1[1] - p0[1]) * k / 50.0,
+                    obs,
+                )
+                for k in range(51)
+            )
+            dist = math.hypot(p1[0] - p0[0], p1[1] - p0[1])
+            print(f"  {p0} -> {p1}: len={dist:.2f}m, min_clearance={seg_min:.2f}m")
+    elif len(sys.argv) > 1 and sys.argv[1] == "depth":
+        p = float(sys.argv[2]) if len(sys.argv) > 2 else 0.0
+        y = float(sys.argv[3]) if len(sys.argv) > 3 else 0.0
+        print_telemetry(with_depth=True, pitch=p, yaw=y)
+    else:
+        print_telemetry()

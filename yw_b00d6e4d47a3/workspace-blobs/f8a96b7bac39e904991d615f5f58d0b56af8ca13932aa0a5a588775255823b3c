@@ -1,0 +1,162 @@
+import json
+import math
+import subprocess
+import sys
+import time
+
+def run_json(cmd):
+    p = subprocess.run(cmd, capture_output=True, text=True)
+    if p.returncode != 0:
+        raise RuntimeError(f"cmd failed: {cmd}\nstdout: {p.stdout}\nstderr: {p.stderr}")
+    return json.loads(p.stdout)
+
+def get_state():
+    return run_json(["ht-role", "aircraft"])
+
+def fly_goto(n, e, h, spd, step_s=None):
+    cmd = [
+        "ht-role", "fly", "A1", "goto",
+        "--north", f"{n:.2f}",
+        "--east", f"{e:.2f}",
+        "--height", f"{h:.2f}",
+        "--speed", f"{spd:.2f}",
+    ]
+    if step_s is not None:
+        cmd += ["--step-seconds", f"{step_s:.2f}"]
+    return run_json(cmd)
+
+def fly_hover(step_s=None):
+    cmd = ["ht-role", "fly", "A1", "hover"]
+    if step_s is not None:
+        cmd += ["--step-seconds", f"{step_s:.2f}"]
+    return run_json(cmd)
+
+def fly_land(step_s=None):
+    cmd = ["ht-role", "fly", "A1", "land"]
+    if step_s is not None:
+        cmd += ["--step-seconds", f"{step_s:.2f}"]
+    return run_json(cmd)
+
+def fly_velocity(vn, ve, vu, seconds, step_s=None):
+    cmd = [
+        "ht-role", "fly", "A1", "velocity",
+        "--north", f"{vn:.2f}",
+        "--east", f"{ve:.2f}",
+        "--up", f"{vu:.2f}",
+        "--seconds", f"{seconds:.2f}",
+    ]
+    if step_s is not None:
+        cmd += ["--step-seconds", f"{step_s:.2f}"]
+    return run_json(cmd)
+
+def step_until(target_t, max_wait_s=180.0):
+    t0 = time.time()
+    while True:
+        st = get_state()
+        sim_t = float(st["sim_time"])
+        if st.get("verdict") is not None or st.get("phase") != "flying":
+            return st
+        rem = target_t - sim_t
+        if rem <= 0.01:
+            return st
+        if time.time() - t0 > max_wait_s:
+            print(f"[WARN] step_until timeout at sim_t={sim_t:.2f}, target={target_t:.2f}", flush=True)
+            return st
+        res = run_json(["ht-role", "step", "--seconds", f"{rem:.2f}"])
+        if res.get("verdict") is not None or res.get("phase") != "flying":
+            return get_state()
+
+def log_state(st, tag=""):
+    ac = st["aircraft"][0]
+    t = st["sim_time"]
+    n, e, h = ac["north"], ac["east"], ac["height"]
+    vn, ve, vu = ac["velocity_north"], ac["velocity_east"], ac["velocity_up"]
+    spd = math.sqrt(vn*vn + ve*ve + vu*vu)
+    obs = ac.get("obstacles", [])
+    min_d = min((o["distance"] for o in obs), default=99.9)
+    obs_str = " ".join(f"{int(o['bearing_deg'])}:{o['distance']:.1f}" for o in obs)
+    contacts = ac.get("contacts", [])
+    c_str = f" CONTACTS={contacts}" if contacts else ""
+    print(
+        f"[{tag}] t={t:5.2f} N={n:6.2f} E={e:6.2f} H={h:5.2f} "
+        f"v=({vn:5.2f},{ve:5.2f},{vu:5.2f}) spd={spd:4.2f} "
+        f"att=({ac['roll_deg']:5.1f},{ac['pitch_deg']:5.1f}) minD={min_d:4.1f} "
+        f"obs=[{obs_str}]{c_str}",
+        flush=True
+    )
+    return ac, min_d, spd
+
+def compute_repulsion(ac, safe_dist=3.8):
+    """Compute gentle lateral repulsion vector (dN, dE) from close obstacles."""
+    rn, re = 0.0, 0.0
+    for o in ac.get("obstacles", []):
+        d = o["distance"]
+        if d < safe_dist and d > 0.1:
+            b = math.radians(o["bearing_deg"])
+            # push away from obstacle bearing
+            mag = (safe_dist - d) / safe_dist * 2.5
+            rn -= mag * math.cos(b)
+            re -= mag * math.sin(b)
+    return rn, re
+
+def run_waypoints(waypoints, dt=0.5, stop_min_dist=2.2, max_steps=60, tag="WP"):
+    """
+    waypoints: list of (north, east, height, speed, reach_radius)
+    """
+    idx = 0
+    for step_i in range(max_steps):
+        st = get_state()
+        if st.get("verdict") is not None or st.get("phase") != "flying":
+            print(f"[{tag}] Ended: phase={st.get('phase')} verdict={st.get('verdict')}", flush=True)
+            return st
+        ac, min_d, spd = log_state(st, f"{tag}{idx}")
+        if ac.get("arrived"):
+            print(f"[{tag}] Arrived!", flush=True)
+            return st
+        n, e, h = ac["north"], ac["east"], ac["height"]
+        if min_d < stop_min_dist and h > 1.5:
+            print(f"[{tag}] STOP_SAFETY: min_d={min_d:.2f} < {stop_min_dist}!", flush=True)
+            fly_hover()
+            return st
+        # Advance waypoint index if reached
+        while idx < len(waypoints):
+            wn, we, wh, wspd, wrad = waypoints[idx]
+            dist_xy = math.hypot(wn - n, we - e)
+            if dist_xy <= wrad:
+                print(f"[{tag}] Reached WP{idx} ({wn},{we},{wh}) dist={dist_xy:.2f}", flush=True)
+                idx += 1
+            else:
+                break
+        if idx >= len(waypoints):
+            print(f"[{tag}] All waypoints reached!", flush=True)
+            return st
+
+        wn, we, wh, wspd, wrad = waypoints[idx]
+        # Apply gentle obstacle repulsion to target when close to walls
+        rn, re = compute_repulsion(ac, safe_dist=3.6)
+        # Clamp repulsion
+        rmag = math.hypot(rn, re)
+        if rmag > 2.5:
+            rn, re = rn * 2.5 / rmag, re * 2.5 / rmag
+        # Speed guard
+        cmd_spd = min(wspd, 6.2)
+        if min_d < 4.0:
+            cmd_spd = min(cmd_spd, 3.8)
+        # Altitude guard (stay in low layer 3.2 - 4.8 unless landing/descending)
+        cmd_n = wn + rn
+        cmd_e = we + re
+        target_t = st["sim_time"] + dt
+        res = fly_goto(cmd_n, cmd_e, wh, cmd_spd, step_s=dt)
+        if res.get("sim_time", 0.0) < target_t - 0.01:
+            step_until(target_t)
+    return get_state()
+
+if __name__ == "__main__":
+    mode = sys.argv[1] if len(sys.argv) > 1 else "phase1"
+    if mode == "phase1":
+        # Approach West corridor mouth and slow down slightly to get level LiDAR scan
+        wps = [
+            (-18.5, -13.5, 4.0, 5.5, 2.5),
+            (-17.5, -14.0, 4.0, 3.8, 1.5),
+        ]
+        run_waypoints(wps, dt=0.5, stop_min_dist=2.2, max_steps=12, tag="P1")

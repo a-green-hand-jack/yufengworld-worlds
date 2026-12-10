@@ -1,0 +1,135 @@
+"""Fly one segment: scan -> map -> plan -> velocity command -> step. State persists between segments."""
+import sys, json, os, time, heapq, math
+import numpy as np
+import air, mapper
+from mapper import RES, N0, E0, NN, NE
+
+T_SEG = float(sys.argv[1]); VMAX = float(sys.argv[2]) if len(sys.argv) > 2 else 3.0
+STATE = '/hutian/repo/fly/state'; os.makedirs(STATE, exist_ok=True)
+GOAL = (48.0, 0.0); H = 2.0; DT = 0.2; R_HARD = 0.9; THR = 6
+g = mapper.Grid()
+if os.path.exists(STATE + '/hits.npy'): g.hits = np.load(STATE + '/hits.npy')
+st = json.load(open(STATE + '/st.json')) if os.path.exists(STATE + '/st.json') else {'bias': [0, 0], 'phase': 'takeoff', 'vprev': [0, 0]}
+log = open(STATE + '/log.jsonl', 'a')
+
+
+def dist_field(occ, K=20):
+    d = np.where(occ, 0.0, 99.0).astype(np.float32)
+    for _ in range(K):
+        p = np.pad(d, 1, constant_values=99.0)
+        d = np.minimum.reduce([d, p[:-2, 1:-1] + RES, p[2:, 1:-1] + RES, p[1:-1, :-2] + RES, p[1:-1, 2:] + RES,
+                               p[:-2, :-2] + 1.414 * RES, p[:-2, 2:] + 1.414 * RES, p[2:, :-2] + 1.414 * RES, p[2:, 2:] + 1.414 * RES])
+    return d
+
+
+def cell(n, e): return int((n - N0) / RES), int((e - E0) / RES)
+
+
+def astar(d, start, goal, r_hard):
+    s = cell(*start); t = cell(*goal)
+    cost = 1.0 + 6.0 * np.clip((3.0 - d) / 3.0, 0, 1) ** 2
+    free = d >= r_hard
+    # let the start escape if it sits inside the inflated band
+    best = {s: 0.0}; came = {}; pq = [(0.0, s)]
+    nb = [(-1, 0, 1), (1, 0, 1), (0, -1, 1), (0, 1, 1), (-1, -1, 1.414), (-1, 1, 1.414), (1, -1, 1.414), (1, 1, 1.414)]
+    while pq:
+        f, c = heapq.heappop(pq)
+        if c == t: break
+        gc = best[c]
+        if f > gc + math.hypot(c[0] - t[0], c[1] - t[1]) + 1e-6: continue
+        for di, dj, w in nb:
+            i, j = c[0] + di, c[1] + dj
+            if not (0 <= i < NN and 0 <= j < NE): continue
+            if not free[i, j] and not (d[i, j] > d[c] and d[i, j] > 0.3): continue
+            ng = gc + w * cost[i, j]
+            if ng < best.get((i, j), 1e9):
+                best[(i, j)] = ng; came[(i, j)] = c
+                heapq.heappush(pq, (ng + math.hypot(i - t[0], j - t[1]), (i, j)))
+    if t not in came and t != s: return None
+    path = [t]
+    while path[-1] != s: path.append(came[path[-1]])
+    path.reverse()
+    return [(N0 + (i + 0.5) * RES, E0 + (j + 0.5) * RES) for i, j in path]
+
+
+def smooth(path, k=3):
+    p = np.array(path)
+    if len(p) < 2 * k + 1: return p
+    q = p.copy()
+    for i in range(1, len(p) - 1):
+        a = max(0, i - k); b = min(len(p), i + k + 1)
+        q[i] = p[a:b].mean(0)
+    return q
+
+
+t_end = None; wall0 = time.time(); last = ''
+while True:
+    s, a = air.status()
+    if s.get('verdict') or s.get('phase') != 'flying':
+        print('PHASE', s.get('phase'), 'VERDICT', json.dumps(s.get('verdict'))); break
+    t = s['sim_time']
+    if t_end is None: t_end = t + T_SEG
+    if t >= t_end - 1e-6: break
+    pos = np.array([a['north'], a['east']]); vel = np.array([a['velocity_north'], a['velocity_east']]); h = a['height']
+    rec = dict(t=t, n=a['north'], e=a['east'], h=h, vn=vel[0], ve=vel[1], vu=a['velocity_up'], roll=a['roll_deg'], pitch=a['pitch_deg'], hdg=a['heading_deg'], state=a['state'], phase=st['phase'])
+    if st['phase'] == 'takeoff':
+        if a['command'] is None or a['state'] == 'landed' and t < 0.1:
+            air.cmd('takeoff')
+        if h > 1.2: st['phase'] = 'cruise'
+        else:
+            log.write(json.dumps(rec) + '\n'); air.step(DT); continue
+    if st['phase'] == 'land':
+        if a['state'] == 'landed' or a.get('arrived'):
+            print('LANDED', a['north'], a['east'], a.get('arrived')); log.write(json.dumps(rec) + '\n'); air.step(DT); continue
+        log.write(json.dumps(rec) + '\n'); air.step(DT); continue
+    # sense
+    pts = mapper.scan_points(a, yaws=(-70, 0, 70), max_r=14.0)
+    g.add(pts, h - 0.9, h + 0.9)
+    occ = g.occ(THR)
+    d = dist_field(occ)
+    path = astar(d, tuple(pos), GOAL, R_HARD) or astar(d, tuple(pos), GOAL, 0.6)
+    obst = [(o['bearing_deg'], o['distance'], o.get('rises_to')) for o in a['obstacles']]
+    rec['obst'] = obst
+    dg = float(np.hypot(*(np.array(GOAL) - pos)))
+    if path is None:
+        v_des = np.zeros(2); rec['nopath'] = True; clr = 0
+    else:
+        p = smooth(path)
+        seglen = np.r_[0, np.cumsum(np.hypot(*np.diff(p, axis=0).T))]
+        sp = float(np.hypot(*vel))
+        L = 1.2 + 0.5 * sp
+        tgt = p[min(np.searchsorted(seglen, L), len(p) - 1)]
+        # clearance now and along the next few metres
+        look = [cell(*q) for q in p[seglen < 1.0 + 1.0 * sp]]
+        clr = float(min(d[i, j] for i, j in look))
+        v = float(np.clip(1.3 * clr - 0.6, 0.8, VMAX))
+        v = min(v, max(0.3, 0.9 * dg))
+        dirv = tgt - pos; nrm = np.hypot(*dirv)
+        v_des = dirv / nrm * v if nrm > 1e-3 else np.zeros(2)
+    # reactive push from lidar sectors
+    push = np.zeros(2)
+    for b, dist, rises in obst:
+        if dist < 1.3 and (rises is None or rises > h - 0.4):
+            br = math.radians(b); push -= np.array([math.cos(br), math.sin(br)]) * (1.3 - dist) * 2.0
+    # wind / lag compensation: integrate the velocity tracking error
+    bias = np.array(st['bias']) + 0.15 * (np.array(st['vprev']) - vel)
+    bias = np.clip(bias, -2.5, 2.5)
+    st['bias'] = bias.tolist(); st['vprev'] = v_des.tolist()
+    c = v_des + bias + push
+    cn = np.hypot(*c)
+    if cn > 5.0: c *= 5.0 / cn
+    up = float(np.clip(1.2 * (H - h), -1.0, 1.0))
+    rec.update(vdn=v_des[0], vde=v_des[1], cn=c[0], ce=c[1], clr=clr, dg=dg, push=push.tolist())
+    log.write(json.dumps(rec) + '\n')
+    if dg < 0.5 and np.hypot(*vel) < 0.8:
+        air.cmd('land'); st['phase'] = 'land'; air.step(DT); continue
+    air.cmd('velocity', north=float(c[0]), east=float(c[1]), up=up, seconds=1.0)
+    air.step(DT)
+    last = (pos, path)
+
+np.save(STATE + '/hits.npy', g.hits); json.dump(st, open(STATE + '/st.json', 'w'))
+s, a = air.status()
+print(f"t={s['sim_time']:.1f} pos=({a['north']:.2f},{a['east']:.2f},{a['height']:.2f}) vel=({a['velocity_north']:.2f},{a['velocity_east']:.2f},{a['velocity_up']:.2f}) rp=({a['roll_deg']:.1f},{a['pitch_deg']:.1f}) hdg={a['heading_deg']:.1f} state={a['state']} phase={st['phase']} bias={st['bias']} dgoal={a['distance_to_goal']} wall={time.time()-wall0:.1f}s")
+print('obst', [(o['bearing_deg'], o['distance']) for o in a['obstacles']])
+if '--map' in sys.argv:
+    lo = max(-4, a['north'] - 6); print(g.ascii(THR, pos=(a['north'], a['east']), path=None if not last or last[1] is None else last[1], n_lo=lo, n_hi=lo + 28))

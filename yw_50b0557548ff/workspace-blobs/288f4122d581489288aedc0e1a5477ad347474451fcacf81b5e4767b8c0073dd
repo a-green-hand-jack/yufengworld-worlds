@@ -1,0 +1,306 @@
+#!/usr/bin/env python3
+"""Closed-loop chase + soft landing on a moving, oscillating ship deck.
+
+Talks directly to the world's `airspace` HTTP resource (same routes ht-role uses):
+  GET  /member/status
+  POST /member/command   (with step_seconds advances the lockstep clock)
+  POST /member/step
+Keeps a sample log so runs can be split into chunks.
+"""
+import argparse
+import json
+import math
+import os
+import subprocess
+import sys
+import time
+import urllib.request
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+SAMPLES = os.path.join(HERE, 'samples.jsonl')
+FLIGHTLOG = os.path.join(HERE, 'flight_log.jsonl')
+STATE_FILE = os.path.join(HERE, 'ctrl_state.json')
+
+TOKEN = os.environ.get('HT_RESOURCE_TOKEN', '')
+
+
+def resource_url():
+    out = subprocess.run(['ht-resource', 'url', 'airspace'], capture_output=True, text=True, check=True)
+    return out.stdout.strip().rstrip('/')
+
+
+URL = resource_url()
+
+
+def _req(path, body=None, timeout=60):
+    data = None if body is None else json.dumps(body).encode()
+    req = urllib.request.Request(URL + path, data=data,
+                                 headers={'Authorization': 'Bearer ' + TOKEN,
+                                          'Content-Type': 'application/json'})
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    with opener.open(req, timeout=timeout) as ans:
+        return json.loads(ans.read())
+
+
+def status():
+    return _req('/member/status')
+
+
+def command(**body):
+    return _req('/member/command', body)
+
+
+# ---------------------------------------------------------------- estimators
+def lstsq_quad(ts, ys, now, tau_w=0.55):
+    """Weighted quadratic fit y(u), u=t-now. Returns (a,b,c) with a=y(now), b=dy/dt, c=d2y/dt2/2."""
+    n = len(ts)
+    if n == 0:
+        return 0.0, 0.0, 0.0
+    if n == 1:
+        return ys[0], 0.0, 0.0
+    # normal equations for basis [1, u, u^2]
+    S = [[0.0] * 3 for _ in range(3)]
+    B = [0.0] * 3
+    wsum = 0.0
+    for t, y in zip(ts, ys):
+        u = t - now
+        w = math.exp(u / tau_w)
+        p = (1.0, u, u * u)
+        for i in range(3):
+            B[i] += w * p[i] * y
+            for j in range(3):
+                S[i][j] += w * p[i] * p[j]
+        wsum += w
+    # ridge a touch to keep the 3x3 solvable when times are clustered
+    eps = 1e-9 * max(1.0, wsum)
+    for i in range(3):
+        S[i][i] += eps
+    # gaussian elimination
+    A = [row[:] + [B[i]] for i, row in enumerate(S)]
+    for col in range(3):
+        piv = max(range(col, 3), key=lambda r: abs(A[r][col]))
+        if abs(A[piv][col]) < 1e-12:
+            return ys[-1], 0.0, 0.0
+        A[col], A[piv] = A[piv], A[col]
+        for r in range(col + 1, 3):
+            f = A[r][col] / A[col][col]
+            if f:
+                for c in range(col, 4):
+                    A[r][c] -= f * A[col][c]
+    x = [0.0] * 3
+    for i in range(2, -1, -1):
+        s = A[i][3]
+        for j in range(i + 1, 3):
+            s -= A[i][j] * x[j]
+        x[i] = s / A[i][i]
+    return x[0], x[1], 2.0 * x[2]
+
+
+def load_samples():
+    rows = []
+    if os.path.exists(SAMPLES):
+        with open(SAMPLES) as f:
+            for line in f:
+                line = line.strip()
+                if line:
+                    try:
+                        rows.append(json.loads(line))
+                    except ValueError:
+                        pass
+    return rows
+
+
+def save_state(**kw):
+    with open(STATE_FILE, 'w') as f:
+        json.dump(kw, f)
+
+
+def load_state():
+    if os.path.exists(STATE_FILE):
+        try:
+            with open(STATE_FILE) as f:
+                return json.load(f)
+        except ValueError:
+            return {}
+    return {}
+
+
+def log(line):
+    print(line, flush=True)
+    with open(FLIGHTLOG, 'a') as f:
+        f.write(line + '\n')
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument('--duration', type=float, default=2.0)
+    ap.add_argument('--dt', type=float, default=0.1)
+    ap.add_argument('--vmax', type=float, default=6.5)
+    ap.add_argument('--clear-far', type=float, default=3.0)
+    ap.add_argument('--clear-near', type=float, default=1.3)
+    ap.add_argument('--land-speed', type=float, default=0.8)
+    ap.add_argument('--kp', type=float, default=1.2)
+    args = ap.parse_args()
+
+    hist = load_samples()
+    st = load_state()
+    # baseline values
+    vd_n = vd_e = vd_u = 0.0
+    deck_z = 0.0
+    land_phase = bool(st.get('land_phase', False))
+    mode = st.get('mode', 'chase')
+    integral_n = st.get('integral_n', 0.0)
+    integral_e = st.get('integral_e', 0.0)
+
+    t_start = None
+    first = True
+    log(f'# chunk start dur={args.duration} dt={args.dt} samples={len(hist)} mode={mode}')
+
+    while True:
+        s = status()
+        now = float(s['sim_time'])
+        ac = s['aircraft'][0]
+        if t_start is None:
+            t_start = now
+        # record raw sample
+        sample = {
+            't': now,
+            'gn': ac['goal'][0], 'ge': ac['goal'][1],
+            'gz': ac['goal_ground_m'],
+            'n': ac['north'], 'e': ac['east'], 'h': ac['height'],
+            'vn': ac['velocity_north'], 've': ac['velocity_east'], 'vu': ac['velocity_up'],
+            'state': ac['state'], 'agl': ac['agl_m'], 'arrived': ac['arrived'],
+            'dist': ac['distance_to_goal'], 'cmd': ac.get('command'),
+        }
+        if not hist or now > hist[-1]['t'] + 1e-9:
+            hist.append(sample)
+            with open(SAMPLES, 'a') as f:
+                f.write(json.dumps(sample) + '\n')
+
+        # ---- deck motion estimate from last ~1.0 s of goal telemetry
+        win = [r for r in hist if now - 1.1 <= r['t'] <= now]
+        ts = [r['t'] for r in win]
+        gn_a, gn_v, gn_acc = lstsq_quad(ts, [r['gn'] for r in win], now)
+        ge_a, ge_v, ge_acc = lstsq_quad(ts, [r['ge'] for r in win], now)
+        gz_a, gz_v, gz_acc = lstsq_quad(ts, [r['gz'] for r in win], now)
+        if len(win) < 5:
+            gn_v = ge_v = gz_v = 0.0
+            gn_acc = ge_acc = gz_acc = 0.0
+        vd_n, vd_e = gn_v, ge_v
+        deck_z = gz_a
+
+        n, e, h = ac['north'], ac['east'], ac['height']
+        vn, ve, vu = ac['velocity_north'], ac['velocity_east'], ac['velocity_up']
+        state = ac['state']
+
+        # horizon for prediction
+        tau = 0.30
+        pn = gn_a + gn_v * tau + 0.5 * gn_acc * tau * tau
+        pe = ge_a + ge_v * tau + 0.5 * ge_acc * tau * tau
+        dz = math.hypot(pn - n, pe - e)
+
+        # ---- landing bookkeeping
+        if state == 'landed' and now > 1.0:
+            log(json.dumps({'t': round(now, 2), 'event': 'LANDED', 'n': n, 'e': e, 'h': h,
+                            'goal': [gn_a, ge_a], 'dist': ac['distance_to_goal'],
+                            'arrived': ac['arrived'], 'verdict': s.get('verdict')}))
+            save_state(mode='done', land_phase=False, integral_n=integral_n, integral_e=integral_e)
+            return
+        if s.get('verdict') is not None or s.get('phase') not in (None, 'flying'):
+            log(json.dumps({'t': round(now, 2), 'event': 'ENDED', 'phase': s.get('phase'),
+                            'verdict': s.get('verdict')}))
+            return
+
+        # ---- choose mode
+        # track/descend only when we are close and roughly co-moving
+        rel = math.hypot(vn - vd_n, ve - vd_e)
+        if mode == 'chase' and dz < 2.2 and now > 3.0:
+            mode = 'track'
+        if mode in ('track', 'land') and dz > 5.0:
+            mode = 'chase'
+        if now < 0.35 and state == 'landed':
+            # takeoff
+            cmd = {'aircraft': 'A1', 'action': 'takeoff', 'step_seconds': min(args.dt, 0.35 - now + 0.02)}
+            r = command(**cmd)
+            log(json.dumps({'t': round(now, 2), 'event': 'takeoff', 'resp_keys': list(r.keys())}))
+            first = False
+            if now >= 0.3:
+                pass
+            # advance handling: the command already stepped; loop continues
+            if now - t_start >= args.duration:
+                break
+            continue
+
+        landing = False
+        if mode == 'track':
+            # descend when above deck, matched, and deck is in a slow window
+            deck_slow = math.hypot(vd_n, vd_e) < 0.75
+            accel_turn = (vd_n * gn_acc + vd_e * ge_acc) < 0.0
+            if dz < 0.9 and rel < 0.65 and (deck_slow or accel_turn):
+                mode = 'land'
+        if mode == 'land':
+            landing = True
+            if dz > 1.6 or rel > 1.5:
+                mode = 'track'
+
+        # ---- horizontal velocity law (position PI + deck feed-forward)
+        err_n = pn - n
+        err_e = pe - e
+        ki = 0.012
+        integral_n += err_n * args.dt * ki
+        integral_e += err_e * args.dt * ki
+        lim = 1.0
+        integral_n = max(-lim, min(lim, integral_n))
+        integral_e = max(-lim, min(lim, integral_e))
+        vn_d = vd_n + args.kp * err_n + integral_n
+        ve_d = vd_e + args.kp * err_e + integral_e
+        sp = math.hypot(vn_d, ve_d)
+        cap = args.vmax
+        if mode == 'track':
+            cap = min(cap, 2.5 + 1.2 * dz)
+        if sp > cap:
+            vn_d *= cap / sp
+            ve_d *= cap / sp
+
+        # ---- vertical law
+        if mode == 'land':
+            h_des = deck_z + 0.16
+            kz = 2.2
+        elif mode == 'track':
+            h_des = deck_z + args.clear_near
+            kz = 1.4
+        else:
+            h_des = deck_z + args.clear_far
+            kz = 1.2
+        vu_d = gz_v + kz * (h_des - h)
+        # never sink fast except in landing
+        if mode != 'land':
+            vu_d = max(vu_d, -0.6)
+        vu_d = max(-1.2, min(2.2, vu_d))
+        if mode == 'land':
+            vu_d = min(vu_d, -0.25)  # keep pushing down, soft
+
+        body = {'aircraft': 'A1', 'action': 'velocity',
+                'north': round(vn_d, 3), 'east': round(ve_d, 3), 'up': round(vu_d, 3),
+                'seconds': round(max(0.5, args.dt + 0.1), 3), 'step_seconds': args.dt}
+        r = command(**body)
+        log(json.dumps({'t': round(now, 2), 'mode': mode, 'd': round(dz, 2),
+                        'n': round(n, 2), 'e': round(e, 2), 'h': round(h, 2),
+                        'deck': [round(gn_a, 2), round(ge_a, 2), round(deck_z, 2)],
+                        'vd': [round(vd_n, 2), round(vd_e, 2)],
+                        'v': [round(vn, 2), round(ve, 2), round(vu, 2)],
+                        'cmd': [round(vn_d, 2), round(ve_d, 2), round(vu_d, 2)],
+                        'rel': round(rel, 2), 'st': state}))
+        first = False
+        save_state(mode=mode, land_phase=landing, integral_n=integral_n, integral_e=integral_e,
+                   deck_n=gn_a, deck_e=ge_a, deck_z=deck_z)
+        if now - t_start >= args.duration - 1e-6:
+            break
+        if mode == 'done':
+            break
+
+    log(f'# chunk end t={now:.2f} mode={mode}')
+
+
+if __name__ == '__main__':
+    main()

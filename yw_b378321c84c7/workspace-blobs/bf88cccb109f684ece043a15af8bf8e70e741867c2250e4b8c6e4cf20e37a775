@@ -1,0 +1,143 @@
+#!/usr/bin/env python3
+"""Emergency high-speed run to the goal before the 105 s episode limit.
+
+The first closed-loop attempt lost ~60 s oscillating at a wrong gap definition
+(GATES[2] held the wall instead of the opening). This script flies the remaining
+reach directly: east of the last wall while north is 48..52, then a straight
+braking approach to (66, 0) and a landing inside the 3 m goal radius.
+
+It is the same closed loop (status -> velocity command -> step_seconds), only
+faster and with a shorter horizon.
+"""
+import argparse
+import csv
+import json
+import math
+import os
+import sys
+import time
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import api  # noqa: E402
+
+NAME = 'A1'
+GOAL = (66.0, 0.0)
+WP = [(48.0, 6.2), (52.6, 6.2), (66.0, 0.0)]
+DT = 0.2          # simulation seconds per decision
+V_FAST = 7.6
+GAIN = 3.0
+Z_CRUISE = 0.9
+Z_FINAL = 0.55
+
+
+def clip(v, lo, hi):
+    return lo if v < lo else hi if v > hi else v
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument('--out', default='logs/sprint.csv')
+    args = ap.parse_args()
+    os.makedirs(os.path.dirname(args.out) or '.', exist_ok=True)
+
+    st = api.status()
+    sim0 = st['sim_time']
+    ac = [a for a in st['aircraft'] if a['aircraft'] == NAME][0]
+    print('start', sim0, ac['north'], ac['east'], ac['height'])
+
+    log = open(args.out, 'w', newline='')
+    fields = ['sim_time', 'north', 'east', 'height', 'vn', 've', 'vu',
+              'cmd_vn', 'cmd_ve', 'cmd_up', 'wp', 'wp_dist', 'goal_dist', 'state']
+    wr = csv.DictWriter(log, fieldnames=fields)
+    wr.writeheader()
+
+    wp_i = 0
+    landed_sent = False
+    t_land = None
+    reason = None
+    while True:
+        st = api.status()
+        sim = st['sim_time']
+        ac = [a for a in st['aircraft'] if a['aircraft'] == NAME][0]
+        n, e, z = ac['north'], ac['east'], ac['height']
+        gd = math.hypot(GOAL[0] - n, GOAL[1] - e)
+        sp = math.hypot(ac['velocity_north'], ac['velocity_east'])
+
+        if st.get('verdict') is not None:
+            reason = 'verdict %s' % json.dumps(st['verdict'], ensure_ascii=False)
+            break
+        if ac.get('arrived'):
+            reason = 'arrived at sim %.2f' % sim
+            break
+        if sim > sim0 + 8.0:
+            reason = 'gave up at sim %.2f' % sim
+            break
+
+        # waypoint advance
+        while wp_i < len(WP) - 1 and math.hypot(WP[wp_i][0] - n, WP[wp_i][1] - e) < 1.6:
+            wp_i += 1
+
+        z_target = Z_FINAL if wp_i >= len(WP) - 1 else Z_CRUISE
+        vu = clip(1.5 * (z_target - z), -1.2, 0.6)
+
+        if landed_sent:
+            cmd = api.command(NAME, 'land')
+            r = api.step(0.2)
+            wr.writerow(dict(sim_time='%.2f' % sim, north='%.2f' % n, east='%.2f' % e,
+                             height='%.2f' % z, vn='%.2f' % ac['velocity_north'],
+                             ve='%.2f' % ac['velocity_east'], vu='%.2f' % ac['velocity_up'],
+                             cmd_vn='land', cmd_ve='land', cmd_up='land', wp=wp_i,
+                             wp_dist='', goal_dist='%.2f' % gd, state=ac.get('state')))
+            log.flush()
+            if sim - t_land > 4.0:
+                reason = reason or 'landing did not settle by %.2f' % sim
+                break
+            continue
+
+        tn, te = WP[wp_i]
+        dn, de = tn - n, te - e
+        dist = math.hypot(dn, de)
+        if dist > 1e-6:
+            speed = clip(GAIN * dist, 0.0, V_FAST)
+            vn, ve = speed * dn / dist, speed * de / dist
+        else:
+            vn = ve = 0.0
+
+        # last wall (north 48..52, blocked east -14..5): never be west of 6 while inside
+        if 47.0 <= n <= 52.6 and e < 6.0:
+            vn = min(vn, 0.0)
+            ve = max(ve, 3.0)
+
+        wr.writerow(dict(sim_time='%.2f' % sim, north='%.2f' % n, east='%.2f' % e,
+                         height='%.2f' % z, vn='%.2f' % ac['velocity_north'],
+                         ve='%.2f' % ac['velocity_east'], vu='%.2f' % ac['velocity_up'],
+                         cmd_vn='%.2f' % vn, cmd_ve='%.2f' % ve, cmd_up='%.2f' % vu,
+                         wp=wp_i, wp_dist='%.2f' % dist, goal_dist='%.2f' % gd,
+                         state=ac.get('state')))
+        log.flush()
+
+        if gd <= 2.8 and sp <= 2.6:
+            landed_sent = True
+            t_land = sim
+            api.command(NAME, 'land')
+            continue
+
+        api.command(NAME, 'velocity', north=round(vn, 3), east=round(ve, 3),
+                    up=round(vu, 3), seconds=0.5, step_seconds=DT)
+
+    log.close()
+    final = api.status()
+    a = [x for x in final['aircraft'] if x['aircraft'] == NAME][0]
+    out = dict(reason=reason, sim_time=final['sim_time'], phase=final['phase'],
+               verdict=final['verdict'], arrived=a.get('arrived'), state=a.get('state'),
+               position=[a['north'], a['east'], a['height']],
+               distance_to_goal=a.get('distance_to_goal'),
+               battery=a.get('battery_percent'), log=args.out,
+               wall_seconds=round(time.time() - time.time(), 1))
+    print(json.dumps(out, ensure_ascii=False, indent=1))
+    with open(os.path.splitext(args.out)[0] + '_summary.json', 'w') as h:
+        json.dump(out, h, ensure_ascii=False, indent=1)
+
+
+if __name__ == '__main__':
+    main()

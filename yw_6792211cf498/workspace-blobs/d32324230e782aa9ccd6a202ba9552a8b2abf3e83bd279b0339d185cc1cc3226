@@ -1,0 +1,61 @@
+import json, subprocess, math, time, os, urllib.request
+import numpy as np
+from pathlib import Path
+LOG=Path('/hutian/repo/flight_logs'); LOG.mkdir(exist_ok=True)
+f=(LOG/'a1-flight.jsonl').open('a', buffering=1)
+BASE=subprocess.check_output(['ht-resource','url','airspace'],text=True).strip()
+OPENER=urllib.request.build_opener(urllib.request.ProxyHandler({}))
+def http(path,body=None,raw=False):
+ req=urllib.request.Request(BASE+path,data=None if body is None else json.dumps(body).encode(),headers={'Authorization':'Bearer '+os.environ.get('HT_RESOURCE_TOKEN',''),'Content-Type':'application/json'})
+ for attempt in range(8):
+  try:
+   with OPENER.open(req,timeout=8) as res:
+    data=res.read()
+    return data if raw else json.loads(data)
+  except TimeoutError:
+   print('Request timeout; resubmitting horizon or command',path,flush=True)
+ raise TimeoutError(path)
+def call(*args):
+ if args[0]=='aircraft': return http('/member/status')
+ if args[0]=='step': return http('/member/step',{'seconds':float(args[2])})
+ body={'aircraft':args[1],'action':args[2]}
+ for j in range(3,len(args),2): body[args[j].lstrip('-').replace('-','_')]=float(args[j+1])
+ return http('/member/command',body)
+def clamp(x,a,b): return max(a,min(b,x))
+landed=False; landing=False; last_depth=-1
+for i in range(400):
+ s=call('aircraft'); a=s['aircraft'][0]; t=s['sim_time']
+ f.write(json.dumps(s)+'\n')
+ if s.get('verdict') or s.get('phase')!='flying':
+  print('HUTIAN_WAKE: A1 observed terminal record '+json.dumps(s),flush=True); break
+ n,e,h=a['north'],a['east'],a['height']
+ vn,ve,vu=a['velocity_north'],a['velocity_east'],a['velocity_up']
+ if t-last_depth>=1.0:
+  depth=http('/member/camera/A1.depth',raw=True)
+  (LOG/'a1-depth.raw').write_bytes(depth)
+  arr=np.frombuffer(depth,dtype='<f4'); valid=arr[arr>0]
+  f.write(json.dumps({'depth_t':t,'depth_valid':int(valid.size),'depth_min_m':float(valid.min()) if valid.size else None})+'\n')
+  last_depth=t
+ if a.get('arrived'):
+  landed=True
+ elif landing:
+  pass
+ else:
+  # Maintain the agreed diagonal lane until safely beyond opposing traffic.
+  et=1.2 if n<12 else 1.2*clamp((20-n)/8,0,1)
+  ht=3.0 if n<15 else max(0.8,3.0-0.44*(n-15))
+  nc=clamp(1.35*(23-n),-2.0,3.8)
+  ec=clamp(1.5*(et-e),-1.8,1.8)
+  uc=clamp(1.8*(ht-h),-1.8,2.5)
+  if abs(e)>2.0: nc=clamp(nc,-2,2)
+  if abs(23-n)<0.35 and abs(e)<0.3 and math.hypot(vn,ve)<0.6 and h<1.2:
+   r=call('fly','A1','land'); landing=True
+  else:
+   r=call('fly','A1','velocity','--north',nc,'--east',ec,'--up',uc,'--seconds',0.6)
+  f.write(json.dumps({'t':t,'target':[23,et,ht],'command':[nc,ec,uc],'landing':landing})+'\n')
+ if i%5==0: print(json.dumps({'t':t,'n':n,'e':e,'h':h,'v':[vn,ve,vu],'state':a['state'],'landing':landing,'arrived':a['arrived']}),flush=True)
+ r=call('step','--seconds',0.2)
+ f.write(json.dumps({'step_result':r})+'\n')
+else:
+ print('HUTIAN_WAKE: A1 controller exhausted iterations',flush=True)
+f.close()

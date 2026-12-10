@@ -1,0 +1,208 @@
+#!/usr/bin/env python3
+"""Phase 3: West Passing Bay [0.0, -17.5, 7.5] -> SE Corner [0.0, +9.0, 7.5]
+-> South Portal [-13.2, +9.0, 7.5] -> Final wind-compensated approach & landing at [-24.0, 0.0].
+"""
+import json
+import math
+import subprocess
+
+
+def get_state():
+    out = subprocess.check_output(["ht-role", "aircraft"], text=True)
+    d = json.loads(out)
+    return d, d["aircraft"][0]
+
+
+def send_vel(vn, ve, vu, step_s=0.5, dur_s=1.5):
+    spd = math.sqrt(vn * vn + ve * ve + vu * vu)
+    max_cmd = 6.5  # strictly below 8.5 m/s hard limit
+    if spd > max_cmd:
+        s = max_cmd / spd
+        vn *= s
+        ve *= s
+        vu *= s
+    out = subprocess.check_output([
+        "ht-role", "fly", "A2", "velocity",
+        "--north", f"{vn:.3f}",
+        "--east", f"{ve:.3f}",
+        "--up", f"{vu:.3f}",
+        "--seconds", f"{dur_s:.2f}",
+        "--step-seconds", f"{step_s:.2f}",
+    ], text=True)
+    return json.loads(out)
+
+
+def clamp(x, lo, hi):
+    return max(lo, min(hi, x))
+
+
+def main():
+    # Wind [+0.55 N, -1.35 E, 0.0 U]
+    trim_n = -0.18
+    trim_e = +0.42
+
+    # Seg 1: East along north = 0.0 from West Bay (-17.5) to SE Corner (+9.0)
+    # Seg 2: South along east = +9.0 through South Portal to (-13.2, +9.0)
+    # Seg 3: Open Southern Basin final approach & descent to (-24.0, 0.0, 0.90)
+    # Seg 4: Touchdown via `land` + lockstep barrier follow-through until verdict
+    seg = 1
+    depth_captured = False
+    portal_reported = False
+    log_lines = []
+
+    for step_idx in range(120):
+        world, ac = get_state()
+        t = world["sim_time"]
+        phase = world.get("phase")
+        verdict = world.get("verdict")
+        if phase != "flying":
+            print(f"FLIGHT_ENDED t={t:.2f}s phase={phase} verdict={verdict}", flush=True)
+            break
+
+        n = ac["north"]
+        e = ac["east"]
+        h = ac["height"]
+        vn = ac["velocity_north"]
+        ve = ac["velocity_east"]
+        vu = ac["velocity_up"]
+        arrived = ac.get("arrived", False)
+        state = ac.get("state", "")
+        spd3d = math.sqrt(vn * vn + ve * ve + vu * vu)
+        obs = ac.get("obstacles", [])
+        min_obs = min((o["distance"] for o in obs), default=99.0)
+
+        if arrived or state == "landed":
+            print(
+                f"[LANDED] t={t:5.2f}s pos=[{n:6.2f}, {e:6.2f}, {h:4.2f}] "
+                f"dist_goal={ac.get('distance_to_goal')} arrived={arrived}",
+                flush=True,
+            )
+            # Advance lockstep gently in case A1 still needs a moment to finish landing
+            res = json.loads(subprocess.check_output(
+                ["ht-role", "step", "--seconds", "0.5"], text=True
+            ))
+            if res.get("phase") != "flying":
+                print("FINAL_PHASE:", res, flush=True)
+                break
+            continue
+
+        # Segment transitions
+        if seg == 1:
+            if e >= 8.35 and abs(ve) <= 2.2:
+                seg = 2
+            elif e >= 8.85:
+                seg = 2
+
+        if seg == 2:
+            if not depth_captured and n <= -2.0:
+                subprocess.run(
+                    ["ht-role", "camera", "A2", "--depth", "/tmp/south_portal_depth.npy"],
+                    check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
+                )
+                depth_captured = True
+            if n <= -13.0:
+                seg = 3
+                if not portal_reported:
+                    msg = (
+                        f"`tower` and `pilot-a` (`A1`) from `pilot-b` (`A2`): "
+                        f"Clear of South Portal at `[{n:.2f}, {e:.2f}, {h:.2f}]` (`sim_time = {t:.2f} s`), "
+                        f"speed `{spd3d:.2f} m/s`. Proceeding on wind-compensated final approach to `[-24.0, 0.0]`."
+                    )
+                    subprocess.run(
+                        ["forge", "issue", "comment", "3", "-R", "world/tower", "-b", msg],
+                        check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
+                    )
+                    portal_reported = True
+
+        dist_goal = math.hypot(-24.0 - n, 0.0 - e)
+        if seg == 3:
+            if dist_goal <= 0.48 and h <= 1.00 and math.hypot(vn, ve) <= 0.35:
+                seg = 4
+
+        dt = 0.5
+        if seg == 1 and e > 3.5:
+            dt = 0.25
+        elif seg == 2 and n > -4.0:
+            dt = 0.25
+        elif seg in (3, 4) and dist_goal < 3.0:
+            dt = 0.25
+
+        if seg == 4:
+            line = (
+                f"t={t:5.2f}s seg=4(LAND) pos=[{n:6.2f}, {e:6.2f}, {h:4.2f}] "
+                f"vel=[{vn:5.2f}, {ve:5.2f}, {vu:5.2f}] dist_goal={dist_goal:4.2f}m"
+            )
+            print(line, flush=True)
+            log_lines.append(line)
+            res = json.loads(subprocess.check_output(
+                ["ht-role", "fly", "A2", "land", "--step-seconds", f"{dt:.2f}"],
+                text=True,
+            ))
+            if res.get("phase") != "flying":
+                print("FINAL_PHASE:", res, flush=True)
+                break
+            continue
+
+        if seg == 1:
+            # Eastbound along north = 0.0 toward east = +9.0
+            n_err = 0.0 - n
+            trim_n = clamp(trim_n + 0.35 * n_err * dt, -1.5, 1.5)
+            vn_des = clamp(1.75 * n_err - 0.30 * vn + trim_n, -2.5, 2.5)
+
+            d_east = max(0.0, 9.0 - e)
+            v_east = min(6.1, 1.08 * d_east + 0.30)
+            if e >= 9.0:
+                v_east = 1.4 * (9.0 - e)
+            ve_des = v_east + trim_e
+            vu_cmd = clamp(1.35 * (7.5 - h) - 0.25 * vu, -2.0, 2.0)
+
+        elif seg == 2:
+            # Southbound through South Portal along east = +9.0 to north = -13.2
+            e_err = 9.0 - e
+            trim_e = clamp(trim_e + 0.40 * e_err * dt, -1.5, 1.8)
+            ve_des = clamp(1.80 * e_err - 0.32 * ve + trim_e, -2.5, 2.5)
+
+            vn_des = -5.7 + trim_n
+            vu_cmd = clamp(1.35 * (7.5 - h) - 0.25 * vu, -2.0, 2.0)
+
+        else:
+            # Seg 3: Open Southern Basin wind-compensated final alignment & descent to (-24.0, 0.0, 0.88)
+            dn = -24.0 - n
+            de = 0.0 - e
+            if dist_goal < 3.5:
+                trim_n = clamp(trim_n + 0.40 * dn * dt, -1.6, 1.6)
+                trim_e = clamp(trim_e + 0.45 * de * dt, -1.6, 2.0)
+
+            if dist_goal > 2.5:
+                v_mag = min(5.8, 1.05 * dist_goal)
+                vn_des = (dn / dist_goal) * v_mag + trim_n
+                ve_des = (de / dist_goal) * v_mag + trim_e
+            else:
+                vn_des = clamp(1.45 * dn - 0.35 * vn + trim_n, -3.0, 3.0)
+                ve_des = clamp(1.45 * de - 0.35 * ve + trim_e, -3.0, 3.0)
+
+            z_target = clamp(0.88 + 0.48 * dist_goal, 0.88, 7.5)
+            # Hold height >= 1.3m until horizontal error < 0.75m
+            if dist_goal > 0.75:
+                z_target = max(z_target, 1.35)
+            vu_cmd = clamp(1.25 * (z_target - h) - 0.25 * vu, -1.25, 2.0)
+
+        line = (
+            f"t={t:5.2f}s seg={seg} pos=[{n:6.2f}, {e:6.2f}, {h:4.2f}] "
+            f"vel=[{vn:5.2f}, {ve:5.2f}, {vu:5.2f}] spd={spd3d:4.2f} "
+            f"min_lidar={min_obs:4.1f}m -> cmd=[{vn_des:5.2f}, {ve_des:5.2f}, {vu_cmd:5.2f}]"
+        )
+        print(line, flush=True)
+        log_lines.append(line)
+
+        res = send_vel(vn_des, ve_des, vu_cmd, step_s=dt, dur_s=2.0)
+        if res.get("phase") != "flying":
+            print("FINAL_PHASE:", res, flush=True)
+            break
+
+    with open("/tmp/phase3_log.txt", "w") as f:
+        f.write("\n".join(log_lines) + "\n")
+
+
+if __name__ == "__main__":
+    main()

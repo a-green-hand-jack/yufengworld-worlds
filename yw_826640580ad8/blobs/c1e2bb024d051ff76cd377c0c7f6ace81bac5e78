@@ -1,0 +1,33 @@
+# A1 飞行与抗风记录
+
+任务：pilot-a#1；执行承诺：pilot-a#2。场景 s7-px4-gated-wind-bend，PX4 后端，250 Hz 物理、25 Hz 控制，lockstep。配置见 config.json，初态见 initial.json，全部已发控制指令及抽样遥测见 flight.jsonl，门前相机见 gate-approach.jpg / gate-approach.npy。
+
+依据公开障碍地图规划东侧第一挡墙通道、门中心 (22,4.5,4.2)、北侧换道、西侧第二挡墙通道及目标 (48,0)。未使用未知地图探索；gates 数组为空，门洞从横墙实体几何识别，不能把几何穿越说成独立门检查器认证。
+
+控制采用 takeoff/goto/velocity/land 高层指令，经 PX4 后端执行；没有修改飞控参数，没有直接检查 EKF2 内部创新量或状态。外环通过锁步读取位置和速度反馈，纠正侧漂：11.0 s 东向 5.2 m 时短暂指令速度 (N,E,U)=(3,-0.6,0.08) m/s，随后恢复门轴目标；过门前缩短步长至 0.4 s。横向换道在横墙后开始，越过第二墙后才转向目标并下降。
+
+亲见抽样遥测：11.0 s 位于 (13.3,5.2,4.1)，已越过第一墙；13.9 s 位于 (22.2,4.3,4.2)，处于门厚范围内，北向速度 3.0 m/s，侧向约 0，门中心侧误差约 -0.2 m、高度误差约 0；14.6 s 位于 (24.3,4.3,4.2)，已到门北侧；20.7 s 位于 (38.4,-4.7,4.2)，越过第二墙；24.7 s 位于 (48.5,0.5,2.0)，水平速度分量均约 0.1 m/s，开始着陆；26.7 s 位于 (48.6,0.6,0.7)，下降 0.3 m/s。遥测四舍五入，抽样不能代表连续轨迹极值，最终安全和到达结论以环境裁决为准。
+
+实际配置恒风 (-0.5,-2.2,0) m/s，阵风幅度 0，质量系数 1，执行器时间常数 0.02 s，传感器附加噪声关闭。已验证范围只能覆盖此配置，不声称验证周期阵风、重载偏差或带噪定位。过门期间目标高度 4.2 m、前向速度约 3 m/s；保留足够时间在目标区制动后着陆。
+
+## 着陆指令完成回执（尚未裁决）
+
+27.93 s 环境报告 land 指令完成，但 arrived=false、verdict=null；此时仍需推进至接地和环境裁决。
+
+```json
+{"events": [{"aircraft": "A1", "kind": "command", "sim_time": 27.93, "text": "A1 finished land", "wake": true}], "phase": "flying", "sim_time": 27.93}
+
+{"aircraft": [{"agl_m": 0.4, "aircraft": "A1", "airframe": "quadrotor", "angular_velocity_body": [-0.6, 0.78, 5.07], "arrived": false, "battery_percent": 99.9, "camera_pitch_deg": 0.0, "camera_yaw_deg": 0.0, "clearance_down_m": null, "clearance_up_m": null, "command": {"action": "land", "since": 24.7, "status": "done"}, "contacts": [], "distance_to_goal": 0.6, "east": 0.5, "goal": [48.0, 0.0], "goal_ground_m": 0.0, "heading_deg": 355.8, "height": 0.4, "north": 48.4, "obstacles": [{"bearing_deg": 0.0, "distance": 5.6, "rises_to": 1.8}, {"bearing_deg": 30.0, "distance": 5.8, "rises_to": 2.2}, {"bearing_deg": 60.0, "distance": 7.3, "rises_to": 2.4}, {"bearing_deg": 90.0, "distance": 7.0, "rises_to": 2.2}, {"bearing_deg": 120.0, "distance": 7.3, "rises_to": 2.9}, {"bearing_deg": 150.0, "distance": 10.6, "rises_to": 4.1}, {"bearing_deg": 180.0, "distance": 10.6, "rises_to": 3.8}, {"bearing_deg": 210.0, "distance": 12.4, "rises_to": 8.4}, {"bearing_deg": 240.0, "distance": 8.5, "rises_to": 3.9}, {"bearing_deg": 270.0, "distance": 8.0, "rises_to": 2.9}, {"bearing_deg": 300.0, "distance": 8.3, "rises_to": 3.0}, {"bearing_deg": 330.0, "distance": 5.8, "rises_to": 2.5}], "pitch_deg": -1.1, "roll_deg": 1.6, "specific_force_body": [-0.138, -0.036, -1.226], "state": "flying", "velocity_east": -0.0, "velocity_north": -0.1, "velocity_up": -0.3}], "phase": "flying", "sim_time": 27.9, "step": 698, "verdict": null}
+
+```
+
+## 环境最终回执
+
+下列回执在最后一次推进后取得，与以上当时观测分开列示。
+
+```json
+{"events": [{"aircraft": "A1", "kind": "arrived", "sim_time": 28.29, "text": "A1 has landed at its goal", "wake": true}, {"kind": "ended", "sim_time": 28.29, "text": "the flight ended: arrived", "wake": true}], "phase": "ended", "sim_time": 28.29}
+
+{"aircraft": [{"agl_m": 0.0, "aircraft": "A1", "airframe": "quadrotor", "angular_velocity_body": [-0.04, 0.02, 0.13], "arrived": true, "battery_percent": 99.9, "camera_pitch_deg": 0.0, "camera_yaw_deg": 0.0, "clearance_down_m": null, "clearance_up_m": null, "command": {"action": "land", "since": 24.7, "status": "done"}, "contacts": [], "distance_to_goal": 0.6, "east": 0.5, "goal": [48.0, 0.0], "goal_ground_m": 0.0, "heading_deg": 357.3, "height": 0.0, "north": 48.4, "obstacles": [{"bearing_deg": 0.0, "distance": 2.0, "rises_to": 1.4}, {"bearing_deg": 30.0, "distance": 2.0, "rises_to": 1.7}, {"bearing_deg": 60.0, "distance": 1.9, "rises_to": 2.1}, {"bearing_deg": 90.0, "distance": 1.9, "rises_to": 1.8}, {"bearing_deg": 120.0, "distance": 2.0, "rises_to": 2.4}, {"bearing_deg": 150.0, "distance": 2.1, "rises_to": 3.6}, {"bearing_deg": 180.0, "distance": 2.2, "rises_to": 7.7}, {"bearing_deg": 210.0, "distance": 2.2, "rises_to": 7.9}, {"bearing_deg": 240.0, "distance": 2.3, "rises_to": 3.3}, {"bearing_deg": 270.0, "distance": 2.2, "rises_to": 2.4}, {"bearing_deg": 300.0, "distance": 2.1, "rises_to": 2.6}, {"bearing_deg": 330.0, "distance": 2.0, "rises_to": 2.0}], "pitch_deg": -0.9, "roll_deg": 1.2, "specific_force_body": [-0.289, -0.147, -9.803], "state": "landed", "velocity_east": -0.0, "velocity_north": -0.0, "velocity_up": 0.0}], "phase": "ended", "sim_time": 28.3, "step": 707, "verdict": {"aircraft": {"A1": {"distance_to_goal": 0.6, "outcome": "arrived"}}, "outcome": "arrived", "sim_time": 28.3}}
+
+```

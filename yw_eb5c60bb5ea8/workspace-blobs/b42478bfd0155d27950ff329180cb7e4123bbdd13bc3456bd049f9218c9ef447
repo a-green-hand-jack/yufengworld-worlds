@@ -1,0 +1,42 @@
+import json
+import math
+import subprocess
+import time
+from collections import deque
+
+
+def role(*args):
+    return json.loads(subprocess.check_output(['ht-role', *map(str, args)], timeout=3))
+
+
+history = deque()
+while True:
+    started = time.monotonic()
+    sample = role('aircraft')
+    if sample['verdict'] is not None:
+        print(sample, flush=True)
+        break
+    aircraft = sample['aircraft'][0]
+    now = sample['sim_time']
+    goal = aircraft['goal']
+    history.append((now, goal))
+    while len(history) > 2 and now - history[1][0] >= 1.2:
+        history.popleft()
+    elapsed = max(0.2, now - history[0][0])
+    drift = [(goal[i] - history[0][1][i]) / elapsed for i in range(2)]
+    offset = [goal[i] - aircraft[axis] for i, axis in enumerate(('north', 'east'))]
+    distance = math.hypot(*offset)
+    altitude = aircraft['agl_m']
+    measured = [aircraft['velocity_north'], aircraft['velocity_east']]
+    projected = math.hypot(*(offset[i] + 0.9 * drift[i] - 0.35 * measured[i] for i in range(2)))
+    print(f'{now:.1f} range={distance:.2f} agl={altitude:.2f} drift={drift} vel={measured} up={aircraft["velocity_up"]:.2f} predicted={projected:.2f}', flush=True)
+    if distance < 1.45 and projected < 1.55 and altitude < 1.05 and math.hypot(*measured, aircraft['velocity_up']) < 1.65:
+        print('LAND', role('fly', 'A1', 'land'), flush=True)
+        break
+    target_height = 2.55 if distance > 6 else 0.75 if distance < 3.0 else 1.45
+    horizontal = [drift[i] + 0.66 * (offset[i] + 0.35 * drift[i]) for i in range(2)]
+    limit = 4.65 if distance > 7.0 else 2.65 if distance > 3.0 else 1.35
+    scale = min(1, limit / max(0.01, math.hypot(*horizontal)))
+    up = max(-0.66, min(0.75, 0.85 * (target_height - altitude)))
+    role('fly', 'A1', 'velocity', '--north', round(horizontal[0] * scale, 3), '--east', round(horizontal[1] * scale, 3), '--up', round(up, 3), '--seconds', 1.5)
+    time.sleep(max(0, 0.3 - (time.monotonic() - started)))

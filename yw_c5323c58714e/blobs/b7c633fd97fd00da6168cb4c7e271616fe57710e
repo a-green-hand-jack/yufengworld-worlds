@@ -1,0 +1,50 @@
+import subprocess,json,time,math,numpy as np
+from pathlib import Path
+log=open('/hutian/repo/flight.jsonl','a',buffering=1)
+def cli(*args):
+ p=subprocess.run(['/opt/hutian/venv/bin/python','/hutian/repo/role.py',*map(str,args)],capture_output=True,text=True)
+ if p.returncode: raise RuntimeError(p.stderr+p.stdout)
+ return json.loads(p.stdout)
+def go(n,e,s=3.2):
+ r=cli('fly','A1','goto','--north',n,'--east',e,'--height',5,'--speed',s)
+ log.write(json.dumps({'command':[n,e,s],'response':r})+'\n')
+target=(21.,4.); stage='pre'; count=2; wall=24.8; go(*target,3.5)
+while True:
+ a=cli('aircraft');log.write(json.dumps(a)+'\n')
+ if a.get('verdict') or a['phase']!='flying': print('HUTIAN_WAKE: '+json.dumps(a),flush=True);break
+ q=a['aircraft'][0];n=q['north'];e=q['east'];h=q['height']
+ print(json.dumps({'t':a['sim_time'],'n':n,'e':e,'h':h,'stage':stage,'target':target}),flush=True)
+ if stage=='land':
+  if q['state']=='landed': print('HUTIAN_WAKE: landing observed',flush=True);break
+  time.sleep(.3);continue
+ if math.hypot(n-target[0],e-target[1])<1.0:
+  if stage=='pre':
+   target=(wall+3.2,target[1]);stage='cross';go(*target)
+  elif stage=='goal':
+   if math.hypot(q['velocity_north'],q['velocity_east'])<.65:
+    cli('fly','A1','land');stage='land'
+  elif stage=='cross':
+   if count>=4:
+    target=(66.,0.);stage='goal';go(*target,2.8)
+   else: stage='sense'
+ if stage=='sense':
+  yaw=(360-q['heading_deg']+180)%360-180
+  yaw=max(-90,min(90,yaw))
+  cli('camera','A1','--yaw',yaw,'--pitch',max(-20,min(20,-q['pitch_deg'])),'--depth','/hutian/repo/live.npy')
+  d=np.load('/hutian/repo/live.npy'); z=np.median(d[65:135:5,:],axis=0)
+  u=np.arange(640);ang=math.radians(q['heading_deg']+yaw)
+  nn=n+.25+z*math.cos(ang)-(u-320)/320*z*math.sin(ang)
+  ee=e+z*math.sin(ang)+(u-320)/320*z*math.cos(ang)
+  mask=(z>1)&(nn>n+4)&(nn<n+25)&(abs(ee)<7.5)
+  bins=np.arange(math.floor(n+4),math.ceil(n+25),.5)
+  hist,edges=np.histogram(nn[mask],bins)
+  if len(hist) and max(hist)>18:
+   ix=int(np.argmax(hist)); cand=(edges[ix]+edges[ix+1])/2
+   good=mask&(abs(nn-cand)<.8)
+   es=ee[good];wall=float(np.median(nn[good]));side=-4.0 if float(np.mean(es))>0 else 4.0
+   log.write(json.dumps({'wall':wall,'extent':[float(min(es)),float(max(es))],'side':side})+'\n')
+   count+=1;target=(wall-3.5,side);stage='pre';go(*target)
+   print('HUTIAN_WAKE: sensed wall '+str(wall)+' gap '+str(side),flush=True)
+  else:
+   print('no wall detected '+str(hist.tolist()),flush=True)
+ time.sleep(.25)

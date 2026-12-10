@@ -1,0 +1,40 @@
+import json, math, subprocess, sys
+from pathlib import Path
+
+LOG = Path('/hutian/repo/flight-records/telemetry.jsonl')
+
+def cli(*args):
+    p = subprocess.run(['ht-role', *map(str,args)], capture_output=True, text=True, check=True)
+    return json.loads(p.stdout)
+
+def observe():
+    s = cli('aircraft')
+    with LOG.open('a') as f:
+        f.write(json.dumps({'type':'telemetry', **s})+'\n')
+    return s
+
+def velocity(n,e,u,dt=.2):
+    result=cli('fly','A1','velocity','--north',n,'--east',e,'--up',u,'--seconds',1,'--step-seconds',dt)
+    with LOG.open('a') as f:
+        f.write(json.dumps({'type':'control','velocity':[n,e,u],'dt':dt,'result':result})+'\n')
+    return result
+
+def clip(x,a,b): return min(b,max(a,x))
+
+if __name__=='__main__':
+    while True:
+        s=observe()
+        if s.get('phase')!='flying' or s.get('verdict'):
+            print(json.dumps(s),flush=True);break
+        a=s['aircraft'][0]; t=s['sim_time']
+        dn=a['goal'][0]-a['north']; de=a['goal'][1]-a['east']; d=math.hypot(dn,de)
+        if d<5 or t>=16:
+            print('HUTIAN_WAKE: approach reached '+json.dumps(s),flush=True);break
+        vn=.5+.8*dn; ve=.8*de
+        scale=min(1,4.0/math.hypot(vn,ve)); vn*=scale; ve*=scale
+        vu=clip(1.2*(3.0-a['height']),-.7,1.0)
+        if int(t*5)%5==0:
+            print(json.dumps({'t':t,'n':a['north'],'e':a['east'],'h':a['height'],'goal':a['goal'],'v':[a['velocity_north'],a['velocity_east'],a['velocity_up']],'d':d}),flush=True)
+        r=velocity(vn,ve,vu)
+        if r.get('phase')!='flying':
+            print(json.dumps(r),flush=True);break

@@ -1,0 +1,71 @@
+import argparse, json, math, subprocess, time, os, urllib.request
+from pathlib import Path
+p=argparse.ArgumentParser(); p.add_argument('phase',choices=['buffer','hold','cross','land','mission']); a=p.parse_args()
+log=Path('/hutian/repo/flight-observations.jsonl')
+base=subprocess.check_output(['ht-resource','url','airspace'],text=True).strip().rstrip('/')
+opener=urllib.request.build_opener(urllib.request.ProxyHandler({}))
+def run(*args):
+ if args[0]=='aircraft': path='/member/status'; body=None
+ elif args[0]=='step': path='/member/step'; body={'seconds':float(args[2])}
+ elif args[0]=='fly':
+  path='/member/command'; body={'aircraft':args[1],'action':args[2]}
+  for i in range(3,len(args),2): body[args[i][2:].replace('-','_')]=float(args[i+1])
+ else: raise ValueError(args)
+ request=urllib.request.Request(base+path,data=None if body is None else json.dumps(body).encode(),headers={'Authorization':'Bearer '+os.environ.get('HT_RESOURCE_TOKEN',''),'Content-Type':'application/json'})
+ with opener.open(request,timeout=90) as response:return json.load(response)
+
+def state():
+ s=run('aircraft'); ac=s['aircraft'][0]
+ with log.open('a') as f:f.write(json.dumps(s)+'\n')
+ v=math.sqrt(sum(ac.get(k,0)**2 for k in ['velocity_north','velocity_east','velocity_up']))
+ print(json.dumps({'t':s['sim_time'],'N':ac['north'],'E':ac['east'],'H':ac['height'],'v':round(v,2),'phase':s['phase']}),flush=True)
+ if s['verdict'] is not None: print('VERDICT '+json.dumps(s),flush=True); raise SystemExit()
+ if v>8.2 or ac['height']>11.1: raise RuntimeError('flight margin exceeded')
+ return s,ac
+def step():
+ print(json.dumps(run('step','--seconds','1')),flush=True)
+def leg(n,e,h,speed):
+ print('LEG '+json.dumps([n,e,h,speed]),flush=True)
+ run('fly','A1','goto','--north',str(n),'--east',str(e),'--height',str(h),'--speed',str(speed))
+ for i in range(100):
+  s,ac=state(); d=math.hypot(ac['north']-n,ac['east']-e)
+  v=math.hypot(ac['velocity_north'],ac['velocity_east'])
+  if d<0.65 and abs(ac['height']-h)<0.35 and v<0.9:
+   print('REACHED '+json.dumps({'t':s['sim_time'],'target':[n,e,h],'distance':d,'v':v}),flush=True);return
+  step()
+ raise RuntimeError('leg did not converge')
+def crossing():
+ leg(0,-9,7.5,4.5)
+ leg(15,-9,7.5,4.5)
+ s,ac=state()
+ Path('/hutian/repo/north-clear.json').write_text(json.dumps(s))
+ print('HUTIAN_WAKE: A1 north mouth CLEAR '+json.dumps(s),flush=True)
+def landing():
+ leg(24,0,7.5,5)
+ # Require an additional stable alignment observation before committing descent.
+ step()
+ s,ac=state()
+ if math.hypot(ac['north']-24,ac['east'])>0.8 or math.hypot(ac['velocity_north'],ac['velocity_east'])>0.7:
+  leg(24,0,7.5,2)
+ run('fly','A1','land')
+ for i in range(50):
+  s,ac=state()
+  if ac['arrived']:return
+  step()
+ raise RuntimeError('landing did not complete')
+if a.phase=='buffer':
+ leg(-15,9,7.5,4.5)
+ leg(0,9,7.5,4)
+elif a.phase in ('hold','mission'):
+ run('fly','A1','goto','--north','0','--east','9','--height','7.5','--speed','2')
+ while True:
+  s,ac=state()
+  if Path('/hutian/repo/A1-crossing-cleared').exists():break
+  if s['sim_time']>=22:raise RuntimeError('holding review at t22: crossing remains uncleared')
+  step()
+ if a.phase=='mission':
+  crossing()
+  landing()
+elif a.phase=='cross':crossing()
+elif a.phase=='land':landing()
+print('HUTIAN_WAKE: A1 '+a.phase+' phase completed',flush=True)

@@ -1,0 +1,140 @@
+import urllib.request
+import json
+import os
+import sys
+import numpy as np
+
+opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+auth_header = {
+    'Authorization': 'Bearer ' + os.environ.get('HT_RESOURCE_TOKEN', ''),
+    'Content-Type': 'application/json'
+}
+
+def send_cmd(body):
+    data = json.dumps(body).encode()
+    req = urllib.request.Request(
+        'http://172.17.0.1:38359/r/airspace/member/command',
+        data=data,
+        headers=auth_header
+    )
+    try:
+        with opener.open(req) as resp:
+            return json.loads(resp.read())
+    except urllib.error.HTTPError as e:
+        err_msg = e.read().decode('utf-8', 'replace')
+        print(f"send_cmd HTTPError {e.code}: {err_msg}", file=sys.stderr)
+        raise
+
+def step(s):
+    data = json.dumps({'seconds': s}).encode()
+    req = urllib.request.Request(
+        'http://172.17.0.1:38359/r/airspace/member/step',
+        data=data,
+        headers=auth_header
+    )
+    try:
+        with opener.open(req) as resp:
+            return json.loads(resp.read())
+    except urllib.error.HTTPError as e:
+        err_msg = e.read().decode('utf-8', 'replace')
+        print(f"step HTTPError {e.code}: {err_msg}", file=sys.stderr)
+        raise
+
+def get_status():
+    req = urllib.request.Request(
+        'http://172.17.0.1:38359/r/airspace/member/status',
+        headers=auth_header
+    )
+    with opener.open(req) as resp:
+        return json.loads(resp.read())
+
+def barge_vel(t):
+    vn = 0.5395 + 0.4096 * np.cos(0.3567 * t - 0.072)
+    ve = 0.2217 - 0.9090 * np.sin(0.3484 * t)
+    return float(vn), float(ve)
+
+st = get_status()
+print(f"Starting land_barge.py at sim_time={st['sim_time']:.2f}")
+ac = st['aircraft'][0]
+print(f"A1: pos=({ac['north']:.3f}, {ac['east']:.3f}, {ac['height']:.3f}), goal=({ac['goal'][0]:.3f}, {ac['goal'][1]:.3f}), dist={ac['distance_to_goal']:.3f}")
+
+# Phase 1: Descend gently to 0.45m while tracking goal up to t=25.8s
+# Target touchdown window is t in [25.8, 26.5]
+t_touchdown_window = 25.8
+dt_step = 0.05  # finer control at 20 Hz
+
+while True:
+    st = get_status()
+    t = st['sim_time']
+    ac = st['aircraft'][0]
+    g = ac['goal']
+    
+    if st.get('verdict') is not None or ac.get('arrived'):
+        print(f"Terminal condition reached early! verdict={st.get('verdict')}, arrived={ac.get('arrived')}")
+        break
+    
+    if t >= t_touchdown_window:
+        print(f"Reached touchdown window at t={t:.2f}s! Dist to goal: {ac['distance_to_goal']:.3f}m, Height: {ac['height']:.3f}m, AGL: {ac['agl_m']}m")
+        break
+        
+    vn_b, ve_b = barge_vel(t)
+    vb_tot = float(np.hypot(vn_b, ve_b))
+    
+    err_n = g[0] - ac['north']
+    err_e = g[1] - ac['east']
+    err_dist = float(np.hypot(err_n, err_e))
+    
+    # Lead compensation and position feedback
+    t_lead = 0.8
+    kp = 0.6
+    cmd_n = float(g[0] + vn_b * t_lead + kp * err_n)
+    cmd_e = float(g[1] + ve_b * t_lead + kp * err_e)
+    
+    # Height schedule: ramp smoothly from 1.0m to 0.45m by t=25.5
+    # Current t is ~22.3
+    h_progress = min(1.0, max(0.0, (t - 22.3) / (25.5 - 22.3)))
+    target_h = float(1.0 - h_progress * (1.0 - 0.45))
+    
+    cmd_speed = float(np.clip(vb_tot + 1.2 * err_dist, 0.8, 3.0))
+    
+    send_cmd({
+        'aircraft': 'A1',
+        'action': 'goto',
+        'north': cmd_n,
+        'east': cmd_e,
+        'height': target_h,
+        'speed': cmd_speed
+    })
+    
+    res = step(dt_step)
+    if res.get('events'):
+        print(f"t={t:.2f} events: {res.get('events')}")
+
+# Check state before landing
+st = get_status()
+ac = st['aircraft'][0]
+print(f"Pre-landing check at t={st['sim_time']:.2f}:")
+print(f"A1: pos=({ac['north']:.3f}, {ac['east']:.3f}, {ac['height']:.3f}), goal=({ac['goal'][0]:.3f}, {ac['goal'][1]:.3f}), dist={ac['distance_to_goal']:.3f}m")
+print(f"A1 vel: ({ac['velocity_north']:.3f}, {ac['velocity_east']:.3f}, {ac['velocity_up']:.3f}), state={ac['state']}")
+
+# Phase 2: Command land!
+print("Issuing 'land' action to A1...")
+cmd_res = send_cmd({'aircraft': 'A1', 'action': 'land'})
+print("send_cmd land result:", cmd_res)
+
+# Phase 3: Step simulation while monitoring landing progress
+for step_idx in range(60):  # up to 3.0 seconds
+    res = step(0.05)
+    st = get_status()
+    ac = st['aircraft'][0]
+    t = st['sim_time']
+    events = res.get('events', [])
+    print(f"t={t:.2f}: state={ac['state']}, H={ac['height']:.3f}, agl={ac['agl_m']}, dist={ac['distance_to_goal']:.3f}, arrived={ac['arrived']}, contacts={len(ac['contacts'])}")
+    if events:
+        print(f"Events at t={t:.2f}: {events}")
+    if ac.get('arrived') or ac.get('state') == 'landed' or st.get('verdict') is not None:
+        print(f"SUCCESS/TERMINAL! arrived={ac.get('arrived')}, state={ac.get('state')}, verdict={st.get('verdict')}")
+        break
+
+print("Final status:")
+print(json.dumps(get_status(), indent=2))

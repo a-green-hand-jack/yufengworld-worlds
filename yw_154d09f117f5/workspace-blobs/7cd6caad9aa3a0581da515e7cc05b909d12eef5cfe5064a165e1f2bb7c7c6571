@@ -1,0 +1,10 @@
+## Commitment: pilot-a Flight Delivery for A1
+
+### Objective
+Fly aircraft A1 from South holding area (start: north=-19.0, east=0.0) through the central narrow throat to North target area (goal: north=19.0, east=0.0) and achieve precise landing within goal radius 2.0m, under strict height limit (7.5m), speed limit (8.0m/s), and time limit (56.0s).
+
+### Standards & Constraints
+1. Safe Trajectory: Avoid outer walls and central partition blocks (including west obstacle [-15.0, -1.4], east obstacle [7.4, 15.0], and protrusion [-1.4, 0.8] between north=[-2.2, 2.2]). Navigate safely through throat around east=4.1.
+2. Anti-collision & Cooperation: Cooperate with pilot-b (B1) for dynamic concurrent entry and anti-collision staggering/sequencing, maintaining safe separation.
+3. Envelope Limits: Max height <= 7.5m, max speed <= 8.0m/s, terminal landing speed <= 2.5m/s inside goal radius <= 2.0m.
+4. Total Time Limit: Complete mission within 56.0s lockstep simulation time.

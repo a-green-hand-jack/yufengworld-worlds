@@ -1,0 +1,226 @@
+"""Closed-loop corridor navigator for A1: depth-camera occupancy mapping + A* replanning + velocity pursuit
+with wind-drift integrator and lidar-sector repulsion.  Lockstep: one command+step per cycle."""
+import heapq, json, math, sys, time
+import numpy as np
+import api
+
+GOAL = np.array([64.0, 0.0])
+RES = 0.5
+N0, N1, E0, E1 = -9.0, 74.0, -15.0, 15.0
+SH = (int((N1 - N0) / RES), int((E1 - E0) / RES))
+DT = 0.25
+CRUISE_H = 4.5
+VMAX = 4.5
+CAM_PITCH = 10.0
+ev = np.zeros(SH, np.float32)          # occupancy evidence
+hyp_err = np.zeros(2)                  # ground-flatness error: [stabilised gimbal, body-fixed gimbal]
+log = open('/hutian/repo/fly/flight_log.jsonl', 'a')
+
+
+def rot(st, use_att):
+    h = math.radians(st['heading_deg'])
+    th = math.radians(st['pitch_deg']) if use_att else 0.0
+    ph = math.radians(st['roll_deg']) if use_att else 0.0
+    cz, sz, cy, sy, cx, sx = math.cos(h), math.sin(h), math.cos(th), math.sin(th), math.cos(ph), math.sin(ph)
+    Rz = np.array([[cz, -sz, 0], [sz, cz, 0], [0, 0, 1]])
+    Ry = np.array([[cy, 0, sy], [0, 1, 0], [-sy, 0, cy]])
+    Rx = np.array([[1, 0, 0], [0, cx, -sx], [0, sx, cx]])
+    return Rz @ Ry @ Rx
+
+
+def cam_points(d, st, gp, gy, stride=2):
+    """body-FRD points of the valid depth pixels, plus their image rows."""
+    v, u = np.mgrid[0:d.shape[0]:stride, 0:d.shape[1]:stride]
+    z = d[::stride, ::stride]
+    ok = (z > 0.4) & (z < 38.0)
+    z = z[ok]
+    f = np.stack([z, (u[ok] - api.CX) / api.FX * z, (v[ok] - api.CY) / api.FX * z], axis=1)   # fwd,right,down
+    p, y = math.radians(gp), math.radians(gy)
+    Ry = np.array([[math.cos(p), 0, math.sin(p)], [0, 1, 0], [-math.sin(p), 0, math.cos(p)]])
+    Rz = np.array([[math.cos(y), -math.sin(y), 0], [math.sin(y), math.cos(y), 0], [0, 0, 1]])
+    return f @ (Rz @ Ry).T, v[ok]
+
+
+def sense(st):
+    """Scan three gimbal yaws, update the evidence grid (clear seen-through cells, add wall hits)."""
+    global ev
+    pos = np.array([st['north'], st['east']])
+    walls = []
+    for gy in (-90.0, 0.0, 90.0):
+        g = api.gimbal(pitch=CAM_PITCH, yaw=gy)
+        d = api.depth()
+        b, rows = cam_points(d, st, g.get('camera_pitch_deg', CAM_PITCH), g.get('camera_yaw_deg', gy))
+        wA = b @ rot(st, False).T
+        wB = b @ rot(st, True).T
+        hA = st['height'] - wA[:, 2]; hB = st['height'] - wB[:, 2]
+        gnd = (hA < 1.0) & (hB < 1.0)
+        if gnd.sum() > 300:
+            hyp_err[0] += abs(np.median(hA[gnd])); hyp_err[1] += abs(np.median(hB[gnd]))
+        w, h = (wB, hB) if hyp_err[1] < hyp_err[0] else (wA, hA)
+        keep = (h > 1.3) & (h < 16.0)
+        walls.append(w[keep, :2])
+    w = np.concatenate(walls)
+    if len(w) < 50:
+        return
+    rng = np.hypot(w[:, 0], w[:, 1]); brg = np.arctan2(w[:, 1], w[:, 0])
+    # per-bearing minimum range (robust) -> clear cells seen through
+    nb = 720
+    bi = ((brg + math.pi) / (2 * math.pi) * nb).astype(int) % nb
+    order = np.argsort(rng)
+    rmin = np.full(nb, np.nan)
+    cnt = np.bincount(bi, minlength=nb)
+    srt_b = bi[order]; srt_r = rng[order]
+    # 5th percentile per bin
+    idx = np.argsort(srt_b, kind='stable')
+    sb = srt_b[idx]; sr = srt_r[idx]
+    starts = np.searchsorted(sb, np.arange(nb))
+    for k in np.nonzero(cnt >= 20)[0]:
+        rmin[k] = sr[starts[k] + int(0.05 * cnt[k])]
+    cn = N0 + (np.arange(SH[0]) + 0.5) * RES; ce = E0 + (np.arange(SH[1]) + 0.5) * RES
+    dn = cn[:, None] - pos[0]; de = ce[None, :] - pos[1]
+    cr = np.hypot(dn, de); cb = ((np.arctan2(de, dn) + math.pi) / (2 * math.pi) * nb).astype(int) % nb
+    rm = rmin[cb]
+    clear = np.isfinite(rm) & (cr < rm - 1.0 - 0.08 * rm) & (cr < 30.0)
+    ev[clear] = np.maximum(ev[clear] - 1.0, 0.0)
+    ni = np.floor((pos[0] + w[:, 0] - N0) / RES).astype(int); ei = np.floor((pos[1] + w[:, 1] - E0) / RES).astype(int)
+    ok = (ni >= 0) & (ni < SH[0]) & (ei >= 0) & (ei < SH[1])
+    c = np.zeros(SH, np.int32); np.add.at(c, (ni[ok], ei[ok]), 1)
+    ev[c >= 6] = np.minimum(ev[c >= 6] + 1.0, 4.0)
+
+
+def dist_field(occ):
+    d = np.where(occ, 0.0, 99.0).astype(np.float32)
+    d[0, :] = d[-1, :] = d[:, 0] = d[:, -1] = 0.0
+    for _ in range(12):
+        p = np.pad(d, 1, constant_values=99.0)
+        d = np.minimum.reduce([d, p[:-2, 1:-1] + 1, p[2:, 1:-1] + 1, p[1:-1, :-2] + 1, p[1:-1, 2:] + 1,
+                               p[:-2, :-2] + 1.414, p[:-2, 2:] + 1.414, p[2:, :-2] + 1.414, p[2:, 2:] + 1.414])
+    return d * RES
+
+
+def cell(p):
+    return (min(max(int((p[0] - N0) / RES), 0), SH[0] - 1), min(max(int((p[1] - E0) / RES), 0), SH[1] - 1))
+
+
+def astar(df, start, goal, hard):
+    s, g = cell(start), cell(goal)
+    open_ = [(0.0, s)]; came = {}; gs = {s: 0.0}
+    nb = [(1, 0, 1.0), (-1, 0, 1.0), (0, 1, 1.0), (0, -1, 1.0), (1, 1, 1.414), (1, -1, 1.414), (-1, 1, 1.414), (-1, -1, 1.414)]
+    d0 = df[s]
+    while open_:
+        f, c = heapq.heappop(open_)
+        if c == g:
+            path = [c]
+            while c in came:
+                c = came[c]; path.append(c)
+            return [np.array([N0 + (i + 0.5) * RES, E0 + (j + 0.5) * RES]) for i, j in reversed(path)]
+        if f > gs[c] + math.hypot(c[0] - g[0], c[1] - g[1]) + 1e-6:
+            continue
+        for di, dj, w in nb:
+            n = (c[0] + di, c[1] + dj)
+            if not (0 <= n[0] < SH[0] and 0 <= n[1] < SH[1]):
+                continue
+            dd = df[n]
+            if dd < hard and not (dd > df[c] and df[c] < hard):     # may only climb out of a tight spot
+                continue
+            pen = 1.0 + (5.0 * ((4.5 - dd) / 2.5) ** 2 if dd < 4.5 else 0.0)
+            ng = gs[c] + w * pen
+            if ng < gs.get(n, 1e18):
+                gs[n] = ng; came[n] = c
+                heapq.heappush(open_, (ng + math.hypot(n[0] - g[0], n[1] - g[1]), n))
+    return None
+
+
+def dump_map(pos, path=None):
+    occ = ev >= 1.0
+    out = []
+    pc = {cell(p) for p in (path or [])}
+    for i in range(SH[0] - 1, -1, -2):
+        row = ''
+        for j in range(0, SH[1], 1):
+            row += '#' if (occ[i, j] or occ[max(i - 1, 0), j]) else ('*' if ((i, j) in pc or (i - 1, j) in pc) else ' ')
+        ci = cell(pos)
+        if ci[0] in (i, i - 1):
+            row = row[:ci[1]] + 'A' + row[ci[1] + 1:]
+        out.append('%5.1f|%s|' % (N0 + i * RES, row))
+    return '\n'.join(out)
+
+
+def main(max_time):
+    integ = np.zeros(2); vcmd_prev = np.zeros(2); landing = False; path = None; k = 0
+    while True:
+        st = api.status()
+        t = st['sim_time']
+        if st['verdict'] is not None or st['state'] != 'flying' or st['phase'] != 'flying':
+            print('END', t, st['state'], st['phase'], st['verdict']); break
+        if t >= max_time:
+            print('PAUSE at', t); break
+        pos = np.array([st['north'], st['east']]); vel = np.array([st['velocity_north'], st['velocity_east']])
+        dgoal = float(np.hypot(*(GOAL - pos)))
+        if landing:
+            r = api.step(0.5); k += 1
+            print('landing t=%.1f N%.2f E%.2f H%.2f %s' % (t, pos[0], pos[1], st['height'], r.get('events')))
+            continue
+        sense(st)
+        occ = ev >= 1.0
+        df = dist_field(occ)
+        path = None
+        for hard in (2.0, 1.5, 1.0):
+            path = astar(df, pos, GOAL, hard)
+            if path:
+                break
+        sect = sorted((o['distance'], o['bearing_deg']) for o in st['obstacles'])
+        dmin = sect[0][0] if sect else 99.0
+        if path:
+            # lookahead point
+            L = 3.0; acc = 0.0; tgt = path[-1]
+            for a, b in zip(path[:-1], path[1:]):
+                acc += float(np.hypot(*(b - a)))
+                if acc >= L:
+                    tgt = b; break
+            if dgoal < L:
+                tgt = GOAL
+            dv = tgt - pos; n = float(np.hypot(*dv))
+            vlim = min(VMAX, 1.2 + 1.0 * max(dmin - 1.5, 0.0), 0.9 * dgoal + 0.2)
+            vdes = dv / max(n, 1e-6) * vlim
+        else:
+            vdes = np.zeros(2)
+        # lidar-sector repulsion (safety layer)
+        for dist, brg in sect:
+            if dist < 3.0:
+                b = math.radians(brg); u = np.array([math.cos(b), math.sin(b)])
+                vdes -= u * max(float(vdes @ u), 0.0) * min(1.0, (3.0 - dist) / 1.0)
+                vdes -= u * 1.5 * (3.0 - dist)
+        # slew limit, wind/drift integrator on velocity tracking error
+        dvc = vdes - vcmd_prev; m = float(np.hypot(*dvc)); amax = 4.0 * DT
+        vc = vcmd_prev + (dvc if m <= amax else dvc / m * amax)
+        integ = np.clip(integ + 0.5 * (vcmd_prev - vel) * DT, -2.5, 2.5)
+        vcmd_prev = vc
+        out = vc + integ
+        sp = float(np.hypot(*out))
+        if sp > 6.5:
+            out *= 6.5 / sp
+        tgt_h = CRUISE_H if dgoal > 7.0 else 2.5
+        up = float(np.clip(1.0 * (tgt_h - st['height']), -1.5, 1.5))
+        rec = dict(t=t, n=pos[0], e=pos[1], h=st['height'], vn=vel[0], ve=vel[1], cn=float(out[0]), ce=float(out[1]),
+                   ign=float(integ[0]), ige=float(integ[1]), dmin=dmin, dgoal=dgoal, roll=st['roll_deg'], pitch=st['pitch_deg'],
+                   hyp=[float(hyp_err[0]), float(hyp_err[1])], path=bool(path))
+        log.write(json.dumps(rec) + '\n'); log.flush()
+        if k % 4 == 0:
+            print('t=%.2f N%.2f E%.2f H%.2f v(%.2f,%.2f) cmd(%.2f,%.2f) I(%.2f,%.2f) dmin%.1f@%.0f dgoal%.1f att(%.1f,%.1f) hyp%s path%s' % (
+                t, pos[0], pos[1], st['height'], vel[0], vel[1], out[0], out[1], integ[0], integ[1], dmin, sect[0][1] if sect else -1, dgoal,
+                st['roll_deg'], st['pitch_deg'], np.round(hyp_err, 1), len(path) if path else None))
+        if dgoal < 0.8 and float(np.hypot(*vel)) < 0.8:
+            print('LAND at t=%.2f pos %s' % (t, pos)); api.cmd('land'); landing = True; continue
+        api.cmd('velocity', north=float(out[0]), east=float(out[1]), up=up, seconds=1.0, step_seconds=DT)
+        k += 1
+    st = api.status()
+    np.save('/hutian/repo/fly/ev.npy', ev)
+    print(dump_map(np.array([st['north'], st['east']]), path))
+    return st
+
+
+if __name__ == '__main__':
+    t0 = time.time()
+    main(float(sys.argv[1]) if len(sys.argv) > 1 else 1e9)
+    print('wall', round(time.time() - t0, 1))

@@ -1,0 +1,15 @@
+import json,numpy as np
+rows=[x['data'] for x in map(json.loads,open('flight-records/control.jsonl')) if x['kind']=='observation']
+t=np.array([x['sim_time'] for x in rows]);g=np.array([x['aircraft'][0]['goal'] for x in rows])
+models=[]
+for j in range(2):
+    best=None
+    for w in np.linspace(.1,1.0,9001):
+        A=np.array([t*0+1,t,np.sin(w*t),np.cos(w*t)]).T
+        c=np.linalg.lstsq(A,g[:,j],rcond=None)[0];err=np.mean((A@c-g[:,j])**2)
+        if best is None or err<best[0]:best=(err,w,c)
+    err,w,c=best;models.append({'w':w,'coeff':c.tolist(),'rmse':float(err**.5)})
+print(json.dumps(models));json.dump(models,open('flight-records/motion-model.json','w'))
+for tt in np.arange(12,31,.5):
+    v=[m['coeff'][1]+m['w']*(m['coeff'][2]*np.cos(m['w']*tt)-m['coeff'][3]*np.sin(m['w']*tt)) for m in models]
+    print(round(tt,1),[round(x,3) for x in v],round(float(np.linalg.norm(v)),3))

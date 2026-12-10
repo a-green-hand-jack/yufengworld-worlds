@@ -1,0 +1,46 @@
+import subprocess,json,time,math,collections,os
+os.environ['HT_WORLD_ID']='yufeng'
+log=open('/hutian/repo/flight-telemetry.jsonl','a',buffering=1)
+hist=collections.deque(maxlen=18)
+def cli(*args):
+ p=subprocess.run(['ht-role',*map(str,args)],capture_output=True,text=True)
+ if p.returncode: raise RuntimeError(p.stderr or p.stdout)
+ return json.loads(p.stdout)
+def act(action,**kwargs):
+ args=['fly','A1',action]
+ for k,v in kwargs.items(): args += ['--'+k.replace('_','-'),str(v)]
+ ans=cli(*args);log.write(json.dumps({'command':action,'args':kwargs,'response':ans})+'\n');return ans
+landed=False
+while True:
+ s=cli('aircraft');log.write(json.dumps(s)+'\n')
+ if s.get('verdict') is not None or s.get('phase') in ('ended','episode_ended','finished'):
+  with open('/hutian/repo/flight-summary.md','a') as f:f.write('\n环境最终遥测与判决：\n```json\n'+json.dumps(s,ensure_ascii=False)+'\n```\n')
+  print('HUTIAN_WAKE: flight result '+json.dumps(s),flush=True);break
+ a=s['aircraft'][0];t=s['sim_time'];gn,ge=a['goal'];hist.append((t,gn,ge))
+ if a.get('arrived'):
+  print('HUTIAN_WAKE: A1 arrived '+json.dumps(s),flush=True);break
+ if landed:
+  time.sleep(.25);continue
+ vn,ve=.5,0.
+ if len(hist)>=4:
+  mt=sum(x[0] for x in hist)/len(hist);den=sum((x[0]-mt)**2 for x in hist)
+  if den>.01:
+   vn=sum((x[0]-mt)*x[1] for x in hist)/den
+   ve=sum((x[0]-mt)*x[2] for x in hist)/den
+ vn=max(.1,min(.9,vn));ve=max(-.8,min(.8,ve))
+ dn=gn-a['north'];de=ge-a['east'];dist=math.hypot(dn,de)
+ # Feed-forward deck motion plus position feedback; a short lead covers descent.
+ lead=1.0
+ en=dn+vn*lead;ee=de+ve*lead
+ cn=vn+.85*en;ce=ve+.85*ee
+ speed=math.hypot(cn,ce)
+ cap=4.3 if dist>8 else 2.8
+ if speed>cap:cn*=cap/speed;ce*=cap/speed
+ target_h=2.0 if dist>12 else (1.15 if dist>4 else .8)
+ up=max(-.65,min(.65,.9*(target_h-a['height'])))
+ relspeed=math.hypot(a['velocity_north']-vn,a['velocity_east']-ve)
+ print(json.dumps({'t':t,'n':a['north'],'e':a['east'],'h':a['height'],'goal':[gn,ge],'d':dist,'target_v':[vn,ve],'cmd':[cn,ce,up],'rel_v':relspeed}),flush=True)
+ if dist<1.25 and a['height']<1.25 and relspeed<1.1:
+  act('land');landed=True;print('LAND commanded',flush=True)
+ else:act('velocity',north=round(cn,4),east=round(ce,4),up=round(up,4),seconds=2)
+ time.sleep(.20)

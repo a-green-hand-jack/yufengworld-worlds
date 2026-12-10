@@ -1,0 +1,105 @@
+#!/usr/bin/env python3
+"""Fine polar range scan from a depth camera: min horizontal range per bearing bin."""
+import json, math, os, subprocess, sys
+import numpy as np
+import urllib.request
+
+TOKEN = os.environ["HT_RESOURCE_TOKEN"]
+BASE = subprocess.check_output(["ht-resource", "url", "airspace"]).decode().strip()
+FX = FY = 320.0
+CX, CY = 320.0, 180.0
+
+
+def get(path):
+    r = urllib.request.Request(BASE + path, headers={"Authorization": "Bearer " + TOKEN})
+    return json.loads(urllib.request.urlopen(r).read())
+
+
+def depth(name):
+    r = urllib.request.Request(BASE + "/member/camera/%s.depth" % name,
+                               headers={"Authorization": "Bearer " + TOKEN})
+    resp = urllib.request.urlopen(r)
+    w = int(resp.headers["X-Depth-Width"]); h = int(resp.headers["X-Depth-Height"])
+    return np.frombuffer(resp.read(), dtype="<f4").reshape(h, w).astype(np.float64)
+
+
+def setcam(name, p, y):
+    subprocess.run(["ht-role", "camera", name, "--pitch", str(p), "--yaw", str(y)],
+                   capture_output=True)
+
+
+def frame_points(D, pitch_deg, yaw_deg):
+    """Return (bearing_deg_world, horiz_range, z_up) arrays."""
+    h, w = D.shape
+    us, vs = np.meshgrid(np.arange(w), np.arange(h))
+    dx = (us - CX) / FX
+    dy = (vs - CY) / FY
+    # camera frame (right, down, fwd) ray = (dx,dy,1)*D
+    cam = np.stack([dx * D, dy * D, D], axis=-1)
+    # camera -> body: fwd = cam_z, right = cam_x, down = cam_y
+    fwd = cam[..., 2]; right = cam[..., 0]; down = cam[..., 1]
+    p = math.radians(pitch_deg)
+    # pitch up positive: rotate in (fwd,down): fwd' = fwd*cos(p) + down*sin(p)? camera pitched up
+    # define: at pitch p (elevation of optical axis), a ray at (fwd,down) has elevation angle...
+    f2 = fwd * math.cos(p) + down * math.sin(p)
+    d2 = -fwd * math.sin(p) + down * math.cos(p)
+    # yaw right positive: rotate in (fwd,right)
+    y = math.radians(yaw_deg)
+    f3 = f2 * math.cos(y) + right * math.sin(y)
+    r3 = -f2 * math.sin(y) + right * math.cos(y)
+    horiz = np.hypot(f3, r3)
+    bearing = np.degrees(np.arctan2(r3, f3))
+    return bearing, horiz, -d2
+
+
+def main():
+    name = sys.argv[1]
+    pitch = float(sys.argv[2])
+    yawspec = sys.argv[3]
+    vband = sys.argv[4] if len(sys.argv) > 4 else "140:220"
+    vl, vh = [int(x) for x in vband.split(":")]
+    yaws = [float(v) for v in yawspec.split(",")]
+    st = get("/member/status")
+    me = [a for a in st["aircraft"] if a["aircraft"] == name][0]
+    nb = 1440
+    best = np.full(nb, np.inf)
+    for y in yaws:
+        setcam(name, pitch, y)
+        D = depth(name)
+        D = D[vl:vh, :]
+        # recompute dy for cropped rows
+        us, vs = np.meshgrid(np.arange(D.shape[1]), np.arange(D.shape[0]) + vl)
+        dx = (us - CX) / FX; dy = (vs - CY) / FY
+        cam_fwd = D; cam_right = dx * D; cam_down = dy * D
+        p = math.radians(pitch)
+        f2 = cam_fwd * math.cos(p) + cam_down * math.sin(p)
+        d2 = -cam_fwd * math.sin(p) + cam_down * math.cos(p)
+        yy = math.radians(y)
+        f3 = f2 * math.cos(yy) + cam_right * math.sin(yy)
+        r3 = -f2 * math.sin(yy) + cam_right * math.cos(yy)
+        horiz = np.hypot(f3, r3); up = -d2
+        valid = (D > 0.15) & (D < 60)
+        bearing = np.degrees(np.arctan2(r3, f3)) + me["heading_deg"]  # world bearing from north
+        b = np.mod(bearing[valid], 360.0)
+        r = horiz[valid]
+        idx = np.clip((b * (nb / 360.0)).astype(int), 0, nb - 1)
+        np.minimum.at(best, idx, r)
+    # print 1-degree table, 0..360
+    print("pos n=%.2f e=%.2f h=%.2f hdg=%.1f t=%.2f pitch=%.0f rows %d:%d" % (
+        me["north"], me["east"], me["height"], me["heading_deg"], st["sim_time"], pitch, vl, vh))
+    for deg in range(0, 360, 1):
+        lo = int(deg * nb / 360.0); hi = int((deg + 1) * nb / 360.0)
+        m = best[lo:hi].min()
+        print("%3d %s" % (deg, ("%.1f" % m) if np.isfinite(m) else "-"))
+    # coarse summary per 5 deg
+    print("--- 5deg min ranges (bearing:range)")
+    out = []
+    for deg in range(0, 360, 5):
+        lo = int(deg * nb / 360.0); hi = int((deg + 5) * nb / 360.0)
+        m = best[lo:hi].min()
+        out.append("%d:%s" % (deg, ("%.1f" % m) if np.isfinite(m) else "-"))
+    print("  ".join(out))
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,5 @@
+import subprocess,json,pathlib
+r=json.loads(subprocess.check_output(['ht-role','aircraft'],text=True))
+with pathlib.Path('flight/B1-telemetry.jsonl').open('a') as f:f.write(json.dumps(r)+'\n')
+for a in r['aircraft']:
+ print(json.dumps({'t':r['sim_time'],'phase':r['phase'],'verdict':r.get('verdict'),'aircraft':a['aircraft'],'pos':[a['north'],a['east'],a['height']],'vel':[a['velocity_north'],a['velocity_east'],a['velocity_up']],'state':a['state'],'command':a['command'],'contacts':a.get('contacts'),'distance_to_goal':a['distance_to_goal']}))

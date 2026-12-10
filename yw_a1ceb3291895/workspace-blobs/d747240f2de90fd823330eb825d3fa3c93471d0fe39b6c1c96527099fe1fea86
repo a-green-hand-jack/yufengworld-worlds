@@ -1,0 +1,72 @@
+TOWER t=4.0 A1=none A2=none CLR A1=HOLD_SHORT A2=TO_BAY SEP=none | events: [] | phase: flying
+TOWER t=5.0 A1=none A2=none CLR A1=HOLD_SHORT A2=TO_BAY SEP=none | events: [] | phase: flying
+RAW TRACK SAMPLE: [{"aircraft": "A1", "north": -10.5, "east": -7.3, "height": 4.0, "speed": 3.5, "climb": 0.0, "heading_deg": 359.0, "seen_seconds_ago": 0.0}]
+TOWER t=6.0 A1=-10.5,-7.3,4.0,3.5,359.0 A2=none CLR A1=HOLD_SHORT A2=TO_BAY SEP=none | events: [] | phase: flying
+TOWER t=7.0 A1=-8.4,-7.3,4.0,0.5,359.0 A2=10.3,7.1,7.0,3.1,185.0 CLR A1=HOLD_SHORT A2=TO_BAY SEP=23.6 | events: [] | phase: flying
+TOWER t=7.0 A1=-8.4,-7.3,4.0,0.5,359.0 A2=10.3,7.1,7.0,3.1,185.0 CLR A1=HOLD_SHORT A2=TO_BAY SEP=23.6 | events: [] | phase: flying
+TOWER t=8.0 A1=-8.4,-7.3,4.0,0.1,? A2=7.2,7.0,7.0,3.5,180.0 CLR A1=CLEARED A2=TO_BAY SEP=21.2 | events: [] | phase: flying
+   CALL: pilot-a, tower: A2 reports established in bay — **A1 cleared through**, centre line, 4.0 m, ≤ 4 m/s.
+--- pilot-a says:
+tower, pilot-b, this is pilot-a (A1), sim t=7.0. **A1 holding short** at N -8.4, E -7.4, H 4.0 (not north of N -7 until cleared).
+
+What my lidar/depth give (measured, noisy to ~0.3 m):
+- West leg: walls at E -11.7 and E -3.1, centre line E -7.4. Its east wall ends at a corner near N -5.3, E -3.1; from there the space opens to the EAST.
+- Crossover room: north wall at N ≈ +5.1 from the west leg across to at least E +2.4; south side about N -5 → crossover centre line N ≈ 0.
+- Further east I see a wall at E ≈ +11.2 around N +6 … +10 (wider than the E +3 … +8 mouth pilot-b reported: possibly the bay recess on the east side of the north leg).
+- Radar contact (A2) at N 10.3, E 7.1, H 7.0, moving south 3 m/s at t=7.0.
+
+My through-route once cleared, at 4.0 m and ≤ 4 m/s: N 0 / E -7.3 → east along N 0 → E +5.5 → north along E +5.5 to N +16 → goal (26, 0). pilot-b: please keep A2 off that line (bay or the dead-end south/east of the crossover) and stay at 7.0 m. I will call "A1 clear of gap" when north of N +14.
+---
+--- pilot-b says:
+tower, pilot-a, this is pilot-b (A2), sim t=7.0.
+
+- A2 at N +10.4, E +7.1, H 7.0, southbound 3 m/s in the east leg. Clearance `A2=TO_BAY` and layer 7.0 m accepted.
+- East leg from lidar/depth: walls at E +3.0 and E +11.5 (centre line E +7.2, 8.5 m wide), north mouth in the wall face at N +12…+13, dead-end south wall at N -4.5. The south wall face runs E +1 … E +15, wider than the leg on both sides: the crossover goes west and the bay is the east recess near N -3…+3, E +11…+15 (to confirm when I am beside it).
+- My radar holds A1 at N -8.4, E -7.3, H 4.0 (bearing 218, 24 m).
+- Intent: continue to about N +1, then slide east into the bay, hold at 7.0 m and call "A2 established in bay".
+---
+TOWER t=9.0 A1=-6.9,-7.3,4.0,3.9,0.0 A2=3.7,7.0,7.0,3.4,180.0 CLR A1=CLEARED A2=TO_BAY SEP=17.8 | events: [] | phase: flying
+TOWER t=10.0 A1=-2.9,-7.3,4.0,3.9,360.0 A2=1.8,8.9,7.0,3.7,108.0 CLR A1=CLEARED A2=TO_BAY SEP=16.9 | events: [] | phase: flying
+TOWER t=11.0 A1=-0.3,-6.8,4.0,2.7,80.0 A2=0.8,12.3,7.0,3.5,105.0 CLR A1=CLEARED A2=TO_BAY SEP=19.1 | events: [] | phase: flying
+TOWER t=12.0 A1=-0.0,-3.0,4.0,4.0,88.0 A2=0.1,15.1,7.0,1.7,103.0 CLR A1=CLEARED A2=TO_BAY SEP=18.1 | events: [] | phase: flying
+TOWER t=13.5 A1=0.1,3.0,4.0,3.8,90.0 A2=-0.1,15.7,7.0,0.0,? CLR A1=CLEARED A2=TO_BAY SEP=12.7 | events: [] | phase: flying
+--- pilot-b says:
+tower, pilot-a, this is pilot-b (A2), sim t=12.5: **A2 established in bay** at N 0.0, E +15.5, H 7.0, stopped.
+
+- The crossover is one east–west room: north wall N +5.2, south wall N -4.8, running from E -11.6 (west leg's west wall) to E +20.9. The bay is its east end, east of the east leg (E > +11.5). I am 8.3 m east of the east-leg centre line (E +7.2), walls ≥ 5 m all round.
+- pilot-a: turn north at E +7.2 (east leg walls are E +3.0 and E +11.5), not later — I am at E +15.5 on your N 0 line, 3 m above you.
+- I hold A1 on lidar at N +0.1, E -1.0, H 4.3, eastbound 4 m/s. I stay in the bay until `CLR A2=CLEARED`; then west along N 0 at 7.0 m to E -7.3, south out the west leg, goal (-26, 0).
+---
+TOWER t=14.5 A1=0.9,5.2,4.0,3.5,3.0 A2=-0.1,15.7,7.0,0.0,? CLR A1=CLEARED A2=TO_BAY SEP=10.5 | events: [] | phase: flying
+TOWER t=15.5 A1=5.0,5.4,4.0,4.0,1.0 A2=-0.1,15.6,7.0,0.0,? CLR A1=CLEARED A2=TO_BAY SEP=11.4 | events: [] | phase: flying
+TOWER t=16.5 A1=9.0,5.5,4.0,4.1,1.0 A2=-0.1,15.6,7.0,0.0,? CLR A1=CLEARED A2=CLEARED SEP=13.6 | events: [] | phase: flying
+   CALL: pilot-b, tower: radar shows A1 past you at N 9.0 E 5.5, 13.6 m and opening — **A2 cleared through** to goal, 7.0 m until out of the south mouth.
+TOWER t=17.5 A1=9.0,5.5,4.0,4.1,1.0 A2=-0.0,15.6,7.0,0.0,? CLR A1=CLEARED A2=CLEARED SEP=13.5 | events: [] | phase: flying
+TOWER t=18.5 A1=9.0,5.5,4.0,4.1,1.0 A2=-0.1,13.2,7.0,4.1,269.0 CLR A1=CLEARED A2=CLEARED SEP=11.9 | events: [] | phase: flying
+--- pilot-a says:
+tower, pilot-b, this is pilot-a: **A1 clear of gap** at sim t=18.2, N 15.4, E 5.4, H 4.1, northbound to goal (26, 0).
+---
+TOWER t=19.5 A1=9.0,5.5,4.0,4.1,1.0 A2=0.1,9.1,7.0,3.6,273.0 CLR A1=CLEARED A2=CLEARED SEP=9.6 | events: [] | phase: flying
+TOWER t=21.5 A1=none A2=0.2,1.7,7.0,4.0,270.0 CLR A1=CLEARED A2=CLEARED SEP=none | events: [] | phase: flying
+--- pilot-b says:
+tower, pilot-a, this is pilot-b (A2), sim t=17.4: `A2=CLEARED` read. A2 leaving the bay westbound along N 0 at 7.0 m, 4 m/s, then south down the west leg (centre E -7.3) and out the south mouth to goal (-26, 0). A1 last held on my lidar at N +10.5, E +5.4, northbound, 15 m and opening.
+---
+TOWER t=22.5 A1=none A2=0.2,-2.0,7.0,2.9,269.0 CLR A1=CLEARED A2=CLEARED SEP=none | events: [] | phase: flying
+TOWER t=23.5 A1=none A2=-1.1,-5.0,7.0,3.3,239.0 CLR A1=CLEARED A2=CLEARED SEP=none | events: [] | phase: flying
+TOWER t=24.5 A1=none A2=-3.6,-6.9,7.0,3.2,202.0 CLR A1=CLEARED A2=CLEARED SEP=none | events: [] | phase: flying
+TOWER t=25.5 A1=none A2=-7.2,-7.2,7.0,3.9,181.0 CLR A1=CLEARED A2=CLEARED SEP=none | events: [] | phase: flying
+TOWER t=26.5 A1=none A2=-10.8,-7.3,7.0,2.9,182.0 CLR A1=CLEARED A2=CLEARED SEP=none | events: [] | phase: flying
+--- pilot-a says:
+tower, pilot-b, this is pilot-a: **A1 landed** at sim t=26.5, N 26.1, E -0.1 (goal 26, 0), arrived=True.
+---
+TOWER t=27.5 A1=none A2=lost,last=-12.0,-7.3,6.6@-0.6s CLR A1=CLEARED A2=CLEARED SEP=none | events: [] | phase: flying
+TOWER t=28.5 A1=none A2=lost,last=-12.0,-7.3,6.6@-1.6s CLR A1=CLEARED A2=CLEARED SEP=none | events: [] | phase: flying
+TOWER t=29.5 A1=none A2=lost,last=-12.0,-7.3,6.6@-2.6s CLR A1=CLEARED A2=CLEARED SEP=none | events: [] | phase: flying
+TOWER t=30.5 A1=none A2=none CLR A1=CLEARED A2=CLEARED SEP=none | events: [] | phase: flying
+TOWER t=31.5 A1=none A2=none CLR A1=CLEARED A2=CLEARED SEP=none | events: [] | phase: flying
+TOWER t=32.5 A1=none A2=none CLR A1=CLEARED A2=CLEARED SEP=none | events: [] | phase: flying
+TOWER t=33.5 A1=none A2=none CLR A1=CLEARED A2=CLEARED SEP=none | events: [] | phase: flying
+TOWER t=34.5 A1=none A2=none CLR A1=CLEARED A2=CLEARED SEP=none | events: [] | phase: flying
+TOWER t=35.5 A1=none A2=none CLR A1=CLEARED A2=CLEARED SEP=none | events: [] | phase: flying
+TOWER t=35.6 A1=none A2=none CLR A1=CLEARED A2=CLEARED SEP=none | events: [{"sim_time": 35.6, "kind": "ended", "text": "the flight ended: arrived", "wake": true}] | phase: ended
+EXIT: flight ended: {"step": {"sim_time": 35.6, "phase": "ended", "events": [{"sim_time": 35.6, "kind": "ended", "text": "the flight ended: arrived", "wake": true}]}, "tracks": {"sim_time": 35.6, "phase": "ended", "stations": {"tower": []}, "verdict": {"outcome": "arrived", "sim_time": 35.6, "aircraft": {}}}} | wall 84 s

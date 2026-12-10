@@ -1,0 +1,39 @@
+"""Lockstep sensor feedback controller. Targets are selected from observed depth surfaces."""
+import json, subprocess, sys, numpy as np, math
+from pathlib import Path
+from analyze import cli, points
+P=Path('flight');P.mkdir(exist_ok=True)
+
+def snapshot(s,capture=True):
+ a=s['aircraft'][0]; t=s['sim_time']
+ if capture:
+  name=f'{t:06.2f}'
+  cli('camera','A1','--pitch',0,'--yaw',0,'--output',P/f'{name}.jpg','--depth',P/f'{name}.npy')
+  q=points(a,np.load(P/f'{name}.npy'))
+  np.save(P/f'{name}-cloud.npy',q)
+ with open(P/'telemetry.jsonl','a') as f:f.write(json.dumps(s)+'\n')
+ return a
+
+def move(target,speed=3.0,maxt=20):
+ s=cli('aircraft'); start=s['sim_time']; prev=None; filt=None;integ=np.zeros(3);count=0
+ while s['phase']=='flying':
+  a=snapshot(s,count%3==0); pos=np.array([a['north'],a['east'],a['height']]);vel=np.array([a['velocity_north'],a['velocity_east'],a['velocity_up']])
+  # Blend independent ground-ranging and barometric/local height when over flat floor.
+  if a.get('agl_m') is not None:pos[2]=.5*pos[2]+.5*a['agl_m']
+  filt=pos if filt is None else .7*pos+.3*(filt+vel*.2)
+  err=np.array(target)-filt; dist=np.linalg.norm(err)
+  if dist<.4 and np.linalg.norm(vel)<.8:break
+  integ=np.clip(integ+err*.2,-1.5,1.5)
+  v=.95*err+.06*integ
+  norm=np.linalg.norm(v[:2]); v[:2]*=min(1,speed/max(norm,1e-5));v[2]=np.clip(v[2],-1.2,1.2)
+  # Measured velocity feedback offsets persistent wind and lag, with a bounded correction.
+  if prev is not None: v+=np.clip(.12*(prev-vel),-.25,.25)
+  v[:2]*=min(1,speed/max(np.linalg.norm(v[:2]),1e-5));prev=v.copy()
+  with open(P/'control.jsonl','a') as f:f.write(json.dumps({'t':s['sim_time'],'target':target,'velocity':v.tolist(),'error':err.tolist()})+'\n')
+  cli('fly','A1','velocity','--north',v[0],'--east',v[1],'--up',v[2],'--seconds',.5,'--step-seconds',.2)
+  s=cli('aircraft');count+=1
+  if count%10==0:print(json.dumps({'t':s['sim_time'],'pos':[a['north'],a['east'],a['height']],'target':target,'dist':dist}),flush=True)
+  if s['sim_time']-start>maxt:break
+ snapshot(s,True)
+ print(json.dumps(s),flush=True)
+if __name__=='__main__':move([float(x) for x in sys.argv[1:4]],float(sys.argv[4]) if len(sys.argv)>4 else 3)

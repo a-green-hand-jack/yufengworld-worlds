@@ -1,0 +1,13 @@
+# A1 moving-deck flight
+
+Objective: pilot-a issue #1. Commitment: pilot-a issue #2.
+
+Only the aircraft's member status supplies the target and aircraft state. The control job uses the documented member status and command routes via the airspace resource gateway. Each command advances the lockstep clock by 0.25 seconds, then a fresh state is measured. A quadratic fit to the preceding 1.4 seconds of goal positions estimates deck velocity and acceleration. Commanded horizontal velocity combines deck velocity, position-error correction, and 0.35 seconds of acceleration lead; its norm is limited to 6.2 m/s, leaving margin below the 7.5 m/s flight limit. The approach altitude is 3 m.
+
+`telemetry.jsonl` records measured states, estimates, commands, and environment step responses. These measurements contain the flight's noise and bias and do not establish a verdict. The environment alone decides arrival and final outcome.
+
+After pursuit, the loop uses the exact control step for its clock and advances by 0.2 seconds. The command duration is 0.6 seconds (the interface requires at least 0.5 seconds); every new command replaces the previous command. Height control blends AGL and reported height to reduce sensitivity to noise. At t=16 seconds, observed distance was 0.2 m, AGL 1.1 m, and aircraft velocity was (1.47, 1.09, 0) m/s.
+
+Final descent keeps horizontal tracking active. Descent is permitted only with measured position error under 0.9 m, relative speed under 0.85 m/s, aircraft horizontal speed under 2.2 m/s, and estimated deck speed over the next two seconds under 2.1 m/s. Its commanded descent is capped at 0.4 m/s. If the condition fails, the height target returns to 1.05 m. Environment responses, including any terminal response, are retained in the flight log and `final-step.json`.
+
+Observed terminal behavior: velocity control reached AGL 0.3 m at t=23.4–26.0 s while the environment continued to report `flying`. A formal `land` action was tried at t=27.0 s from AGL 0.6 m. Its horizontal braking allowed the moving target to pull ahead, so tracking was resumed at t=27.6 s. The revised final transition keeps velocity tracking until AGL <=0.35 m, position error <0.65 m, estimated deck speed <1.65 m/s, and measured aircraft horizontal speed <1.9 m/s, then issues `land`. Near the surface, horizontal commands are additionally capped at 2.1 m/s. These are real-time observations and control decisions, not an arrival verdict.

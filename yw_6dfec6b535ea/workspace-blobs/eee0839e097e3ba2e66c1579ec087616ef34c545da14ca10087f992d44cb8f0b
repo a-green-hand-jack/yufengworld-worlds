@@ -1,0 +1,119 @@
+import urllib.request
+import json
+import os
+import math
+import sys
+import time
+
+TOKEN = os.environ.get('HT_RESOURCE_TOKEN', '')
+URL = 'http://172.17.0.1:38953/r/airspace'
+
+def call_api(path, body=None):
+    req = urllib.request.Request(
+        URL.rstrip('/') + path,
+        data=None if body is None else json.dumps(body).encode(),
+        headers={'Authorization': f'Bearer {TOKEN}', 'Content-Type': 'application/json'}
+    )
+    with urllib.request.urlopen(req, timeout=30) as resp:
+        return json.loads(resp.read().decode())
+
+def get_status():
+    st = call_api('/member/status')
+    return st['aircraft'][0], st['sim_time'], st.get('events', [])
+
+def send_goto(north, east, height, speed):
+    body = {
+        'aircraft': 'A1',
+        'action': 'goto',
+        'north': north,
+        'east': east,
+        'height': height,
+        'speed': speed
+    }
+    return call_api('/member/command', body)
+
+def send_land():
+    body = {
+        'aircraft': 'A1',
+        'action': 'land'
+    }
+    return call_api('/member/command', body)
+
+def step_sim(seconds):
+    return call_api('/member/step', {'seconds': seconds})
+
+# Waypoints from current position (N~16.8, E~5.4) to Goal (N=44.0, E=0.0)
+waypoints = [
+    # Transition to West side
+    {'name': 'WP5_cross', 'north': 21.0, 'east': 0.0,   'height': 2.3, 'speed': 3.0, 'switch_dist': 1.2},
+    # Enter Baffle 2 gap
+    {'name': 'WP6_align', 'north': 25.5, 'east': -5.65, 'height': 2.3, 'speed': 3.0, 'switch_dist': 1.2},
+    # Traverse Baffle 2 gap (baffle is at N~28.5)
+    {'name': 'WP7_thru',  'north': 29.5, 'east': -5.65, 'height': 2.3, 'speed': 3.0, 'switch_dist': 1.2},
+    # Clear Baffle 2
+    {'name': 'WP8_clear', 'north': 33.5, 'east': -5.0,  'height': 2.3, 'speed': 3.0, 'switch_dist': 1.2},
+    # Return to center
+    {'name': 'WP9_center','north': 38.5, 'east': -1.5,  'height': 2.0, 'speed': 3.0, 'switch_dist': 1.2},
+    # Approach goal
+    {'name': 'WP10_app',  'north': 42.0, 'east': 0.0,   'height': 1.5, 'speed': 2.2, 'switch_dist': 1.0},
+    # Goal hover point
+    {'name': 'WP11_goal', 'north': 44.0, 'east': 0.0,   'height': 0.8, 'speed': 1.2, 'switch_dist': 0.35},
+]
+
+ac, sim_time, _ = get_status()
+print(f"Starting fly_to_goal from N={ac['north']:.2f}, E={ac['east']:.2f}, H={ac['height']:.2f}, SimTime={sim_time:.2f}s")
+
+for wp in waypoints:
+    print(f"\n>>> Command: {wp['name']} (N={wp['north']:.2f}, E={wp['east']:.2f}, H={wp['height']:.2f}, Spd={wp['speed']}m/s) <<<")
+    send_goto(wp['north'], wp['east'], wp['height'], wp['speed'])
+    
+    while True:
+        res = step_sim(0.1)
+        ac, sim_time, events = get_status()
+        
+        # Check safety
+        if ac.get('contacts'):
+            print(f"CRITICAL ERROR: Contact detected! Contacts: {ac['contacts']}")
+            sys.exit(1)
+            
+        vel_3d = math.sqrt(ac['velocity_north']**2 + ac['velocity_east']**2 + ac['velocity_up']**2)
+        if vel_3d > 5.8:
+            print(f"WARNING: High speed {vel_3d:.2f} m/s!")
+            
+        dist = math.sqrt((ac['north'] - wp['north'])**2 + (ac['east'] - wp['east'])**2)
+        
+        if int(sim_time * 10) % 5 == 0:
+            print(f"Time={sim_time:.2f}s | Pos=({ac['north']:5.2f}, {ac['east']:5.2f}, {ac['height']:4.2f}) | Vel={vel_3d:.2f}m/s | Dist={dist:4.2f}m")
+            
+        if dist <= wp['switch_dist']:
+            print(f"Reached {wp['name']} (dist={dist:.2f}m) at SimTime={sim_time:.2f}s")
+            break
+
+# Now at WP11 (above goal)
+print("\n>>> Reached final hover waypoint over goal! Stabilizing before landing... <<<")
+# Step a few times to let velocity settle over goal
+for _ in range(10):
+    ac, sim_time, _ = get_status()
+    dist_goal = math.sqrt((ac['north'] - 44.0)**2 + (ac['east'] - 0.0)**2)
+    vel_horiz = math.sqrt(ac['velocity_north']**2 + ac['velocity_east']**2)
+    print(f"Stabilizing: Time={sim_time:.2f}s | Pos=({ac['north']:5.2f}, {ac['east']:5.2f}, {ac['height']:4.2f}) | DistGoal={dist_goal:.2f}m | V_horiz={vel_horiz:.2f}m/s")
+    if dist_goal < 0.4 and vel_horiz < 0.4:
+        break
+    step_sim(0.1)
+
+print("\n>>> Sending LAND command! <<<")
+send_land()
+
+# Step until landed
+landed = False
+while not landed and sim_time < 41.5:
+    res = step_sim(0.2)
+    ac, sim_time, events = get_status()
+    dist_goal = math.sqrt((ac['north'] - 44.0)**2 + (ac['east'] - 0.0)**2)
+    print(f"Landing: Time={sim_time:.2f}s | Pos=({ac['north']:5.2f}, {ac['east']:5.2f}, {ac['height']:4.2f}) | State={ac.get('state')} | Arrived={ac.get('arrived')} | DistGoal={dist_goal:.2f}m")
+    
+    if ac.get('state') == 'landed' or ac.get('arrived'):
+        landed = True
+        break
+
+print(f"\nFinal Result: State={ac.get('state')}, Arrived={ac.get('arrived')}, DistGoal={dist_goal:.2f}m, SimTime={sim_time:.2f}s")

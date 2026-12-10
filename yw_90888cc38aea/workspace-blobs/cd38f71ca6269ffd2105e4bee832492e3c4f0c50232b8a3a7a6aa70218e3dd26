@@ -1,0 +1,26 @@
+import json,sys,time
+import numpy as np
+from sense import status,request,cloud
+from pathlib import Path
+Path('records').mkdir(exist_ok=True)
+def run(target,duration=4,speed=2.5):
+ target=np.array(target,float);out=open('records/telemetry.jsonl','a',buffering=1)
+ s=status(); t0=s['step']*.02;bias=np.zeros(3);vf=None;lastcmd=None
+ while s['step']*.02<t0+duration and s['phase']=='flying':
+  a=s['aircraft'][0];p=np.array([a[k] for k in ['north','east','height']]);v=np.array([a[k] for k in ['velocity_north','velocity_east','velocity_up']]);
+  vf=v if vf is None else .6*vf+.4*v
+  err=target-p
+  desired=1.05*err;desired[:2]*=min(1,speed/max(np.linalg.norm(desired[:2]),.001));desired[2]=np.clip(desired[2],-1,1)
+  # Integral tracking correction compensates persistent horizontal wind drift.
+  if lastcmd is not None: bias=.96*bias+.04*(vf-lastcmd)
+  cmd=desired-bias-.15*(vf-desired);cmd[:2]*=min(1,3.5/max(np.linalg.norm(cmd[:2]),.001));cmd[2]=np.clip(cmd[2],-1.2,1.2)
+  body=dict(aircraft='A1',action='velocity',north=float(cmd[0]),east=float(cmd[1]),up=float(cmd[2]),seconds=.5,step_seconds=.1)
+  r=request('/member/command',body);out.write(json.dumps(dict(status=s,target=target.tolist(),command=body,response=r))+'\n');lastcmd=cmd
+  s=status()
+  if s['step']%50<5: print(json.dumps({'t':s['sim_time'],'p':[s['aircraft'][0][k] for k in ['north','east','height']],'v':[s['aircraft'][0][k] for k in ['velocity_north','velocity_east','velocity_up']],'phase':s['phase']}),flush=True)
+  if np.linalg.norm(err[:2])<.25 and np.linalg.norm(vf[:2])<.4:break
+ print(json.dumps(s),flush=True)
+ if s['phase']=='flying':
+  p=cloud(s);np.save('records/cloud_%05d.npy'%s['step'],p)
+ return s
+if __name__=='__main__':run([float(v) for v in sys.argv[1:4]],float(sys.argv[4]) if len(sys.argv)>4 else 4)

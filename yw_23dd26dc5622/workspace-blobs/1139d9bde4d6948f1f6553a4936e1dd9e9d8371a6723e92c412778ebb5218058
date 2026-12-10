@@ -1,0 +1,36 @@
+import json, subprocess, math, sys, time
+def sh(*a):
+    return subprocess.run(a, capture_output=True, text=True).stdout
+def state():
+    a = json.loads(sh('ht-role','aircraft'))
+    return a['sim_time'], a['aircraft'][0]
+GOAL=(44.0,0.0)
+H=4.0
+V=float(sys.argv[1]) if len(sys.argv)>1 else 2.0
+T=float(sys.argv[2]) if len(sys.argv)>2 else 60
+t0=time.time()
+while time.time()-t0<T:
+    st,x=state()
+    if x.get('arrived') or x['state']!='flying': print('end',x['state']); break
+    n,e=x['north'],x['east']
+    sc={o['bearing_deg']:o['distance'] for o in x['obstacles']}
+    # candidate directions every 15deg, interpolated distance
+    best=None
+    gb=math.degrees(math.atan2(GOAL[1]-e,GOAL[0]-n))
+    def dist_at(b):
+        b%=360
+        lo=int(b//30)*30; hi=(lo+30)%360; f=(b-lo)/30
+        return min(sc[lo%360],sc[hi])  # conservative
+    for d in range(-90,91,10):
+        b=d
+        r=dist_at(b)
+        diff=abs(((b-gb+180)%360)-180)
+        s=min(r,14)-0.08*diff
+        if best is None or s>best[0]: best=(s,b,r)
+    s,b,r=best
+    sp=min(V, max(0.8,(r-3)*0.5))
+    vn=sp*math.cos(math.radians(b)); ve=sp*math.sin(math.radians(b))
+    # wall centering (east/west sides)
+    ve+=0.0
+    print(f"t={st:.1f} n={n:.1f} e={e:.1f} h={x['height']:.1f} v=({x['velocity_north']:.1f},{x['velocity_east']:.1f}) b={b} r={r:.1f} sc=",[round(sc[k]) for k in sorted(sc)],flush=True)
+    sh('ht-role','fly','A1','velocity','--north',f'{vn:.2f}','--east',f'{ve:.2f}','--up',f'{(H-x["height"])*0.8:.2f}','--seconds','1.5')

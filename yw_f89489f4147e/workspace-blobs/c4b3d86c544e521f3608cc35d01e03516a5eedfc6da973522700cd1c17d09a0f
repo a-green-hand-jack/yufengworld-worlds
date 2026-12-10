@@ -1,0 +1,102 @@
+import os
+import sys
+import json
+import urllib.request
+import numpy as np
+
+url = 'http://172.17.0.1:34343/r/airspace'
+token = os.environ.get('HT_RESOURCE_TOKEN')
+
+def post(endpoint, body):
+    req = urllib.request.Request(
+        f'{url}{endpoint}',
+        data=json.dumps(body).encode(),
+        headers={'Authorization': f'Bearer {token}', 'Content-Type': 'application/json'}
+    )
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    with opener.open(req) as resp:
+        return json.loads(resp.read().decode())
+
+def get_status():
+    req = urllib.request.Request(
+        f'{url}/member/status',
+        headers={'Authorization': f'Bearer {token}'}
+    )
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    with opener.open(req) as resp:
+        return json.loads(resp.read().decode())
+
+st = get_status()
+ac = st['aircraft'][0]
+prev_goal = np.array(ac['goal'])
+dt = 0.1
+
+print(f"Starting chase at t={st['sim_time']:.2f}, pos=({ac['north']:.2f}, {ac['east']:.2f}, {ac['height']:.2f}), goal=({prev_goal[0]:.2f}, {prev_goal[1]:.2f})")
+
+landing_issued = False
+
+for step_idx in range(200): # max 20 seconds
+    st = get_status()
+    t = st['sim_time']
+    ac = st['aircraft'][0]
+    n, e, h = ac['north'], ac['east'], ac['height']
+    vn, ve, vh = ac['velocity_north'], ac['velocity_east'], ac['velocity_up']
+    g = np.array(ac['goal'])
+    vg = (g - prev_goal) / dt
+    prev_goal = g.copy()
+
+    dist = np.hypot(n - g[0], e - g[1])
+    print(f"t={t:.2f}: drone=({n:.2f}, {e:.2f}, {h:.2f}), vel=({vn:.2f}, {ve:.2f}, {vh:.2f}), goal=({g[0]:.2f}, {g[1]:.2f}), vg=({vg[0]:.2f}, {vg[1]:.2f}), dist={dist:.2f}, arrived={ac.get('arrived')}")
+
+    if ac.get('arrived') or st.get('verdict') is not None:
+        print(f"Arrived or verdict reached at t={t:.2f}!")
+        break
+
+    if ac['state'] == 'landed' and t > 11.0:
+        print(f"Aircraft landed at t={t:.2f}!")
+        break
+
+    if not landing_issued:
+        # Determine tracking target and height
+        if dist > 3.0:
+            target_h = 2.5
+            speed = 4.5
+            lead_s = 0.5
+        elif dist > 1.2:
+            target_h = 1.2
+            speed = 3.0
+            lead_s = 0.35
+        else:
+            target_h = 0.5
+            speed = 1.8
+            lead_s = 0.25
+
+        target_n = float(g[0] + vg[0] * lead_s)
+        target_e = float(g[1] + vg[1] * lead_s)
+
+        # Check if ready to land:
+        # 1. horizontal distance is small (< 0.45m)
+        # 2. altitude is lowered (<= 0.65m)
+        # 3. lateral oscillating speed is small / converging (< 0.4 m/s)
+        if dist < 0.45 and h <= 0.65 and abs(ve) < 0.4 and abs(vg[1]) < 0.4:
+            print(f">>> CRITERIA MET at t={t:.2f}! dist={dist:.2f}, h={h:.2f}, ve={ve:.2f}, vg_e={vg[1]:.2f}. Issuing LAND! <<<")
+            res = post('/member/command', {'aircraft': 'A1', 'action': 'land'})
+            print("Land response:", res)
+            landing_issued = True
+        else:
+            post('/member/command', {
+                'aircraft': 'A1',
+                'action': 'goto',
+                'north': target_n,
+                'east': target_e,
+                'height': target_h,
+                'speed': speed
+            })
+
+    # Step simulation
+    step_dt = 0.05 if landing_issued else 0.1
+    post('/member/step', {'seconds': step_dt})
+
+print("Final status:")
+st = get_status()
+print(json.dumps(st, indent=2))

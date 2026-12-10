@@ -1,0 +1,13 @@
+import json, os, subprocess, urllib.request
+base=subprocess.check_output(['ht-resource','url','airspace'],text=True).strip()
+headers={'Authorization':'Bearer '+os.environ['HT_RESOURCE_TOKEN'],'Content-Type':'application/json'}
+def call(path,body=None):
+ data=None if body is None else json.dumps(body).encode()
+ with urllib.request.urlopen(urllib.request.Request(base+path,data=data,headers=headers),timeout=130) as r:return json.load(r)
+with open('/hutian/repo/tower_tracks.jsonl','a',buffering=1) as log:
+ while True:
+  t=call('/member/tracks');log.write(json.dumps(t)+'\n');print(json.dumps(t),flush=True)
+  a=[v for tracks in t.get('stations',{}).values() for v in tracks if v.get('aircraft')=='A1']
+  if t.get('verdict') or t.get('phase')!='flying' or t.get('sim_time',0)>=60:
+   print('HUTIAN_WAKE: tower checkpoint '+json.dumps(t),flush=True);break
+  call('/member/step',{'seconds':0.5})

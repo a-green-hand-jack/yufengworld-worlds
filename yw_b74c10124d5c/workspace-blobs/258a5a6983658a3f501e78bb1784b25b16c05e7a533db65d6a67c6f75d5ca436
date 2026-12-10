@@ -1,0 +1,79 @@
+#!/usr/bin/env python3
+"""Tower loop: step the lockstep clock 1 s at a time, log the radar tracks, post them on the
+frequency, and call the release when A1 (priority) is past A2 (holding) and opening.
+Returns to the controller on a pilot's call, the release, a traffic alert, the verdict or the deadline."""
+import json, math, subprocess, sys, time
+
+FREQ = "3"
+LOG = "/hutian/repo/log/"
+STATE = LOG + "state.json"
+deadline = time.time() + float(sys.argv[1]) if len(sys.argv) > 1 else time.time() + 300
+
+def run(*a):
+    return subprocess.run(a, capture_output=True, text=True, cwd="/hutian/repo").stdout
+
+def say(text):
+    run("forge", "issue", "comment", FREQ, "-b", text)
+
+def pilot_calls(seen):
+    try:
+        cs = json.loads(run("forge", "api", f"repos/world/tower/issues/{FREQ}/comments"))
+    except Exception:
+        return []
+    return [c for c in cs if c["user"]["login"] != "tower" and c["id"] not in seen]
+
+try:
+    st = json.load(open(STATE))
+except Exception:
+    st = {"last": {}, "released": False, "seen": [], "posted_at": -9, "prev_d": None}
+
+def fmt(t, now):
+    age = now - t["t"]
+    g = lambda k, f: "?" if t.get(k) is None else format(t[k], f)
+    s = f'{t["aircraft"]} N{g("north", "+.1f")} E{g("east", "+.1f")} H{g("height", ".1f")} {g("speed", ".1f")} m/s hdg {g("heading_deg", ".0f")}'
+    return s + (f' (last seen {age:.0f} s ago)' if age > 0.5 else "")
+
+why = "deadline"
+while time.time() < deadline:
+    s = json.loads(run("ht-role", "step", "--seconds", "1") or "{}")
+    open(LOG + "steps.jsonl", "a").write(json.dumps(s) + "\n")
+    tr = json.loads(run("ht-role", "tracks") or "{}")
+    open(LOG + "tracks.jsonl", "a").write(json.dumps(tr) + "\n")
+    now = tr.get("sim_time", 0)
+    if tr.get("verdict") or tr.get("phase") != "flying":
+        why = "verdict"; print(json.dumps(tr)); break
+    for t in tr.get("stations", {}).get("tower", []):
+        if any(t.get(k) is None for k in ("north", "east", "height")):
+            continue
+        t["t"] = now - t.get("seen_seconds_ago", 0)
+        st["last"][t["aircraft"]] = t
+    a1, a2 = st["last"].get("A1"), st["last"].get("A2")
+    alert = False
+    line = f"TOWER tracks t={now:.0f} s: " + "; ".join(fmt(t, now) for t in (a1, a2) if t)
+    if a1 and a2:
+        d = math.hypot(a1["north"] - a2["north"], a1["east"] - a2["east"])
+        dh = abs(a1["height"] - a2["height"])
+        fresh = now - a1["t"] < 1.5 and now - a2["t"] < 1.5
+        line += f"; separation {d:.1f} m horizontal, {dh:.1f} m vertical"
+        if fresh and d < 5 and dh < 2:
+            alert = True
+        if not st["released"] and a1["north"] >= a2["north"] + 3 and d >= 5 and (st["prev_d"] is None or d >= st["prev_d"]):
+            st["released"] = True
+            say(f"**A2, TOWER: A2 RELEASED.** A1 is past you and opening ({line}). A2 leave the alcove now and fly south through the passage to your pad; keep 8 m until 6 m clear of A1. A1 continue north to your pad and land.")
+            why = "released"
+        st["prev_d"] = d
+    if alert:
+        say(f"**TRAFFIC ALERT, A1 and A2, TOWER:** {line}. A2 hold position/height 8 m, A1 hold 4 m and keep moving on the centreline.")
+        why = "alert"
+    elif (a1 or a2) and now - st["posted_at"] >= 2 and why != "released":
+        say(line); st["posted_at"] = now
+    calls = pilot_calls(st["seen"])
+    json.dump(st, open(STATE, "w"))
+    if calls:
+        for c in calls:
+            st["seen"].append(c["id"]); print("CALL", c["user"]["login"], c["body"][:1200])
+        json.dump(st, open(STATE, "w")); why = "call" if why == "deadline" else why
+    if why != "deadline":
+        break
+print("RETURN", why, "t=", st["last"] and now)
+print(run("tail", "-n", "3", LOG + "tracks.jsonl"))

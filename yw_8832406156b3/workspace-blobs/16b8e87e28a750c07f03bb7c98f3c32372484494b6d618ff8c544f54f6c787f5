@@ -1,0 +1,18 @@
+"""Settle over the goal, then land and step until landed or a verdict."""
+import math
+import lib
+
+landing = False
+while True:
+    a = lib.state()
+    d = a["distance_to_goal"]
+    v = math.hypot(a["velocity_north"], a["velocity_east"])
+    print(lib.brief(a)[:120], "d=%.2f arrived=%s verdict=%s" % (d, a["arrived"], a["verdict"]), flush=True)
+    if a["verdict"] or a["state"] != "flying" or a["arrived"]:
+        break
+    if not landing and d < 0.5 and v < 0.3:
+        print(lib.fly("land"))
+        landing = True
+    r = lib.step(0.3 if not landing else 0.5)
+    if r.get("events"):
+        print(r["events"])

@@ -1,0 +1,312 @@
+#!/usr/bin/env python3
+"""Autonomous Canyon Navigation and Landing Controller for A1 quadrotor.
+
+Implements online 3D-to-2D depth-based occupancy mapping, noise filtering,
+receding-horizon A* trajectory planning, and robust landing in a closed
+canyon with unknown staggered slalom obstacles and side winds.
+"""
+import os
+import sys
+import json
+import time
+import heapq
+import urllib.request
+import urllib.error
+import numpy as np
+
+BASE_URL = os.environ.get('HT_AIRSPACE_URL', 'http://172.17.0.1:41327/r/airspace')
+TOKEN = os.environ.get('HT_RESOURCE_TOKEN', '')
+
+def api_call(path, body=None):
+    url = f"{BASE_URL.rstrip('/')}{path}"
+    headers = {'Authorization': f'Bearer {TOKEN}', 'Content-Type': 'application/json'}
+    data = json.dumps(body).encode('utf-8') if body is not None else None
+    req = urllib.request.Request(url, data=data, headers=headers)
+    with urllib.request.urlopen(req, timeout=30) as res:
+        content_type = res.headers.get_content_type()
+        raw = res.read()
+        if content_type == 'application/json':
+            return json.loads(raw)
+        return raw, res.headers
+
+def get_status():
+    return api_call('/member/status')
+
+def get_depth():
+    raw, headers = api_call('/member/camera/A1.depth')
+    # headers keys might be lowercase or titlecase
+    h_dict = {k.lower(): v for k, v in headers.items()}
+    w = int(h_dict.get('x-depth-width', 640))
+    h = int(h_dict.get('x-depth-height', 360))
+    return np.frombuffer(raw, dtype=np.float32).reshape((h, w)), w, h
+
+def send_command(action, **kwargs):
+    body = {'aircraft': 'A1', 'action': action}
+    body.update(kwargs)
+    return api_call('/member/command', body)
+
+def finish_flight():
+    return api_call('/member/finish', {})
+
+# Grid parameters
+RES = 0.20  # 20 cm grid resolution
+N_MIN, N_MAX = -2.0, 72.0
+E_MIN, E_MAX = -16.0, 16.0
+n_cells = int(np.round((N_MAX - N_MIN) / RES))
+e_cells = int(np.round((E_MAX - E_MIN) / RES))
+
+global_occ = np.zeros((n_cells, e_cells), dtype=bool)
+point_accumulator = np.zeros((n_cells, e_cells), dtype=int)
+
+# Mark continuous East and West canyon side walls
+gi_all, gj_all = np.meshgrid(np.arange(n_cells), np.arange(e_cells), indexing='ij')
+e_coords = E_MIN + gj_all * RES
+global_occ[e_coords < -13.0] = True
+global_occ[e_coords > 13.0] = True
+
+def world_to_grid(n, e):
+    gi = np.clip(np.round((np.asarray(n) - N_MIN) / RES).astype(int), 0, n_cells - 1)
+    gj = np.clip(np.round((np.asarray(e) - E_MIN) / RES).astype(int), 0, e_cells - 1)
+    if np.ndim(n) == 0:
+        return int(gi), int(gj)
+    return gi, gj
+
+def grid_to_world(gi, gj):
+    return N_MIN + gi * RES, E_MIN + gj * RES
+
+def dilate_grid(grid, r_cells):
+    dilated = grid.copy()
+    for di in range(-r_cells, r_cells + 1):
+        dj_max = int(np.sqrt(max(0, r_cells**2 - di**2)))
+        for dj in range(-dj_max, dj_max + 1):
+            if di == 0 and dj == 0:
+                continue
+            src_i_start = max(0, -di)
+            src_i_end = min(grid.shape[0], grid.shape[0] - di)
+            dst_i_start = max(0, di)
+            dst_i_end = min(grid.shape[0], grid.shape[0] + di)
+            
+            src_j_start = max(0, -dj)
+            src_j_end = min(grid.shape[1], grid.shape[1] - dj)
+            dst_j_start = max(0, dj)
+            dst_j_end = min(grid.shape[1], grid.shape[1] + dj)
+            dilated[dst_i_start:dst_i_end, dst_j_start:dst_j_end] |= grid[src_i_start:src_i_end, src_j_start:src_j_end]
+    return dilated
+
+STEP_COST = {}
+for di in [-1, 0, 1]:
+    for dj in [-1, 0, 1]:
+        if not (di == 0 and dj == 0):
+            STEP_COST[(di, dj)] = np.hypot(di * RES, dj * RES)
+
+def plan_path(start_coord, goal_coord, blocked, cost_map, heuristic_weight=1.2):
+    start = world_to_grid(start_coord[0], start_coord[1])
+    goal = world_to_grid(goal_coord[0], goal_coord[1])
+    
+    # Ensure start cell and immediate neighborhood is unblocked for planning
+    for si in range(max(0, start[0] - 2), min(n_cells, start[0] + 3)):
+        for sj in range(max(0, start[1] - 2), min(e_cells, start[1] + 3)):
+            blocked[si, sj] = False
+            
+    pq = [(0.0, 0.0, start)]
+    came_from = {}
+    g_score = {start: 0.0}
+    visited = set()
+    found = False
+    target = None
+    
+    while pq:
+        f, g, current = heapq.heappop(pq)
+        if current in visited:
+            continue
+        visited.add(current)
+        
+        # Check if reached goal
+        if current == goal or (abs(current[0] - goal[0]) <= 2 and abs(current[1] - goal[1]) <= 2):
+            found = True
+            target = current
+            break
+            
+        ci, cj = current
+        for (di, dj), sc in STEP_COST.items():
+            ni, nj = ci + di, cj + dj
+            if 0 <= ni < n_cells and 0 <= nj < e_cells and not blocked[ni, nj]:
+                tentative_g = g + sc * cost_map[ni, nj]
+                nxt = (ni, nj)
+                if nxt not in g_score or tentative_g < g_score[nxt]:
+                    g_score[nxt] = tentative_g
+                    h_val = np.hypot((goal[0] - ni) * RES, (goal[1] - nj) * RES) * heuristic_weight
+                    came_from[nxt] = current
+                    heapq.heappush(pq, (tentative_g + h_val, tentative_g, nxt))
+                    
+    if not found:
+        return None
+        
+    curr = target
+    path = [curr]
+    while curr in came_from:
+        curr = came_from[curr]
+        path.append(curr)
+    path.reverse()
+    return [grid_to_world(p[0], p[1]) for p in path]
+
+def main():
+    print("=== Starting Canyon Autonomous Flight Controller ===")
+    
+    # 1. Fetch initial status
+    status = get_status()
+    ac = status['aircraft'][0]
+    print(f"Initial State: sim_time={status['sim_time']:.1f}s, state={ac['state']}, pos=({ac['north']:.2f}, {ac['east']:.2f}, {ac['height']:.2f})")
+    
+    # If not airborne, takeoff
+    if ac['state'] == 'landed':
+        print("Taking off...")
+        res = send_command('takeoff', step_seconds=1.0)
+        status = get_status()
+        ac = status['aircraft'][0]
+        print(f"After takeoff: sim_time={status['sim_time']:.1f}s, state={ac['state']}, height={ac['height']:.2f}")
+
+    trajectory = []
+    step_num = 0
+    GOAL = (66.0, 0.0)
+    CRUISE_HEIGHT = 2.0
+    CRUISE_SPEED = 2.5
+    STEP_SEC = 0.5
+    R_SAFE = 1.35  # Safety dilation radius (meters)
+    r_safe_cells = int(np.ceil(R_SAFE / RES))
+    r_soft_cells = int(np.ceil(2.2 / RES))
+    
+    while True:
+        step_num += 1
+        status = get_status()
+        ac = status['aircraft'][0]
+        sim_time = status['sim_time']
+        
+        pos = (ac['north'], ac['east'], ac['height'])
+        vel = (ac['velocity_north'], ac['velocity_east'], ac['velocity_up'])
+        heading = ac['heading_deg']
+        contacts = ac['contacts']
+        dist_to_goal = np.hypot(GOAL[0] - pos[0], GOAL[1] - pos[1])
+        
+        trajectory.append({
+            'step': step_num,
+            'sim_time': sim_time,
+            'north': pos[0],
+            'east': pos[1],
+            'height': pos[2],
+            'vel_n': vel[0],
+            'vel_e': vel[1],
+            'vel_u': vel[2],
+            'heading': heading,
+            'contacts': len(contacts),
+            'dist_to_goal': dist_to_goal,
+            'battery': ac['battery_percent']
+        })
+        
+        print(f"[{sim_time:5.1f}s | Step {step_num:3d}] N={pos[0]:5.2f}, E={pos[1]:5.2f}, H={pos[2]:4.2f} | DistGoal={dist_to_goal:5.2f}m | Heading={heading:5.1f} | Contacts={len(contacts)}")
+        
+        if len(contacts) > 0:
+            print(f"CRITICAL WARNING: Contact detected at step {step_num}! Contacts: {contacts}")
+            
+        # Check termination / arrival condition
+        if dist_to_goal <= 2.2 or (pos[0] >= 64.5 and abs(pos[1]) <= 2.2):
+            print(f">>> Goal reached! (dist={dist_to_goal:.2f}m). Initiating landing sequence...")
+            # Hover first
+            send_command('hover', step_seconds=0.5)
+            # Land loop
+            for land_i in range(20):
+                send_command('land', step_seconds=0.5)
+                status = get_status()
+                ac = status['aircraft'][0]
+                print(f"Landing [{status['sim_time']:.1f}s]: state={ac['state']}, H={ac['height']:.2f}, arrived={ac.get('arrived')}")
+                if ac['state'] == 'landed' or ac.get('arrived'):
+                    print(">>> Landed successfully at goal!")
+                    break
+            break
+            
+        if sim_time >= 100.0:
+            print("Time budget limit reached! Landing now...")
+            send_command('land', step_seconds=1.0)
+            break
+            
+        # 2. Perception: Fetch and process depth map
+        depth, w, h = get_depth()
+        u, v = np.meshgrid(np.arange(w), np.arange(h))
+        valid = (depth > 0.5) & (depth < 35.0) & (v >= 130) & (v <= 230)
+        z = depth[valid]
+        x_cam = (u[valid] - 320.0) / 320.0 * z
+        y_cam = (v[valid] - 180.0) / 320.0 * z
+        yaw_rad = np.radians(heading)
+        
+        # Transform to world frame
+        p_n = pos[0] + z * np.cos(yaw_rad) - x_cam * np.sin(yaw_rad)
+        p_e = pos[1] + z * np.sin(yaw_rad) + x_cam * np.cos(yaw_rad)
+        p_h = pos[2] - y_cam
+        
+        # Keep points near flight height
+        h_mask = (p_h >= 0.8) & (p_h <= 3.5)
+        p_n, p_e = p_n[h_mask], p_e[h_mask]
+        
+        # Mark in global occupancy grid with point threshold filtering
+        gis, gjs = world_to_grid(p_n, p_e)
+        np.add.at(point_accumulator, (gis, gjs), 1)
+        global_occ[point_accumulator >= 3] = True
+        
+        # Also integrate rangefinder obstacles from status
+        for obs in ac.get('obstacles', []):
+            if obs['distance'] < 15.0 and obs.get('rises_to', 0) > 1.0:
+                obs_bearing = np.radians(obs['bearing_deg'])
+                obs_n = pos[0] + obs['distance'] * np.cos(obs_bearing)
+                obs_e = pos[1] + obs['distance'] * np.sin(obs_bearing)
+                gi_o, gj_o = world_to_grid(obs_n, obs_e)
+                global_occ[gi_o, gj_o] = True
+                
+        # 3. Dilate for safety clearance
+        blocked = dilate_grid(global_occ, r_safe_cells)
+        soft = dilate_grid(global_occ, r_soft_cells)
+        cost_map = np.ones((n_cells, e_cells), dtype=float)
+        cost_map[soft & (~blocked)] = 2.5  # Repulsive cost near obstacles
+        
+        # 4. Plan path with A*
+        path = plan_path((pos[0], pos[1]), GOAL, blocked, cost_map, heuristic_weight=1.2)
+        if path is None or len(path) == 0:
+            print("WARNING: No path found! Hovering for safety...")
+            send_command('hover', step_seconds=STEP_SEC)
+            continue
+            
+        # 5. Extract lookahead waypoint
+        LOOKAHEAD = 2.8
+        wp = path[-1]
+        for pt in path:
+            dist_ahead = np.hypot(pt[0] - pos[0], pt[1] - pos[1])
+            if dist_ahead >= LOOKAHEAD:
+                wp = pt
+                break
+                
+        # 6. Command aircraft towards waypoint
+        send_command('goto', north=float(wp[0]), east=float(wp[1]), height=CRUISE_HEIGHT, speed=CRUISE_SPEED, step_seconds=STEP_SEC)
+
+    # Final wrap-up
+    final_status = get_status()
+    final_ac = final_status['aircraft'][0]
+    print("\n=== Flight Complete ===")
+    print(f"Final Sim Time: {final_status['sim_time']:.1f} s")
+    print(f"Final Position: North={final_ac['north']:.2f}, East={final_ac['east']:.2f}, Height={final_ac['height']:.2f}")
+    print(f"Final State: {final_ac['state']}, Arrived: {final_ac.get('arrived')}")
+    print(f"Final Contacts: {final_ac.get('contacts')}")
+    print(f"Verdict: {final_status.get('verdict')}")
+    
+    # Save flight trajectory log
+    with open('/hutian/repo/flight_log.json', 'w') as f:
+        json.dump({'status': final_status, 'trajectory': trajectory}, f, indent=2)
+    print("Trajectory saved to /hutian/repo/flight_log.json")
+
+    # Finish flight on server
+    try:
+        finish_res = finish_flight()
+        print(f"Finish flight response: {finish_res}")
+    except Exception as e:
+        print(f"Finish flight call returned: {e}")
+
+if __name__ == '__main__':
+    main()

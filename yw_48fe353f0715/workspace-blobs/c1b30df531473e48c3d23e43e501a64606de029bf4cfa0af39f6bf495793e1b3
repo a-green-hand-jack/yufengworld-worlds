@@ -1,0 +1,251 @@
+#!/usr/bin/env python3
+"""Closed-loop lockstep controller for A1 (s2-portal-beam-slalom).
+
+Each iteration: read telemetry + depth frame, project depth to world points,
+find the nearest transverse barrier ahead and its free window (east span and
+vertical span), steer with world-frame velocity commands, advance the clock.
+State is kept in a JSON file so the flight can be flown in stages:
+    ctl.py UNTIL_SIM_TIME
+"""
+import json, math, os, subprocess, sys, threading
+import numpy as np
+
+AC = "A1"
+W = "/tmp/w"
+STATE = W + "/state.json"
+LOG = "/hutian/repo/fly/flight_log.jsonl"
+GOAL = (52.0, 0.0)
+DT = 0.4
+V_CRUISE = 3.6
+V_PORTAL = 2.4
+V_LAT = 3.2
+H_CRUISE = 2.4
+E_LIM = 8.3          # points beyond this |east| are the corridor side walls
+PITCH_SIGN = float(os.environ.get("PITCH_SIGN", "1"))  # set after ground-plane check
+ROLL_SIGN = float(os.environ.get("ROLL_SIGN", "1"))
+
+
+def sh(*a):
+    r = subprocess.run(["ht-role", *map(str, a)], capture_output=True, text=True)
+    out = r.stdout.strip()
+    try:
+        return json.loads(out.splitlines()[-1])
+    except Exception:
+        return {"raw": out, "err": r.stderr.strip()}
+
+
+def sense(k):
+    res = {}
+    def cam():
+        f = f"{W}/d.npy"
+        res["cam"] = sh("camera", AC, "--pitch", 0, "--yaw", 0, "--depth", f)
+        res["d"] = np.load(f)
+    t = threading.Thread(target=cam); t.start()
+    a = sh("aircraft")
+    t.join()
+    return a, res["d"]
+
+
+def points(d, tel):
+    """depth image -> world (N, E, H) per pixel, plus unit-depth ray dirs."""
+    h, w = d.shape
+    u = (np.arange(w) - 320.0) / 320.0
+    v = (np.arange(h) - 180.0) / 320.0
+    R, D = np.meshgrid(u, v)             # right, down per unit forward
+    F = np.ones_like(R)
+    p = math.radians(tel["pitch_deg"]) * PITCH_SIGN   # nose-up positive after sign
+    r = math.radians(tel["roll_deg"]) * ROLL_SIGN     # right-wing-down positive
+    # roll about forward
+    R2 = R * math.cos(r) - D * math.sin(r)
+    D2 = R * math.sin(r) + D * math.cos(r)
+    # pitch about right (nose up lowers 'down' component)
+    F3 = F * math.cos(p) + D2 * math.sin(p)
+    D3 = -F * math.sin(p) + D2 * math.cos(p)
+    y = math.radians(tel["heading_deg"])
+    dn = F3 * math.cos(y) - R2 * math.sin(y)
+    de = F3 * math.sin(y) + R2 * math.cos(y)
+    du = -D3
+    return dn, de, du
+
+
+def analyse(d, tel, known_nb=None):
+    n0, e0, h0 = tel["north"], tel["east"], tel["height"]
+    dn, de, du = points(d, tel)
+    ok = d > 0.3
+    N = n0 + dn * d; E = e0 + de * d; H = h0 + du * d
+    # --- nearest transverse barrier: north-bin covered across many east bins
+    m = ok & (np.abs(E) < E_LIM - 0.5) & (H > 0.6) & (H < 8.0) & (dn * d > 1.0) & (dn * d < 20.0)
+    nb = None
+    if m.sum() > 200:
+        nbin = np.floor((N[m] - n0) / 0.5).astype(int)
+        ebin = np.floor((E[m] + 9) / 0.5).astype(int)
+        cover = np.zeros((41, 40), bool)
+        cover[np.clip(nbin, 0, 40), np.clip(ebin, 0, 39)] = True
+        cnt = cover.sum(1)
+        win = cnt[:-2] + cnt[1:-1] + cnt[2:]
+        for i in range(len(win)):
+            if win[i] >= 8 and cnt[i + 1] >= max(cnt[i], cnt[i + 2]) and cnt[i + 1] >= 4:
+                sel = (nbin >= i) & (nbin <= i + 2)
+                nb = float(np.median(N[m][sel]))
+                break
+    if known_nb is not None and (nb is None or abs(nb - known_nb) > 2.5):
+        nb = known_nb            # keep analysing the barrier we are committed to
+    if nb is None:
+        return None
+    dist = nb - n0
+    if dist < 1.0:
+        return {"nb": nb, "dist": dist, "gap": None}
+    tol = max(1.0, 0.012 * dist * dist + 0.6)
+    # ray intersection with plane N = nb
+    s = dist / np.maximum(dn, 1e-3)
+    Ex = e0 + de * s; Hx = h0 + du * s
+    inb = (np.abs(Ex) < 9.0) & (Hx > 0.25) & (Hx < 8.25) & ok
+    blocked = inb & (np.abs(N - nb) <= tol)
+    free = inb & (N > nb + tol + 0.5)
+    ei = np.floor((Ex + 9) / 0.5).astype(int); hi = np.floor((Hx - 0.25) / 0.5).astype(int)
+    gb = np.zeros((36, 16)); gf = np.zeros((36, 16))
+    np.add.at(gb, (ei[blocked], hi[blocked]), 1)
+    np.add.at(gf, (ei[free], hi[free]), 1)
+    seen = (gb + gf) >= 4
+    isfree = seen & (gf > gb)
+    isblk = seen & (gb >= gf)
+    # per east column: passable if the low cells (0.75..1.75 m) are free; top = first blocked cell above
+    passable = np.zeros(36, bool); top = np.full(36, 8.5)
+    for i in range(36):
+        low = isfree[i, 1:3]
+        lowb = isblk[i, 0:3]
+        if low.any() and not lowb[1:].any():
+            passable[i] = True
+            bl = np.where(isblk[i, 1:])[0]
+            if len(bl):
+                top[i] = 0.25 + 0.5 * (bl[0] + 1)
+    # widest contiguous passable run
+    best = None; i = 0
+    while i < 36:
+        if passable[i]:
+            j = i
+            while j + 1 < 36 and passable[j + 1]:
+                j += 1
+            if best is None or (j - i) > (best[1] - best[0]):
+                best = (i, j)
+            i = j + 1
+        else:
+            i += 1
+    out = {"nb": nb, "dist": dist, "gap": None,
+           "rowE": "".join("#" if isblk[i, 2] else ("." if isfree[i, 2] else "?") for i in range(36)),
+           "rowH": "".join("#" if isblk[i, 9] else ("." if isfree[i, 9] else "?") for i in range(36))}
+    if best:
+        ea = -9 + 0.5 * best[0]; eb = -9 + 0.5 * (best[1] + 1)
+        # a run that ends in unseen columns next to the side wall extends to the wall
+        if best[0] > 0 and not seen[:best[0], 1:3].any(): ea = -8.6
+        if best[1] < 35 and not seen[best[1] + 1:, 1:3].any(): eb = 8.6
+        ea = max(ea, -8.6); eb = min(eb, 8.6)
+        inner = top[best[0]:best[1] + 1]
+        out["gap"] = [ea, eb, float(np.min(inner))]
+    return out
+
+
+def clip(x, a, b):
+    return max(a, min(b, x))
+
+
+def main():
+    until = float(sys.argv[1])
+    st = {"bars": [], "phase": "takeoff", "k": 0}
+    if os.path.exists(STATE):
+        st = json.load(open(STATE))
+    log = open(LOG, "a")
+    while True:
+        a, d = sense(st["k"])
+        tel = a["aircraft"][0]
+        t = a["sim_time"]
+        if a.get("verdict") or a.get("phase") != "flying":
+            print("END", a.get("phase"), a.get("verdict")); break
+        n, e, h = tel["north"], tel["east"], tel["height"]
+        if os.environ.get("DUMP"):
+            np.save(f"{W}/dump_{st['k']:03d}.npy", d)
+            json.dump(tel, open(f"{W}/dump_{st['k']:03d}.json", "w"))
+        rec = {"t": t, "n": n, "e": e, "h": h, "agl": tel["agl_m"], "state": tel["state"],
+               "vn": tel["velocity_north"], "ve": tel["velocity_east"], "phase": st["phase"],
+               "cu": tel.get("clearance_up_m"), "pitch": tel["pitch_deg"], "roll": tel["roll_deg"]}
+        cmd = None
+        if st["phase"] == "takeoff":
+            if tel["state"] == "landed" and st["k"] == 0:
+                cmd = ["takeoff"]
+            elif h > 1.2:
+                st["phase"] = "fly"
+        if st["phase"] == "fly":
+            # current barrier = first not yet passed
+            bars = [b for b in st["bars"] if n < b["nb"] + 2.0]
+            cur = bars[0] if bars else None
+            an = analyse(d, tel, None) if abs(tel["pitch_deg"]) < 30 else None
+            if an:
+                rec["an"] = an
+                match = [b for b in st["bars"] if abs(b["nb"] - an["nb"]) < 2.5]
+                if an["nb"] < GOAL[0] + 1.0 and an["nb"] > n + 0.5:
+                    if not match:
+                        if an["gap"]:
+                            st["bars"].append({"nb": an["nb"], "gap": an["gap"]}); st["bars"].sort(key=lambda b: b["nb"])
+                    elif an["gap"] and an["dist"] > 4.5:
+                        b = match[0]
+                        b["nb"] = 0.5 * b["nb"] + 0.5 * an["nb"]; b["gap"] = an["gap"]
+                bars = [b for b in st["bars"] if n < b["nb"] + 2.0]
+                cur = bars[0] if bars else None
+            if cur:
+                ea, eb, top = cur["gap"]
+                portal = top < 6.0 or (eb - ea) < 4.4
+                if (eb - ea) < 4.4:
+                    ep = 0.5 * (ea + eb); band = max(0.3, 0.5 * (eb - ea) - 1.0)
+                else:
+                    ep = clip(0.0, ea + 2.2, eb - 2.2); band = None
+                hp = H_CRUISE if top >= 6.0 else clip(0.5 * top, 0.9, H_CRUISE)
+                V = V_PORTAL if portal else V_CRUISE
+                d_hold = cur["nb"] - 2.8 - n
+                if band is None:
+                    need = max(0.0, (ea + 1.4) - e, e - (eb - 1.4))
+                else:
+                    need = max(0.0, abs(e - ep) - band)
+                hneed = max(0.0, h - (top - 0.9)) if top < 6.0 else 0.0
+                aligned = need == 0.0 and hneed == 0.0
+                ve = clip(1.3 * (ep - e), -V_LAT, V_LAT)
+                vu = clip(1.5 * (hp - h), -1.5, 1.5)
+                if aligned or d_hold < -2.0:
+                    vn = V
+                else:
+                    t_al = need / 2.6 + hneed / 1.2 + 0.6
+                    vn = clip(d_hold / t_al, -1.0, V) if d_hold > 0 else clip(1.0 * d_hold, -1.0, 0.0)
+                rec["tgt"] = [cur["nb"], ep, hp, aligned]
+            else:
+                dn_, de_ = GOAL[0] - n, GOAL[1] - e
+                dist = math.hypot(dn_, de_)
+                sp = clip(1.1 * dist, 0.0, V_CRUISE)
+                vn, ve = (sp * dn_ / max(dist, 1e-3), sp * de_ / max(dist, 1e-3))
+                vu = clip(1.5 * (H_CRUISE - h), -1.5, 1.5)
+                if an and an["nb"] - n < 3.0 and an["nb"] <= GOAL[0] + 1.0:
+                    vn = min(vn, 0.0)      # unexplained wall right ahead: do not push into it
+                rec["tgt"] = ["goal", dist]
+                if dist < 0.5 and math.hypot(tel["velocity_north"], tel["velocity_east"]) < 0.8:
+                    st["phase"] = "land"
+            if st["phase"] == "fly":
+                cmd = ["velocity", "--north", round(vn, 2), "--east", round(ve, 2), "--up", round(vu, 2), "--seconds", 2.0]
+        if st["phase"] == "land":
+            if tel.get("arrived") or tel["state"] == "landed":
+                print("LANDED", json.dumps(rec)); break
+            if tel.get("command") != "land" and not st.get("land_sent"):
+                cmd = ["land"]; st["land_sent"] = True
+        rec["cmd"] = cmd
+        if cmd:
+            r = sh("fly", AC, *cmd, "--step-seconds", DT)
+        else:
+            r = sh("step", "--seconds", DT)
+        rec["r"] = {k: r[k] for k in ("event", "events", "wake", "verdict", "raw", "err") if k in r}
+        st["k"] += 1
+        json.dump(st, open(STATE, "w"))
+        log.write(json.dumps(rec) + "\n"); log.flush()
+        print(json.dumps(rec))
+        if t + DT >= until:
+            break
+
+
+if __name__ == "__main__":
+    main()

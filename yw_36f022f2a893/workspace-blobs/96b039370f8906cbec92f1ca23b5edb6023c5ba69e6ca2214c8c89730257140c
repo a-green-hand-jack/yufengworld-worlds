@@ -1,0 +1,37 @@
+import json, subprocess, sys, numpy as np
+def sh(*a):
+    return json.loads(subprocess.check_output(a))
+def state():
+    return sh('ht-role','aircraft')
+DT=0.2
+hist=[]  # (t, gn, ge)
+ALT=3.0
+while True:
+    s=state(); a=s['aircraft'][0]; t=s['sim_time']
+    if a.get('verdict') or s.get('verdict') or a['state']=='landed' and t>5: print('end',a['state'],s.get('verdict'),a['distance_to_goal']); break
+    g=a['goal']; hist.append((t,g[0],g[1]))
+    h=np.array(hist[-15:])
+    if len(h)>=5:
+        vn=np.polyfit(h[:,0],h[:,1],1)[0]; ve=np.polyfit(h[:,0],h[:,2],1)[0]
+    else: vn=ve=0
+    # predicted goal at t+lead
+    lead=0.6
+    gn=g[0]+vn*lead; ge=g[1]+ve*lead
+    en=gn-a['north']; ee=ge-a['east']
+    d=np.hypot(en,ee)
+    K=0.9
+    cn=vn+K*en; ce=ve+K*ee
+    sp=np.hypot(cn,ce)
+    if sp>7.0: cn*=7.0/sp; ce*=7.0/sp
+    hgt=a['agl_m']
+    if d>6: target=ALT
+    elif d>2.0: target=max(1.5,ALT*d/6)
+    elif d>1.0: target=1.2
+    else: target=-1
+    if t>85 and d<3: target=-1
+    up=float(np.clip(1.2*(target-hgt),-1.0,2.0)) if target>0 else -0.8
+    if hgt<0.4 and d<1.5: up=-1.0
+    r=subprocess.run(['ht-role','fly','A1','velocity','--north',f'{cn:.2f}','--east',f'{ce:.2f}','--up',f'{up:.2f}','--seconds','0.5','--step-seconds',str(DT)],capture_output=True,text=True)
+    if r.returncode: print('ERR',r.stdout,r.stderr); break
+    print(f"t={t:.1f} d={d:.1f} h={hgt:.1f} v=({vn:.2f},{ve:.2f}) cmd=({cn:.1f},{ce:.1f},{up:.1f}) {a['state']}",flush=True)
+    if 'ended' in r.stdout or 'verdict' in r.stdout and '"verdict": null' not in r.stdout: print(r.stdout[:300])

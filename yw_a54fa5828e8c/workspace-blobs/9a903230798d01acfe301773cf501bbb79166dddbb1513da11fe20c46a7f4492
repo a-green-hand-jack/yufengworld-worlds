@@ -1,0 +1,10 @@
+import json, subprocess, sys, datetime
+cmd=['ht-role']+sys.argv[1:]
+r=subprocess.run(cmd,capture_output=True,text=True)
+print(r.stdout,end='');print(r.stderr,end='',file=sys.stderr)
+with open('/hutian/repo/flight-record.jsonl','a') as f:
+ f.write(json.dumps({'utc':datetime.datetime.now(datetime.timezone.utc).isoformat(),'command':cmd,'returncode':r.returncode,'output':r.stdout})+'\n')
+if r.returncode: sys.exit(r.returncode)
+r=subprocess.run(['ht-role','aircraft'],capture_output=True,text=True)
+with open('/hutian/repo/flight-record.jsonl','a') as f: f.write(json.dumps({'command':['ht-role','aircraft'],'output':r.stdout})+'\n')
+print(r.stdout,end='')

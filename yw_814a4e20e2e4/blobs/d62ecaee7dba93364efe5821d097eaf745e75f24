@@ -1,0 +1,39 @@
+import json,subprocess,math,os,urllib.request
+from pathlib import Path
+log=open('/hutian/repo/a1_flight.jsonl','a',buffering=1)
+base=subprocess.check_output(['ht-resource','url','airspace'],text=True).strip()
+def call(*args):
+ action=args[0]
+ if action=='aircraft': route='/member/status'; data=None
+ elif action=='step': route='/member/step'; data={'seconds':float(args[2])}
+ elif action=='fly':
+  route='/member/command'; data={'aircraft':args[1],'action':args[2]}
+  for i in range(3,len(args),2):data[args[i][2:].replace('-','_')]=float(args[i+1])
+ req=urllib.request.Request(base+route,data=None if data is None else json.dumps(data).encode(),headers={'Authorization':'Bearer '+os.environ['HT_RESOURCE_TOKEN'],'Content-Type':'application/json'})
+ with urllib.request.urlopen(req,timeout=180) as r:return json.load(r)
+def sense():
+ s=call('aircraft'); log.write(json.dumps(s)+'\n'); return s,s['aircraft'][0]
+def go(n,e,h,speed):
+ print('COMMAND',n,e,h,speed,flush=True)
+ call('fly','A1','goto','--north',n,'--east',e,'--height',h,'--speed',speed)
+ while True:
+  call('step','--seconds',0.5)
+  s,a=sense()
+  print('STATE',s['sim_time'],a['north'],a['east'],a['height'],a['velocity_north'],a['velocity_east'],flush=True)
+  if s.get('verdict') or s.get('phase')!='flying': raise SystemExit(s)
+  if s['sim_time']>=60: raise RuntimeError('Time reserve exhausted')
+  d=math.dist((a['north'],a['east'],a['height']),(n,e,h))
+  v=math.hypot(a['velocity_north'],a['velocity_east'])
+  if d<0.65 and v<1.2:return s,a
+for point in [(-13,-6,6,4),(0,-6,6,3.5),(0,6,6,3),(13,6,6,4)]:
+ s,a=go(*point)
+print('HUTIAN_WAKE: A1 fully clear north exit '+json.dumps({'time':s['sim_time'],'north':a['north'],'east':a['east'],'height':a['height']}),flush=True)
+Path('/hutian/repo/a1_clear.json').write_text(json.dumps(s))
+go(20,-3,3,4)
+go(20,-3,1,2)
+call('fly','A1','land')
+while True:
+ call('step','--seconds',0.5)
+ s,a=sense()
+ if a.get('arrived') or s.get('verdict') or s.get('phase')!='flying':
+  print('HUTIAN_WAKE: A1 landing state '+json.dumps(s),flush=True);break

@@ -1,0 +1,86 @@
+"""A2 southbound through the Z throat on lidar sector distances (velocity commands, no position frame),
+then goto the goal and land. Stages: entry -> A (south, north leg) -> B (west, mid leg) -> C (south, south leg) -> goal -> land."""
+import sys, time, subprocess
+from sense import *
+
+DT = 0.5; VMAX = 3.0; H_IN = 6.0
+EC = 6.2          # north mouth centre (east), from depth map
+hw = 2.2          # half-width of the north/south legs (learned)
+hwm = 1.8         # half-width of the middle leg (learned)
+log = open('/tmp/transit.log', 'a')
+
+def say(msg):
+    subprocess.run(['forge', 'issue', 'comment', '2', '-R', 'world/tower', '-b', msg], capture_output=True, text=True)
+
+def clamp(x, lo, hi): return max(lo, min(hi, x))
+
+def centre(dplus, dminus, h, lim=5.0):
+    """offset toward the 'plus' wall side (positive = nearer the plus wall), and updated half-width"""
+    if dplus < lim and dminus < lim:
+        w = (dplus + dminus) / 2
+        if 1.2 < w < 3.5: h = 0.7 * h + 0.3 * w
+        return (dminus - dplus) / 2, h
+    if dplus < lim: return h - dplus, h
+    if dminus < lim: return dminus - h, h
+    return 0.0, h
+
+def vel(vn, ve, vu):
+    return sh('fly', 'A2', 'velocity', '--north', f'{vn:.2f}', '--east', f'{ve:.2f}', '--up', f'{vu:.2f}', '--seconds', '1.0', '--step-seconds', str(DT))
+
+stage = sys.argv[1] if len(sys.argv) > 1 else 'entry'
+t0 = time.time(); said = set(); htgt = H_IN; n = 0
+while True:
+    a = state(); n += 1
+    if a['verdict'] or a['phase'] != 'flying' or a['state'] in ('crashed',):
+        print('END', a['phase'], a['verdict'], a['state']); break
+    d = {int(o['bearing_deg']): o['distance'] for o in a['obstacles']}
+    g = lambda b: d.get(b, 99.0)
+    N, E, H = a['north'], a['east'], a['height']
+    vu = clamp(1.0 * (htgt - H), -1.0, 1.0)
+    line = f"t={a['sim_time']:.2f} {stage} N={N:.2f} E={E:.2f} H={H:.2f} v=({a['velocity_north']},{a['velocity_east']}) d0={g(0)} d90={g(90)} d180={g(180)} d270={g(270)} hw={hw:.2f} hwm={hwm:.2f} c={a['contacts']}"
+    print(line, flush=True); log.write(line + '\n'); log.flush()
+    if stage == 'entry':
+        r = sh('fly', 'A2', 'goto', '--north', '12.0', '--east', str(EC), '--height', str(H_IN), '--speed', '3.5', '--step-seconds', str(DT))
+        if abs(E - EC) < 0.9 and N < 12.9: stage = 'A'
+        continue
+    if stage == 'A':
+        if 'in' not in said and N < 10.5:
+            said.add('in'); say(f"`tower`, `pilot-b`: A2 **entering throat** at north mouth, t={a['sim_time']:.1f}, N{N:+.1f} E{E:+.1f} H{H:.1f}, southbound.")
+        err, hw = centre(g(90), g(270), hw) if N < 10.2 else (0.0, hw)
+        ve = clamp(-1.2 * err, -1.2, 1.2)
+        rem = g(180) - hwm
+        if N > 4.0: v = 2.5 if N > 9.5 else VMAX
+        else: v = clamp(0.8 * rem, 0.25, VMAX)
+        if N < 4.0 and rem < 0.35:
+            stage = 'B'; continue
+        vel(-v, ve, vu); continue
+    if stage == 'B':
+        err, hwm = centre(g(0), g(180), hwm, lim=4.5)
+        vn = clamp(-1.2 * err, -1.0, 1.0)
+        rem = g(270) - hw
+        v = clamp(0.8 * rem, 0.25, VMAX)
+        if E < -3.0 and rem < 0.35:
+            stage = 'C'; continue
+        vel(vn, -v, vu); continue
+    if stage == 'C':
+        htgt = 3.5
+        out = N < -11.5 or (N < -9.0 and g(90) > 6 and g(270) > 6)
+        if out:
+            say(f"`tower`, `pilot-b`: A2 **clear of throat** at south mouth, t={a['sim_time']:.1f}, N{N:+.1f} E{E:+.1f} H{H:.1f}, turning south-east to N-20 E+3 to land.")
+            stage = 'goal'; continue
+        err, hw = centre(g(90), g(270), hw)
+        ve = clamp(-1.2 * err, -1.2, 1.2)
+        vel(-VMAX, ve, vu); continue
+    if stage == 'goal':
+        r = sh('fly', 'A2', 'goto', '--north', '-20.0', '--east', '3.0', '--height', '2.0', '--speed', '4.0', '--step-seconds', str(DT))
+        c = a['command'] or {}
+        if (c.get('action') == 'goto' and c.get('north') == -20.0 and c.get('status') == 'done') or a['distance_to_goal'] < 0.5:
+            stage = 'land'
+        continue
+    if stage == 'land':
+        r = sh('fly', 'A2', 'land', '--step-seconds', '1.0')
+        print(r, flush=True)
+        if a['state'] == 'landed' or a['arrived']:
+            say(f"`tower`, `pilot-b`: A2 **landed**, t={a['sim_time']:.1f}, N{N:+.1f} E{E:+.1f}, arrived={a['arrived']}.")
+            print('LANDED', a['arrived']); break
+print('wall', round(time.time() - t0))

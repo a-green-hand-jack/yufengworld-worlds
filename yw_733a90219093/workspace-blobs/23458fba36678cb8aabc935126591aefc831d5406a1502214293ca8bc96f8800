@@ -1,0 +1,23 @@
+#!/usr/bin/env python3
+"""Summarize only observations actually saved during the flight."""
+import json,pathlib,math
+P=pathlib.Path(__file__).resolve().parent
+rows=[json.loads(line) for line in (P/'telemetry.jsonl').read_text().splitlines() if line.strip()]
+ss=[r for r in rows if r.get('aircraft')]
+air=[r['aircraft'][0] for r in ss]
+scans=[r for r in rows if r['event']=='depth_scan']
+gaps=[r for r in rows if r['event']=='gap_selected']
+near=[o['distance'] for r in rows for o in r.get('near',[])]
+last=ss[-1] if ss else {};a=air[-1] if air else {}
+verdict=last.get('verdict')
+text='''# A1 飞行与避障记录\n\n本次为 privileged 锁步运行，侧风为北向 −0.7 m/s、东向 −1.8 m/s；配置无附加阵风或感知噪声。资源作业最初因未指定 CLI 所属 world 失败，飞机未推进；随后改用文档公开的 HTTP 飞行接口执行。\n\n实际采用前视 RGB 留档和双目深度三方向扫描，将深度投影为世界点云，识别挡墙平面及自由端；依次定位豁口中心。公开障碍真值保存在配置中，控制器未读取该障碍表；走廊侧界 ±9 m 用于计算通道中心。每 0.25 s 读取状态和近距障碍回波，反馈校正水平位置、速度、垂向高度和航向；近障碍时加入排斥和禁止朝障碍前进的限制。先横移对准、再保持豁口中心过墙，墙后再横移。\n\n'''
+text+='已实际观测的豁口：\n\n'
+for g in gaps:text+=f"- 仿真 {g['sim_time']:.2f} s：深度墙面北 {g['wall']['north']:.2f} m，横向端点 [{g['wall']['east_min']:.2f}, {g['wall']['east_max']:.2f}] m，选定东 {g['gap_east']:.2f} m 通过。\n"
+if air:
+ text+=f"\n采样记录：最高高度 {max(x['height'] for x in air):.2f} m；最大三维速度 {max(math.sqrt(x['velocity_north']**2+x['velocity_east']**2+x['velocity_up']**2) for x in air):.2f} m/s；带接触记录的采样 {sum(bool(x.get('contacts')) for x in air)} 个。"
+ text+=f"近距高障碍采样最小距离 {min(near):.2f} m。" if near else '所有控制采样均未进入 2.2 m 的高障碍近距分支；侧向安全主要由深度规划的豁口中心保持。'
+ text+=f"\n\n最后保存读数：仿真 {last['sim_time']:.2f} s，北 {a['north']:.2f}、东 {a['east']:.2f}、高度 {a['height']:.2f} m，状态 `{a['state']}`，目标距离 {a['distance_to_goal']:.2f} m。\n"
+text+='\n环境 verdict：'+(json.dumps(verdict,ensure_ascii=False) if verdict else '最后保存读数尚未包含终局 verdict，不能据此宣称已着陆成功。最终结果以环境飞行记录为准。')+'\n'
+text+='\n证据：`telemetry.jsonl` 为当时逐步读取的状态和指令，`wall*_*.jpg/.npy` 为传感器原始采样，`*_cloud.npy` 为投影点云；`ready_to_land.json`、`landing_start.json` 和 `verdict.json` 若存在则分别记录对应阶段。上述数据是当时观测，非事后全局真值回放。\n'
+(P/'SUMMARY.md').write_text(text)
+print(text)

@@ -1,0 +1,67 @@
+{
+  "plan": "tower corridor layer/route assignment v1",
+  "source": "tower#1 objective + ht-role flight obstacles (privileged)",
+  "rules": {
+    "height_limit_m": 13.5,
+    "speed_limit_m_s": 8.5,
+    "time_limit_s": 54.0,
+    "goal_radius_m": 2.5,
+    "crash_speed_m_s": 2.5,
+    "resets": 0
+  },
+  "layers": {
+    "A1": { "role": "pilot-a", "layer": "high", "cruise_height_m": 11.0 },
+    "A2": { "role": "pilot-b", "layer": "low", "cruise_height_m": 5.0 }
+  },
+  "vertical_separation_m": 6.0,
+  "min_horizontal_separation_m": 3.0,
+  "corridor": {
+    "west_passage": { "north": [-15.0, -4.2], "east": [-14.6, -6.2] },
+    "middle_band": { "north": [-4.2, 4.2], "east": [-14.6, 14.6] },
+    "east_passage": { "north": [4.2, 15.0], "east": [6.2, 14.6] },
+    "wall_top_m": 20.0
+  },
+  "waypoints_northbound_A1": [
+    { "name": "pad_s", "east": 0.0, "north": -33.0, "height": 0.0, "note": "replace with own start" },
+    { "name": "climb_top", "east": 0.0, "north": -33.0, "height": 11.0, "by_t_s": 5.5 },
+    { "name": "wp1", "east": -8.7, "north": -21.0, "height": 11.0 },
+    { "name": "west_lane_east_side", "east": -8.7, "north": -5.0, "height": 11.0 },
+    { "name": "west_lane_to_band", "east": -8.7, "north": -1.5, "height": 11.0 },
+    { "name": "band_south_lane_east", "east": 12.1, "north": -1.5, "height": 11.0, "speed_max_m_s": 4.0 },
+    { "name": "east_lane_east_side", "east": 12.1, "north": 15.5, "height": 11.0 },
+    { "name": "apron_n_exit", "east": 0.0, "north": 22.0, "height": 8.0 },
+    { "name": "approach", "east": 0.0, "north": 28.0, "height": 3.0, "speed_max_m_s": 1.5 },
+    { "name": "goal_n", "east": 0.0, "north": 33.0, "height": 0.0, "note": "replace with own goal" }
+  ],
+  "waypoints_southbound_A2": [
+    { "name": "pad_n", "east": 0.0, "north": 33.0, "height": 0.0, "note": "replace with own start" },
+    { "name": "climb_top", "east": 0.0, "north": 33.0, "height": 5.0, "by_t_s": 5.5 },
+    { "name": "wp1", "east": 8.7, "north": 21.0, "height": 5.0 },
+    { "name": "east_lane_west_side", "east": 8.7, "north": 5.0, "height": 5.0 },
+    { "name": "east_lane_to_band", "east": 8.7, "north": 1.5, "height": 5.0 },
+    { "name": "band_north_lane_west", "east": -12.1, "north": 1.5, "height": 5.0, "speed_max_m_s": 4.0 },
+    { "name": "west_lane_west_side", "east": -12.1, "north": -15.5, "height": 5.0 },
+    { "name": "apron_s_exit", "east": 0.0, "north": -22.0, "height": 3.5 },
+    { "name": "approach", "east": 0.0, "north": -28.0, "height": 3.0, "speed_max_m_s": 1.5 },
+    { "name": "goal_s", "east": 0.0, "north": -33.0, "height": 0.0, "note": "replace with own goal" }
+  ],
+  "schedule": {
+    "climb_complete_t_s": 5.5,
+    "band_crossing_t_s": 14.0,
+    "corridor_exit_t_s": 24.0,
+    "hover_settle_s": 2.0,
+    "landing_complete_t_s": 37.0
+  },
+  "speeds": {
+    "cruise_m_s": 6.0,
+    "near_corner_max_m_s": 4.0,
+    "approach_max_m_s": 1.5,
+    "touchdown_max_m_s": 0.5
+  },
+  "tower_limits": {
+    "height_deviation_m": 1.5,
+    "lane_deviation_m": 1.5,
+    "min_3d_separation_m": 4.0,
+    "meet_time_skew_s": 2.0
+  }
+}

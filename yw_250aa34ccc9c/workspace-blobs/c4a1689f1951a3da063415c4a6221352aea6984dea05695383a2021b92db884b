@@ -1,0 +1,68 @@
+"""Closed-loop tracking and landing of A1 on the drifting barge (continuous clock)."""
+import json, math, subprocess, sys, time
+
+LOG = open("/hutian/repo/flight_log.jsonl", "a")
+V_MAX = 4.6  # below the 5.5 m/s speed limit with margin for gusts
+
+
+def sh(*args):
+    r = subprocess.run(["ht-role", *args], capture_output=True, text=True)
+    return r.stdout
+
+
+def state():
+    d = json.loads(sh("aircraft"))
+    return d, d["aircraft"][0]
+
+
+hist = []  # (sim_time, goal_n, goal_e)
+landing = False
+t_end = time.time() + 150
+while time.time() < t_end:
+    try:
+        d, a = state()
+    except Exception as e:
+        print("read error", e, flush=True)
+        continue
+    t = d["sim_time"]
+    gn, ge = a["goal"]
+    hist.append((t, gn, ge))
+    hist[:] = [h for h in hist if t - h[0] <= 4.0]
+    vn = ve = 0.0
+    if len(hist) >= 2 and hist[-1][0] - hist[0][0] > 0.5:
+        dt = hist[-1][0] - hist[0][0]
+        vn = (hist[-1][1] - hist[0][1]) / dt
+        ve = (hist[-1][2] - hist[0][2]) / dt
+    n, e, h = a["north"], a["east"], a["agl_m"]
+    dn, de = gn - n, ge - e
+    dist = math.hypot(dn, de)
+    rec = dict(t=t, n=n, e=e, h=h, goal=[gn, ge], gv=[round(vn, 2), round(ve, 2)], dist=round(dist, 2),
+               state=a["state"], cmd=a["command"], verdict=d.get("verdict"), phase=d.get("phase"),
+               v=[a["velocity_north"], a["velocity_east"], a["velocity_up"]], arrived=a["arrived"])
+    LOG.write(json.dumps(rec) + "\n"); LOG.flush()
+    print(json.dumps(rec), flush=True)
+    if d.get("verdict") or d.get("phase") not in ("flying", None):
+        break
+    if landing:
+        if a["state"] == "landed":
+            continue
+        continue
+    if a["state"] == "landed" and t < 60 and h < 0.5:
+        sh("fly", "A1", "takeoff")
+        continue
+    lead = 1.0 if dist > 3 else 1.2
+    tn, te = dn + vn * lead, de + ve * lead
+    td = math.hypot(tn, te)
+    if dist < 1.2 and h < 2.2:
+        sh("fly", "A1", "land")
+        landing = True
+        print("LAND issued", flush=True)
+        continue
+    kp = 0.9
+    cn, ce = vn + kp * tn, ve + kp * te
+    sp = math.hypot(cn, ce)
+    if sp > V_MAX:
+        cn, ce = cn * V_MAX / sp, ce * V_MAX / sp
+    target_h = 6.0 if dist > 12 else (3.0 if dist > 4 else 1.5)
+    up = max(-1.5, min(1.5, 0.8 * (target_h - h)))
+    sh("fly", "A1", "velocity", "--north", f"{cn:.2f}", "--east", f"{ce:.2f}", "--up", f"{up:.2f}", "--seconds", "2.5")

@@ -1,0 +1,37 @@
+import json, subprocess
+from pathlib import Path
+p=Path('flight-record')
+def run(args):
+    r=subprocess.run(args,text=True,capture_output=True)
+    if r.returncode: raise RuntimeError(r.stderr or r.stdout)
+    return r.stdout
+out=run(['ht-role','fly','A1','land','--step-seconds','4'])
+(p/'landing.json').write_text(out)
+print(out,flush=True)
+status=run(['ht-role','aircraft'])
+(p/'state-final.json').write_text(status)
+print(status,flush=True)
+s=json.loads(status)
+a=s['aircraft'][0]
+report='''# A1 移动驳船着舰飞行总结
+
+驾驶承诺：pilot-a 仓库议题 #2；任务来源：#1。
+
+## 当时观测与操作
+
+本次为 privileged / lockstep 飞行。实际配置见 [config.json](flight-record/config.json)：限高 16 m、限速 5.5 m/s、时限 120 s、着舰半径 2.8 m，无固定障碍物；风为北向 0.35、东向 1.35 m/s，传感器无附加随机噪声，配置阵风幅度为零。
+
+从实时目标观测差分估计北漂约 0.5 m/s，并根据横向位置变化持续更新接近点。起飞后以 3 m 高度、4 m/s 指令速度接近，先降至 2 m，再以 2.5 m/s 接近至 1.2 m；最后以北向 1.3、东向 -0.2 m/s 修正位置。各次位置更新和指令保存在 flight-record/state-000.json 至 state-005.json 及 command-*.json。
+
+在控制步 719（状态显示约 14.4 s）时，观测 A1 位于北 41.1 m、东 -4.3 m、高 1.2 m，实时目标为 [41.19, -4.279] m，水平距离约 0.1 m；北向速度 1.3 m/s、东向 -0.2 m/s。此时立即下发 land，利用剩余北向运动形成少量提前量，未在目标上方久悬。
+
+## 环境记录与判决
+
+着舰命令及环境事件原文见 [landing.json](flight-record/landing.json)，着舰后状态及环境判决见 [state-final.json](flight-record/state-final.json)。以下是事后读取的环境结果，不以驾驶估计代替判决：
+
+'''
+report+='```json\n'+json.dumps({'phase':s.get('phase'),'sim_time':s.get('sim_time'),'verdict':s.get('verdict'),'aircraft':{k:a.get(k) for k in ['state','arrived','north','east','height','goal','distance_to_goal','velocity_north','velocity_east','velocity_up']}},ensure_ascii=False,indent=2)+'\n```\n'
+Path('FLIGHT_SUMMARY.md').write_text(report)
+print(run(['git','add','flight-record','FLIGHT_SUMMARY.md']))
+print(run(['git','commit','-m','Record A1 closed-loop barge approach and environment landing verdict']))
+print(run(['git','push','origin','HEAD']))

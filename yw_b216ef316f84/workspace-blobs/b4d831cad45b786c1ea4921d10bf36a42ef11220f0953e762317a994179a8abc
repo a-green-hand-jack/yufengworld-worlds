@@ -1,0 +1,14 @@
+import json, subprocess, sys, numpy as np
+pitch = sys.argv[1] if len(sys.argv) > 1 else "0"
+subprocess.run(["ht-role","camera","A1","--pitch",pitch,"--output","/tmp/w/c.jpg","--depth","/tmp/w/c.npy"],capture_output=True)
+a = json.loads(subprocess.run(["ht-role","aircraft"],capture_output=True,text=True).stdout)
+s = a["aircraft"][0]
+print("t",a["sim_time"],"N %.1f E %.1f H %.2f hd %.0f vN %.1f vE %.1f vU %.1f"%(s["north"],s["east"],s["height"],s["heading_deg"],s["velocity_north"],s["velocity_east"],s["velocity_up"]),"up",s["clearance_up_m"],"dn",s["clearance_down_m"], s["contacts"], s["state"])
+d = np.load("/tmp/w/c.npy")
+print("cols(16 groups of 40px, ~5.6deg) rows: top/mid/low thirds  [row bands 0-120,120-240,240-360] min depth")
+for lo,hi in [(0,120),(120,240),(240,360)]:
+    out=[]
+    for c in range(0,640,40):
+        b=d[lo:hi,c:c+40]; b=b[b>0]
+        out.append("%4.1f"%np.percentile(b,10) if b.size else " inf")
+    print(lo,' '.join(out))

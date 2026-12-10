@@ -1,0 +1,10 @@
+import json, time
+import air
+t = time.time(); found, craft = air.status(); print('status s', time.time() - t)
+print(air.gimbal('A1', pitch_deg=0.0, yaw_deg=0.0))
+t = time.time(); d = air.depth(); print('depth s', time.time() - t, d.shape, d.min(), d.max())
+row = d[180]
+print([round(float(x), 1) for x in row[::32]])
+print([round(float(x), 1) for x in d[::30, 320]])
+r = air.command('A1', 'takeoff', step_seconds=0.2)
+print(json.dumps(r)[:1500])

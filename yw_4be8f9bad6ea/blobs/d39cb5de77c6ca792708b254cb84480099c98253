@@ -1,0 +1,6 @@
+import subprocess,json,pathlib
+p=pathlib.Path('records');p.mkdir(exist_ok=True)
+s=json.loads(subprocess.check_output(['ht-role','aircraft']));t=s['sim_time'];tag=f'{t:06.2f}'
+(p/f'{tag}.json').write_text(json.dumps(s,indent=2));print(json.dumps(s))
+subprocess.run(['ht-role','camera','A1','--output',str(p/f'{tag}.jpg'),'--depth',str(p/f'{tag}.npy')],check=True)
+pathlib.Path('latest.json').write_text(json.dumps(s))

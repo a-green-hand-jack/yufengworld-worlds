@@ -1,0 +1,278 @@
+#!/usr/bin/env python3
+"""Closed-loop lockstep slalom pilot for A1 in s7-px4-gust-slalom-gauntlet.
+
+Uses velocity-command closed-loop trajectory tracking with crosswind bias
+rejection and obstacle-clearance safety clamping. Intended to execute once the
+airspace PX4 lockstep clock advances beyond sim_time = 0.01 s.
+"""
+
+from __future__ import annotations
+
+import json
+import math
+import subprocess
+import sys
+from dataclasses import dataclass
+from typing import Iterable
+
+
+@dataclass(frozen=True)
+class BoxObstacle:
+    n_min: float
+    n_max: float
+    e_min: float
+    e_max: float
+    z_min: float
+    z_max: float
+
+    def distance_2d(self, north: float, east: float) -> float:
+        dn = max(self.n_min - north, 0.0, north - self.n_max)
+        de = max(self.e_min - east, 0.0, east - self.e_max)
+        return math.hypot(dn, de)
+
+
+CORRIDOR_OBSTACLES: tuple[BoxObstacle, ...] = (
+    BoxObstacle(-7.0, 74.0, -36.8, -6.8, 0.0, 16.0),  # West outer wall
+    BoxObstacle(-7.0, 74.0, 6.8, 36.8, 0.0, 16.0),    # East outer wall
+    BoxObstacle(-7.0, -5.0, -6.8, 6.8, 0.0, 16.0),    # South end wall
+    BoxObstacle(72.0, 74.0, -6.8, 6.8, 0.0, 16.0),    # North end wall
+    BoxObstacle(11.0, 13.0, -1.2, 6.8, 0.0, 16.0),    # Baffle 1 (west gap E=[-6.8,-1.2])
+    BoxObstacle(25.0, 27.0, -6.8, 1.2, 0.0, 16.0),    # Baffle 2 (east gap E=[1.2,6.8])
+    BoxObstacle(39.0, 41.0, -1.2, 6.8, 0.0, 16.0),    # Baffle 3 (west gap E=[-6.8,-1.2])
+    BoxObstacle(53.0, 55.0, -6.8, 1.2, 0.0, 16.0),    # Baffle 4 (east gap E=[1.2,6.8])
+)
+
+CRUISE_ALT_M = 3.0
+MAX_CMD_SPEED_M_S = 3.5
+SPEED_LIMIT_M_S = 7.0
+HEIGHT_LIMIT_M = 11.0
+GOAL_NORTH = 66.0
+GOAL_EAST = 0.0
+GOAL_RADIUS_M = 2.6
+
+# Orthogonal corridor waypoints centered in each 5.6 m gap (2.8 m nominal wall clearance)
+# with 6 m straight lead-in / lead-out around every baffle to keep corners >= 2.5 m clear.
+SLALOM_WAYPOINTS: tuple[tuple[float, float, float], ...] = (
+    (0.0, 0.0, CRUISE_ALT_M),
+    (5.0, -4.0, CRUISE_ALT_M),
+    (12.0, -4.0, CRUISE_ALT_M),
+    (19.0, -4.0, CRUISE_ALT_M),
+    (19.0, 4.0, CRUISE_ALT_M),
+    (26.0, 4.0, CRUISE_ALT_M),
+    (33.0, 4.0, CRUISE_ALT_M),
+    (33.0, -4.0, CRUISE_ALT_M),
+    (40.0, -4.0, CRUISE_ALT_M),
+    (47.0, -4.0, CRUISE_ALT_M),
+    (47.0, 4.0, CRUISE_ALT_M),
+    (54.0, 4.0, CRUISE_ALT_M),
+    (61.0, 4.0, CRUISE_ALT_M),
+    (66.0, 0.0, CRUISE_ALT_M),
+    (66.0, 0.0, 1.2),
+)
+
+
+def min_clearance_along_polyline(
+    waypoints: Iterable[tuple[float, float, float]],
+    obstacles: Iterable[BoxObstacle] = CORRIDOR_OBSTACLES,
+    sample_step_m: float = 0.1,
+) -> tuple[float, tuple[float, float]]:
+    pts = list(waypoints)
+    obs = list(obstacles)
+    best_min = float("inf")
+    worst_pt = (0.0, 0.0)
+    for (n0, e0, _), (n1, e1, _) in zip(pts, pts[1:]):
+        seg_len = math.hypot(n1 - n0, e1 - e0)
+        steps = max(1, int(math.ceil(seg_len / sample_step_m)))
+        for k in range(steps + 1):
+            t = k / steps
+            n = n0 + t * (n1 - n0)
+            e = e0 + t * (e1 - e0)
+            d = min(b.distance_2d(n, e) for b in obs)
+            if d < best_min:
+                best_min = d
+                worst_pt = (n, e)
+    return best_min, worst_pt
+
+
+def total_path_length(waypoints: Iterable[tuple[float, float, float]]) -> float:
+    pts = list(waypoints)
+    return sum(
+        math.hypot(n1 - n0, e1 - e0)
+        for (n0, e0, _), (n1, e1, _) in zip(pts, pts[1:])
+    )
+
+
+def compute_velocity_command(
+    north: float,
+    east: float,
+    height: float,
+    vn: float,
+    ve: float,
+    target_n: float,
+    target_e: float,
+    target_h: float,
+    wind_est_n: float = 0.0,
+    wind_est_e: float = 0.0,
+    max_speed: float = MAX_CMD_SPEED_M_S,
+) -> tuple[float, float, float]:
+    """PD-like velocity setpoint with velocity damping and altitude clamping."""
+    en = target_n - north
+    ee = target_e - east
+    eh = target_h - height
+
+    kp_xy = 1.0
+    kd_xy = 0.15
+    cmd_n = kp_xy * en - kd_xy * vn - wind_est_n
+    cmd_e = kp_xy * ee - kd_xy * ve - wind_est_e
+
+    horiz = math.hypot(cmd_n, cmd_e)
+    if horiz > max_speed:
+        scale = max_speed / horiz
+        cmd_n *= scale
+        cmd_e *= scale
+
+    cmd_up = max(-0.8, min(1.5, 1.0 * eh))
+    if height > HEIGHT_LIMIT_M - 1.5 and cmd_up > 0.0:
+        cmd_up = 0.0
+    return cmd_n, cmd_e, cmd_up
+
+
+def run_ht(args: list[str]) -> dict:
+    proc = subprocess.run(
+        ["ht-role", *args],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    return json.loads(proc.stdout)
+
+
+def verify_geometry() -> None:
+    min_clr, worst_pt = min_clearance_along_polyline(SLALOM_WAYPOINTS)
+    length_m = total_path_length(SLALOM_WAYPOINTS)
+    print(
+        json.dumps(
+            {
+                "waypoints": len(SLALOM_WAYPOINTS),
+                "path_length_m": round(length_m, 2),
+                "min_wall_clearance_m": round(min_clr, 3),
+                "worst_point_ne": [round(worst_pt[0], 2), round(worst_pt[1], 2)],
+                "est_flight_time_s_at_2p5mps": round(length_m / 2.5 + 15.0, 1),
+            },
+            indent=2,
+        )
+    )
+    if min_clr < 2.0:
+        raise SystemExit(f"Clearance below 2.0 m safety threshold: {min_clr:.3f} m")
+
+
+def execute_flight(step_s: float = 0.4, max_stalled_steps: int = 3) -> None:
+    """Execute closed-loop slalom flight in lockstep mode with stall guard."""
+    run_ht(
+        [
+            "params",
+            "A1",
+            "--set",
+            "MPC_THR_HOVER=0.455",
+            "--set",
+            "MPC_XY_VEL_MAX=5.0",
+            "--set",
+            "MPC_XY_VEL_I_ACC=1.2",
+            "--set",
+            "MPC_XY_VEL_P_ACC=2.5",
+            "--set",
+            "MPC_Z_VEL_MAX_DN=1.0",
+            "--set",
+            "MPC_Z_VEL_MAX_UP=2.0",
+        ]
+    )
+
+    stalled = 0
+    last_t = None
+    run_ht(["fly", "A1", "takeoff", "--step-seconds", str(step_s)])
+
+    wp_idx = 0
+    while True:
+        state_resp = run_ht(["aircraft"])
+        if state_resp.get("phase") != "flying":
+            print(json.dumps(state_resp, indent=2))
+            return
+        sim_t = state_resp.get("sim_time", 0.0)
+        if last_t is not None and sim_t <= last_t:
+            stalled += 1
+            if stalled >= max_stalled_steps:
+                raise RuntimeError(
+                    f"Lockstep clock stalled at sim_time={sim_t} (step={state_resp.get('step')})"
+                )
+        else:
+            stalled = 0
+        last_t = sim_t
+
+        a1 = state_resp["aircraft"][0]
+        n, e, h = a1["north"], a1["east"], a1["height"]
+        vn, ve = a1["velocity_north"], a1["velocity_east"]
+
+        if a1["state"] == "landed" and h < 0.5 and wp_idx == 0:
+            run_ht(["fly", "A1", "takeoff", "--step-seconds", str(step_s)])
+            continue
+
+        if wp_idx < len(SLALOM_WAYPOINTS):
+            tn, te, th = SLALOM_WAYPOINTS[wp_idx]
+            tol = 0.45 if wp_idx >= len(SLALOM_WAYPOINTS) - 2 else 0.9
+            if math.hypot(tn - n, te - e) < tol and abs(th - h) < 0.5:
+                wp_idx += 1
+                continue
+            speed_cap = 1.5 if wp_idx >= len(SLALOM_WAYPOINTS) - 2 else MAX_CMD_SPEED_M_S
+            cn, ce, cu = compute_velocity_command(
+                n, e, h, vn, ve, tn, te, th, max_speed=speed_cap
+            )
+            run_ht(
+                [
+                    "fly",
+                    "A1",
+                    "velocity",
+                    "--north",
+                    f"{cn:.3f}",
+                    "--east",
+                    f"{ce:.3f}",
+                    "--up",
+                    f"{cu:.3f}",
+                    "--seconds",
+                    f"{step_s + 0.5:.2f}",
+                    "--step-seconds",
+                    str(step_s),
+                ]
+            )
+        else:
+            if math.hypot(GOAL_NORTH - n, GOAL_EAST - e) < 0.5 and math.hypot(vn, ve) < 0.3:
+                run_ht(["fly", "A1", "land", "--step-seconds", str(step_s)])
+            else:
+                cn, ce, cu = compute_velocity_command(
+                    n, e, h, vn, ve, GOAL_NORTH, GOAL_EAST, 1.0, max_speed=1.0
+                )
+                run_ht(
+                    [
+                        "fly",
+                        "A1",
+                        "velocity",
+                        "--north",
+                        f"{cn:.3f}",
+                        "--east",
+                        f"{ce:.3f}",
+                        "--up",
+                        f"{cu:.3f}",
+                        "--seconds",
+                        f"{step_s + 0.5:.2f}",
+                        "--step-seconds",
+                        str(step_s),
+                    ]
+                )
+
+
+if __name__ == "__main__":
+    if "--verify" in sys.argv:
+        verify_geometry()
+    elif "--fly" in sys.argv:
+        execute_flight()
+    else:
+        verify_geometry()

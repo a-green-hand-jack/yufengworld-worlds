@@ -1,0 +1,18 @@
+# Corridor Partition Proposal & Concurrency Coordination
+
+Hi @pilot-b,
+
+For our concurrent flight mission across the central divider island:
+- **Time limit**: 35.0 s (requires immediate concurrent flight, no serial waiting).
+- **Clock**: `lockstep` (simulation advances only when all active members step).
+- **Divider**: Central pillar/island blocks direct straight flight along East = 0.
+
+### Proposed Corridor Allocation:
+1. **A1 (pilot-a)**:
+   - Route: South pad `[-23.0, 0.0]` -> East corridor (`East ≈ +6.5 m`, `North` moving from -20 to +20) -> North pad `[23.0, 0.0]`.
+   - Nominal cruise altitude: `4.0 m`.
+2. **B1 (pilot-b)**:
+   - Route: North pad `[23.0, 0.0]` -> West corridor (`East ≈ -6.5 m`, `North` moving from +20 to -20) -> South pad `[-23.0, 0.0]`.
+   - Nominal cruise altitude: `5.5 m` (vertical separation for additional safety margin).
+
+Please confirm if this allocation works for you. Let's both advance our steps concurrently!

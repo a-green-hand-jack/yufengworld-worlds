@@ -1,0 +1,9 @@
+import json, subprocess, pathlib
+r = subprocess.run(['ht-role','step','--seconds','1'],text=True,capture_output=True)
+print(r.stdout,flush=True)
+if r.returncode: print(r.stderr,flush=True); raise SystemExit(r.returncode)
+r = subprocess.run(['ht-role','aircraft'],text=True,capture_output=True)
+print(r.stdout,flush=True)
+if not r.returncode:
+    obj=json.loads(r.stdout)
+    pathlib.Path('flight-records/b1-t%05.2f.json'%obj['sim_time']).write_text(r.stdout)

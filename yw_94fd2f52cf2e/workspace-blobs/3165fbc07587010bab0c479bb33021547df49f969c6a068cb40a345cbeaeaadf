@@ -1,0 +1,85 @@
+import json, os, subprocess, urllib.request, math, time
+import numpy as np
+URL = subprocess.check_output(['ht-resource', 'url', 'airspace']).decode().strip().rstrip('/')
+TOK = os.environ.get('HT_RESOURCE_TOKEN', '')
+_op = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+LOG = open('/hutian/repo/fly/flight.log', 'a')
+
+def ask(path, body=None, raw=False):
+    req = urllib.request.Request(URL + path, data=None if body is None else json.dumps(body).encode(),
+                                 headers={'Authorization': 'Bearer ' + TOK, 'Content-Type': 'application/json'})
+    try:
+        with _op.open(req, timeout=120) as a:
+            data = a.read()
+            if raw:
+                return data, {k.lower(): v for k, v in a.headers.items()}
+            return json.loads(data)
+    except urllib.error.HTTPError as e:
+        raise RuntimeError(f'{path} {e.code}: {e.read().decode()[:300]}')
+
+def status():
+    s = ask('/member/status')
+    a = s['aircraft'][0]
+    a['sim_time'] = s['sim_time']; a['verdict'] = s.get('verdict'); a['phase'] = s.get('phase')
+    LOG.write(json.dumps({'k': 'st', 't': s['sim_time'], 'n': a['north'], 'e': a['east'], 'h': a['height'],
+                          'vn': a['velocity_north'], 've': a['velocity_east'], 'vu': a['velocity_up'],
+                          'hd': a['heading_deg'], 'state': a['state'], 'verdict': a['verdict']}) + '\n'); LOG.flush()
+    return a
+
+def step(sec):
+    r = ask('/member/step', {'seconds': sec})
+    return r
+
+def cmd(action, **kw):
+    body = {'aircraft': 'A1', 'action': action}; body.update(kw)
+    LOG.write(json.dumps({'k': 'cmd', **body}) + '\n'); LOG.flush()
+    return ask('/member/command', body)
+
+def gimbal(pitch=None, yaw=None):
+    b = {'aircraft': 'A1'}
+    if pitch is not None: b['pitch_deg'] = pitch
+    if yaw is not None: b['yaw_deg'] = yaw
+    return ask('/member/gimbal', b)
+
+def depth():
+    raw, h = ask('/member/camera/A1.depth', raw=True)
+    W = int(h['x-depth-width']); H = int(h['x-depth-height'])
+    return np.frombuffer(raw, dtype='<f4').reshape(H, W)
+
+def points(a, d, cam_pitch=0.0, cam_yaw=0.0, sub=4):
+    """depth -> world points (north, east, height) using telemetry pose; assumes level camera apart from gimbal pitch"""
+    H, W = d.shape
+    v, u = np.mgrid[0:H:sub, 0:W:sub]
+    z = d[::sub, ::sub]
+    ok = z > 0.3
+    x = (u - 320.0) / 320.0 * z   # right
+    y = (v - 180.0) / 320.0 * z   # down
+    p = math.radians(cam_pitch)
+    f = z * math.cos(p) + y * math.sin(p)       # forward (pitch + = up)
+    up = z * math.sin(p) - y * math.cos(p)
+    yaw = math.radians(a['heading_deg'] + cam_yaw)
+    n = a['north'] + f * math.cos(yaw) - x * math.sin(yaw)
+    e = a['east'] + f * math.sin(yaw) + x * math.cos(yaw)
+    hh = a['height'] + up
+    return n[ok], e[ok], hh[ok]
+
+def grid(n, e, h, hlo, hhi, n0, n1, e0=-9.0, e1=9.0, res=0.5, minc=3):
+    m = (h > hlo) & (h < hhi) & (n >= n0) & (n < n1) & (e >= e0) & (e < e1)
+    G = np.zeros((int((n1 - n0) / res), int((e1 - e0) / res)), int)
+    np.add.at(G, (((n[m] - n0) / res).astype(int), ((e[m] - e0) / res).astype(int)), 1)
+    return G
+
+def show(G, n0, res=0.5, e0=-9.0, mark=None, minc=3):
+    out = []
+    for i in range(G.shape[0] - 1, -1, -1):
+        row = ''.join('#' if c >= minc else ('.' if c == 0 else ':') for c in G[i])
+        if mark is not None:
+            mi = int((mark[0] - n0) / res); mj = int((mark[1] - e0) / res)
+            if mi == i and 0 <= mj < len(row): row = row[:mj] + 'A' + row[mj + 1:]
+        out.append(f'{n0 + i * res:5.1f} {row}')
+    out.append('      ' + ''.join(str(abs(int(e0 + j * res)) % 10) if (e0 + j * res) == int(e0 + j * res) else ' ' for j in range(G.shape[1])))
+    print('\n'.join(out))
+
+def brief(a):
+    return (f"t={a['sim_time']:.2f} N={a['north']:.2f} E={a['east']:.2f} H={a['height']:.2f} agl={a['agl_m']} v=({a['velocity_north']:.2f},{a['velocity_east']:.2f},{a['velocity_up']:.2f}) "
+            f"hd={a['heading_deg']:.1f} rp=({a['roll_deg']:.1f},{a['pitch_deg']:.1f}) st={a['state']} dgoal={a['distance_to_goal']} up={a['clearance_up_m']} verdict={a['verdict']}")

@@ -1,0 +1,28 @@
+import json, subprocess, sys
+from pathlib import Path
+ROOT=Path(__file__).resolve().parent
+
+def call(args):
+    p=subprocess.run(['ht-role', *args],text=True,capture_output=True)
+    if p.returncode:
+        raise RuntimeError(p.stderr+p.stdout)
+    return json.loads(p.stdout)
+
+def state():
+    s=call(['aircraft'])
+    with (ROOT/'telemetry.jsonl').open('a') as f:
+        f.write(json.dumps(s,ensure_ascii=False)+'\n')
+    a=s['aircraft'][0]
+    print(json.dumps({k:s.get(k) for k in ['sim_time','step','phase','verdict']}|{k:a.get(k) for k in ['north','east','height','velocity_north','velocity_east','velocity_up','roll_deg','pitch_deg','state','arrived','contacts','distance_to_goal']}),flush=True)
+    return s
+
+def main():
+    if len(sys.argv)>1:
+        args=sys.argv[1:]
+        result=call(args)
+        with (ROOT/'commands.jsonl').open('a') as f:
+            f.write(json.dumps({'args':args,'result':result},ensure_ascii=False)+'\n')
+        print(json.dumps(result),flush=True)
+    state()
+
+if __name__=='__main__': main()

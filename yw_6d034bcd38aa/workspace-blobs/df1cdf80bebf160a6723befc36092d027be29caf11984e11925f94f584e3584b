@@ -1,0 +1,177 @@
+#!/usr/bin/env python3
+"""Phase 1: Closed-loop barge tracking & approach to overhead inspection hover (h ~ 2.8m)."""
+import json
+import math
+import subprocess
+import time
+import numpy as np
+
+def run_ht(*args):
+    out = subprocess.check_output(["ht-role", *args], text=True)
+    return json.loads(out)
+
+def fit_barge_east(ts, es):
+    """Fit E(t) = c0 + c1*cos(w*t) + c2*sin(w*t) over grid of w."""
+    ts = np.asarray(ts, dtype=float)
+    es = np.asarray(es, dtype=float)
+    if len(ts) < 6:
+        v = (es[-1] - es[0]) / max(ts[-1] - ts[0], 1e-3) if len(ts) >= 2 else 0.0
+        return {"w": 0.25, "c": [es[-1], 0.0, 0.0], "rmse": 0.0, "ve": v}
+    best_rmse = 1e9
+    best_w = 0.25
+    best_c = None
+    for w in np.linspace(0.08, 0.80, 361):
+        X = np.column_stack([np.ones_like(ts), np.cos(w * ts), np.sin(w * ts)])
+        c, _, _, _ = np.linalg.lstsq(X, es, rcond=None)
+        resid = es - X @ c
+        rmse = float(np.sqrt(np.mean(resid ** 2)))
+        if rmse < best_rmse:
+            best_rmse = rmse
+            best_w = float(w)
+            best_c = c
+    t_now = ts[-1]
+    ve = best_w * (-best_c[1] * math.sin(best_w * t_now) + best_c[2] * math.cos(best_w * t_now))
+    return {"w": best_w, "c": [float(x) for x in best_c], "rmse": best_rmse, "ve": float(ve)}
+
+def main():
+    with open("/hutian/repo/takeoff_log.json") as f:
+        history = json.load(f)
+
+    # Aim camera straight down right away (0 sim seconds)
+    run_ht("camera", "A1", "--pitch", "-90", "--yaw", "0")
+
+    st = run_ht("aircraft")
+    if st["step"] != history[-1]["step"]:
+        history.append(st)
+
+    a0 = st["aircraft"][0]
+    p_hat = np.array([a0["north"], a0["east"], a0["height"]], dtype=float)
+    v_hat = np.array([a0["velocity_north"], a0["velocity_east"], a0["velocity_up"]], dtype=float)
+    v_trim = np.zeros(2, dtype=float)
+    v_des_prev = None
+    t_prev = st["step"] * 0.02
+
+    dt_step = 0.25
+    on_target_count = 0
+
+    for step_idx in range(80):
+        ts = [s["step"] * 0.02 for s in history]
+        gns = [s["aircraft"][0]["goal"][0] for s in history]
+        ges = [s["aircraft"][0]["goal"][1] for s in history]
+
+        # Fit north drift velocity over last 12 samples
+        k_n = min(len(ts), 12)
+        vn_barge = float(np.polyfit(ts[-k_n:], gns[-k_n:], 1)[0])
+        efit = fit_barge_east(ts, ges)
+        ve_barge = efit["ve"]
+        # Cross-check with 0.5s finite difference if sinusoidal fit ever had rmse > 0.02
+        if len(ts) >= 3 and efit["rmse"] > 0.02:
+            dt_fd = ts[-1] - ts[-3]
+            if dt_fd > 0.05:
+                ve_barge = (ges[-1] - ges[-3]) / dt_fd
+
+        v_barge = np.array([vn_barge, ve_barge], dtype=float)
+        p_barge = np.array([gns[-1], ges[-1]], dtype=float)
+
+        err_xy = p_barge - p_hat[:2]
+        dist_xy = float(np.linalg.norm(err_xy))
+
+        # Target altitude schedule: 4.0m cruise -> 2.8m overhead inspection
+        if dist_xy >= 12.0:
+            h_des = 4.0
+        elif dist_xy > 3.0:
+            h_des = 2.8 + (4.0 - 2.8) * ((dist_xy - 3.0) / 9.0)
+        else:
+            h_des = 2.8
+        # Respect ground / barge deck clearance
+        if a0.get("agl_m") is not None:
+            deck_est = a0["height"] - a0["agl_m"]
+            h_des = max(h_des, deck_est + 2.2)
+
+        # Horizontal guidance
+        kp = 0.75
+        v_close = kp * err_xy
+        v_close_norm = float(np.linalg.norm(v_close))
+        v_close_max = 3.0 if dist_xy > 6.0 else min(3.0, max(0.7, 0.65 * dist_xy))
+        if v_close_norm > v_close_max:
+            v_close = v_close * (v_close_max / v_close_norm)
+
+        v_des_xy = v_barge + v_close
+
+        # Update wind/tracking trim gently once cruising/tracking
+        if v_des_prev is not None and step_idx >= 3:
+            v_err = v_des_prev - v_hat[:2]
+            v_trim = np.clip(v_trim + 0.15 * v_err, -1.0, 1.0)
+
+        v_cmd_xy = v_des_xy + v_trim
+        cmd_xy_norm = float(np.linalg.norm(v_cmd_xy))
+        if cmd_xy_norm > 3.6:
+            v_cmd_xy = v_cmd_xy * (3.6 / cmd_xy_norm)
+            v_des_prev = None
+        else:
+            v_des_prev = v_des_xy.copy()
+
+        vu_cmd = float(np.clip(0.9 * (h_des - p_hat[2]), -0.8, 0.9))
+
+        # Safety cap on 3D commanded speed (strictly <= 3.75 m/s vs 5.5 m/s limit)
+        spd3d = math.sqrt(float(v_cmd_xy[0]**2 + v_cmd_xy[1]**2 + vu_cmd**2))
+        if spd3d > 3.75:
+            scale = 3.75 / spd3d
+            v_cmd_xy *= scale
+            vu_cmd *= scale
+
+        # Check convergence over barge at h ~ 2.8m
+        if dist_xy < 0.70 and abs(p_hat[2] - h_des) < 0.45 and step_idx >= 10:
+            on_target_count += 1
+        else:
+            on_target_count = 0
+
+        if on_target_count >= 2 or st["sim_time"] >= 22.0:
+            print(f"CONVERGED OVERHEAD at t={st['sim_time']:.2f}s dist={dist_xy:.2f}m h={p_hat[2]:.2f}m")
+            break
+
+        run_ht(
+            "fly", "A1", "velocity",
+            "--north", f"{v_cmd_xy[0]:.3f}",
+            "--east", f"{v_cmd_xy[1]:.3f}",
+            "--up", f"{vu_cmd:.3f}",
+            "--seconds", "1.0",
+            "--step-seconds", f"{dt_step:.2f}",
+        )
+        st = run_ht("aircraft")
+        history.append(st)
+        if st.get("verdict") is not None or st.get("phase") != "flying":
+            print("FLIGHT ENDED EARLY:", json.dumps(st))
+            break
+
+        a0 = st["aircraft"][0]
+        t_now = st["step"] * 0.02
+        dt_actual = max(t_now - t_prev, 1e-3)
+        t_prev = t_now
+
+        # Alpha-beta filter update
+        p_meas = np.array([a0["north"], a0["east"], a0["height"]], dtype=float)
+        v_meas = np.array([a0["velocity_north"], a0["velocity_east"], a0["velocity_up"]], dtype=float)
+        p_pred = p_hat + v_hat * dt_actual
+        p_hat = p_pred + 0.55 * (p_meas - p_pred)
+        v_hat = 0.50 * v_hat + 0.50 * v_meas
+
+        if step_idx % 4 == 0 or dist_xy < 3.0:
+            spd_meas = math.sqrt(float(np.sum(v_meas**2)))
+            print(
+                f"t={t_now:5.2f} pos=({a0['north']:5.2f},{a0['east']:5.2f},h={a0['height']:4.2f},agl={a0['agl_m']:4.2f}) "
+                f"goal=({a0['goal'][0]:6.3f},{a0['goal'][1]:6.3f},gnd={a0['goal_ground_m']}) "
+                f"dist={dist_xy:5.2f} vb=({vn_barge:4.2f},{ve_barge:5.2f}) "
+                f"vcmd=({v_cmd_xy[0]:4.2f},{v_cmd_xy[1]:5.2f},{vu_cmd:4.2f}) spd={spd_meas:4.2f} trim=({v_trim[0]:4.2f},{v_trim[1]:4.2f})"
+            )
+
+    with open("/hutian/repo/phase1_log.json", "w") as f:
+        json.dump(history, f, indent=2)
+
+    # Capture overhead downward RGB + metric depth at 0 sim time cost
+    cam_info = run_ht("camera", "A1", "--pitch", "-90", "--yaw", "0",
+                      "--output", "/tmp/cam_overhead.jpg", "--depth", "/tmp/depth_overhead.npy")
+    print("Overhead camera captured:", cam_info)
+
+if __name__ == "__main__":
+    main()

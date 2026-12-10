@@ -1,0 +1,65 @@
+"""10 Hz measured-state guidance; onboard velocity controller runs at 50 Hz.
+Commands and environment replies are persisted before every next action.
+"""
+import json, math, sys, os, subprocess, urllib.request
+from pathlib import Path
+
+
+ROOT=Path('/hutian/repo/flight')
+
+BASE=subprocess.check_output(['ht-resource','url','airspace'],text=True).strip()
+OPENER=urllib.request.build_opener(urllib.request.ProxyHandler({}))
+def call(*args):
+    if args[0]=='aircraft':
+        path='/member/status'; body=None
+    elif args[0]=='fly':
+        path='/member/command'; body={'aircraft':args[1],'action':args[2]}
+        for k in range(3,len(args),2): body[args[k][2:].replace('-','_')]=args[k+1]
+    else: raise ValueError(args)
+    req=urllib.request.Request(BASE+path,data=None if body is None else json.dumps(body).encode(),
+        headers={'Authorization':'Bearer '+os.environ['HT_RESOURCE_TOKEN'],'Content-Type':'application/json'})
+    try:
+        with OPENER.open(req,timeout=30) as response: return json.load(response)
+    except urllib.error.HTTPError as exc:
+        raise RuntimeError(exc.read().decode()) from None
+
+def log(data):
+    with (ROOT/'telemetry.jsonl').open('a') as f:
+        f.write(json.dumps(data)+'\n')
+
+def run(stop_time):
+    points=[(6.2,4.45,3), (11.6,4.45,3), (15.4,-3.65,3),
+            (20.6,-3.65,3), (24.4,3.4,3), (29.6,3.4,3),
+            (33.4,-4.5,3), (38.6,-4.5,3), (44,0,3)]
+    checkpoint=ROOT/'controller-state.json'
+    memory=json.loads(checkpoint.read_text()) if checkpoint.exists() else {'index':0,'integral':[0.,0.,0.]}
+    i=memory['index']; integ=memory['integral']; dt=.1
+    while True:
+        state=call('aircraft'); log({'observation':state,'target_index':i})
+        a=state['aircraft'][0]; t=state['sim_time']
+        if state['phase']!='flying':
+            (ROOT/'verdict.json').write_text(json.dumps(state,indent=2)); break
+        p=[a['north'],a['east'],a['height']]
+        v=[a['velocity_north'],a['velocity_east'],a['velocity_up']]
+        if t>=stop_time-.001: break
+        target=points[i]; err=[target[j]-p[j] for j in range(3)]
+        distance=math.sqrt(sum(x*x for x in err)); speed=math.sqrt(sum(x*x for x in v))
+        if distance<.4 and speed<.75:
+            print(json.dumps({'waypoint_reached':i,'time':t,'position':p,'velocity':v}),flush=True)
+            if i==len(points)-1:
+                (ROOT/'ready-to-land.json').write_text(json.dumps(state,indent=2)); break
+            i+=1; integ=[0.,0.,0.]; continue
+        for j in range(3): integ[j]=max(-.6,min(.6,integ[j]+.22*err[j]*dt)) if abs(err[j])<1.5 else integ[j]
+        cmd=[1.65*err[j]-.5*v[j]+integ[j] for j in range(3)]
+        norm=math.hypot(cmd[0],cmd[1]); cap=3.8
+        if norm>cap: cmd[0]*=cap/norm;cmd[1]*=cap/norm
+        cmd[2]=max(-1.4,min(1.4,cmd[2]))
+        log({'time':t,'target_index':i,'velocity_command':cmd})
+        reply=call('fly','A1','velocity','--north',cmd[0],'--east',cmd[1],'--up',cmd[2],'--seconds',.5,'--step-seconds',dt)
+        log({'response':reply})
+        checkpoint.write_text(json.dumps({'index':i,'integral':integ}))
+        if reply.get('phase')!='flying':
+            (ROOT/'verdict.json').write_text(json.dumps(reply,indent=2)); break
+    print(json.dumps({'stopped_at':t,'target_index':i,'position':p,'velocity':v,'phase':state['phase']}),flush=True)
+
+if __name__=='__main__': run(float(sys.argv[1]))

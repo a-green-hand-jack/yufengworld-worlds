@@ -1,0 +1,18 @@
+import subprocess,json,sys,time,math
+from pathlib import Path
+p=Path(__file__).resolve().parent
+args=sys.argv[1:]
+r=subprocess.run(['ht-role']+args,capture_output=True,text=True)
+try: result=json.loads(r.stdout)
+except: result={'stdout':r.stdout,'stderr':r.stderr}
+with (p/'commands.jsonl').open('a') as f:f.write(json.dumps({'args':args,'result':result},ensure_ascii=False)+'\n')
+print(json.dumps(result,ensure_ascii=False))
+if r.returncode:sys.exit(r.returncode)
+s=subprocess.run(['ht-role','aircraft'],capture_output=True,text=True)
+d=json.loads(s.stdout)
+with (p/'telemetry.jsonl').open('a') as f:f.write(json.dumps(d,ensure_ascii=False)+'\n')
+obs=json.loads((p/'config.json').read_text())['obstacles']
+for a in d['aircraft']:
+ n,e,h=a['north'],a['east'],a['height']
+ ds=[math.sqrt(max(o['north'][0]-n,0,n-o['north'][1])**2+max(o['east'][0]-e,0,e-o['east'][1])**2+max(o['bottom']-h,0,h-o['top'])**2) for o in obs]
+ print(json.dumps({'sim_time':d['sim_time'],'phase':d['phase'],'verdict':d['verdict'],'position':[n,e,h],'velocity':[a['velocity_north'],a['velocity_east'],a['velocity_up']],'state':a['state'],'nearest_obstacle_m':round(min(ds),2),'contacts':a['contacts'],'command':a['command'],'goal_distance':a['distance_to_goal'],'arrived':a['arrived']},ensure_ascii=False))

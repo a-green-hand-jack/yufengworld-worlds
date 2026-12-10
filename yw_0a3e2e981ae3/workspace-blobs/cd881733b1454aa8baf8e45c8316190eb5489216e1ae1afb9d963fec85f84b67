@@ -1,0 +1,387 @@
+#!/usr/bin/env python3
+"""Closed-loop lockstep flight controller for A1 (pilot-a) in s5-triple-baffle-crossflow."""
+
+import json
+import math
+import subprocess
+import sys
+import time
+from typing import Any, Dict, List, Optional, Tuple
+
+
+# Exact obstacle boxes from `ht-role flight`
+OBSTACLES = [
+    {"name": "west_wall", "north": (-36.0, 36.0), "east": (-42.0, -14.0)},
+    {"name": "east_wall", "north": (-36.0, 36.0), "east": (14.0, 42.0)},
+    {"name": "south_wall", "north": (-36.0, -32.0), "east": (-14.0, 14.0)},
+    {"name": "north_wall", "north": (32.0, 36.0), "east": (-14.0, 14.0)},
+    {"name": "baffle_1_south", "north": (-17.2, -14.8), "east": (-7.0, 14.0)},
+    {"name": "baffle_2_mid", "north": (-1.2, 1.2), "east": (-14.0, 7.0)},
+    {"name": "baffle_3_north", "north": (14.8, 17.2), "east": (-7.0, 14.0)},
+]
+
+GOAL_N = 25.0
+GOAL_E = 4.0
+CRUISE_H = 3.5
+
+# Agreed deconfliction route with pilot-b (world/pilot-a#3):
+# A1 at H = 3.5 m (B1 at H = 7.5 m), A1 first through Middle Baffle (Gap 2),
+# North-East / North lane in North-Middle wide chamber (N = 11.5..12.0).
+# Each tuple: (north, east, height, max_speed, accept_radius)
+WAYPOINTS: List[Tuple[float, float, float, float, float]] = [
+    (-19.5, -10.5, CRUISE_H, 5.4, 1.4),  # 0: Align south of Gap 1
+    (-12.5, -10.5, CRUISE_H, 5.5, 1.4),  # 1: Exit north of Gap 1
+    (-3.8, 10.2, CRUISE_H, 5.6, 1.4),    # 2: Align south of Gap 2 (extra margin from E=14)
+    (3.8, 10.2, CRUISE_H, 5.6, 1.4),     # 3: Exit north of Gap 2
+    (11.5, 9.5, CRUISE_H, 5.5, 1.6),     # 4: North-Middle NE corner (clears B1 SW lane quickly)
+    (12.0, -10.5, CRUISE_H, 5.6, 1.4),   # 5: North-Middle NW / Gap 3 entry
+    (19.5, -10.5, CRUISE_H, 5.5, 1.4),   # 6: Exit north of Gap 3
+    (GOAL_N, GOAL_E, CRUISE_H, 5.2, 0.7),# 7: Arrive over Goal pad
+]
+
+
+def point_to_box_dist(n: float, e: float, box: Dict[str, Any]) -> float:
+    n0, n1 = box["north"]
+    e0, e1 = box["east"]
+    dn = max(n0 - n, 0.0, n - n1)
+    de = max(e0 - e, 0.0, e - e1)
+    return math.hypot(dn, de)
+
+
+def min_obstacle_clearance(n: float, e: float) -> Tuple[float, str]:
+    best = 1e9
+    best_name = ""
+    for b in OBSTACLES:
+        d = point_to_box_dist(n, e, b)
+        if d < best:
+            best = d
+            best_name = b["name"]
+    return best, best_name
+
+
+def verify_route_clearances() -> None:
+    pts = [(-25.0, 4.0)] + [(w[0], w[1]) for w in WAYPOINTS]
+    worst = 1e9
+    worst_info = ""
+    for i in range(len(pts) - 1):
+        n0, e0 = pts[i]
+        n1, e1 = pts[i + 1]
+        for k in range(41):
+            t = k / 40.0
+            n = n0 + t * (n1 - n0)
+            e = e0 + t * (e1 - e0)
+            d, name = min_obstacle_clearance(n, e)
+            if d < worst:
+                worst = d
+                worst_info = f"seg {i}->{i+1} at ({n:.2f},{e:.2f}) to {name}: {d:.2f} m"
+    print(f"[ROUTE CHECK] min obstacle clearance = {worst:.2f} m ({worst_info})", flush=True)
+    if worst < 2.0:
+        raise RuntimeError(f"Route clearance too small: {worst_info}")
+
+
+def run_json(cmd: List[str], allow_fail: bool = False) -> Dict[str, Any]:
+    proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
+    if proc.returncode != 0:
+        if allow_fail:
+            return {"_error": True, "returncode": proc.returncode, "stdout": proc.stdout, "stderr": proc.stderr}
+        raise RuntimeError(
+            f"Command failed ({proc.returncode}): {' '.join(cmd)}\nstdout={proc.stdout}\nstderr={proc.stderr}"
+        )
+    out = proc.stdout.strip()
+    if not out:
+        return {}
+    try:
+        return json.loads(out)
+    except json.JSONDecodeError:
+        for line in reversed(out.splitlines()):
+            line = line.strip()
+            if line.startswith("{"):
+                return json.loads(line)
+        if allow_fail:
+            return {"_error": True, "stdout": out}
+        raise RuntimeError(f"Non-JSON output from {' '.join(cmd)}: {out}")
+
+
+def get_aircraft() -> Tuple[Dict[str, Any], Dict[str, Any]]:
+    data = run_json(["ht-role", "aircraft"])
+    ac_list = data.get("aircraft", [])
+    ac = next((a for a in ac_list if a.get("aircraft") == "A1"), None)
+    if ac is None:
+        raise RuntimeError(f"A1 not found in aircraft output: {data}")
+    return data, ac
+
+
+def fly_and_step(args: List[str], step_s: float) -> Dict[str, Any]:
+    cmd = ["ht-role", "fly", "A1"] + args + ["--step-seconds", f"{step_s:.3f}"]
+    return run_json(cmd)
+
+
+def step_only(step_s: float, allow_fail: bool = False) -> Dict[str, Any]:
+    return run_json(["ht-role", "step", "--seconds", f"{step_s:.3f}"], allow_fail=allow_fail)
+
+
+def clamp(x: float, lo: float, hi: float) -> float:
+    return max(lo, min(hi, x))
+
+
+def point_to_segment_projection(
+    n: float, e: float, n0: float, e0: float, n1: float, e1: float
+) -> Tuple[float, float, float, float]:
+    dn = n1 - n0
+    de = e1 - e0
+    l2 = dn * dn + de * de
+    if l2 < 1e-6:
+        return n0, e0, 1.0, 0.0
+    t = clamp(((n - n0) * dn + (e - e0) * de) / l2, 0.0, 1.0)
+    pn = n0 + t * dn
+    pe = e0 + t * de
+    return pn, pe, t, math.hypot(n - pn, e - pe)
+
+
+def main() -> None:
+    verify_route_clearances()
+
+    step_dt = 0.25
+    wp_idx = 0
+    prev_wp_ne = (-25.0, 4.0)
+
+    # Leaky bounded disturbance observer for steady crosswind (-0.65 N, +2.25 E)
+    wind_comp_n = 0.0
+    wind_comp_e = 0.0
+    last_des_vn: Optional[float] = None
+    last_des_ve: Optional[float] = None
+    prev_des_vn: Optional[float] = None
+    prev_des_ve: Optional[float] = None
+
+    mode = "takeoff"  # takeoff -> cruise -> descend -> land -> done
+    min_clearance_seen = 1e9
+    max_speed_seen = 0.0
+    min_contact_dist = 1e9
+    step_count = 0
+
+    data, ac = get_aircraft()
+    sim_time = float(data.get("sim_time", 0.0))
+    print(
+        f"[INIT] t={sim_time:.2f} state={ac.get('state')} cmd={ac.get('command')} "
+        f"pos=({ac['north']:.2f},{ac['east']:.2f},{ac['height']:.2f})",
+        flush=True,
+    )
+
+    if ac.get("state") == "landed" and ac.get("command") is None:
+        run_json(["ht-role", "fly", "A1", "takeoff"])
+
+    while True:
+        data, ac = get_aircraft()
+        sim_time = float(data.get("sim_time", 0.0))
+        phase = data.get("phase")
+        verdict = data.get("verdict")
+        state = ac.get("state")
+        arrived = bool(ac.get("arrived", False))
+
+        n = float(ac["north"])
+        e = float(ac["east"])
+        h = float(ac["height"])
+        vn = float(ac["velocity_north"])
+        ve = float(ac["velocity_east"])
+        vu = float(ac["velocity_up"])
+        spd = math.sqrt(vn * vn + ve * ve + vu * vu)
+        max_speed_seen = max(max_speed_seen, spd)
+
+        clr, clr_obs = min_obstacle_clearance(n, e)
+        min_clearance_seen = min(min_clearance_seen, clr)
+
+        contacts = ac.get("contacts", [])
+        contact_str = ""
+        if contacts:
+            dists = [float(c.get("distance", 999.0)) for c in contacts if "distance" in c]
+            if dists:
+                md = min(dists)
+                min_contact_dist = min(min_contact_dist, md)
+                contact_str = f" contacts={len(contacts)}(min={md:.2f}m)"
+
+        if step_count % 4 == 0 or mode in ("descend", "land", "done") or clr < 2.2 or spd > 6.5:
+            print(
+                f"[t={sim_time:5.2f}] mode={mode:7s} wp={wp_idx} state={state:8s} "
+                f"pos=({n:6.2f},{e:6.2f},{h:4.2f}) v=({vn:5.2f},{ve:5.2f},{vu:5.2f}) "
+                f"|v|={spd:4.2f} clr={clr:4.2f}({clr_obs}) comp=({wind_comp_n:+.2f},{wind_comp_e:+.2f}) "
+                f"bat={ac.get('battery_percent',0):.1f}%{contact_str}",
+                flush=True,
+            )
+
+        if verdict is not None or phase == "ended":
+            print(
+                f"[END] t={sim_time:.2f} phase={phase} verdict={json.dumps(verdict)} "
+                f"arrived={arrived} min_clr={min_clearance_seen:.2f}m max_spd={max_speed_seen:.2f}m/s "
+                f"min_contact={min_contact_dist:.2f}m",
+                flush=True,
+            )
+            break
+
+        if arrived:
+            if mode != "done":
+                mode = "done"
+                print(
+                    f"[ARRIVED] A1 arrived at t={sim_time:.2f} pos=({n:.2f},{e:.2f},{h:.2f}) "
+                    f"dist_to_goal={ac.get('distance_to_goal')}! Advancing clock for B1...",
+                    flush=True,
+                )
+            res = step_only(0.5, allow_fail=True)
+            if res.get("_error"):
+                print(f"[POST-ARRIVAL STEP MSG] {res}", flush=True)
+                subprocess.run(["ht-resource", "wait", "--timeout", "60"], check=False)
+            elif res.get("verdict") is not None or res.get("phase") == "ended":
+                print(f"[END] {json.dumps(res)}", flush=True)
+                break
+            step_count += 1
+            continue
+
+        # Update disturbance observer only during steady cruise/descend (not during sharp turn transitions)
+        if (
+            mode in ("cruise", "descend")
+            and last_des_vn is not None
+            and last_des_ve is not None
+            and prev_des_vn is not None
+            and prev_des_ve is not None
+        ):
+            if math.hypot(last_des_vn - prev_des_vn, last_des_ve - prev_des_ve) < 0.8:
+                err_vn = clamp(last_des_vn - vn, -1.5, 1.5)
+                err_ve = clamp(last_des_ve - ve, -1.5, 1.5)
+                wind_comp_n = clamp(0.95 * wind_comp_n + 0.08 * err_vn, -0.5, 1.2)
+                wind_comp_e = clamp(0.95 * wind_comp_e + 0.08 * err_ve, -2.5, 0.5)
+
+        if mode == "takeoff":
+            if state != "landed" and (h >= 2.2 or sim_time >= 2.4):
+                mode = "cruise"
+                print(f"[TRANSITION] t={sim_time:.2f} takeoff -> cruise at h={h:.2f}m", flush=True)
+            else:
+                step_only(step_dt)
+                step_count += 1
+                continue
+
+        if mode == "cruise":
+            while wp_idx < len(WAYPOINTS):
+                wn, we, wh, wspd, wrad = WAYPOINTS[wp_idx]
+                dist_wp = math.hypot(wn - n, we - e)
+                if dist_wp <= wrad:
+                    if wp_idx == len(WAYPOINTS) - 1:
+                        mode = "descend"
+                        print(f"[TRANSITION] t={sim_time:.2f} cruise -> descend over goal ({n:.2f},{e:.2f})", flush=True)
+                        break
+                    else:
+                        print(f"[WP {wp_idx} REACHED] t={sim_time:.2f} at ({n:.2f},{e:.2f},{h:.2f})", flush=True)
+                        prev_wp_ne = (wn, we)
+                        wp_idx += 1
+                else:
+                    break
+
+        if mode == "cruise":
+            wn, we, wh, wspd, _ = WAYPOINTS[wp_idx]
+            p0n, p0e = prev_wp_ne
+            pn, pe, seg_t, xtrack = point_to_segment_projection(n, e, p0n, p0e, wn, we)
+            seg_len = math.hypot(wn - p0n, we - p0e)
+            lookahead = 2.6
+            if seg_len > 1e-3:
+                target_t = clamp(seg_t + lookahead / seg_len, 0.0, 1.0)
+                tn = p0n + target_t * (wn - p0n)
+                te = p0e + target_t * (we - p0e)
+            else:
+                tn, te = wn, we
+
+            dn = tn - n
+            de = te - e
+            dist_to_target = math.hypot(dn, de)
+            dist_to_wp = math.hypot(wn - n, we - e)
+
+            if wp_idx == len(WAYPOINTS) - 1:
+                des_spd = min(wspd, max(0.8, 1.15 * dist_to_wp))
+            else:
+                des_spd = wspd if dist_to_wp > 3.5 else min(wspd, max(3.5, 0.85 * dist_to_wp + 1.4))
+
+            if clr < 2.0:
+                des_spd = min(des_spd, 3.0)
+
+            if dist_to_target > 1e-3:
+                des_vn = des_spd * (dn / dist_to_target)
+                des_ve = des_spd * (de / dist_to_target)
+            else:
+                des_vn, des_ve = 0.0, 0.0
+
+            des_vu = clamp(1.6 * (wh - h), -1.8, 2.0)
+
+            cmd_vn = des_vn + wind_comp_n
+            cmd_ve = des_ve + wind_comp_e
+            cmd_vu = des_vu
+
+            cmd_spd = math.sqrt(cmd_vn * cmd_vn + cmd_ve * cmd_ve + cmd_vu * cmd_vu)
+            max_cmd_spd = 6.2 if spd < 6.2 else 5.0
+            if cmd_spd > max_cmd_spd:
+                scale = max_cmd_spd / cmd_spd
+                cmd_vn *= scale
+                cmd_ve *= scale
+                cmd_vu *= scale
+
+            prev_des_vn, prev_des_ve = last_des_vn, last_des_ve
+            last_des_vn, last_des_ve = des_vn, des_ve
+
+            fly_and_step(
+                [
+                    "velocity",
+                    "--north", f"{cmd_vn:.3f}",
+                    "--east", f"{cmd_ve:.3f}",
+                    "--up", f"{cmd_vu:.3f}",
+                    "--seconds", "1.0",
+                ],
+                step_dt,
+            )
+            step_count += 1
+            continue
+
+        if mode == "descend":
+            dn = GOAL_N - n
+            de = GOAL_E - e
+            horiz_err = math.hypot(dn, de)
+            horiz_spd = math.hypot(vn, ve)
+
+            if h <= 0.85 and horiz_err <= 0.65 and horiz_spd <= 0.60:
+                mode = "land"
+                print(
+                    f"[TRANSITION] t={sim_time:.2f} descend -> land at ({n:.2f},{e:.2f},{h:.2f}) err={horiz_err:.2f}m",
+                    flush=True,
+                )
+                fly_and_step(["land"], step_dt)
+                step_count += 1
+                continue
+
+            des_vn = clamp(1.4 * dn - 0.35 * vn, -2.2, 2.2)
+            des_ve = clamp(1.4 * de - 0.35 * ve, -2.2, 2.2)
+            if horiz_err <= 1.1:
+                des_vu = -0.90 if h > 1.3 else -0.50
+            else:
+                des_vu = clamp(1.2 * (2.5 - h), -0.8, 0.8)
+
+            cmd_vn = des_vn + wind_comp_n
+            cmd_ve = des_ve + wind_comp_e
+            prev_des_vn, prev_des_ve = last_des_vn, last_des_ve
+            last_des_vn, last_des_ve = des_vn, des_ve
+
+            fly_and_step(
+                [
+                    "velocity",
+                    "--north", f"{cmd_vn:.3f}",
+                    "--east", f"{cmd_ve:.3f}",
+                    "--up", f"{des_vu:.3f}",
+                    "--seconds", "1.0",
+                ],
+                step_dt,
+            )
+            step_count += 1
+            continue
+
+        if mode == "land":
+            step_only(step_dt)
+            step_count += 1
+            continue
+
+
+if __name__ == "__main__":
+    main()

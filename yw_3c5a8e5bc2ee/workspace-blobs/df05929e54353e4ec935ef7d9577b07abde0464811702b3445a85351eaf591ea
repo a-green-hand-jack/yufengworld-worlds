@@ -1,0 +1,56 @@
+import json, math, platform
+from pathlib import Path
+import numpy as np
+entries=[json.loads(s) for s in Path('records/flight.jsonl').read_text().splitlines()]
+config=next(e['result'] for e in entries if e['argv']==['ht-role','flight'])
+snapshots=[e['result'] for e in entries if e['argv']==['ht-role','aircraft'] and isinstance(e['result'],dict) and e['result'].get('aircraft')]
+last=snapshots[-1]
+a=last['aircraft'][0]
+states=[s['aircraft'][0] for s in snapshots]
+clearances=[]
+for s in states:
+ for o in config['obstacles']:
+  dn=max(o['north'][0]-s['north'],0,s['north']-o['north'][1])
+  de=max(o['east'][0]-s['east'],0,s['east']-o['east'][1])
+  clearances.append(math.hypot(dn,de))
+metrics={'sample_count':len(states),'last_sim_time':last['sim_time'],'max_sampled_height_m':max(s['height'] for s in states),'max_sampled_speed_m_s':max(math.sqrt(sum(s['velocity_'+k]**2 for k in ['north','east','up'])) for s in states),'min_sampled_horizontal_point_to_wall_m':min(clearances),'any_sampled_contacts':any(s['contacts'] for s in states),'last_position_NEH':[a['north'],a['east'],a['height']],'last_distance_to_goal_m':a['distance_to_goal'],'last_state':a['state'],'arrived':a['arrived'],'phase':last['phase'],'verdict':last['verdict']}
+Path('records/metrics.json').write_text(json.dumps(metrics,ensure_ascii=False,indent=2)+'\n')
+Path('records/versions.json').write_text(json.dumps({'python':platform.python_version(),'numpy':np.__version__},indent=2)+'\n')
+terminal=[e['result'] for e in entries if isinstance(e['result'],dict) and e['result'].get('phase') not in [None,'flying']]
+verdict=json.dumps(last['verdict'],ensure_ascii=False)
+text=f'''# A1 飞行与抗风总结
+
+本次运行：s1-walled-wind-corridor，privileged / MuJoCo / lockstep；承诺见岗位 issue #2，目标见 issue #1。结果以环境返回的记录及 verdict 为准。
+
+## 环境结果与证据
+
+最近状态：仿真 {last['sim_time']} s，phase `{last['phase']}`，A1 `{a['state']}`，arrived `{a['arrived']}`，位置 N/E/H = {metrics['last_position_NEH']} m，距目标 {a['distance_to_goal']} m。环境 verdict：`{verdict}`。
+
+原始环境响应、指令、事件及状态均按调用顺序保存在 [records/flight.jsonl](records/flight.jsonl)。最近的非 flying 环境响应：
+
+```json
+{json.dumps(terminal[-1] if terminal else None,ensure_ascii=False,indent=2)}
+```
+
+以上无最终 verdict 时仅为飞行中记录，不代表已经成功。飞行是否通过由环境决定。
+
+## 航线与现场观测
+
+使用本次运行明确公开的墙体坐标规划，未声称从未知地图重建。侧墙 E=±14 m，阻隔依次位于 N10–20、29–39、48–56 m；墙高 16 m，高于 13 m 限高，全部从内部缺口绕过。航点 N/E/H（m）：(5,9.25,5) → (24.5,9.25,5) → (24.5,-9.25,5) → (43.5,-9.25,5) → (43.5,9.25,5) → (61,9.25,5) → (64,0,3)。转弯前根据位置、速度和激光净空切换下一航点，无长时间悬停。
+
+纵向指令速度 4 m/s，横移 3.5 m/s，末端 3 m/s。每次推进 0.54–3 s 后检查机载状态、激光障碍距离和接触信息。RGB 与 metric Z-depth 文件在 records/，关键观测含 east-passage、first-turn、west-passage、second-turn、final-passage。两处转弯云台侧视确认横向开口，最终东侧通道画面可见绿色目标区域。深度摘要见 [records/perception.jsonl](records/perception.jsonl)，Z 值是相机轴向距离，不能直接当成世界水平距离。approach 的 -60° 图像实际主要为天空，未将其作为落地净空证据；使用状态中的地面高度、向下净空及公开场地坐标判断下降条件。
+
+## 抗风与控制
+
+实际配置风 N/E/U=[0.3,3.4,0] m/s，ground_effect=0.45，gust_amplitude=[0,0,0]；虽任务描述包含阵风，本次不具备非零阵风扰动，不能据此宣称验证了阵风性能。控制后端 500 Hz 物理、50 Hz 控制，由机载 goto 位置/速度反馈控制抵消风力，飞手按观测修正航段与速度。未修改参数、未用开环电机输入。
+
+当时观察：t≈6.4 s 向北巡航，roll=-6.8°、pitch=-7.2°，E≈9.7 m（较航线向东偏约 0.45 m），东侧激光距离 4.3 m；后续回至航线附近。逆风向西横移 t≈12.9 s，pitch=-15.5°、vE=-3.4 m/s；顺风向东横移 t≈23.4 s，pitch=-0.1°、vE=+3.4 m/s。航向改变后姿态反馈能维持相近地速。t=35.12 s goto 完成，距目标约 0.2 m、水平速度约 0.2 m/s，随后执行 land。
+
+## 记录后计算的指标
+
+根据 {len(states)} 个离散状态样本计算，最大高度 {metrics['max_sampled_height_m']:.2f} m，最大三维速度 {metrics['max_sampled_speed_m_s']:.2f} m/s，位置点至墙体最小水平距离 {metrics['min_sampled_horizontal_point_to_wall_m']:.2f} m，样本出现接触：{metrics['any_sampled_contacts']}。这些是记录后计算的采样指标，位置点距离尚未扣机体尺寸，不能充当连续轨迹的全局最小净空或全程最大值；完整安全与到达结论引用环境 verdict。指标 JSON 见 [records/metrics.json](records/metrics.json)。未使用 reset，配置不允许重试。
+
+本地记录工具：flight_cli.py；摘要生成：summarize.py；版本见 records/versions.json。所有时间均以环境 sim_time 为准，终端状态显示有一位小数舍入，原始 step 响应保留更精细时间。
+'''
+Path('FLIGHT_SUMMARY.md').write_text(text)
+print(json.dumps(metrics,ensure_ascii=False,indent=2))

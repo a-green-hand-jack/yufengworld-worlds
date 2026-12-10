@@ -1,0 +1,12 @@
+import json
+from pathlib import Path
+from fly_route import call,brief
+responses=[]
+responses.append(call('fly','A1','land'))
+for _ in range(40):
+    responses.append(call('step','--seconds',0.25))
+    d=call('aircraft');responses.append(d)
+    Path('flight-records/final-environment.json').write_text(json.dumps(responses,indent=2)+'\n')
+    if d['phase']!='flying' or d.get('verdict') is not None:
+        print(json.dumps(d),flush=True);break
+else: raise RuntimeError('landing did not finish in ten seconds')

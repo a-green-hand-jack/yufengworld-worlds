@@ -1,0 +1,30 @@
+#!/usr/bin/env python3
+"""Keep tower's lockstep horizon moving and log the radar tracks (no radio):
+for a job that outlives the controller's turn once both clearances are given."""
+import json, os, subprocess, sys, time, urllib.request
+
+U = subprocess.check_output(["ht-resource", "url", "airspace"], text=True).strip()
+TOK = os.environ["HT_RESOURCE_TOKEN"]
+
+
+def http(path, body=None, timeout=600):
+    req = urllib.request.Request(U + path, data=None if body is None else json.dumps(body).encode(),
+                                 headers={"Authorization": "Bearer " + TOK, "Content-Type": "application/json"})
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        return json.load(r)
+
+
+while True:
+    try:
+        s = http("/member/step", {"seconds": 1.0})
+        tk = http("/member/tracks")
+    except Exception as ex:
+        print("step error", repr(ex), flush=True)
+        time.sleep(5)
+        continue
+    with open("/hutian/repo/log/tracks_job.jsonl", "a") as f:
+        f.write(json.dumps({"t": tk.get("sim_time"), "step": s, "tracks": tk}) + "\n")
+    print(json.dumps({"t": tk.get("sim_time"), "phase": tk.get("phase"), "tracks": tk.get("stations", {}).get("tower")}), flush=True)
+    if tk.get("verdict") or tk.get("phase") != "flying" or s.get("phase") != "flying":
+        print("HUTIAN_WAKE: flight ended " + json.dumps(tk), flush=True)
+        break

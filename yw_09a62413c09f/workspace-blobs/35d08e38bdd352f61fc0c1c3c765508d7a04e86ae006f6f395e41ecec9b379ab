@@ -1,0 +1,131 @@
+import json
+import math
+import subprocess
+import tempfile
+import os
+import numpy as np
+
+
+FX = 320.0
+FY = 320.0
+CX = 320.0
+CY = 180.0
+MOUNT_X = 0.25  # forward in body
+MOUNT_Y = 0.0
+MOUNT_Z = -0.05  # down/up offset (small)
+
+
+def run_json(cmd):
+    res = subprocess.run(cmd, capture_output=True, text=True)
+    if res.returncode != 0:
+        raise RuntimeError(f"Command failed ({res.returncode}): {' '.join(cmd)}\nstdout: {res.stdout}\nstderr: {res.stderr}")
+    return json.loads(res.stdout)
+
+
+def get_aircraft(name="A1"):
+    data = run_json(["ht-role", "aircraft"])
+    for ac in data["aircraft"]:
+        if ac["aircraft"] == name:
+            ac["_sim_time"] = data["sim_time"]
+            ac["_step"] = data["step"]
+            ac["_phase"] = data["phase"]
+            ac["_verdict"] = data["verdict"]
+            return ac
+    raise RuntimeError(f"Aircraft {name} not found in {data}")
+
+
+def get_depth(name="A1", pitch_deg=0.0, yaw_deg=0.0):
+    # Aim gimbal first (ignore RGB 503 error if it occurs)
+    subprocess.run(
+        ["ht-role", "camera", name, "--pitch", f"{pitch_deg:.1f}", "--yaw", f"{yaw_deg:.1f}"],
+        capture_output=True,
+        text=True,
+    )
+    fd, path = tempfile.mkstemp(suffix=".npy", prefix="depth_")
+    os.close(fd)
+    try:
+        run_json(["ht-role", "camera", name, "--depth", path])
+        arr = np.load(path)
+    finally:
+        if os.path.exists(path):
+            os.remove(path)
+    return arr
+
+
+def depth_to_world_points(depth, pos_n, pos_e, pos_z, heading_deg, cam_pitch_deg, cam_yaw_deg, stride=2):
+    """Project metric Z-depth map to world (N, E, Z) coordinates.
+    Assumes gimbal stabilizes pitch/roll or aircraft is near level; heading_deg is aircraft nose clockwise from North,
+    cam_yaw_deg is camera yaw clockwise from nose, cam_pitch_deg is +up / -down from horizon.
+    """
+    h, w = depth.shape
+    v_idx, u_idx = np.mgrid[0:h:stride, 0:w:stride]
+    z_cam = depth[::stride, ::stride]
+    mask = (z_cam > 0.4) & (z_cam < 49.5)
+    z_c = z_cam[mask]
+    if len(z_c) == 0:
+        return np.zeros((0, 3), dtype=np.float32)
+    x_c = (u_idx[mask] - CX) * z_c / FX  # right
+    y_c = (v_idx[mask] - CY) * z_c / FY  # down
+
+    f = z_c
+    r = x_c
+    u = -y_c
+
+    p = math.radians(cam_pitch_deg)
+    cp, sp = math.cos(p), math.sin(p)
+    f_h = f * cp - u * sp
+    u_w = f * sp + u * cp
+
+    total_yaw = math.radians(heading_deg + cam_yaw_deg)
+    cy_w, sy_w = math.cos(total_yaw), math.sin(total_yaw)
+    dn = f_h * cy_w - r * sy_w
+    de = f_h * sy_w + r * cy_w
+
+    # Add mount offset along aircraft heading
+    hd = math.radians(heading_deg)
+    mn = MOUNT_X * math.cos(hd)
+    me = MOUNT_X * math.sin(hd)
+
+    return np.stack([pos_n + mn + dn, pos_e + me + de, pos_z + u_w], axis=1)
+
+
+def sweep_depth_points(ac, pos_n, pos_e, pos_z, yaws=(-90, -45, 0, 45, 90), pitch_deg=0.0, stride=2, name="A1"):
+    heading = ac["heading_deg"]
+    clouds = []
+    for y in yaws:
+        d = get_depth(name=name, pitch_deg=pitch_deg, yaw_deg=y)
+        pts = depth_to_world_points(d, pos_n, pos_e, pos_z, heading, pitch_deg, y, stride=stride)
+        if len(pts):
+            clouds.append(pts)
+    if not clouds:
+        return np.zeros((0, 3), dtype=np.float32)
+    return np.vstack(clouds)
+
+
+def render_ascii_map(pts, z_lo=1.5, z_hi=9.0, n_min=-28, n_max=28, n_step=1.0, e_min=-15, e_max=15, e_step=0.5):
+    mid = pts[(pts[:, 2] >= z_lo) & (pts[:, 2] <= z_hi)]
+    n_bins = np.arange(n_min, n_max + n_step, n_step)
+    e_bins = np.arange(e_min, e_max + e_step, e_step)
+    H, _, _ = np.histogram2d(mid[:, 0], mid[:, 1], bins=[n_bins, e_bins])
+    lines = ["N\\E  -15       -10       -5        0         +5        +10       +15"]
+    for i in range(len(n_bins) - 2, -1, -1):
+        row = ""
+        for j in range(len(e_bins) - 1):
+            c = H[i, j]
+            row += "#" if c >= 10 else ("." if c >= 2 else " ")
+        if "#" in row or "." in row:
+            lines.append(f"{n_bins[i]:4.0f} |{row}|")
+    return "\n".join(lines)
+
+
+def fly_cmd(name, action, args=None, step_seconds=None):
+    cmd = ["ht-role", "fly", name, action]
+    if args:
+        cmd.extend([str(a) for a in args])
+    if step_seconds is not None:
+        cmd.extend(["--step-seconds", f"{step_seconds:.3f}"])
+    return run_json(cmd)
+
+
+def step_sim(seconds=0.5):
+    return run_json(["ht-role", "step", "--seconds", f"{seconds:.3f}"])

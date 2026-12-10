@@ -1,0 +1,512 @@
+#!/usr/bin/env python3
+"""Closed-loop wind-compensated lockstep flight controller for B1 (pilot-b)."""
+
+import json
+import math
+import subprocess
+import sys
+import time
+from typing import Any, Dict, List, Optional, Tuple
+
+
+# --- Flight constants (from ht-role flight + coordination pilot-a#2) ---
+AIRCRAFT_NAME = "B1"
+GOAL_N = -23.5
+GOAL_E = 0.0
+GOAL_RADIUS = 1.8
+H_CRUISE = 4.5
+H_LIMIT = 11.5
+SPEED_LIMIT = 8.0
+
+DT_STEP = 0.25          # lockstep horizon increment (s)
+CMD_DURATION = 2.0      # velocity command validity (> DT_STEP)
+SUBPROC_TIMEOUT = 240.0 # generous timeout waiting for lockstep partner
+
+# Exact 9 obstacles from ht-role flight: (n_min, n_max, e_min, e_max, top)
+OBSTACLES: List[Tuple[float, float, float, float, float]] = [
+    (-39.0, 39.0, -42.0, -14.0, 16.0),
+    (-39.0, 39.0, 14.0, 42.0, 16.0),
+    (-39.0, -31.0, -14.0, 14.0, 16.0),
+    (31.0, 39.0, -14.0, 14.0, 16.0),
+    (-12.0, 9.0, -14.0, -8.4, 16.0),
+    (-9.0, 12.0, 8.4, 14.0, 16.0),
+    (-12.0, -9.0, -2.8, 14.0, 16.0),
+    (9.0, 12.0, -14.0, 2.8, 16.0),
+    (-2.2, 2.2, -2.8, 2.8, 16.0),
+]
+
+# Waypoints for B1: (name, N, E, H, tol, v_max, turn_stop, check_south_throat)
+WAYPOINTS: List[Dict[str, Any]] = [
+    {"name": "N_ALIGN",     "n": 15.0,  "e": 5.6,  "h": H_CRUISE, "tol": 0.70, "v_max": 4.3, "turn_stop": True,  "guard": False},
+    {"name": "E_CORR_END",  "n": -5.6,  "e": 5.6,  "h": H_CRUISE, "tol": 0.65, "v_max": 4.4, "turn_stop": True,  "guard": False},
+    {"name": "S_THROAT_IN", "n": -5.6,  "e": -5.6, "h": H_CRUISE, "tol": 0.65, "v_max": 4.1, "turn_stop": True,  "guard": True},
+    {"name": "S_THROAT_OUT","n": -15.0, "e": -5.6, "h": H_CRUISE, "tol": 0.85, "v_max": 4.4, "turn_stop": False, "guard": False},
+    {"name": "GOAL_OVER",   "n": -23.5, "e": 0.0,  "h": 2.4,      "tol": 0.45, "v_max": 4.2, "turn_stop": True,  "guard": False},
+]
+
+
+def clamp(val: float, lo: float, hi: float) -> float:
+    return max(lo, min(hi, val))
+
+
+def min_obstacle_clearance(n: float, e: float) -> Tuple[float, float, float]:
+    """Return (min_dist, out_n, out_e) from (n, e) to nearest obstacle box in 2D."""
+    best_d = 1e9
+    best_on = 0.0
+    best_oe = 0.0
+    for n0, n1, e0, e1, _top in OBSTACLES:
+        cn = clamp(n, n0, n1)
+        ce = clamp(e, e0, e1)
+        dn = n - cn
+        de = e - ce
+        d = math.hypot(dn, de)
+        if d < best_d:
+            best_d = d
+            if d > 1e-6:
+                best_on = dn / d
+                best_oe = de / d
+            else:
+                # Inside box: push out toward nearest face
+                dists = [(abs(n - n0), -1.0, 0.0), (abs(n1 - n), 1.0, 0.0),
+                         (abs(e - e0), 0.0, -1.0), (abs(e1 - e), 0.0, 1.0)]
+                _, best_on, best_oe = min(dists, key=lambda x: x[0])
+    return best_d, best_on, best_oe
+
+
+def extract_contact_positions(ac: Dict[str, Any]) -> List[Tuple[float, float, float]]:
+    """Parse any other aircraft in contacts into (N, E, H) list."""
+    out: List[Tuple[float, float, float]] = []
+    n0 = float(ac.get("north", 0.0))
+    e0 = float(ac.get("east", 0.0))
+    h0 = float(ac.get("height", 0.0))
+    for c in ac.get("contacts") or []:
+        if "north" in c and "east" in c:
+            out.append((float(c["north"]), float(c["east"]), float(c.get("height", h0))))
+        elif "bearing_deg" in c and "distance" in c:
+            br = math.radians(float(c["bearing_deg"]))
+            dist = float(c["distance"])
+            cn = n0 + dist * math.cos(br)
+            ce = e0 + dist * math.sin(br)
+            ch = float(c.get("height", h0))
+            out.append((cn, ce, ch))
+    return out
+
+
+class B1Controller:
+    def __init__(self) -> None:
+        self.phase: str = "TAKEOFF"  # TAKEOFF -> CRUISE -> DESCEND -> LAND -> DONE
+        self.wp_idx: int = 0
+        self.seg_start: Tuple[float, float] = (23.5, 0.0)
+        self.int_ct: float = 0.0
+        self.int_n: float = 0.0
+        self.int_e: float = 0.0
+        self.bias_n: float = 0.0
+        self.bias_e: float = 0.0
+        self.last_cmd_v: Optional[Tuple[float, float, float]] = None
+        self.last_meas_v: Optional[Tuple[float, float, float]] = None
+        self.last_t: Optional[float] = None
+        self.takeoff_sent: bool = False
+        self.land_sent: bool = False
+        self.min_clearance_seen: float = 999.0
+        self.max_speed_seen: float = 0.0
+        self.max_height_seen: float = 0.0
+        self.contacts_seen_log: List[Dict[str, Any]] = []
+
+    def update_wind_bias(self, vn: float, ve: float, sim_t: float) -> None:
+        if (
+            self.phase in ("CRUISE", "DESCEND")
+            and self.last_cmd_v is not None
+            and self.last_meas_v is not None
+            and self.last_t is not None
+        ):
+            dt = sim_t - self.last_t
+            if 0.05 <= dt <= 1.0:
+                an = (vn - self.last_meas_v[0]) / dt
+                ae = (ve - self.last_meas_v[1]) / dt
+                if math.hypot(an, ae) < 2.2:
+                    err_n = vn - self.last_cmd_v[0]
+                    err_e = ve - self.last_cmd_v[1]
+                    alpha = 0.16
+                    self.bias_n = clamp((1.0 - alpha) * self.bias_n + alpha * err_n, -1.8, 1.8)
+                    self.bias_e = clamp((1.0 - alpha) * self.bias_e + alpha * err_e, -3.5, 3.5)
+
+    def _south_throat_blocked(self, contacts: List[Tuple[float, float, float]]) -> bool:
+        for cn, ce, _ch in contacts:
+            # A1 is still in or approaching South throat on the West side
+            if cn < -3.5 and ce < -1.0:
+                return True
+        return False
+
+    def _near_downwash_conflict(self, n: float, e: float, contacts: List[Tuple[float, float, float]]) -> bool:
+        for cn, ce, ch in contacts:
+            # Check if another aircraft is horizontally close and above us
+            if math.hypot(cn - n, ce - e) < 3.5 and ch > 5.0:
+                return True
+        return False
+
+    def compute_action(self, ac: Dict[str, Any], sim_t: float) -> Dict[str, Any]:
+        """Return an action dict: {'kind': 'takeoff'|'velocity'|'land'|'step', ...}."""
+        n = float(ac["north"])
+        e = float(ac["east"])
+        h = float(ac["height"])
+        vn = float(ac["velocity_north"])
+        ve = float(ac["velocity_east"])
+        vu = float(ac["velocity_up"])
+        state = str(ac.get("state", ""))
+        arrived = bool(ac.get("arrived", False))
+        dist_goal = float(ac.get("distance_to_goal", math.hypot(n - GOAL_N, e - GOAL_E)))
+
+        spd = math.sqrt(vn * vn + ve * ve + vu * vu)
+        clr, rep_n, rep_e = min_obstacle_clearance(n, e)
+        self.min_clearance_seen = min(self.min_clearance_seen, clr)
+        self.max_speed_seen = max(self.max_speed_seen, spd)
+        self.max_height_seen = max(self.max_height_seen, h)
+
+        contacts = extract_contact_positions(ac)
+        if contacts:
+            self.contacts_seen_log.append({"t": sim_t, "b1": [round(n, 2), round(e, 2), round(h, 2)],
+                                           "contacts": [[round(x, 2) for x in c] for c in contacts]})
+
+        if arrived:
+            self.phase = "DONE"
+            self.last_meas_v = (vn, ve, vu)
+            self.last_t = sim_t
+            return {"kind": "step", "seconds": 0.5}
+
+        dt = (sim_t - self.last_t) if (self.last_t is not None and sim_t > self.last_t) else DT_STEP
+        self.update_wind_bias(vn, ve, sim_t)
+
+        # --- Phase 0: TAKEOFF ---
+        if self.phase == "TAKEOFF":
+            if state != "landed" and h >= 1.4:
+                self.phase = "CRUISE"
+                self.wp_idx = 0
+                self.seg_start = (n, e)
+                self.int_ct = 0.0
+            else:
+                self.last_meas_v = (vn, ve, vu)
+                self.last_t = sim_t
+                if not self.takeoff_sent:
+                    self.takeoff_sent = True
+                    return {"kind": "takeoff", "seconds": DT_STEP}
+                return {"kind": "step", "seconds": DT_STEP}
+
+        # --- Phase 1: CRUISE ---
+        if self.phase == "CRUISE":
+            wp = WAYPOINTS[self.wp_idx]
+            tn, te, th = wp["n"], wp["e"], wp["h"]
+            dist_wp = math.hypot(tn - n, te - e)
+
+            # Check waypoint arrival
+            if dist_wp <= wp["tol"]:
+                # If this is S_THROAT_IN, check South throat guard before advancing
+                if wp["guard"] and self._south_throat_blocked(contacts):
+                    # Hold position at (-5.6, -5.6, 4.5)
+                    return self._hold_position(n, e, h, vn, ve, vu, tn, te, th, dt, sim_t, clr, rep_n, rep_e, tag="HOLD_THROAT")
+                if self.wp_idx + 1 < len(WAYPOINTS):
+                    self.seg_start = (tn, te)
+                    self.wp_idx += 1
+                    self.int_ct = 0.0
+                    wp = WAYPOINTS[self.wp_idx]
+                    tn, te, th = wp["n"], wp["e"], wp["h"]
+                    dist_wp = math.hypot(tn - n, te - e)
+                else:
+                    self.phase = "DESCEND"
+                    self.int_n = 0.0
+                    self.int_e = 0.0
+
+        if self.phase == "CRUISE":
+            wp = WAYPOINTS[self.wp_idx]
+            tn, te, th = wp["n"], wp["e"], wp["h"]
+            sn, se = self.seg_start
+            dn_seg = tn - sn
+            de_seg = te - se
+            seg_len = max(1e-3, math.hypot(dn_seg, de_seg))
+            t_hat_n = dn_seg / seg_len
+            t_hat_e = de_seg / seg_len
+            # Orthogonal unit normal
+            n_hat_n = -t_hat_e
+            n_hat_e = t_hat_n
+
+            rn = n - sn
+            re = e - se
+            s_prog = clamp(rn * t_hat_n + re * t_hat_e, 0.0, seg_len)
+            e_ct = rn * n_hat_n + re * n_hat_e
+            v_ct = vn * n_hat_n + ve * n_hat_e
+            dist_rem = max(0.0, seg_len - s_prog)
+
+            # Integral cross-track error for wind rejection
+            self.int_ct = clamp(self.int_ct + e_ct * dt, -2.0, 2.0)
+
+            v_ct_des = clamp(-1.35 * e_ct - 0.35 * v_ct - 0.45 * self.int_ct, -2.4, 2.4)
+
+            if wp["turn_stop"]:
+                v_corner = 0.0 if self.wp_idx == len(WAYPOINTS) - 1 else 0.45
+                v_brake = math.sqrt(max(0.0, 2.0 * 2.0 * dist_rem)) + v_corner
+                if dist_rem < 1.5 and self.wp_idx == len(WAYPOINTS) - 1:
+                    v_brake = min(v_brake, 1.3 * dist_rem + 0.1)
+                v_along_des = min(wp["v_max"], v_brake)
+            else:
+                v_along_des = wp["v_max"]
+
+            # Slow forward progress if significantly off centerline
+            if abs(e_ct) > 1.0:
+                v_along_des *= 0.55
+
+            # Extra downwash guard: pause forward motion if contact dangerously close ahead
+            if self._near_downwash_conflict(n + 2.0 * t_hat_n, e + 2.0 * t_hat_e, contacts):
+                v_along_des = min(v_along_des, 0.5)
+
+            vn_des = v_along_des * t_hat_n + v_ct_des * n_hat_n
+            ve_des = v_along_des * t_hat_e + v_ct_des * n_hat_e
+
+            # Smooth vertical profile: hold H_CRUISE until past S_THROAT_OUT (N < -15.5)
+            h_tgt = th
+            if self.wp_idx == len(WAYPOINTS) - 1 and n > -15.5:
+                h_tgt = H_CRUISE
+
+            return self._emit_velocity(vn_des, ve_des, h_tgt, h, vn, ve, vu, sim_t, clr, rep_n, rep_e, tag=f"CRUISE:{wp['name']}")
+
+        # --- Phase 2: DESCEND ---
+        if self.phase == "DESCEND":
+            err_n = GOAL_N - n
+            err_e = GOAL_E - e
+            horiz_err = math.hypot(err_n, err_e)
+            horiz_spd = math.hypot(vn, ve)
+
+            if h <= 0.85 and horiz_err <= 0.45 and horiz_spd <= 0.55:
+                self.phase = "LAND"
+                self.land_sent = False
+            else:
+                self.int_n = clamp(self.int_n + err_n * dt, -2.5, 2.5)
+                self.int_e = clamp(self.int_e + err_e * dt, -2.5, 2.5)
+                vn_des = clamp(1.35 * err_n - 0.35 * vn + 0.50 * self.int_n, -2.2, 2.2)
+                ve_des = clamp(1.35 * err_e - 0.35 * ve + 0.50 * self.int_e, -2.2, 2.2)
+
+                if horiz_err > 0.65:
+                    # Re-center before descending further
+                    vu_des = clamp(1.0 * (max(1.5, h) - h), -0.3, 0.6)
+                elif h > 1.8:
+                    vu_des = -1.25
+                else:
+                    vu_des = -0.75
+
+                return self._emit_velocity_direct(vn_des, ve_des, vu_des, h, vn, ve, vu, sim_t, clr, rep_n, rep_e, tag="DESCEND")
+
+        # --- Phase 3: LAND ---
+        if self.phase == "LAND":
+            # Safety abort if drifting out of goal zone while still airborne
+            if h > 0.45 and dist_goal > 1.25:
+                self.phase = "DESCEND"
+                self.land_sent = False
+                return self._hold_position(n, e, h, vn, ve, vu, GOAL_N, GOAL_E, 1.2, dt, sim_t, clr, rep_n, rep_e, tag="LAND_ABORT")
+
+            self.last_meas_v = (vn, ve, vu)
+            self.last_t = sim_t
+            if not self.land_sent:
+                self.land_sent = True
+                return {"kind": "land", "seconds": DT_STEP}
+            return {"kind": "step", "seconds": DT_STEP}
+
+        # Fallback
+        self.last_meas_v = (vn, ve, vu)
+        self.last_t = sim_t
+        return {"kind": "step", "seconds": 0.5}
+
+    def _hold_position(
+        self, n: float, e: float, h: float, vn: float, ve: float, vu: float,
+        tn: float, te: float, th: float, dt: float, sim_t: float,
+        clr: float, rep_n: float, rep_e: float, tag: str
+    ) -> Dict[str, Any]:
+        err_n = tn - n
+        err_e = te - e
+        self.int_n = clamp(self.int_n + err_n * dt, -2.5, 2.5)
+        self.int_e = clamp(self.int_e + err_e * dt, -2.5, 2.5)
+        vn_des = clamp(1.3 * err_n - 0.35 * vn + 0.45 * self.int_n, -2.2, 2.2)
+        ve_des = clamp(1.3 * err_e - 0.35 * ve + 0.45 * self.int_e, -2.2, 2.2)
+        return self._emit_velocity(vn_des, ve_des, th, h, vn, ve, vu, sim_t, clr, rep_n, rep_e, tag=tag)
+
+    def _emit_velocity(
+        self, vn_des: float, ve_des: float, h_tgt: float, h: float,
+        vn: float, ve: float, vu: float, sim_t: float,
+        clr: float, rep_n: float, rep_e: float, tag: str
+    ) -> Dict[str, Any]:
+        vu_des = clamp(1.25 * (h_tgt - h) - 0.25 * vu, -1.8, 2.2)
+        return self._emit_velocity_direct(vn_des, ve_des, vu_des, h, vn, ve, vu, sim_t, clr, rep_n, rep_e, tag=tag)
+
+    def _emit_velocity_direct(
+        self, vn_des: float, ve_des: float, vu_des: float, h: float,
+        vn: float, ve: float, vu: float, sim_t: float,
+        clr: float, rep_n: float, rep_e: float, tag: str
+    ) -> Dict[str, Any]:
+        # Obstacle safety barrier (activates only if clearance < 1.8 m)
+        if clr < 1.8:
+            push = 2.2 * (1.8 - clr)
+            vn_des += push * rep_n
+            ve_des += push * rep_e
+
+        # Hard ceiling guard
+        if h > 9.5:
+            vu_des = min(vu_des, -0.6)
+
+        # Cap desired horizontal speed cleanly below 8.0 m/s limit
+        h_spd = math.hypot(vn_des, ve_des)
+        if h_spd > 4.6:
+            scale = 4.6 / h_spd
+            vn_des *= scale
+            ve_des *= scale
+
+        # Subtract learned wind bias
+        vn_cmd = vn_des - self.bias_n
+        ve_cmd = ve_des - self.bias_e
+        vu_cmd = vu_des
+
+        # Safety cap on total commanded velocity vector
+        cmd_norm = math.sqrt(vn_cmd * vn_cmd + ve_cmd * ve_cmd + vu_cmd * vu_cmd)
+        if cmd_norm > 6.5:
+            s = 6.5 / cmd_norm
+            vn_cmd *= s
+            ve_cmd *= s
+            vu_cmd *= s
+
+        # Extra ground-speed limiter if actual speed ever approaches 6.0 m/s
+        meas_norm = math.sqrt(vn * vn + ve * ve + vu * vu)
+        if meas_norm > 6.0:
+            vn_cmd *= 0.75
+            ve_cmd *= 0.75
+
+        self.last_cmd_v = (vn_cmd, ve_cmd, vu_cmd)
+        self.last_meas_v = (vn, ve, vu)
+        self.last_t = sim_t
+        return {
+            "kind": "velocity",
+            "north": round(vn_cmd, 3),
+            "east": round(ve_cmd, 3),
+            "up": round(vu_cmd, 3),
+            "seconds": DT_STEP,
+            "tag": tag,
+        }
+
+
+def run_cli(cmd: List[str]) -> Tuple[int, str, str]:
+    p = subprocess.run(cmd, capture_output=True, text=True, timeout=SUBPROC_TIMEOUT)
+    return p.returncode, p.stdout.strip(), p.stderr.strip()
+
+
+def get_aircraft_state() -> Dict[str, Any]:
+    rc, out, err = run_cli(["ht-role", "aircraft"])
+    if rc != 0:
+        raise RuntimeError(f"ht-role aircraft failed ({rc}): {err or out}")
+    return json.loads(out)
+
+
+def execute_action(act: Dict[str, Any]) -> Tuple[int, str, str]:
+    kind = act["kind"]
+    dt = act["seconds"]
+    if kind == "takeoff":
+        cmd = ["ht-role", "fly", AIRCRAFT_NAME, "takeoff", "--step-seconds", str(dt)]
+    elif kind == "land":
+        cmd = ["ht-role", "fly", AIRCRAFT_NAME, "land", "--step-seconds", str(dt)]
+    elif kind == "velocity":
+        cmd = [
+            "ht-role", "fly", AIRCRAFT_NAME, "velocity",
+            "--north", str(act["north"]),
+            "--east", str(act["east"]),
+            "--up", str(act["up"]),
+            "--seconds", str(CMD_DURATION),
+            "--step-seconds", str(dt),
+        ]
+    else:
+        cmd = ["ht-role", "step", "--seconds", str(dt)]
+    return run_cli(cmd)
+
+
+def main() -> None:
+    ctrl = B1Controller()
+    log_path = "/hutian/repo/flight_b1_log.jsonl"
+    print(f"[B1] Starting closed-loop lockstep controller (dt={DT_STEP}s, H_cruise={H_CRUISE}m)", flush=True)
+
+    with open(log_path, "w") as logf:
+        iter_idx = 0
+        while True:
+            iter_idx += 1
+            data = get_aircraft_state()
+            sim_t = float(data.get("sim_time", 0.0))
+            phase_env = data.get("phase")
+            verdict = data.get("verdict")
+            ac_list = data.get("aircraft") or []
+            ac = next((a for a in ac_list if a.get("aircraft") == AIRCRAFT_NAME), ac_list[0])
+
+            if verdict is not None or phase_env != "flying":
+                summary = {
+                    "event": "FLIGHT_ENDED",
+                    "sim_time": sim_t,
+                    "phase": phase_env,
+                    "verdict": verdict,
+                    "final_pos": [ac.get("north"), ac.get("east"), ac.get("height")],
+                    "distance_to_goal": ac.get("distance_to_goal"),
+                    "arrived": ac.get("arrived"),
+                    "min_clearance_m": round(ctrl.min_clearance_seen, 3),
+                    "max_speed_m_s": round(ctrl.max_speed_seen, 3),
+                    "max_height_m": round(ctrl.max_height_seen, 3),
+                    "contacts_events": len(ctrl.contacts_seen_log),
+                }
+                logf.write(json.dumps(summary) + "\n")
+                logf.flush()
+                print(f"[B1] ENDED: {json.dumps(summary)}", flush=True)
+                break
+
+            act = ctrl.compute_action(ac, sim_t)
+            clr, _, _ = min_obstacle_clearance(float(ac["north"]), float(ac["east"]))
+            spd = math.sqrt(
+                float(ac["velocity_north"]) ** 2
+                + float(ac["velocity_east"]) ** 2
+                + float(ac["velocity_up"]) ** 2
+            )
+            rec = {
+                "iter": iter_idx,
+                "t": round(sim_t, 3),
+                "phase": ctrl.phase,
+                "tag": act.get("tag", act["kind"]),
+                "pos": [round(float(ac["north"]), 2), round(float(ac["east"]), 2), round(float(ac["height"]), 2)],
+                "vel": [round(float(ac["velocity_north"]), 2), round(float(ac["velocity_east"]), 2), round(float(ac["velocity_up"]), 2)],
+                "spd": round(spd, 2),
+                "clr": round(clr, 2),
+                "d_goal": round(float(ac.get("distance_to_goal", 0.0)), 2),
+                "state": ac.get("state"),
+                "arrived": ac.get("arrived"),
+                "bias": [round(ctrl.bias_n, 2), round(ctrl.bias_e, 2)],
+                "act": act,
+                "n_contacts": len(ac.get("contacts") or []),
+            }
+            logf.write(json.dumps(rec) + "\n")
+            logf.flush()
+
+            if iter_idx == 1 or iter_idx % 4 == 0 or ctrl.phase in ("TAKEOFF", "LAND", "DONE"):
+                print(
+                    f"[B1 t={rec['t']:5.2f}s] {rec['tag']:18s} pos={rec['pos']} vel={rec['vel']} "
+                    f"spd={rec['spd']:.2f} clr={rec['clr']:.2f} dG={rec['d_goal']:.2f} "
+                    f"bias={rec['bias']} state={rec['state']} arr={rec['arrived']} cts={rec['n_contacts']}",
+                    flush=True,
+                )
+
+            rc, out, err = execute_action(act)
+            if rc != 0:
+                print(f"[B1 t={sim_t:.2f}s] CLI returned rc={rc}: out={out!r} err={err!r}", flush=True)
+                # Re-check aircraft state in case flight ended cleanly during step
+                time.sleep(0.2)
+                try:
+                    check = get_aircraft_state()
+                    if check.get("verdict") is not None or check.get("phase") != "flying":
+                        continue
+                except Exception as exc:
+                    print(f"[B1] Post-error state check failed: {exc}", flush=True)
+                    break
+
+            if iter_idx > 450:
+                print("[B1] Safety iteration limit reached, exiting.", flush=True)
+                break
+
+
+if __name__ == "__main__":
+    main()

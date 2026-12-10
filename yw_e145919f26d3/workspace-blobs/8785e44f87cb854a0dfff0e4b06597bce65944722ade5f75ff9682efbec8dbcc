@@ -1,0 +1,41 @@
+import json, subprocess, math
+
+def run(args):
+    p = subprocess.run(["ht-role"] + args, capture_output=True, text=True)
+    out = p.stdout.strip()
+    try:
+        return json.loads(out) if out else {"_stderr": p.stderr.strip(), "_rc": p.returncode}
+    except Exception:
+        return {"_raw": out, "_stderr": p.stderr.strip(), "_rc": p.returncode}
+
+def state(name="A1"):
+    d = run(["aircraft"])
+    for a in d.get("aircraft", []):
+        if a["aircraft"] == name:
+            return a, d
+    return None, d
+
+def step(sec):
+    return run(["step", "--seconds", str(sec)])
+
+def fly(*args):
+    return run(["fly", "A1"] + [str(x) for x in args])
+
+# obstacle boxes from privileged ground truth (east range, north range, top)
+OBST = [
+    ((-38.6, -6.6), (-6.0, 46.0)),
+    ((6.6, 38.6), (-6.0, 46.0)),
+    ((-6.6, 1.4), (7.2, 8.8)),
+    ((-1.4, 6.6), (15.2, 16.8)),
+    ((-6.6, 1.4), (23.2, 24.8)),
+    ((-1.4, 6.6), (31.2, 32.8)),
+]
+
+def clear(n, e):
+    best = 1e9
+    for (e0, e1), (n0, n1) in OBST:
+        dn = max(n0 - n, 0.0, n - n1)
+        de = max(e0 - e, 0.0, e - e1)
+        d = math.hypot(dn, de)
+        best = min(best, d)
+    return best

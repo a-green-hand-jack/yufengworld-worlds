@@ -1,0 +1,158 @@
+import os
+import sys
+import json
+import math
+import time
+import urllib.request
+
+TOKEN = os.environ.get('HT_RESOURCE_TOKEN', '')
+BASE_URL = 'http://172.17.0.1:37251/r/airspace'
+OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+def ask(path, body=None):
+    url = BASE_URL + path
+    data = None if body is None else json.dumps(body).encode()
+    req = urllib.request.Request(
+        url, data=data,
+        headers={'Authorization': 'Bearer ' + TOKEN, 'Content-Type': 'application/json'}
+    )
+    with OPENER.open(req, timeout=10) as resp:
+        return json.loads(resp.read().decode())
+
+def get_status():
+    return ask('/member/status')
+
+def send_command(action, **kwargs):
+    body = {'aircraft': 'A1', 'action': action}
+    body.update(kwargs)
+    return ask('/member/command', body)
+
+def step_sim(seconds=0.1):
+    return ask('/member/step', {'seconds': seconds})
+
+def run():
+    print("Starting flight control loop...")
+    status = get_status()
+    print("Initial status:", json.dumps(status, indent=2))
+    
+    state = "CRUISE"
+    prev_barge = None
+    prev_time = None
+    v_barge_n = 0.50
+    v_barge_e = 0.0
+    
+    step_count = 0
+    align_start_time = None
+    
+    while True:
+        status = get_status()
+        sim_time = status.get('sim_time', 0.0)
+        phase = status.get('phase', 'flying')
+        verdict = status.get('verdict')
+        
+        if verdict is not None:
+            print(f"[{sim_time:.2f}s] Simulation finished with verdict:", verdict)
+            break
+            
+        if phase != 'flying':
+            print(f"[{sim_time:.2f}s] Simulation phase changed to: {phase}")
+            break
+            
+        aircraft_list = status.get('aircraft', [])
+        if not aircraft_list:
+            print("No aircraft found in status!")
+            break
+        a1 = aircraft_list[0]
+        
+        nd, ed, hd = a1['north'], a1['east'], a1['height']
+        vnd, ved, vud = a1['velocity_north'], a1['velocity_east'], a1['velocity_up']
+        speed = math.sqrt(vnd**2 + ved**2 + vud**2)
+        
+        goal = a1.get('goal', [0.0, 0.0])
+        nb, eb = goal[0], goal[1]
+        dist = a1.get('distance_to_goal', math.hypot(nb - nd, eb - ed))
+        arrived = a1.get('arrived', False)
+        a1_state = a1.get('state', '')
+        contacts = a1.get('contacts', [])
+        
+        # Estimate barge velocity
+        if prev_barge is not None and prev_time is not None and sim_time > prev_time:
+            dt = sim_time - prev_time
+            inst_vn = (nb - prev_barge[0]) / dt
+            inst_ve = (eb - prev_barge[1]) / dt
+            v_barge_n = 0.7 * v_barge_n + 0.3 * inst_vn
+            v_barge_e = 0.7 * v_barge_e + 0.3 * inst_ve
+            
+        prev_barge = (nb, eb)
+        prev_time = sim_time
+        
+        print(f"[{sim_time:.2f}s | step {step_count}] STATE={state} | A1=({nd:.2f}, {ed:.2f}, {hd:.2f}) Spd={speed:.2f} | Goal=({nb:.2f}, {eb:.2f}) Dist={dist:.2f} | a1_state={a1_state} arrived={arrived}")
+        
+        if arrived or (a1_state == 'landed' and dist <= 2.8 and sim_time > 3.0):
+            print(f"[{sim_time:.2f}s] Touchdown confirmed! a1_state={a1_state}, arrived={arrived}, dist={dist:.2f}m")
+            # Step a little to let environment finalize verdict
+            for _ in range(10):
+                res = step_sim(0.2)
+                st = get_status()
+                if st.get('verdict') is not None or st.get('phase') != 'flying':
+                    print("Final verdict:", st.get('verdict'))
+                    return
+            return
+
+        if state == "CRUISE":
+            if dist <= 7.0:
+                state = "APPROACH"
+                print(f"[{sim_time:.2f}s] Switching to APPROACH (dist={dist:.2f}m)")
+            else:
+                target_h = 3.5
+                target_spd = 3.8
+                t_lead = min(1.2, dist / target_spd)
+                target_n = nb + v_barge_n * t_lead
+                target_e = eb + v_barge_e * t_lead
+                send_command('goto', north=target_n, east=target_e, height=target_h, speed=target_spd, step_seconds=0.1)
+
+        if state == "APPROACH":
+            if dist <= 1.8:
+                state = "ALIGN"
+                align_start_time = sim_time
+                print(f"[{sim_time:.2f}s] Switching to ALIGN (dist={dist:.2f}m)")
+            else:
+                alpha = max(0.0, min(1.0, (dist - 1.8) / (7.0 - 1.8)))
+                target_h = 1.1 + 2.4 * alpha
+                target_spd = 1.0 + 2.8 * alpha
+                target_n = nb + 0.35
+                target_e = eb
+                send_command('goto', north=target_n, east=target_e, height=target_h, speed=target_spd, step_seconds=0.1)
+
+        if state == "ALIGN":
+            target_h = 0.90
+            target_spd = max(0.6, min(1.2, 0.8 * dist))
+            target_n = nb + 0.20
+            target_e = eb
+            
+            # Check landing trigger
+            align_duration = sim_time - (align_start_time or sim_time)
+            ready_land = (
+                (dist <= 0.85 and hd <= 1.20 and abs(vud) <= 0.8) or
+                (align_duration >= 2.0 and dist <= 1.5 and hd <= 1.30)
+            )
+            
+            if ready_land:
+                state = "LAND"
+                print(f"[{sim_time:.2f}s] Triggering LAND! dist={dist:.2f}m, hd={hd:.2f}m, vud={vud:.2f}m/s")
+                send_command('land', step_seconds=0.1)
+            else:
+                send_command('goto', north=target_n, east=target_e, height=target_h, speed=target_spd, step_seconds=0.1)
+
+        if state == "LAND":
+            # During land, send land command or step forward
+            # In mujoco lockstep, land is active, we advance step
+            step_sim(0.1)
+            
+        step_count += 1
+        if step_count > 600:
+            print("Step limit exceeded!")
+            break
+
+if __name__ == '__main__':
+    run()

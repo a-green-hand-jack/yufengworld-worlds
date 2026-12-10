@@ -1,0 +1,46 @@
+"""Thin wrappers around ht-role for flying A2 in lockstep."""
+import json
+import subprocess
+
+NAME = "A2"
+LOG = "/hutian/repo/fly/log.jsonl"
+
+
+def sh(*args):
+    out = subprocess.run(["ht-role", *args], capture_output=True, text=True)
+    try:
+        return json.loads(out.stdout)
+    except Exception:
+        return {"error": out.stdout + out.stderr}
+
+
+def state():
+    d = sh("aircraft")
+    a = d["aircraft"][0]
+    a["sim_time"] = d["sim_time"]
+    a["verdict"] = d["verdict"]
+    a["phase"] = d["phase"]
+    with open(LOG, "a") as f:
+        f.write(json.dumps({k: a.get(k) for k in (
+            "sim_time", "north", "east", "height", "velocity_north", "velocity_east",
+            "velocity_up", "state", "command", "contacts", "distance_to_goal")}) + "\n")
+    return a
+
+
+def fly(action, step=None, **kw):
+    args = ["fly", NAME, action]
+    for k, v in kw.items():
+        args += ["--" + k.replace("_", "-"), str(v)]
+    if step is not None:
+        args += ["--step-seconds", str(step)]
+    return sh(*args)
+
+
+def step(s):
+    return sh("step", "--seconds", str(s))
+
+
+def brief(a):
+    return "t=%.2f N=%.2f E=%.2f H=%.2f v=(%.2f,%.2f,%.2f) %s cmd=%s contacts=%s" % (
+        a["sim_time"], a["north"], a["east"], a["height"], a["velocity_north"],
+        a["velocity_east"], a["velocity_up"], a["state"], a["command"], a["contacts"])

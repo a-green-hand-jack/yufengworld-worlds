@@ -1,0 +1,12 @@
+# A1 direct flight observations
+
+Scene: s5-staggered-bay-crossing; backend pybullet; lockstep; control 50 Hz, physics 500 Hz. Published rules: time<=40 s, height<=12 m, speed<=9.5 m/s, goal radius2 m; no resets.
+
+Agreed split (pilot-a#2 / pilot-b#3): pilot-a flies A1 and sequences passage, pilot-b flies B1. Both take off together and advance concurrently; A1 east channel E+3,H5 first, B1 west channel E-3,H8 second, staging forward at N9,E-8. Release B1 after A1 N>=8. Exact map has side throat walls starting |E|5.1 over N[-6,6], central pier E[-0.85,0.85],N[-1.8,1.8], all to H16.
+
+- t0: A1 landed N-22,E0,H0.3. Initial RGB/depth combined camera failed503 KeyError B1. Subsequent depth-only captures work (360x640 float32).
+- t1.40 / step70: takeoff completed; A1 N-22,E0,H2.1, Vup0.3. goto(-9,3,5) speed5 for concurrent altitude and position establishment.
+- t4.40 / step220: A1 N-10.5,E2.7,H5.0, velocity(3.3,0.7,0); contact-1 radar N12.1,E-6.5,H4.0, distance24.5m. Contact identity is presumed B1 from communication, not globally named by sensor. Lidar forward obstacle range8.9m; metric depth capture successful. Command changed to goto(9,3,5), speed5; B1 instructed hold forward lateral bay and establish final H8.
+
+These are direct observations from A1 status and sensor outputs. The environment record and verdict remain authoritative and are pending; no success is asserted here.
+- t6.76 / step338 (status rounded t6.8): A1 N0.6,E3.0,H5.0,VN5,VE0.0; passed pier midsection in east channel. Lidar nearest east2.1m/west2.2m; radar contact-1 N8.8,E-8.1,H8.0, distance14.3m. This confirms B1 reached forward lateral staging and final upper level while A1 traversed. Continue east channel toward N9, B1 held pending clearance.

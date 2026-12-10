@@ -1,0 +1,45 @@
+import argparse,json,math,subprocess,time
+from pathlib import Path
+p=argparse.ArgumentParser();p.add_argument('--until',type=float,default=34);args=p.parse_args()
+root=Path('/hutian/repo/flight');root.mkdir(exist_ok=True)
+def cli(*a):
+    r=subprocess.run(['ht-role',*map(str,a)],capture_output=True,text=True)
+    if r.returncode: raise RuntimeError(r.stdout+' '+r.stderr)
+    return json.loads(r.stdout)
+def clip(v,lo,hi): return max(lo,min(hi,v))
+last_print=-1
+with (root/'a1-record.jsonl').open('a',buffering=1) as f:
+  while True:
+    s=cli('aircraft');a=s['aircraft'][0];t=s['sim_time'];f.write(json.dumps({'observation':s})+'\n')
+    if s['phase']!='flying' or a.get('arrived'):
+      print('HUTIAN_WAKE: A1 terminal '+json.dumps(s),flush=True);break
+    if t>=args.until-1e-5:
+      print('HUTIAN_WAKE: A1 checkpoint '+json.dumps(s),flush=True);break
+    n,e,h=a['north'],a['east'],a['agl_m'];vn,ve,vu=a['velocity_north'],a['velocity_east'],a['velocity_up']
+    obs={int(round(x['bearing_deg'])):x['distance'] for x in a.get('obstacles',[])}
+    dw,de=obs.get(270),obs.get(90)
+    ewall=None
+    if h>1.3 and dw and de and 5.8<=dw+de<=7.3:
+      ewall=(dw-de)/2;e=ewall
+    # Maintain diagonal separation throughout encounter, then center for landing.
+    etarget=-1.2 if n<12 else -1.2*clip((18-n)/6,0,1)
+    en=23-n;ee=etarget-e
+    cn=clip(1.1*en,-1.2,3.5)
+    ce=clip(1.25*ee,-1.1,1.1)
+    if ewall is not None:
+      if dw<1.4: ce=max(ce,0.8*(1.4-dw))
+      if de<1.4: ce=min(ce,-0.8*(1.4-de))
+    near=abs(en)<1.2 and abs(e)<0.7
+    cu=clip(1.3*(3-h),-1.1,1.8)
+    mode='crossing'
+    if near:
+      mode='descending';cu=clip(-0.8*h,-1.1,-0.22)
+    if near and h<0.55 and math.hypot(vn,ve)<0.65:
+      mode='landing';cmd=cli('fly','A1','land')
+    else:
+      cmd=cli('fly','A1','velocity','--north',cn,'--east',ce,'--up',cu,'--seconds',1)
+    record={'t':t,'mode':mode,'cmd':[cn,ce,cu],'ewall':ewall,'wall_ranges':[dw,de],'target_e':etarget}
+    f.write(json.dumps({'control':record,'result':cmd})+'\n')
+    if int(t+1e-5)>last_print:
+      last_print=int(t+1e-5);print(json.dumps({'t':t,'n':n,'e':e,'h':h,'v':[vn,ve,vu],**record}),flush=True)
+    step=cli('step','--seconds',0.2);f.write(json.dumps({'step_result':step})+'\n')

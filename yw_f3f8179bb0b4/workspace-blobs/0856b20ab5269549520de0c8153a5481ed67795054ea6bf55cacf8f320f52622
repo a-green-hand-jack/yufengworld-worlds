@@ -1,0 +1,100 @@
+import json, subprocess, sys, heapq, math, os
+import numpy as np
+GOAL = (40.0, 0.0)
+RES = 0.5
+N0, E0 = -6.0, -20.0
+NN, NE = 120, 80          # 60 m north, 40 m east
+hits = np.zeros((NN, NE), int)
+DT = float(os.environ.get('DT', 0.5)); SPEED = float(os.environ.get('SPEED', 2.5))
+HEIGHT = 3.0
+
+def sh(*a):
+    return subprocess.run(a, capture_output=True, text=True).stdout
+
+def state():
+    return json.loads(sh('ht-role', 'aircraft'))['aircraft'][0]
+
+def cell(n, e):
+    return int((n - N0) / RES), int((e - E0) / RES)
+
+def sense(s):
+    sh('ht-role', 'camera', 'A1', '--pitch', '0', '--depth', '/tmp/d.npy')
+    d = np.load('/tmp/d.npy')
+    band = d[150:210]
+    band = np.where(band > 0.3, band, np.nan)
+    with np.errstate(all='ignore'):
+        r = np.nanpercentile(band, 10, axis=0)
+    hd = math.radians(s['heading_deg'])
+    for c in range(0, 640, 4):
+        if np.isnan(r[c]) or r[c] > 30: continue
+        az = math.atan2(c - 320, 320)
+        rng = r[c] / math.cos(az)
+        b = hd + az
+        n = s['north'] + rng * math.cos(b); e = s['east'] + rng * math.sin(b)
+        i, j = cell(n, e)
+        if 0 <= i < NN and 0 <= j < NE: hits[i, j] += 1
+    return r
+
+def inflate(rad):
+    occ = hits >= 2
+    out = occ.copy()
+    k = int(math.ceil(rad / RES))
+    for di in range(-k, k + 1):
+        for dj in range(-k, k + 1):
+            if di*di + dj*dj <= k*k:
+                out |= np.roll(np.roll(occ, di, 0), dj, 1)
+    return out
+
+def plan(s, rad):
+    occ = inflate(rad)
+    st = cell(s['north'], s['east']); g = cell(*GOAL)
+    # clear start vicinity
+    occ[max(st[0]-2,0):st[0]+3, max(st[1]-2,0):st[1]+3] = False
+    dist = {st: 0.0}; prev = {}
+    pq = [(0, st)]
+    while pq:
+        f, u = heapq.heappop(pq)
+        if u == g or math.hypot(u[0]-g[0], u[1]-g[1]) < 3: g = u; break
+        for di, dj in ((1,0),(-1,0),(0,1),(0,-1),(1,1),(1,-1),(-1,1),(-1,-1)):
+            v = (u[0]+di, u[1]+dj)
+            if not (0 <= v[0] < NN and 0 <= v[1] < NE) or occ[v]: continue
+            nd = dist[u] + math.hypot(di, dj)
+            if nd < dist.get(v, 1e9):
+                dist[v] = nd; prev[v] = u
+                heapq.heappush(pq, (nd + math.hypot(v[0]-g[0], v[1]-g[1]), v))
+    else:
+        return None
+    p = [g]
+    while p[-1] != st: p.append(prev[p[-1]])
+    return [(N0 + (i+.5)*RES, E0 + (j+.5)*RES) for i, j in p[::-1]]
+
+def show(s):
+    occ = inflate(0.0)
+    i0, j0 = cell(s['north'], s['east'])
+    for i in range(min(NN-1, i0+30), max(0, i0-6), -1):
+        print(''.join('@' if (i, j) == (i0, j0) else '#' if occ[i, j] else '.' for j in range(20, 60)))
+
+if __name__ == '__main__':
+    steps = int(sys.argv[1]); rad = 0.9
+    for k in range(steps):
+        s = state()
+        if s['state'] == 'crashed' or s.get('arrived'): print('end', s['state']); break
+        sense(s)
+        p = plan(s, rad)
+        if p is None:
+            p = plan(s, 0.5)
+        if p is None: print('no path'); show(s); break
+        # lookahead 3 m along path
+        tgt = p[-1]
+        acc = 0
+        for a, b in zip(p, p[1:]):
+            acc += math.hypot(b[0]-a[0], b[1]-a[1])
+            if acc >= 3.0: tgt = b; break
+        dn, de = tgt[0]-s['north'], tgt[1]-s['east']
+        L = math.hypot(dn, de) or 1
+        sp = min(SPEED, max(1.0, L))
+        vn, ve = dn/L*sp, de/L*sp
+        vu = max(-1, min(1, (HEIGHT - s['height']) * 0.8))
+        sh('ht-role', 'fly', 'A1', 'velocity', '--north', f'{vn:.2f}', '--east', f'{ve:.2f}', '--up', f'{vu:.2f}', '--seconds', str(DT), '--step-seconds', str(DT))
+        print(f"t={k} pos=({s['north']:.1f},{s['east']:.1f},{s['height']:.1f}) hd={s['heading_deg']:.0f} v=({s['velocity_north']:.1f},{s['velocity_east']:.1f}) tgt=({tgt[0]:.1f},{tgt[1]:.1f}) {s['state']} contacts={s['contacts']}", flush=True)
+    show(state())

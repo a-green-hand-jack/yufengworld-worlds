@@ -1,0 +1,99 @@
+#!/usr/bin/env python3
+"""Closed-loop flight of B1: high layer southbound, lane east=-1.2, land at goal."""
+import json, subprocess, sys, math, time
+
+NAME = "B1"
+LANE_E = float(sys.argv[1]) if len(sys.argv) > 1 else -1.2
+CRUISE_H = float(sys.argv[2]) if len(sys.argv) > 2 else 9.0
+DT = 0.2
+T_STOP = float(sys.argv[3]) if len(sys.argv) > 3 else 1e9
+V_CRUISE = 5.0
+LOG = open("/hutian/repo/fly/b1_log.jsonl", "a")
+
+
+def sh(*args):
+    r = subprocess.run(["ht-role", *args], capture_output=True, text=True)
+    return r.stdout, r.stderr
+
+
+def state():
+    out, err = sh("aircraft")
+    d = json.loads(out)
+    return d, d["aircraft"][0]
+
+
+def clamp(x, lo, hi):
+    return max(lo, min(hi, x))
+
+
+def main():
+    ie = 0.0  # lateral integral (wind trim)
+    inn = 0.0
+    passed = False
+    landing = False
+    while True:
+        d, a = state()
+        if d.get("verdict") or d.get("phase") != "flying":
+            print("END", json.dumps(d.get("verdict")), d.get("phase"))
+            break
+        t = d["sim_time"]
+        if t >= T_STOP:
+            print("T_STOP", t); break
+        n, e, h = a["north"], a["east"], a["height"]
+        gn, ge = a["goal"]
+        if a.get("arrived") or (a["state"] == "landed" and t > 2.0):
+            print("landed", t, n, e, h, a.get("arrived"))
+            out, err = sh("step", "--seconds", "1.0")
+            continue
+        # where is the other aircraft
+        cn = None
+        for c in a.get("contacts", []):
+            cn = c["north"]
+        if not passed:
+            if cn is not None and n < cn - 8.0:
+                passed = True
+            elif cn is None and n < -12.0:
+                passed = True
+        dn = gn - n
+        dist = math.hypot(dn, ge - e)
+        # lateral target: lane until passed, then recentre on goal
+        if passed and abs(dn) < 12.0:
+            te = ge
+        else:
+            te = LANE_E
+        # height target
+        if not passed:
+            th = CRUISE_H
+        else:
+            th = clamp(1.0 + 0.55 * max(0.0, abs(dn) - 1.5), 1.0, CRUISE_H)
+        # north speed: slow into goal
+        vn = clamp(1.1 * dn, -V_CRUISE, V_CRUISE)
+        if h < 1.2 and not passed:
+            vn = clamp(vn, -2.0, 2.0)  # leave the pad gently
+        ee = te - e
+        ie = clamp(ie + 0.6 * ee * DT, -3.0, 3.0)
+        ve = clamp(1.6 * ee + ie, -2.5, 2.5)
+        vu = clamp(1.5 * (th - h), -2.8, 3.2)
+        # respect speed limit with margin
+        sp = math.sqrt(vn * vn + ve * ve + vu * vu)
+        if sp > 6.0:
+            k = 6.0 / sp
+            vn *= k; vu *= k
+        if passed and dist < 0.6 and h < 1.4 and math.hypot(a["velocity_north"], a["velocity_east"]) < 0.8:
+            landing = True
+        if landing:
+            out, err = sh("fly", NAME, "land", "--step-seconds", str(DT))
+            cmd = "land"
+        else:
+            out, err = sh("fly", NAME, "velocity", "--north", f"{vn:.3f}", "--east", f"{ve:.3f}",
+                          "--up", f"{vu:.3f}", "--seconds", "1.0", "--step-seconds", str(DT))
+            cmd = [round(vn, 2), round(ve, 2), round(vu, 2)]
+        rec = dict(t=t, n=n, e=e, h=h, vn=a["velocity_north"], ve=a["velocity_east"], vu=a["velocity_up"],
+                   cn=cn, passed=passed, te=te, th=th, ie=round(ie, 3), cmd=cmd, state=a["state"])
+        LOG.write(json.dumps(rec) + "\n"); LOG.flush()
+        print(json.dumps(rec), flush=True)
+        if err.strip():
+            print("ERR", err.strip()[:300], flush=True)
+
+
+main()

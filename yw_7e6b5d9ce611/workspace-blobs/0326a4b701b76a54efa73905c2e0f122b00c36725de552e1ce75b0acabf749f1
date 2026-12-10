@@ -1,0 +1,115 @@
+#!/usr/bin/env python3
+"""Situational awareness script for B1: telemetry, LiDAR, depth map, contacts, and ASCII map."""
+import json
+import math
+import subprocess
+import sys
+import numpy as np
+
+
+def get_aircraft():
+    out = subprocess.check_output(["ht-role", "aircraft"], text=True)
+    return json.loads(out)
+
+
+def capture_depth(path="/hutian/repo/scratch/latest_depth.npy"):
+    subprocess.check_output(["ht-role", "camera", "B1", "--depth", path], text=True)
+    return np.load(path)
+
+
+def main():
+    do_depth = "--no-depth" not in sys.argv
+    data = get_aircraft()
+    sim_time = data["sim_time"]
+    step = data["step"]
+    ac = data["aircraft"][0]
+    N = ac["north"]
+    E = ac["east"]
+    H = ac["height"]
+    agl = ac["agl_m"]
+    vn = ac["velocity_north"]
+    ve = ac["velocity_east"]
+    vu = ac["velocity_up"]
+    spd = math.hypot(vn, ve)
+    spd3 = math.sqrt(vn*vn + ve*ve + vu*vu)
+    hdg = ac["heading_deg"]
+    roll = ac["roll_deg"]
+    pitch = ac["pitch_deg"]
+    cam_pitch = ac["camera_pitch_deg"]
+    cam_yaw = ac["camera_yaw_deg"]
+
+    print(f"=== t={sim_time:.2f}s (step={step}) state={ac['state']} arrived={ac['arrived']} bat={ac['battery_percent']:.1f}% ===")
+    print(f"Pos(noisy): N={N:6.2f} E={E:6.2f} H={H:5.2f} (agl={agl:5.2f}) | hdg={hdg:6.1f} r={roll:5.1f} p={pitch:5.1f}")
+    print(f"Vel: vN={vn:5.2f} vE={ve:5.2f} vU={vu:5.2f} | horiz={spd:.2f} 3D={spd3:.2f} m/s | dist_goal={ac['distance_to_goal']:.2f}m")
+    print(f"Cmd: {ac['command']} | clr up={ac['clearance_up_m']} down={ac['clearance_down_m']}")
+
+    contacts = ac.get("contacts", [])
+    if contacts:
+        print(f"CONTACTS ({len(contacts)}):")
+        for c in contacts:
+            print("  ", c)
+    else:
+        print("CONTACTS: none")
+
+    obs = ac.get("obstacles", [])
+    print(f"LIDAR ({len(obs)}): " + " | ".join(f"{int(o['bearing_deg'])}°:{o['distance']:.1f}m" for o in obs))
+
+    if do_depth:
+        d = capture_depth()
+        tot_pitch = math.radians(cam_pitch + pitch)
+        tot_yaw = math.radians(hdg + cam_yaw)
+        v_hor = int(round(180.0 + 320.0 * math.tan(tot_pitch)))
+        v_lo = max(10, v_hor - 25)
+        v_hi = min(350, v_hor + 15)
+        med = np.median(d[v_lo:v_hi, :], axis=0)
+        yc_f = ((v_lo + v_hi) * 0.5 - 180.0) / 320.0
+        print(f"\nDEPTH SCAN (v={v_lo}..{v_hi}, cam_p={cam_pitch:.1f}, ac_p={pitch:.1f}, hdg={hdg:.1f}):")
+        pts = []
+        for u in range(0, 640, 16):
+            Z = float(med[u])
+            if Z <= 0.2 or Z >= 49.5:
+                continue
+            Xc = (u - 320.0) / 320.0 * Z
+            Yc = yc_f * Z
+            fwd_b = Z * math.cos(tot_pitch) + Yc * math.sin(tot_pitch) + 0.25
+            right_b = Xc
+            pN = N + fwd_b * math.cos(tot_yaw) - right_b * math.sin(tot_yaw)
+            pE = E + fwd_b * math.sin(tot_yaw) + right_b * math.cos(tot_yaw)
+            pts.append((u, Z, pN, pE))
+            if u % 32 == 0 or (len(pts) >= 2 and abs(pts[-1][1] - pts[-2][1]) > 2.0):
+                print(f"  u={u:3d}: Z={Z:5.2f} -> (N={pN:6.2f}, E={pE:6.2f})")
+
+        # Print compact ASCII map for N in [-6..24], E in [-4..20] (1m grid)
+        if "--map" in sys.argv:
+            print("\nASCII MAP (N: +20 down to -6, E: 0 to +18, 1m cells; #=depth wall, B=B1):")
+            n_min, n_max = -6, 20
+            e_min, e_max = 0, 18
+            grid = [["." for _ in range(e_max - e_min + 1)] for _ in range(n_max - n_min + 1)]
+            # Sample every 4 pixels for dense map
+            for u in range(0, 640, 4):
+                Z = float(med[u])
+                if Z <= 0.2 or Z >= 49.5:
+                    continue
+                Xc = (u - 320.0) / 320.0 * Z
+                Yc = yc_f * Z
+                fwd_b = Z * math.cos(tot_pitch) + Yc * math.sin(tot_pitch) + 0.25
+                right_b = Xc
+                pN = N + fwd_b * math.cos(tot_yaw) - right_b * math.sin(tot_yaw)
+                pE = E + fwd_b * math.sin(tot_yaw) + right_b * math.cos(tot_yaw)
+                rn = int(round(n_max - pN))
+                ce = int(round(pE - e_min))
+                if 0 <= rn < len(grid) and 0 <= ce < len(grid[0]):
+                    grid[rn][ce] = "#"
+            rn = int(round(n_max - N))
+            ce = int(round(E - e_min))
+            if 0 <= rn < len(grid) and 0 <= ce < len(grid[0]):
+                grid[rn][ce] = "B"
+            hdr = "     " + "".join(f"{e%10}" for e in range(e_min, e_max + 1))
+            print(hdr)
+            for i, row in enumerate(grid):
+                nv = n_max - i
+                print(f"N={nv:3d}: " + "".join(row))
+
+
+if __name__ == "__main__":
+    main()

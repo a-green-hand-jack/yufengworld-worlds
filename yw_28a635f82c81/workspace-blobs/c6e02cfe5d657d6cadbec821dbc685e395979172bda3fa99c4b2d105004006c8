@@ -1,0 +1,524 @@
+#!/usr/bin/env python3
+"""Closed-loop sensor-fused lockstep controller for B1 (Low-West lane)."""
+
+import json
+import math
+import os
+import subprocess
+import sys
+import time
+import numpy as np
+
+STEP_DT = 0.2
+CMD_DURATION = 0.6
+DEPTH_FILE = "/tmp/b1_depth_live.npy"
+LOG_FILE = "/hutian/repo/flight_log.jsonl"
+
+GOAL_N = -23.0
+GOAL_E = 0.0
+START_N = 23.0
+START_E = 0.0
+CORRIDOR_HALF_WIDTH = 3.20
+
+# Camera intrinsics from ht-role flight
+FX = 320.0
+FY = 320.0
+CX = 320.0
+CY = 180.0
+MOUNT_XYZ = (0.25, 0.0, -0.05)  # forward, right, up in body frame
+
+
+def clip(val, lo, hi):
+    return max(lo, min(hi, val))
+
+
+def run_cmd_json(cmd, timeout=300):
+    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+    out = proc.stdout.strip()
+    err = proc.stderr.strip()
+    if proc.returncode != 0:
+        raise RuntimeError(f"cmd failed ({proc.returncode}): {' '.join(cmd)} | out={out} | err={err}")
+    return json.loads(out) if out else {}
+
+
+def get_aircraft_state():
+    data = run_cmd_json(["ht-role", "aircraft"], timeout=60)
+    ac = data["aircraft"][0]
+    return data, ac
+
+
+def fetch_depth():
+    try:
+        run_cmd_json(["ht-role", "camera", "B1", "--depth", DEPTH_FILE], timeout=30)
+        return np.load(DEPTH_FILE)
+    except Exception as e:
+        print(f"[warn] depth fetch failed: {e}", flush=True)
+        return None
+
+
+def estimate_walls_from_depth(d, roll_deg, pitch_deg, heading_deg, cam_pitch_deg, agl_m, n_est):
+    """Project stereo depth map to world frame and measure corridor walls."""
+    if d is None or d.ndim != 2:
+        return None
+
+    # Downsample by 2 for speed (~57k pixels -> <5 ms)
+    ds = d[::2, ::2]
+    h, w = ds.shape
+    u_grid = np.arange(0, d.shape[1], 2, dtype=np.float32)
+    v_grid = np.arange(0, d.shape[0], 2, dtype=np.float32)
+    u, v = np.meshgrid(u_grid, v_grid)
+
+    mask = (ds > 0.5) & (ds < 22.0)
+    if np.count_nonzero(mask) < 500:
+        return None
+
+    z_c = ds[mask]
+    x_c = (u[mask] - CX) * z_c / FX
+    y_c = (v[mask] - CY) * z_c / FY
+
+    # Camera frame (forward, right, up) = (z_c, x_c, -y_c)
+    F_c = z_c
+    R_c = x_c
+    U_c = -y_c
+
+    # Rotate camera gimbal pitch (+up) into body frame
+    cp = math.radians(cam_pitch_deg)
+    c_cp, s_cp = math.cos(cp), math.sin(cp)
+    F_b = F_c * c_cp - U_c * s_cp + MOUNT_XYZ[0]
+    R_b = R_c + MOUNT_XYZ[1]
+    U_b = F_c * s_cp + U_c * c_cp + MOUNT_XYZ[2]
+
+    # Body to world ZYX Euler: roll (+right wing down), pitch (+nose up), yaw (heading CW from N)
+    phi = math.radians(roll_deg)
+    th = math.radians(pitch_deg)
+    psi = math.radians(heading_deg)
+
+    c_phi, s_phi = math.cos(phi), math.sin(phi)
+    R_r = R_b * c_phi + U_b * s_phi
+    U_r = -R_b * s_phi + U_b * c_phi
+    F_r = F_b
+
+    c_th, s_th = math.cos(th), math.sin(th)
+    F_p = F_r * c_th - U_r * s_th
+    R_p = R_r
+    U_p = F_r * s_th + U_r * c_th
+
+    c_psi, s_psi = math.cos(psi), math.sin(psi)
+    dN = F_p * c_psi - R_p * s_psi
+    dE = F_p * s_psi + R_p * c_psi
+    dU = U_p
+
+    U_w = agl_m + dU
+    N_w = n_est + dN
+
+    # Side walls: above ground, below 12m, in front [1.5, 16m], excluding south end wall (N_w > -23.0)
+    side_mask = (
+        (U_w > 0.65)
+        & (U_w < 12.0)
+        & (F_p > 1.5)
+        & (F_p < 16.0)
+        & (N_w > -23.0)
+    )
+
+    d_east = None
+    d_west = None
+    e_cam = None
+    width = None
+
+    if np.count_nonzero(side_mask) > 200:
+        de_side = dE[side_mask]
+        east_pts = de_side[de_side > 0.6]
+        west_pts = -de_side[de_side < -0.6]
+        if len(east_pts) >= 150 and len(west_pts) >= 150:
+            de_med = float(np.median(east_pts))
+            dw_med = float(np.median(west_pts))
+            w_est = de_med + dw_med
+            if 5.5 <= w_est <= 7.3:
+                d_east = de_med
+                d_west = dw_med
+                width = w_est
+                e_cam = 0.5 * (d_west - d_east)
+
+    # South end wall distance (when approaching South end, n_est < -5)
+    d_south = None
+    if n_est < -5.0:
+        # Center strip ahead
+        south_mask = (
+            (U_w > 0.8)
+            & (U_w < 12.0)
+            & (np.abs(dE) < 1.3)
+            & (F_p > 0.5)
+            & (F_p < 20.0)
+            & (dN < -0.5)
+        )
+        if np.count_nonzero(south_mask) >= 150:
+            d_south = float(np.median(-dN[south_mask]))
+
+    return {
+        "e_cam": e_cam,
+        "d_east": d_east,
+        "d_west": d_west,
+        "width": width,
+        "d_south": d_south,
+    }
+
+
+def extract_lidar_walls(obstacles):
+    """Secondary wall clearance estimate from lidar bearings 90 (East) and 270 (West)."""
+    if not obstacles:
+        return None
+    by_b = {int(round(o["bearing_deg"])) % 360: o for o in obstacles}
+    if 90 in by_b and 270 in by_b:
+        de = float(by_b[90]["distance"])
+        dw = float(by_b[270]["distance"])
+        if 5.5 <= de + dw <= 7.3:
+            return {"d_east": de, "d_west": dw, "e_lidar": 0.5 * (dw - de), "width": de + dw}
+    return None
+
+
+def main():
+    if "--test-depth" in sys.argv:
+        d = np.load("/tmp/b1_depth.npy")
+        for cp in (-10.0, 0.0):
+            res = estimate_walls_from_depth(d, -0.4, -0.9, 180.3, cp, 0.3, 23.0)
+            print(f"test cam_pitch={cp}: {res}")
+        return
+
+    log_f = open(LOG_FILE, "w")
+
+    data, ac = get_aircraft_state()
+    sim_time = float(data["sim_time"])
+    phase = data["phase"]
+    print(f"[init] phase={phase} sim_time={sim_time} state={ac['state']} N={ac['north']} E={ac['east']} H={ac['height']} agl={ac['agl_m']}", flush=True)
+
+    # Initial telemetry bias calibration at t=0 from known true start (23.0, 0.0)
+    north_bias = float(ac["north"]) - START_N
+    east_bias = float(ac["east"]) - START_E
+    agl0 = float(ac["agl_m"]) if ac["agl_m"] is not None else 0.3
+    height_bias = float(ac["height"]) - agl0
+
+    print(f"[cal] north_bias={north_bias:.3f}, east_bias={east_bias:.3f}, height_bias={height_bias:.3f}", flush=True)
+
+    # Integral states (pre-seed I_E slightly West to counter +2.25 m/s East crosswind)
+    i_e = -0.35
+    i_z = 0.0
+    i_n = 0.0
+
+    # Low-pass filtered velocities
+    vn_f = 0.0
+    ve_f = 0.0
+    vu_f = 0.0
+
+    a1_passed = False
+    a1_last_n = -23.0
+    a1_last_seen_t = 0.0
+    mode = "takeoff"  # takeoff -> climb_offset -> cruise -> approach -> landing -> landed_wait
+
+    max_iters = 260
+    for it in range(max_iters):
+        if phase != "flying":
+            print(f"[done] phase={phase} verdict={data.get('verdict')}", flush=True)
+            break
+
+        state_str = ac["state"]
+        arrived = bool(ac.get("arrived", False))
+        telem_n = float(ac["north"])
+        telem_e = float(ac["east"])
+        telem_h = float(ac["height"])
+        agl = float(ac["agl_m"]) if ac["agl_m"] is not None else (telem_h - height_bias)
+        vn_m = float(ac["velocity_north"])
+        ve_m = float(ac["velocity_east"])
+        vu_m = float(ac["velocity_up"])
+        roll_deg = float(ac["roll_deg"])
+        pitch_deg = float(ac["pitch_deg"])
+        heading_deg = float(ac["heading_deg"])
+        cam_pitch_deg = float(ac.get("camera_pitch_deg", -10.0))
+
+        # Velocity low-pass filter
+        if it == 0:
+            vn_f, ve_f, vu_f = vn_m, ve_m, vu_m
+        else:
+            vn_f = 0.6 * vn_m + 0.4 * vn_f
+            ve_f = 0.6 * ve_m + 0.4 * ve_f
+            vu_f = 0.6 * vu_m + 0.4 * vu_f
+
+        # Preliminary N, z estimates
+        n_true = telem_n - north_bias
+        z_true = agl
+
+        # Depth camera wall sensing
+        wall_info = None
+        if not arrived and state_str != "landed":
+            d_img = fetch_depth()
+            wall_info = estimate_walls_from_depth(
+                d_img, roll_deg, pitch_deg, heading_deg, cam_pitch_deg, z_true, n_true
+            )
+
+        lidar_info = extract_lidar_walls(ac.get("obstacles", []))
+
+        # Fuse East position & track east_bias drift
+        e_source = "telem"
+        d_east = CORRIDOR_HALF_WIDTH - (telem_e - east_bias)
+        d_west = CORRIDOR_HALF_WIDTH + (telem_e - east_bias)
+        d_south = None
+
+        if wall_info is not None:
+            d_south = wall_info["d_south"]
+            if wall_info["e_cam"] is not None:
+                e_cam = wall_info["e_cam"]
+                d_east = wall_info["d_east"]
+                d_west = wall_info["d_west"]
+                # Update bias smoothly (clamp step outlier)
+                bias_sample = telem_e - e_cam
+                if abs(bias_sample - east_bias) < 1.2:
+                    east_bias = 0.75 * east_bias + 0.25 * bias_sample
+                    east_bias = clip(east_bias, -1.5, 1.5)
+                e_true = 0.75 * e_cam + 0.25 * (telem_e - east_bias)
+                e_source = "depth"
+            else:
+                e_true = telem_e - east_bias
+        else:
+            e_true = telem_e - east_bias
+
+        if e_source == "telem" and lidar_info is not None:
+            e_lid = lidar_info["e_lidar"]
+            d_east = lidar_info["d_east"]
+            d_west = lidar_info["d_west"]
+            bias_sample = telem_e - e_lid
+            if abs(bias_sample - east_bias) < 1.2:
+                east_bias = 0.8 * east_bias + 0.2 * bias_sample
+                east_bias = clip(east_bias, -1.5, 1.5)
+            e_true = 0.6 * e_lid + 0.4 * (telem_e - east_bias)
+            e_source = "lidar"
+
+        # Update A1 contact tracking
+        a1_info = None
+        for c in ac.get("contacts", []):
+            if c.get("contact") == "contact-1":
+                a1_info = c
+                break
+
+        if a1_info is not None and float(a1_info.get("seen_seconds_ago", 99.0)) < 1.0:
+            a1_n = float(a1_info["north"])
+            a1_e = float(a1_info["east"])
+            a1_h = float(a1_info["height"])
+            a1_last_n = a1_n
+            a1_last_seen_t = sim_time
+            if a1_n > n_true + 3.0:
+                a1_passed = True
+        else:
+            a1_n = a1_last_n
+            a1_e = 1.2
+            a1_h = 8.8
+            # If A1 moved behind our 120-deg forward radar cone after passing near us
+            if (sim_time - a1_last_seen_t) > 0.6 and a1_last_n > n_true - 2.5 and n_true < -4.0:
+                a1_passed = True
+            if n_true < -16.0 and sim_time > 9.0:
+                a1_passed = True
+
+        # Mode transitions & control law
+        dist_xy = math.hypot(n_true - GOAL_N, e_true - GOAL_E)
+        v_xy = math.hypot(vn_f, ve_f)
+        v_act = math.hypot(vn_m, math.hypot(ve_m, vu_m))
+
+        if arrived:
+            mode = "landed_wait"
+        elif mode == "takeoff":
+            if state_str != "landed" and z_true >= 0.45:
+                mode = "climb_offset"
+        elif mode == "climb_offset":
+            if (e_true <= -0.75 and z_true >= 2.2) or n_true <= 14.0:
+                mode = "cruise"
+        elif mode == "cruise":
+            if n_true <= -14.0 and a1_passed:
+                mode = "approach"
+        elif mode == "approach":
+            if dist_xy < 0.85 and z_true <= 1.65 and v_xy < 1.35:
+                mode = "landing"
+        elif mode == "landing":
+            if state_str == "landed" and not arrived:
+                # Re-takeoff if somehow landed outside goal radius
+                mode = "takeoff"
+
+        cmd_desc = ""
+        fly_cmd = None
+
+        if mode == "landed_wait":
+            cmd_desc = "step_wait"
+            fly_cmd = ["ht-role", "step", "--seconds", "0.5"]
+        elif mode == "takeoff":
+            if state_str == "landed":
+                cmd_desc = "takeoff"
+                fly_cmd = ["ht-role", "fly", "B1", "takeoff", "--step-seconds", str(STEP_DT)]
+            else:
+                # Already airborne but low: climb and start moving West+South immediately
+                cmd_desc = "vel_takeoff_climb"
+                fly_cmd = [
+                    "ht-role", "fly", "B1", "velocity",
+                    "--north", "-1.2", "--east", "-1.4", "--up", "2.0",
+                    "--seconds", str(CMD_DURATION), "--step-seconds", str(STEP_DT),
+                ]
+        elif mode == "landing" and z_true <= 0.62 and dist_xy < 1.15 and v_xy < 1.0:
+            cmd_desc = "land"
+            fly_cmd = ["ht-role", "fly", "B1", "land", "--step-seconds", str(STEP_DT)]
+        else:
+            # Closed-loop velocity control for climb_offset, cruise, approach, landing-descent
+            in_passing = (n_true > -14.0) or (not a1_passed)
+
+            # 1. Lateral reference E_ref
+            if in_passing:
+                e_ref = -1.20
+                z_ref = 3.00
+                # Extra separation guard if A1 is unexpectedly low & close
+                if a1_info is not None and abs(a1_n - n_true) < 9.0 and a1_h < 5.5:
+                    e_ref = -1.50
+                    z_ref = 2.30
+            elif mode == "landing":
+                e_ref = GOAL_E
+                z_ref = 0.35
+            else:
+                # Approach: smoothly recenter E from -1.2 -> 0.0 over N in [-14, -20]
+                alpha_e = clip((-14.0 - n_true) / 6.0, 0.0, 1.0)
+                e_ref = -1.20 * (1.0 - alpha_e)
+                dist_n = max(0.0, n_true - GOAL_N)
+                if dist_n > 6.5:
+                    z_ref = 3.00
+                else:
+                    z_ref = 1.15 + 1.85 * clip(dist_n / 6.5, 0.0, 1.0)
+
+            # 2. East PID + wall safety barrier
+            e_err = e_ref - e_true
+            i_e = clip(i_e + 0.70 * e_err * STEP_DT, -2.6, 2.6)
+            ve_cmd = clip(1.30 * e_err + i_e - 0.25 * ve_f, -2.8, 2.2)
+
+            if d_west < 1.35:
+                ve_cmd = max(ve_cmd, 1.6 * (1.35 - d_west))
+            if d_east < 1.50:
+                ve_cmd = min(ve_cmd, -2.0 * (1.50 - d_east))
+
+            # 3. Vertical PID + ceiling guard
+            if mode == "landing":
+                # Gentle controlled descent to 0.55 m while holding XY tightly
+                vu_cmd = clip(-0.65 + 0.3 * i_z, -0.80, -0.35)
+                # Keep updating i_z gently only if not descending
+                if vu_f > -0.2:
+                    i_z = clip(i_z - 0.3 * STEP_DT, -1.5, 1.5)
+            else:
+                z_err = z_ref - z_true
+                i_z = clip(i_z + 0.55 * z_err * STEP_DT, -1.5, 1.5)
+                vu_cmd = clip(1.25 * z_err + i_z - 0.22 * vu_f, -1.5, 2.2)
+                if z_true > 10.0:
+                    vu_cmd = min(vu_cmd, -1.0)
+
+            # 4. North velocity profile
+            if mode == "climb_offset":
+                vn_cmd = -2.2 if z_true >= 1.2 else -1.4
+            elif mode == "cruise":
+                vn_cmd = -4.2
+            else:
+                # Approach & landing XY hold around GOAL_N = -23.0
+                n_err = GOAL_N - n_true
+                if abs(n_err) < 5.0:
+                    i_n = clip(i_n + 0.35 * n_err * STEP_DT, -1.2, 1.2)
+                v_brake = max(0.8, math.sqrt(2.0 * 1.05 * abs(n_err)))
+                if mode == "landing":
+                    vn_cmd = clip(1.15 * n_err + i_n - 0.28 * vn_f, -1.5, 1.5)
+                else:
+                    vn_cmd = clip(1.10 * n_err + i_n - 0.25 * vn_f, -min(4.0, v_brake), 1.8)
+
+            # 5. South end wall guard
+            if d_south is not None and d_south < 1.65:
+                vn_cmd = max(vn_cmd, 0.9 * (1.65 - d_south))
+
+            # 6. 3D speed limit safety cap (rule limit = 6.5 m/s)
+            v_cmd_max = 4.6
+            v_cmd_norm = math.sqrt(vn_cmd * vn_cmd + ve_cmd * ve_cmd + vu_cmd * vu_cmd)
+            if v_cmd_norm > v_cmd_max:
+                # Prioritize lateral/vertical safety first, trim forward speed
+                lat_sq = ve_cmd * ve_cmd + vu_cmd * vu_cmd
+                if lat_sq < v_cmd_max * v_cmd_max * 0.85:
+                    vn_lim = math.sqrt(v_cmd_max * v_cmd_max - lat_sq)
+                    vn_cmd = clip(vn_cmd, -vn_lim, vn_lim)
+                else:
+                    scale = v_cmd_max / v_cmd_norm
+                    vn_cmd *= scale
+                    ve_cmd *= scale
+                    vu_cmd *= scale
+
+            # Reactive speed-limit guard on actual measured speed
+            if v_act > 5.0:
+                trim = max(0.35, 1.0 - 0.45 * (v_act - 5.0))
+                vn_cmd *= trim
+
+            cmd_desc = f"vel({vn_cmd:+.2f},{ve_cmd:+.2f},{vu_cmd:+.2f})"
+            fly_cmd = [
+                "ht-role", "fly", "B1", "velocity",
+                "--north", f"{vn_cmd:.3f}",
+                "--east", f"{ve_cmd:.3f}",
+                "--up", f"{vu_cmd:.3f}",
+                "--seconds", str(CMD_DURATION),
+                "--step-seconds", str(STEP_DT),
+            ]
+
+        rec = {
+            "it": it,
+            "t": round(sim_time, 2),
+            "mode": mode,
+            "state": state_str,
+            "arrived": arrived,
+            "N": round(n_true, 2),
+            "E": round(e_true, 2),
+            "z": round(z_true, 2),
+            "e_src": e_source,
+            "e_bias": round(east_bias, 3),
+            "dE_w": round(d_east, 2),
+            "dW_w": round(d_west, 2),
+            "dS_w": round(d_south, 2) if d_south is not None else None,
+            "v": [round(vn_m, 2), round(ve_m, 2), round(vu_m, 2)],
+            "v_act": round(v_act, 2),
+            "i_e": round(i_e, 2),
+            "i_z": round(i_z, 2),
+            "a1_passed": a1_passed,
+            "a1_n": round(a1_n, 2),
+            "a1_h": round(a1_h, 2),
+            "dist_goal_telem": round(float(ac.get("distance_to_goal", -1)), 2),
+            "cmd": cmd_desc,
+        }
+        log_f.write(json.dumps(rec) + "\n")
+        log_f.flush()
+        print(
+            f"t={sim_time:5.2f} [{mode:12s}] N={n_true:+6.2f} E={e_true:+5.2f}({e_source[0]}) z={z_true:4.2f} "
+            f"walls=({d_west:.2f}W,{d_east:.2f}E) v=({vn_m:+.2f},{ve_m:+.2f},{vu_m:+.2f})|{v_act:.2f} "
+            f"A1=({a1_n:+.1f},{a1_h:.1f},pass={int(a1_passed)}) -> {cmd_desc}",
+            flush=True,
+        )
+
+        # Execute command + lockstep step
+        try:
+            step_res = run_cmd_json(fly_cmd, timeout=300)
+        except Exception as e:
+            print(f"[step-exc] {e}", flush=True)
+            # Re-read state to see if episode ended with verdict
+            try:
+                data, ac = get_aircraft_state()
+                phase = data["phase"]
+                sim_time = float(data["sim_time"])
+                print(f"[post-exc] phase={phase} sim_time={sim_time} verdict={data.get('verdict')}", flush=True)
+                if phase != "flying":
+                    break
+            except Exception as e2:
+                print(f"[fatal] cannot read state after exc: {e2}", flush=True)
+                break
+            continue
+
+        # Refresh state after step
+        data, ac = get_aircraft_state()
+        phase = data["phase"]
+        sim_time = float(data["sim_time"])
+
+    log_f.close()
+    print(f"[exit] final phase={phase} sim_time={sim_time} verdict={data.get('verdict')}", flush=True)
+
+
+if __name__ == "__main__":
+    main()

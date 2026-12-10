@@ -1,0 +1,517 @@
+#!/usr/bin/env python3
+"""Online 3D depth + 360-deg LiDAR perception, Manhattan-world scan-aligned mapping,
+and closed-loop crosswind corridor guidance for quadrotor A1 on PX4 in lockstep mode.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import math
+import subprocess
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+
+MAP_FILE = Path("/tmp/corridor_map.npz")
+LOG_FILE = Path("/tmp/flight_telemetry.jsonl")
+DEPTH_TMP = Path("/tmp/latest_depth.npy")
+
+# Grid covering North in [-12, 72] (0.5m res -> 168 bins), East in [-16, 16] (0.5m res -> 64 bins)
+N_MIN, N_MAX, RES = -12.0, 72.0, 0.5
+E_MIN, E_MAX = -16.0, 16.0
+N_BINS = int(round((N_MAX - N_MIN) / RES))
+E_BINS = int(round((E_MAX - E_MIN) / RES))
+CORRIDOR_HALF_WIDTH = 14.0
+
+FX, FY, CX, CY = 320.0, 320.0, 320.0, 180.0
+IMG_W, IMG_H = 640, 360
+GOAL_N, GOAL_E = 56.0, 0.0
+
+
+def run_ht_role(args: list[str]) -> dict[str, Any]:
+    out = subprocess.check_output(["ht-role", *args], text=True)
+    return json.loads(out.strip().splitlines()[-1])
+
+
+def get_aircraft(name: str = "A1") -> tuple[dict[str, Any], dict[str, Any]]:
+    raw = run_ht_role(["aircraft"])
+    for ac in raw.get("aircraft", []):
+        if ac.get("aircraft") == name:
+            return ac, raw
+    raise RuntimeError(f"Aircraft {name} not found in {raw}")
+
+
+def wrap_deg(angle: float) -> float:
+    return (angle + 180.0) % 360.0 - 180.0
+
+
+def estimate_wall_position_crosscheck(ac: dict[str, Any]) -> dict[str, Any]:
+    """Cross-check EKF telemetry East/North against 360-deg LiDAR corridor walls."""
+    obs = {int(round(float(o["bearing_deg"]))) % 360: float(o["distance"]) for o in ac.get("obstacles", [])}
+    d090 = obs.get(90)
+    d270 = obs.get(270)
+    res: dict[str, Any] = {"telem_east": round(float(ac["east"]), 2)}
+    if d090 is not None and d270 is not None and abs((d090 + d270) - 2 * CORRIDOR_HALF_WIDTH) < 1.8:
+        lidar_e = 0.5 * ((CORRIDOR_HALF_WIDTH - d090) + (d270 - CORRIDOR_HALF_WIDTH))
+        res["lidar_east_both"] = round(lidar_e, 2)
+        res["east_bias_m"] = round(float(ac["east"]) - lidar_e, 2)
+    else:
+        if d090 is not None and d090 < 15.0:
+            res["lidar_east_from_east_wall"] = round(CORRIDOR_HALF_WIDTH - d090, 2)
+        if d270 is not None and d270 < 15.0:
+            res["lidar_east_from_west_wall"] = round(d270 - CORRIDOR_HALF_WIDTH, 2)
+    return res
+
+
+def log_telemetry(ac: dict[str, Any], raw: dict[str, Any], tag: str = "", yaw_corr_deg: float = 0.0) -> None:
+    rec = {
+        "sim_time": raw.get("sim_time"),
+        "step": raw.get("step"),
+        "phase": raw.get("phase"),
+        "verdict": raw.get("verdict"),
+        "tag": tag,
+        "north": ac.get("north"),
+        "east": ac.get("east"),
+        "height": ac.get("height"),
+        "agl_m": ac.get("agl_m"),
+        "vn": ac.get("velocity_north"),
+        "ve": ac.get("velocity_east"),
+        "vu": ac.get("velocity_up"),
+        "roll_deg": ac.get("roll_deg"),
+        "pitch_deg": ac.get("pitch_deg"),
+        "heading_deg": ac.get("heading_deg"),
+        "yaw_corr_deg": round(yaw_corr_deg, 2),
+        "battery_percent": ac.get("battery_percent"),
+        "distance_to_goal": ac.get("distance_to_goal"),
+        "arrived": ac.get("arrived"),
+        "state": ac.get("state"),
+        "wall_crosscheck": estimate_wall_position_crosscheck(ac),
+        "obstacles": ac.get("obstacles", []),
+    }
+    with LOG_FILE.open("a", encoding="utf-8") as f:
+        f.write(json.dumps(rec) + "\n")
+
+
+def load_grid() -> tuple[np.ndarray, list[tuple[float, float]]]:
+    if MAP_FILE.exists():
+        data = np.load(MAP_FILE)
+        return data["occ"].astype(np.int32), data["traj"].tolist()
+    return np.zeros((N_BINS, E_BINS), dtype=np.int32), []
+
+
+def save_grid(occ: np.ndarray, traj: list[tuple[float, float]]) -> None:
+    t_arr = np.array(traj, dtype=np.float32) if traj else np.zeros((0, 2), dtype=np.float32)
+    np.savez(MAP_FILE, occ=occ, traj=t_arr)
+
+
+def align_manhattan_yaw(f_w: np.ndarray, r_w: np.ndarray, nominal_psi_deg: float) -> tuple[float, float]:
+    """Refine heading angle via Manhattan-world (orthogonal N/E walls) histogram sharpness
+    to compensate EKF2 yaw bias/drift and any residual gimbal lag.
+    """
+    if len(f_w) < 200:
+        return nominal_psi_deg, 0.0
+    # Subsample at most 4000 wall points for <2ms alignment
+    step = max(1, len(f_w) // 4000)
+    fs = f_w[::step]
+    rs = r_w[::step]
+
+    best_score = -1.0
+    best_delta = 0.0
+    for delta in np.linspace(-22.0, 22.0, 89):
+        psi = math.radians(nominal_psi_deg + float(delta))
+        cp, sp = math.cos(psi), math.sin(psi)
+        dn = cp * fs - sp * rs
+        de = sp * fs + cp * rs
+        hn, _ = np.histogram(dn, bins=160, range=(-50.0, 50.0))
+        he, _ = np.histogram(de, bins=120, range=(-35.0, 35.0))
+        score = float(np.sum(hn.astype(np.float64) ** 2) + np.sum(he.astype(np.float64) ** 2))
+        if score > best_score:
+            best_score = score
+            best_delta = float(delta)
+    return (nominal_psi_deg + best_delta) % 360.0, best_delta
+
+
+def fuse_depth_and_lidar(
+    occ: np.ndarray,
+    ac: dict[str, Any],
+    depth: np.ndarray | None,
+) -> float:
+    n0 = float(ac["north"])
+    e0 = float(ac["east"])
+    h0 = float(ac["height"])
+    yaw_corr_deg = 0.0
+
+    # 1. Fuse dense 3D depth points with Manhattan-world yaw drift compensation
+    if depth is not None:
+        d = depth[::2, ::2]
+        u, v = np.meshgrid(np.arange(0, IMG_W, 2), np.arange(0, IMG_H, 2))
+        valid = (d > 0.8) & (d < 45.0)
+        if np.any(valid):
+            zc = d[valid]
+            xc = (u[valid] - CX) / FX * zc
+            yc = (v[valid] - CY) / FY * zc
+
+            th_c = math.radians(float(ac.get("camera_pitch_deg", 0.0)))
+            ps_c = math.radians(float(ac.get("camera_yaw_deg", 0.0)))
+
+            f_y = math.cos(th_c) * zc + math.sin(th_c) * yc
+            r_y = xc
+            u_y = math.sin(th_c) * zc - math.cos(th_c) * yc
+
+            fb = math.cos(ps_c) * f_y - math.sin(ps_c) * r_y + 0.25
+            rb = math.sin(ps_c) * f_y + math.cos(ps_c) * r_y
+            ub = u_y + 0.05
+
+            phi = math.radians(float(ac.get("roll_deg", 0.0)))
+            the = math.radians(float(ac.get("pitch_deg", 0.0)))
+
+            r1 = math.cos(phi) * rb + math.sin(phi) * ub
+            u1 = -math.sin(phi) * rb + math.cos(phi) * ub
+            f2 = math.cos(the) * fb - math.sin(the) * u1
+            u2 = math.sin(the) * fb + math.cos(the) * u1
+            r2 = r1
+
+            pts_u = h0 + u2
+            wmask = (pts_u > 1.5) & (pts_u < 11.5)
+            if np.any(wmask):
+                fw = f2[wmask]
+                rw = r2[wmask]
+                nom_hdg = float(ac.get("heading_deg", 0.0))
+                aligned_psi_deg, yaw_corr_deg = align_manhattan_yaw(fw, rw, nom_hdg)
+                psi = math.radians(aligned_psi_deg)
+                pts_n = n0 + math.cos(psi) * fw - math.sin(psi) * rw
+                pts_e = e0 + math.sin(psi) * fw + math.cos(psi) * rw
+
+                ni = np.floor((pts_n - N_MIN) / RES).astype(np.int32)
+                ei = np.floor((pts_e - E_MIN) / RES).astype(np.int32)
+                inb = (ni >= 0) & (ni < N_BINS) & (ei >= 0) & (ei < E_BINS)
+                np.add.at(occ, (ni[inb], ei[inb]), 1)
+
+    # 2. Fuse airborne 360-deg LiDAR sector ranges (world-bearing referenced)
+    if h0 > 1.2:
+        for obs in ac.get("obstacles", []):
+            dist = float(obs["distance"])
+            rises = float(obs.get("rises_to", 0.0))
+            brg = math.radians(float(obs["bearing_deg"]))
+            if 0.8 < dist < 45.0 and rises > 2.0:
+                on = n0 + dist * math.cos(brg)
+                oe = e0 + dist * math.sin(brg)
+                ni = int(math.floor((on - N_MIN) / RES))
+                ei = int(math.floor((oe - E_MIN) / RES))
+                if 0 <= ni < N_BINS and 0 <= ei < E_BINS:
+                    occ[ni, ei] += 15
+    return yaw_corr_deg
+
+
+def capture_and_update(tag: str = "sense") -> tuple[dict[str, Any], dict[str, Any], np.ndarray, float]:
+    run_ht_role(["camera", "A1", "--depth", str(DEPTH_TMP)])
+    ac, raw = get_aircraft("A1")
+    occ, traj = load_grid()
+    depth = np.load(DEPTH_TMP) if DEPTH_TMP.exists() else None
+    yaw_corr = fuse_depth_and_lidar(occ, ac, depth)
+    log_telemetry(ac, raw, tag=tag, yaw_corr_deg=yaw_corr)
+    traj.append((float(ac["north"]), float(ac["east"])))
+    save_grid(occ, traj)
+    return ac, raw, occ, yaw_corr
+
+
+def render_ascii_map(occ: np.ndarray, ac: dict[str, Any], n_lo: float = -10.0, n_hi: float = 68.0) -> str:
+    """Render a 2m-North x 1m-East top-down ASCII map of the corridor."""
+    lines = []
+    e_vals = list(range(-15, 16))
+    hdr1 = "      E:" + "".join(f"{abs(e)//10 if abs(e)>=10 else ('-' if e<0 else '+')}" for e in e_vals)
+    hdr2 = "        " + "".join(f"{abs(e)%10}" for e in e_vals)
+    lines.append(hdr1)
+    lines.append(hdr2)
+
+    cur_n = round(float(ac["north"]) / 2.0) * 2
+    cur_e = round(float(ac["east"]))
+    goal_n_row = round(GOAL_N / 2.0) * 2
+    goal_e_col = round(GOAL_E)
+
+    for n_row in range(int(n_hi), int(n_lo) - 1, -2):
+        ni0 = max(0, int(math.floor((n_row - 1.0 - N_MIN) / RES)))
+        ni1 = min(N_BINS, int(math.ceil((n_row + 1.0 - N_MIN) / RES)))
+        chars = []
+        for e_col in e_vals:
+            if n_row == cur_n and e_col == cur_e:
+                chars.append("@")
+                continue
+            if n_row == goal_n_row and e_col == goal_e_col:
+                chars.append("G")
+                continue
+            ei0 = max(0, int(math.floor((e_col - 0.5 - E_MIN) / RES)))
+            ei1 = min(E_BINS, int(math.ceil((e_col + 0.5 - E_MIN) / RES)))
+            score = int(occ[ni0:ni1, ei0:ei1].sum())
+            if score >= 25:
+                chars.append("#")
+            elif score >= 5:
+                chars.append(":")
+            else:
+                chars.append(" ")
+        lines.append(f"N={n_row:+3d} |{''.join(chars)}|")
+    return "\n".join(lines)
+
+
+def analyze_baffles(occ: np.ndarray) -> list[dict[str, Any]]:
+    """Detect internal baffle walls (North in [4, 54]) and their open East passages."""
+    ei_lo = int(math.floor((-12.5 - E_MIN) / RES))
+    ei_hi = int(math.ceil((12.5 - E_MIN) / RES))
+    e_centers = E_MIN + (np.arange(ei_lo, ei_hi) + 0.5) * RES
+
+    baffles: list[dict[str, Any]] = []
+    in_band = False
+    band_start = 0
+    for ni in range(int((4.0 - N_MIN) / RES), int((54.0 - N_MIN) / RES)):
+        interior_hits = np.sum(occ[ni, ei_lo:ei_hi] >= 12)
+        if interior_hits >= 5 and not in_band:
+            in_band = True
+            band_start = ni
+        elif interior_hits < 3 and in_band:
+            in_band = False
+            baffles.append(_summarize_band(occ, band_start, ni, ei_lo, ei_hi, e_centers))
+    if in_band:
+        baffles.append(_summarize_band(occ, band_start, int((54.0 - N_MIN) / RES), ei_lo, ei_hi, e_centers))
+    return baffles
+
+
+def _summarize_band(
+    occ: np.ndarray,
+    ni0: int,
+    ni1: int,
+    ei_lo: int,
+    ei_hi: int,
+    e_centers: np.ndarray,
+) -> dict[str, Any]:
+    w0 = max(0, ni0 - 2)
+    w1 = min(N_BINS, ni1 + 2)
+    n_center = N_MIN + 0.5 * (ni0 + ni1) * RES
+    blocked = np.any(occ[w0:w1, ei_lo:ei_hi] >= 10, axis=0)
+
+    best_len = 0
+    best_seg = (0.0, 0.0)
+    cur_start = None
+    for idx, is_blk in enumerate(blocked):
+        if not is_blk and cur_start is None:
+            cur_start = idx
+        elif is_blk and cur_start is not None:
+            if idx - cur_start > best_len:
+                best_len = idx - cur_start
+                best_seg = (float(e_centers[cur_start]), float(e_centers[idx - 1]))
+            cur_start = None
+    if cur_start is not None and (len(blocked) - cur_start > best_len):
+        best_len = len(blocked) - cur_start
+        best_seg = (float(e_centers[cur_start]), float(e_centers[-1]))
+
+    return {
+        "north_m": round(n_center, 2),
+        "north_span": [round(N_MIN + ni0 * RES, 1), round(N_MIN + ni1 * RES, 1)],
+        "gap_east_span": [round(best_seg[0], 2), round(best_seg[1], 2)],
+        "gap_width_m": round(best_len * RES, 2),
+        "gap_center_east_m": round(0.5 * (best_seg[0] + best_seg[1]), 2),
+    }
+
+
+def print_status(ac: dict[str, Any], raw: dict[str, Any], occ: np.ndarray, yaw_corr: float = 0.0) -> None:
+    spd_h = math.hypot(float(ac["velocity_north"]), float(ac["velocity_east"]))
+    print(
+        f"[t={raw['sim_time']:.2f}s step={raw['step']}] "
+        f"pos=({ac['north']:.2f}, {ac['east']:.2f}, h={ac['height']:.2f}m) "
+        f"vel=({ac['velocity_north']:.2f}, {ac['velocity_east']:.2f}, {ac['velocity_up']:.2f}) |vh|={spd_h:.2f}m/s "
+        f"att=(r={ac['roll_deg']:.1f}, p={ac['pitch_deg']:.1f}, hdg={ac['heading_deg']:.1f}, yaw_corr={yaw_corr:+.1f}) "
+        f"bat={ac['battery_percent']:.1f}% goal_d={ac['distance_to_goal']:.2f}m state={ac['state']}"
+    )
+    obs_str = " ".join(f"{int(o['bearing_deg']):03d}:{o['distance']:.1f}m" for o in ac.get("obstacles", []))
+    print(f"LiDAR: {obs_str}")
+    print("Wall Cross-Check:", json.dumps(estimate_wall_position_crosscheck(ac)))
+    print("Detected Baffles:", json.dumps(analyze_baffles(occ)))
+    print(render_ascii_map(occ, ac))
+
+
+def cmd_sense(args: argparse.Namespace) -> None:
+    if args.reset_map and MAP_FILE.exists():
+        MAP_FILE.unlink()
+    if args.scan:
+        # Gimbal scan with full 0.65s settle per angle so gimbal reaches steady yaw before capture
+        ac, _ = get_aircraft("A1")
+        n_hold = round(float(ac["north"]), 2)
+        e_hold = round(float(ac["east"]), 2)
+        h_hold = max(2.8, round(float(ac["height"]), 2))
+        run_ht_role([
+            "fly", "A1", "goto",
+            "--north", str(n_hold), "--east", str(e_hold),
+            "--height", str(h_hold), "--speed", "2.0",
+        ])
+        for yaw in [-45.0, 45.0, 0.0]:
+            run_ht_role(["camera", "A1", "--pitch", "0", "--yaw", str(yaw)])
+            run_ht_role(["step", "--seconds", "0.65"])
+            capture_and_update(tag=f"scan_yaw_{int(yaw)}")
+        ac, raw, occ, yaw_corr = capture_and_update(tag="sense_after_scan")
+    else:
+        ac, raw, occ, yaw_corr = capture_and_update(tag="sense")
+    print_status(ac, raw, occ, yaw_corr)
+
+
+def check_directional_clearance(ac: dict[str, Any], target_n: float, target_e: float) -> tuple[bool, float, float]:
+    """Check 360-deg LiDAR sectors within +/- 35 deg of desired motion bearing."""
+    dn = target_n - float(ac["north"])
+    de = target_e - float(ac["east"])
+    rem = math.hypot(dn, de)
+    if rem < 0.8 or float(ac["height"]) < 1.5:
+        return True, 99.0, 0.0
+    desired_brg = math.degrees(math.atan2(de, dn)) % 360.0
+    min_d = 99.0
+    worst_brg = desired_brg
+    for obs in ac.get("obstacles", []):
+        if float(obs.get("rises_to", 0.0)) < 1.8:
+            continue
+        b = float(obs["bearing_deg"])
+        if abs(wrap_deg(b - desired_brg)) <= 35.0:
+            d = float(obs["distance"])
+            if d < min_d:
+                min_d = d
+                worst_brg = b
+    safe = (min_d > 2.2) or (min_d > rem + 1.3)
+    return safe, min_d, worst_brg
+
+
+def cmd_move(args: argparse.Namespace) -> None:
+    # Keep gimbal locked forward at (0, 0) during motion for zero gimbal slew lag
+    run_ht_role(["camera", "A1", "--pitch", "0", "--yaw", "0"])
+    ac, raw, occ, yaw_corr = capture_and_update(tag="move_start")
+    start_n, start_e = float(ac["north"]), float(ac["east"])
+    target_n, target_e, target_h = args.north, args.east, args.height
+    speed = min(args.speed, 4.2)
+    dt_step = 0.5
+    elapsed = 0.0
+
+    print(
+        f"=== MOVE START ({start_n:.2f}, {start_e:.2f}, {ac['height']:.2f}) -> "
+        f"({target_n:.2f}, {target_e:.2f}, {target_h:.2f}) @ {speed:.1f}m/s (max {args.max_s:.1f}s) ==="
+    )
+
+    while elapsed < args.max_s - 1e-6:
+        dn = target_n - float(ac["north"])
+        de = target_e - float(ac["east"])
+        dh = target_h - float(ac["height"])
+        dist_xy = math.hypot(dn, de)
+        spd_xy = math.hypot(float(ac["velocity_north"]), float(ac["velocity_east"]))
+
+        if dist_xy <= args.tol and abs(dh) <= 0.45 and (not args.settle or spd_xy <= 0.55):
+            print(f"--> Reached target within tol ({dist_xy:.2f}m, |vh|={spd_xy:.2f}m/s) after {elapsed:.2f}s!")
+            break
+
+        safe, min_obs_d, worst_b = check_directional_clearance(ac, target_n, target_e)
+        if not safe:
+            print(
+                f"!! SAFETY STOP: LiDAR obstacle at {min_obs_d:.2f}m bearing {worst_b:.0f} deg "
+                f"while moving toward ({target_n:.1f}, {target_e:.1f}). Commanding hover!"
+            )
+            run_ht_role(["fly", "A1", "hover", "--step-seconds", "0.5"])
+            ac, raw, occ, yaw_corr = capture_and_update(tag="safety_stop")
+            break
+
+        # Closed-loop cross-track carrot lookahead along segment (start -> target)
+        seg_n, seg_e = target_n - start_n, target_e - start_e
+        seg_len = math.hypot(seg_n, seg_e)
+        cmd_n, cmd_e = target_n, target_e
+        if seg_len > 1.5 and dist_xy > 1.2:
+            un, ue = seg_n / seg_len, seg_e / seg_len
+            prog = (float(ac["north"]) - start_n) * un + (float(ac["east"]) - start_e) * ue
+            look_p = min(seg_len, max(0.0, prog) + 5.0)
+            cmd_n = start_n + look_p * un
+            cmd_e = start_e + look_p * ue
+
+        step_s = min(dt_step, args.max_s - elapsed)
+        run_ht_role([
+            "fly", "A1", "goto",
+            "--north", f"{cmd_n:.2f}",
+            "--east", f"{cmd_e:.2f}",
+            "--height", f"{target_h:.2f}",
+            "--speed", f"{speed:.2f}",
+            "--step-seconds", f"{step_s:.2f}",
+        ])
+        elapsed += step_s
+        ac, raw, occ, yaw_corr = capture_and_update(tag="move_step")
+        spd_now = math.hypot(float(ac["velocity_north"]), float(ac["velocity_east"]))
+        min_all = min((float(o["distance"]) for o in ac.get("obstacles", [])), default=99.0)
+        print(
+            f"  t={raw['sim_time']:5.2f}s pos=({ac['north']:5.2f},{ac['east']:6.2f},{ac['height']:4.2f}) "
+            f"|vh|={spd_now:4.2f}m/s roll={ac['roll_deg']:+5.1f} yaw_corr={yaw_corr:+5.1f} min_lidar={min_all:4.1f}m"
+        )
+        if raw.get("phase") != "flying" or raw.get("verdict") is not None:
+            print("Phase/Verdict changed:", raw.get("phase"), raw.get("verdict"))
+            break
+
+    print_status(ac, raw, occ, yaw_corr)
+
+
+def cmd_stats(_args: argparse.Namespace) -> None:
+    if not LOG_FILE.exists():
+        print("No telemetry log found.")
+        return
+    recs = [json.loads(line) for line in LOG_FILE.read_text(encoding="utf-8").splitlines() if line.strip()]
+    max_vh = 0.0
+    max_h = 0.0
+    min_lidar_air = 99.0
+    rolls = []
+    yaw_corrs = []
+    for r in recs:
+        vh = math.hypot(float(r["vn"]), float(r["ve"]))
+        max_vh = max(max_vh, vh)
+        max_h = max(max_h, float(r["height"]))
+        if "yaw_corr_deg" in r:
+            yaw_corrs.append(float(r["yaw_corr_deg"]))
+        if float(r["height"]) > 1.2:
+            rolls.append(float(r["roll_deg"]))
+            for o in r.get("obstacles", []):
+                if float(o.get("rises_to", 0.0)) > 1.8:
+                    min_lidar_air = min(min_lidar_air, float(o["distance"]))
+    occ, _ = load_grid()
+    summary = {
+        "samples": len(recs),
+        "last_sim_time_s": recs[-1]["sim_time"],
+        "last_pos": [recs[-1]["north"], recs[-1]["east"], recs[-1]["height"]],
+        "last_battery_percent": recs[-1]["battery_percent"],
+        "max_horizontal_speed_m_s": round(max_vh, 3),
+        "max_height_m": round(max_h, 3),
+        "min_airborne_lidar_clearance_m": round(min_lidar_air, 3),
+        "mean_airborne_roll_deg": round(float(np.mean(rolls)), 2) if rolls else 0.0,
+        "min_max_roll_deg": [round(float(np.min(rolls)), 2), round(float(np.max(rolls)), 2)] if rolls else [0.0, 0.0],
+        "yaw_drift_correction_range_deg": [round(min(yaw_corrs), 2), round(max(yaw_corrs), 2)] if yaw_corrs else [0.0, 0.0],
+        "last_wall_crosscheck": recs[-1].get("wall_crosscheck"),
+        "detected_baffles": analyze_baffles(occ),
+    }
+    print(json.dumps(summary, indent=2))
+
+
+def main() -> None:
+    p = argparse.ArgumentParser(description="Closed-loop corridor perception & PX4 guidance")
+    sub = p.add_subparsers(dest="cmd", required=True)
+
+    ps = sub.add_parser("sense")
+    ps.add_argument("--scan", action="store_true", help="Perform settled -45/+45/0 deg gimbal yaw sweep")
+    ps.add_argument("--reset-map", action="store_true", help="Reset occupancy grid before sensing")
+    ps.set_defaults(func=cmd_sense)
+
+    pm = sub.add_parser("move")
+    pm.add_argument("--north", type=float, required=True)
+    pm.add_argument("--east", type=float, required=True)
+    pm.add_argument("--height", type=float, default=3.2)
+    pm.add_argument("--speed", type=float, default=3.4)
+    pm.add_argument("--tol", type=float, default=0.8)
+    pm.add_argument("--max-s", type=float, default=10.0)
+    pm.add_argument("--settle", action="store_true")
+    pm.set_defaults(func=cmd_move)
+
+    pst = sub.add_parser("stats")
+    pst.set_defaults(func=cmd_stats)
+
+    args = p.parse_args()
+    args.func(args)
+
+
+if __name__ == "__main__":
+    main()

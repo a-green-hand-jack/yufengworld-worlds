@@ -1,0 +1,13 @@
+import subprocess,json,time
+f=open('/hutian/repo/flight-record.jsonl','a',buffering=1)
+while True:
+ p=subprocess.run(['ht-role','aircraft'],capture_output=True,text=True)
+ try:s=json.loads(p.stdout)
+ except Exception:break
+ f.write(json.dumps(s)+'\n')
+ if s.get('verdict') or s.get('phase')!='flying':
+  print('HUTIAN_WAKE: flight ended '+json.dumps(s),flush=True);break
+ a=s['aircraft'][0]
+ if a['distance_to_goal']<0.8 and abs(a['velocity_north'])<0.8 and abs(a['velocity_east'])<0.8:
+  subprocess.run(['ht-role','fly','B1','land']);print('HUTIAN_WAKE: B1 landing',flush=True)
+ time.sleep(.2)

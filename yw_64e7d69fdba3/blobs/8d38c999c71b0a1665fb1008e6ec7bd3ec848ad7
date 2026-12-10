@@ -1,0 +1,28 @@
+import argparse,json,subprocess,time,math
+from pathlib import Path
+p=argparse.ArgumentParser(); p.add_argument('--points',required=True); p.add_argument('--speed',type=float,default=3);p.add_argument('--dt',type=float,default=.5);args=p.parse_args()
+points=json.loads(args.points)
+log=Path('/hutian/repo/flight/telemetry.jsonl')
+def cmd(*a):
+    r=subprocess.run(['ht-role',*map(str,a)],capture_output=True,text=True,timeout=240)
+    if r.returncode: raise RuntimeError(r.stderr+r.stdout)
+    return json.loads(r.stdout)
+def record(s):
+    with log.open('a') as f: f.write(json.dumps(s)+'\n')
+    a=s['aircraft'][0]
+    print(json.dumps({k:s.get(k) for k in ['sim_time','phase','verdict']}|{k:a.get(k) for k in ['north','east','height','velocity_north','velocity_east','velocity_up','state','contacts']}),flush=True)
+    return a
+for i,(n,e,h) in enumerate(points):
+    print('TARGET',i,n,e,h,flush=True)
+    cmd('fly','A1','goto','--north',n,'--east',e,'--height',h,'--speed',args.speed)
+    for k in range(160):
+        s=cmd('aircraft');a=record(s)
+        if s['phase']!='flying': raise SystemExit('Flight finished: '+str(s.get('verdict')))
+        v=math.sqrt(sum(a['velocity_'+x]**2 for x in ['north','east','up']))
+        if a['height']>10.5 or v>7.5: raise RuntimeError('Guard threshold: review aircraft')
+        if math.hypot(a['north']-n,a['east']-e)<.5 and abs(a['height']-h)<.45 and v<1.2:
+            print('REACHED',i,'time',s['sim_time'],flush=True);break
+        if s['sim_time']>62: raise RuntimeError('Time reserve guard')
+        cmd('step','--seconds',args.dt)
+    else: raise RuntimeError('Waypoint convergence failure')
+print('HUTIAN_WAKE: A1 segment complete; holding final goto, needs next clearance.',flush=True)

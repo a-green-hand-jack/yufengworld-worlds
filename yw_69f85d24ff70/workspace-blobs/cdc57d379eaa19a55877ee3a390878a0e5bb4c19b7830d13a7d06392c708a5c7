@@ -1,0 +1,51 @@
+"""Decode a metric Z-depth frame into world points (north, east, up).
+
+Usage: python3 depthmap.py FRAME.npy OUT.csv NORTH EAST HEIGHT HEADING_DEG [PITCH_DEG] [STEP]
+
+Camera model: pinhole, 640x360, fx=fy=320, cx=320, cy=180.
+Pitch: gimbal pitch, -90 straight down, 0 horizontal, +20 up.
+Heading: aircraft heading, clockwise from north.
+Writes north,east,up samples every STEP pixels (default 8).
+"""
+import sys
+import numpy as np
+
+W, H = 640, 360
+CX, CY, F = 320.0, 180.0, 320.0
+
+
+def decode(path, north, east, height, heading_deg, pitch_deg=0.0, step=8):
+    d = np.fromfile(path, dtype='<f4').reshape(H, W)
+    th = np.deg2rad(heading_deg)
+    p = np.deg2rad(pitch_deg)
+    ch, sh = np.cos(th), np.sin(th)
+    cp, sp = np.cos(p), np.sin(p)
+    rows = []
+    for v in range(0, H, step):
+        yn = (v - CY) / F
+        for u in range(0, W, step):
+            z = float(d[v, u])
+            if not (0.05 < z < 49.9):
+                continue
+            xn = (u - CX) / F
+            # camera axes in body frame (forward north-ish, right, up)
+            # fwd_c = cp*f + sp*u ; right_c = r ; down_c = sp*f - cp*u
+            fn = cp * ch + xn * (-sh) + yn * (sp * ch)
+            fe = cp * sh + xn * (ch) + yn * (sp * sh)
+            fu = sp + yn * (-cp)
+            rows.append((north + z * fn, east + z * fe, height + z * fu))
+    return np.array(rows)
+
+
+if __name__ == '__main__':
+    path, out = sys.argv[1], sys.argv[2]
+    north, east, height, heading = map(float, sys.argv[3:7])
+    pitch = float(sys.argv[7]) if len(sys.argv) > 7 else 0.0
+    step = int(sys.argv[8]) if len(sys.argv) > 8 else 8
+    arr = decode(path, north, east, height, heading, pitch, step)
+    np.savetxt(out, arr, fmt='%.3f', delimiter=',')
+    print(len(arr), 'points')
+    if len(arr):
+        print('north', arr[:, 0].min(), arr[:, 0].max(),
+              'east', arr[:, 1].min(), arr[:, 1].max(),
+              'up', arr[:, 2].min(), arr[:, 2].max())

@@ -1,0 +1,309 @@
+#!/usr/bin/env python3
+"""Closed-loop lockstep flight controller for A1 (s3-gated-chase-platform)."""
+import argparse
+import json
+import math
+import subprocess
+import sys
+import numpy as np
+
+LOG_PATH = "/hutian/repo/flight_log.jsonl"
+
+
+def run_json(cmd):
+    res = subprocess.run(cmd, capture_output=True, text=True, check=True)
+    return json.loads(res.stdout)
+
+
+def get_aircraft():
+    data = run_json(["ht-role", "aircraft"])
+    ac = data["aircraft"][0]
+    return data, ac
+
+
+def log_state(data, ac, tag="", extra=None):
+    rec = {
+        "tag": tag,
+        "sim_time": data["sim_time"],
+        "step": data["step"],
+        "phase": data["phase"],
+        "verdict": data["verdict"],
+        "north": ac["north"],
+        "east": ac["east"],
+        "height": ac["height"],
+        "agl_m": ac["agl_m"],
+        "vn": ac["velocity_north"],
+        "ve": ac["velocity_east"],
+        "vu": ac["velocity_up"],
+        "roll": ac["roll_deg"],
+        "pitch": ac["pitch_deg"],
+        "hdg": ac["heading_deg"],
+        "goal": ac["goal"],
+        "goal_ground_m": ac["goal_ground_m"],
+        "dist_to_goal": ac["distance_to_goal"],
+        "state": ac["state"],
+        "arrived": ac["arrived"],
+        "contacts": ac["contacts"],
+    }
+    if extra:
+        rec.update(extra)
+    with open(LOG_PATH, "a") as f:
+        f.write(json.dumps(rec) + "\n")
+    return rec
+
+
+def clamp_3d(vn, ve, vu, max_speed):
+    spd = math.sqrt(vn * vn + ve * ve + vu * vu)
+    if spd > max_speed and spd > 1e-9:
+        scale = max_speed / spd
+        vn *= scale
+        ve *= scale
+        vu *= scale
+    return vn, ve, vu
+
+
+def fly_vel(vn, ve, vu, step_s=0.25, hold_s=2.0, max_speed=6.0):
+    vn, ve, vu = clamp_3d(vn, ve, vu, max_speed)
+    res = run_json([
+        "ht-role", "fly", "A1", "velocity",
+        "--north", f"{vn:.3f}",
+        "--east", f"{ve:.3f}",
+        "--up", f"{vu:.3f}",
+        "--seconds", f"{hold_s:.2f}",
+        "--step-seconds", f"{step_s:.2f}",
+    ])
+    data, ac = get_aircraft()
+    return res, data, ac
+
+
+def capture_depth(path="/tmp/depth_live.npy", pitch=0.0, yaw=0.0, rgb_path=None):
+    cmd = ["ht-role", "camera", "A1", "--pitch", f"{pitch:.1f}", "--yaw", f"{yaw:.1f}", "--depth", path]
+    if rgb_path:
+        cmd += ["--output", rgb_path]
+    run_json(cmd)
+    return np.load(path)
+
+
+def fit_moving_goal():
+    """Fit N(t)=N0+vN*t and E(t)=c0+A*cos(w*t+phi) online from flight_log.jsonl."""
+    pts = [
+        (0.0, 28.000, 2.500),
+        (0.5, 28.260, 2.456),
+        (1.0, 28.520, 2.324),
+        (1.38, 28.718, 2.167),
+        (1.88, 28.978, 1.890),
+        (2.38, 29.238, 1.540),
+    ]
+    try:
+        with open(LOG_PATH) as f:
+            for line in f:
+                r = json.loads(line)
+                t = r["step"] * 0.02
+                pts.append((t, r["goal"][0], r["goal"][1]))
+    except FileNotFoundError:
+        pass
+    seen = {}
+    for t, gn, ge in pts:
+        seen[round(t, 3)] = (t, gn, ge)
+    arr = np.array(sorted(seen.values()))
+    ts, gns, ges = arr[:, 0], arr[:, 1], arr[:, 2]
+
+    p_n = np.polyfit(ts, gns, 1)
+    v_n, n0 = float(p_n[0]), float(p_n[1])
+
+    best = (1e9, 0.314, np.zeros(3))
+    for w in np.linspace(0.15, 0.80, 651):
+        X = np.column_stack([np.ones_like(ts), np.cos(w * ts), np.sin(w * ts)])
+        coef, _, _, _ = np.linalg.lstsq(X, ges, rcond=None)
+        err = float(np.sqrt(np.mean((X @ coef - ges) ** 2)))
+        if err < best[0]:
+            best = (err, float(w), coef)
+    w0 = best[1]
+    for w in np.linspace(w0 - 0.01, w0 + 0.01, 401):
+        X = np.column_stack([np.ones_like(ts), np.cos(w * ts), np.sin(w * ts)])
+        coef, _, _, _ = np.linalg.lstsq(X, ges, rcond=None)
+        err = float(np.sqrt(np.mean((X @ coef - ges) ** 2)))
+        if err < best[0]:
+            best = (err, float(w), coef)
+
+    rmse, w, (c0, a, b) = best
+    return {
+        "n0": n0,
+        "v_n": v_n,
+        "c0": float(c0),
+        "a": float(a),
+        "b": float(b),
+        "w": float(w),
+        "rmse_e": rmse,
+        "n_pts": len(ts),
+    }
+
+
+def eval_goal(model, t):
+    gn = model["n0"] + model["v_n"] * t
+    vn = model["v_n"]
+    wt = model["w"] * t
+    ge = model["c0"] + model["a"] * math.cos(wt) + model["b"] * math.sin(wt)
+    ve = model["w"] * (-model["a"] * math.sin(wt) + model["b"] * math.cos(wt))
+    return gn, ge, vn, ve
+
+
+def phase_c_chase():
+    """Chase moving deck with feedforward velocity + smooth descent to safe low hover (H~1.15m)."""
+    data, ac = get_aircraft()
+    dt = 0.25
+    int_n = 0.0
+    int_e = 0.0
+    model = fit_moving_goal()
+
+    for it in range(50):
+        t = data["step"] * 0.02
+        if it % 6 == 0 and it > 0:
+            model = fit_moving_goal()
+        _, _, v_gn, v_ge = eval_goal(model, t)
+        gn, ge = ac["goal"][0], ac["goal"][1]
+        en = gn - ac["north"]
+        ee = ge - ac["east"]
+        h_err = math.hypot(en, ee)
+
+        # Smooth altitude schedule down to 1.15 m above goal_ground
+        gg = ac["goal_ground_m"]
+        if h_err > 10.0:
+            h_tgt = max(gg + 2.5, 3.0)
+        elif h_err > 2.5:
+            frac = (h_err - 2.5) / 7.5
+            h_tgt = gg + 1.15 + frac * (3.0 - (gg + 1.15))
+        else:
+            h_tgt = gg + 1.15
+
+        eh = h_tgt - ac["height"]
+
+        if h_err < 3.0:
+            int_n = max(-0.6, min(0.6, int_n + en * dt * 0.25))
+            int_e = max(-0.6, min(0.6, int_e + ee * dt * 0.25))
+        else:
+            int_n *= 0.8
+            int_e *= 0.8
+
+        kp_h = 1.10 if h_err > 3.0 else 1.30
+        kd_h = 0.20
+        vn_raw = v_gn + kp_h * en - kd_h * (ac["velocity_north"] - v_gn) + int_n
+        ve_raw = v_ge + kp_h * ee - kd_h * (ac["velocity_east"] - v_ge) + int_e
+        vu_raw = 1.2 * eh - 0.15 * ac["velocity_up"]
+
+        h_spd = math.hypot(vn_raw, ve_raw)
+        max_h = 5.8 if h_err > 3.5 else 3.8
+        if h_spd > max_h:
+            vn_raw *= max_h / h_spd
+            ve_raw *= max_h / h_spd
+        vu_raw = max(-1.6, min(1.6, vu_raw))
+
+        if ac["height"] > 10.5 and vu_raw > 0:
+            vu_raw = 0.0
+
+        res, data, ac = fly_vel(vn_raw, ve_raw, vu_raw, step_s=dt, max_speed=6.0)
+        spd = math.sqrt(ac["velocity_north"]**2 + ac["velocity_east"]**2 + ac["velocity_up"]**2)
+        t_now = data["step"] * 0.02
+        _, _, v_gn_now, v_ge_now = eval_goal(model, t_now)
+        en_now = ac["goal"][0] - ac["north"]
+        ee_now = ac["goal"][1] - ac["east"]
+        herr_now = math.hypot(en_now, ee_now)
+
+        log_state(data, ac, tag="phase_c", extra={
+            "cmd_v": [vn_raw, ve_raw, vu_raw],
+            "goal_vel": [v_gn_now, v_ge_now],
+            "herr": herr_now,
+        })
+        print(
+            f"[C {it:02d}] t={t_now:5.2f} pos=({ac['north']:5.2f},{ac['east']:+6.2f},{ac['height']:4.2f}) agl={ac['agl_m']:4.2f} "
+            f"goal=({ac['goal'][0]:5.2f},{ac['goal'][1]:+6.2f}) err=({en_now:+5.2f},{ee_now:+5.2f}) h={herr_now:4.2f} "
+            f"v_goal=({v_gn_now:+.2f},{v_ge_now:+.2f}) spd={spd:.2f} clr_d={ac['clearance_down_m']}"
+        )
+        if data["verdict"] is not None:
+            print("VERDICT:", data["verdict"])
+            return
+
+        if herr_now < 0.70 and ac["height"] < 1.40 and abs(ac["velocity_up"]) < 0.5:
+            print(f"Locked onto moving deck at t={t_now:.2f}s! herr={herr_now:.2f}m, H={ac['height']:.2f}m, agl={ac['agl_m']:.2f}m, v_ge={v_ge_now:+.2f}m/s")
+            break
+
+    d = capture_depth("/tmp/depth_deck.npy", pitch=-90.0, yaw=0.0, rgb_path="/tmp/cam_deck.jpg")
+    v = d[d > 0]
+    print(f"Downward depth over deck: valid={v.size}, min={v.min() if v.size else None:.2f}, p10={np.percentile(v,10) if v.size else None:.2f}, med={np.median(v) if v.size else None:.2f}, max={v.max() if v.size else None:.2f}")
+
+
+def phase_d_land():
+    """Track deck at very low height, wait for low lateral sway window, lead slightly north, and land!"""
+    data, ac = get_aircraft()
+    model = fit_moving_goal()
+    dt = 0.20
+
+    int_n = 0.0
+    int_e = 0.0
+    ready = False
+    for it in range(50):
+        t = data["step"] * 0.02
+        gn, ge = ac["goal"][0], ac["goal"][1]
+        _, _, v_gn, v_ge = eval_goal(model, t)
+
+        lead_n = 0.35
+        en = (gn + lead_n) - ac["north"]
+        ee = ge - ac["east"]
+        herr_true = math.hypot(gn - ac["north"], ge - ac["east"])
+        herr_lead = math.hypot(en, ee)
+
+        h_tgt = ac["goal_ground_m"] + 0.55
+        eh = h_tgt - ac["height"]
+
+        int_n = max(-0.5, min(0.5, int_n + en * dt * 0.3))
+        int_e = max(-0.5, min(0.5, int_e + ee * dt * 0.3))
+
+        vn_cmd = v_gn + 1.4 * en - 0.2 * (ac["velocity_north"] - v_gn) + int_n
+        ve_cmd = v_ge + 1.4 * ee - 0.2 * (ac["velocity_east"] - v_ge) + int_e
+        vu_cmd = max(-0.8, min(0.8, 1.3 * eh - 0.15 * ac["velocity_up"]))
+
+        if (abs(v_ge) <= 0.35 or t >= 34.0) and herr_lead < 0.45 and herr_true < 0.75 and ac["agl_m"] <= 0.75 and abs(ac["velocity_up"]) < 0.35:
+            print(f"LANDING WINDOW MET at t={t:.2f}s! herr_true={herr_true:.2f}m, herr_lead={herr_lead:.2f}m, agl={ac['agl_m']:.2f}m, v_ge={v_ge:+.2f}m/s")
+            ready = True
+            break
+
+        res, data, ac = fly_vel(vn_cmd, ve_cmd, vu_cmd, step_s=dt, max_speed=3.5)
+        t_now = data["step"] * 0.02
+        _, _, v_gn_now, v_ge_now = eval_goal(model, t_now)
+        log_state(data, ac, tag="phase_d_track", extra={"v_ge": v_ge_now})
+        print(
+            f"[D track {it:02d}] t={t_now:5.2f} pos=({ac['north']:5.2f},{ac['east']:+6.2f},{ac['height']:4.2f}) agl={ac['agl_m']:4.2f} "
+            f"goal=({ac['goal'][0]:5.2f},{ac['goal'][1]:+6.2f}) dN={ac['north']-ac['goal'][0]:+.2f} dE={ac['east']-ac['goal'][1]:+.2f} "
+            f"v_ge={v_ge_now:+.2f} vel=({ac['velocity_north']:+.2f},{ac['velocity_east']:+.2f},{ac['velocity_up']:+.2f})"
+        )
+        if data["verdict"] is not None:
+            print("VERDICT:", data["verdict"])
+            return
+
+    if not ready:
+        print("Window loop finished without trigger; issuing land anyway if close.")
+
+    res = run_json(["ht-role", "fly", "A1", "land", "--step-seconds", "0.40"])
+    data, ac = get_aircraft()
+    log_state(data, ac, tag="phase_d_land_cmd", extra={"res": res})
+    print(f"[D LAND 0] t={data['sim_time']:.2f} phase={data['phase']} state={ac['state']} arrived={ac['arrived']} agl={ac['agl_m']:.2f} dist={ac['distance_to_goal']:.2f} vel=({ac['velocity_north']:+.2f},{ac['velocity_east']:+.2f},{ac['velocity_up']:+.2f}) verdict={data['verdict']}")
+
+    for k in range(1, 20):
+        if data["verdict"] is not None or ac["arrived"] or ac["state"] == "landed":
+            break
+        res = run_json(["ht-role", "step", "--seconds", "0.40"])
+        data, ac = get_aircraft()
+        log_state(data, ac, tag="phase_d_land_step", extra={"res": res})
+        print(f"[D LAND {k}] t={data['sim_time']:.2f} phase={data['phase']} state={ac['state']} arrived={ac['arrived']} agl={ac['agl_m']:.2f} dist={ac['distance_to_goal']:.2f} vel=({ac['velocity_north']:+.2f},{ac['velocity_east']:+.2f},{ac['velocity_up']:+.2f}) verdict={data['verdict']}")
+
+    print("FINAL STATE:", json.dumps(data, indent=2))
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser()
+    parser.add_argument("phase", choices=["c", "d"])
+    args = parser.parse_args()
+    if args.phase == "c":
+        phase_c_chase()
+    elif args.phase == "d":
+        phase_d_land()

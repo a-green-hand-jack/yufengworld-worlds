@@ -1,0 +1,98 @@
+import json
+import math
+import os
+import subprocess
+import urllib.request
+import numpy as np
+
+
+class AirspaceClient:
+    def __init__(self):
+        self.base_url = subprocess.check_output(
+            ["ht-resource", "url", "airspace"], text=True
+        ).strip()
+        self.token = os.environ["HT_RESOURCE_TOKEN"]
+
+    def _req(self, path, body=None):
+        data = json.dumps(body).encode("utf-8") if body is not None else None
+        headers = {"Authorization": f"Bearer {self.token}"}
+        if data is not None:
+            headers["Content-Type"] = "application/json"
+        req = urllib.request.Request(self.base_url + path, data=data, headers=headers)
+        with urllib.request.urlopen(req, timeout=30) as resp:
+            return resp.read(), dict(resp.headers)
+
+    def brief(self):
+        raw, _ = self._req("/member/brief")
+        return json.loads(raw)
+
+    def status(self):
+        raw, _ = self._req("/member/status")
+        return json.loads(raw)
+
+    def a1(self):
+        st = self.status()
+        ac = [a for a in st["aircraft"] if a["aircraft"] == "A1"][0]
+        return st, ac
+
+    def command(self, action, step_seconds=None, **kwargs):
+        body = {"aircraft": "A1", "action": action}
+        body.update(kwargs)
+        if step_seconds is not None:
+            body["step_seconds"] = float(step_seconds)
+        raw, _ = self._req("/member/command", body)
+        return json.loads(raw)
+
+    def step(self, seconds):
+        raw, _ = self._req("/member/step", {"seconds": float(seconds)})
+        return json.loads(raw)
+
+    def gimbal(self, pitch_deg=None, yaw_deg=None):
+        body = {"aircraft": "A1"}
+        if pitch_deg is not None:
+            body["pitch_deg"] = float(pitch_deg)
+        if yaw_deg is not None:
+            body["yaw_deg"] = float(yaw_deg)
+        raw, _ = self._req("/member/gimbal", body)
+        return json.loads(raw)
+
+    def depth(self, pitch_deg=None, yaw_deg=None):
+        if pitch_deg is not None or yaw_deg is not None:
+            self.gimbal(pitch_deg=pitch_deg, yaw_deg=yaw_deg)
+        raw, hdrs = self._req("/member/camera/A1.depth")
+        w = int(hdrs["X-Depth-Width"])
+        h = int(hdrs["X-Depth-Height"])
+        arr = np.frombuffer(raw, dtype="<f4").reshape((h, w)).copy()
+        return arr
+
+    def rgb(self, path, pitch_deg=None, yaw_deg=None):
+        if pitch_deg is not None or yaw_deg is not None:
+            self.gimbal(pitch_deg=pitch_deg, yaw_deg=yaw_deg)
+        raw, _ = self._req("/member/camera/A1.jpg")
+        with open(path, "wb") as f:
+            f.write(raw)
+        return len(raw)
+
+
+def measure_side_walls_and_front(client, roll_deg=0.0, pitch_deg=0.0, yaw_err_deg=0.0):
+    """
+    Quickly measures distance to left wall (yaw=-90), right wall (yaw=+90),
+    and front obstacle profile (yaw=0), plus ground height (pitch=-90).
+    Assumes drone heading is near 0 deg (North).
+    Camera mount_xyz = [0.25, 0.0, -0.05] in body frame.
+    Note: camera gimbal is stabilized or body-fixed? We will verify this!
+    """
+    out = {}
+    for label, yaw in [("left", -90.0), ("right", 90.0), ("front", 0.0)]:
+        d = client.depth(pitch_deg=0.0, yaw_deg=yaw)
+        # Central horizontal band around optical axis (rows 150..210, cols 260..380)
+        patch = d[150:210, 260:380]
+        valid = patch[patch > 0.2]
+        out[label + "_center_z"] = float(np.median(valid)) if len(valid) > 20 else None
+        out[label + "_depth"] = d
+
+    d_down = client.depth(pitch_deg=-90.0, yaw_deg=0.0)
+    patch = d_down[140:220, 260:380]
+    valid = patch[patch > 0.05]
+    out["down_z"] = float(np.median(valid)) if len(valid) > 20 else None
+    return out

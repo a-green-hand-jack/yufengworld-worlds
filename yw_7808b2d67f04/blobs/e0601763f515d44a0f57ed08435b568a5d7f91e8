@@ -1,0 +1,458 @@
+#!/usr/bin/env python3
+"""
+Closed-loop 3D spline trajectory & disturbance-compensated lockstep flight controller
+for pilot-a (quadrotor A1) in quad_banked_slalom_gates.
+"""
+
+import argparse
+import json
+import math
+import subprocess
+from pathlib import Path
+import numpy as np
+
+
+def wrap_deg(angle_deg: float) -> float:
+    return ((angle_deg + 180.0) % 360.0) - 180.0
+
+
+def hdg_vec(deg: float) -> np.ndarray:
+    r = math.radians(deg)
+    return np.array([math.cos(r), math.sin(r), 0.0], dtype=float)
+
+
+def build_reference_trajectory(gates: list, goal_ne: list):
+    """
+    Build a smooth dense 3D reference trajectory passing through exact gate centers
+    with straight normal alignment corridors [p - L_pre*n, p, p + L_post*n] through G1..G4.
+    """
+    L_pre = 2.4
+    L_post = 2.0
+
+    wps = []
+    wps.append((np.array([0.0, 0.0, 2.4], dtype=float), np.array([1.0, -0.15, 0.05], dtype=float)))
+
+    for g in gates:
+        p = np.array(g["position"], dtype=float)
+        n = hdg_vec(g["heading_deg"])
+        wps.append((p - L_pre * n, n))
+        wps.append((p, n))
+        wps.append((p + L_post * n, n))
+
+    goal_n, goal_e = float(goal_ne[0]), float(goal_ne[1])
+    wps.append((np.array([68.5, 0.6, 2.5], dtype=float), np.array([1.0, -0.18, -0.28], dtype=float)))
+    wps.append((np.array([goal_n, goal_e, 1.1], dtype=float), np.array([1.0, 0.0, 0.0], dtype=float)))
+
+    pts_list = []
+    for i in range(len(wps) - 1):
+        p0, d0 = wps[i]
+        p1, d1 = wps[i + 1]
+        dist = float(np.linalg.norm(p1 - p0))
+        d0_u = d0 / np.linalg.norm(d0)
+        d1_u = d1 / np.linalg.norm(d1)
+        chord_u = (p1 - p0) / max(dist, 1e-6)
+        is_straight_gate = (np.dot(d0_u, d1_u) > 0.999 and np.dot(d0_u, chord_u) > 0.999)
+        scale = 1.0 if is_straight_gate else 0.85
+        m0 = d0_u * (scale * dist)
+        m1 = d1_u * (scale * dist)
+
+        n_sub = max(30, int(dist / 0.02))
+        t = np.linspace(0.0, 1.0, n_sub, endpoint=False)[:, None]
+        h00 = 2 * t**3 - 3 * t**2 + 1
+        h10 = t**3 - 2 * t**2 + t
+        h01 = -2 * t**3 + 3 * t**2
+        h11 = t**3 - t**2
+        seg = h00 * p0 + h10 * m0 + h01 * p1 + h11 * m1
+        pts_list.append(seg)
+
+    pts_list.append(wps[-1][0][None, :])
+    traj_pts = np.vstack(pts_list)
+
+    diffs = np.diff(traj_pts, axis=0)
+    ds = np.linalg.norm(diffs, axis=1)
+    keep = np.concatenate([[True], ds > 1e-5])
+    traj_pts = traj_pts[keep]
+    diffs = np.diff(traj_pts, axis=0)
+    ds = np.linalg.norm(diffs, axis=1)
+    traj_s = np.concatenate([[0.0], np.cumsum(ds)])
+
+    traj_tan = np.gradient(traj_pts, traj_s, axis=0)
+    tan_norm = np.linalg.norm(traj_tan, axis=1, keepdims=True)
+    traj_tan = traj_tan / np.maximum(tan_norm, 1e-6)
+    traj_curv = np.gradient(traj_tan, traj_s, axis=0)
+
+    gate_s = []
+    for g in gates:
+        gp = np.array(g["position"], dtype=float)
+        idx = int(np.argmin(np.linalg.norm(traj_pts - gp, axis=1)))
+        gate_s.append(float(traj_s[idx]))
+
+    total_s = float(traj_s[-1])
+    base_cruise = 3.5
+    traj_vmax = np.full_like(traj_s, base_cruise)
+    for gs in gate_s:
+        dip = 1.0 * np.exp(-0.5 * ((traj_s - gs) / 2.4) ** 2)
+        traj_vmax = np.minimum(traj_vmax, base_cruise - dip)
+
+    end_ramp = np.sqrt(np.maximum(0.0, 2.0 * 0.9 * (total_s - traj_s))) + 0.15
+    start_ramp = np.minimum(base_cruise, 1.0 + 1.1 * traj_s)
+    traj_vmax = np.minimum(traj_vmax, np.minimum(start_ramp, end_ramp))
+    traj_vmax[-1] = 0.0
+
+    traj_dvds = np.gradient(traj_vmax, traj_s)
+
+    return traj_pts, traj_tan, traj_curv, traj_s, traj_vmax, traj_dvds, gate_s
+
+
+class SlalomFlightController:
+    def __init__(self, flight_cfg: dict):
+        self.flight_cfg = flight_cfg
+        self.gates = flight_cfg["gates"]
+        self.obstacles = flight_cfg["obstacles"]
+        self.wind = np.array(flight_cfg.get("wind", [0.0, 0.0, 0.0]), dtype=float)
+        ac_cfg = flight_cfg["your_aircraft"]["A1"]
+        self.goal_ne = ac_cfg["goal"]
+        self.rules = flight_cfg["rules"]
+
+        (
+            self.traj_pts,
+            self.traj_tan,
+            self.traj_curv,
+            self.traj_s,
+            self.traj_vmax,
+            self.traj_dvds,
+            self.gate_s,
+        ) = build_reference_trajectory(self.gates, self.goal_ne)
+
+        self.s_proj = 0.0
+        self.s_target = 0.0
+        self.int_err = np.zeros(3, dtype=float)
+        self.tau_v = 0.26
+        self.k_wind_ff = 0.08
+
+        self.kp_pos = np.array([1.65, 1.75, 1.80], dtype=float)
+        self.ki_pos = np.array([0.38, 0.42, 0.35], dtype=float)
+        self.int_limit = np.array([0.75, 0.85, 0.55], dtype=float)
+        self.kp_yaw = 2.5
+        self.max_yaw_rate = 75.0
+        self.max_cmd_speed = 5.4
+
+        self.mode = "CLIMB"
+        self.hover_hold_time = 0.0
+
+    def save_state(self, path: str):
+        data = {
+            "mode": self.mode,
+            "s_proj": self.s_proj,
+            "s_target": self.s_target,
+            "int_err": self.int_err.tolist(),
+            "hover_hold_time": self.hover_hold_time,
+        }
+        Path(path).write_text(json.dumps(data), encoding="utf-8")
+
+    def load_state(self, path: str) -> bool:
+        p = Path(path)
+        if not p.exists():
+            return False
+        data = json.loads(p.read_text(encoding="utf-8"))
+        self.mode = data["mode"]
+        self.s_proj = float(data["s_proj"])
+        self.s_target = float(data["s_target"])
+        self.int_err = np.array(data["int_err"], dtype=float)
+        self.hover_hold_time = float(data.get("hover_hold_time", 0.0))
+        return True
+
+    def query_spline(self, s_val: float):
+        s_clamped = float(np.clip(s_val, 0.0, self.traj_s[-1]))
+        idx = int(np.searchsorted(self.traj_s, s_clamped))
+        if idx <= 0:
+            return (
+                self.traj_pts[0],
+                self.traj_tan[0],
+                self.traj_curv[0],
+                float(self.traj_vmax[0]),
+                float(self.traj_dvds[0]),
+            )
+        if idx >= len(self.traj_s):
+            return (
+                self.traj_pts[-1],
+                self.traj_tan[-1],
+                self.traj_curv[-1],
+                float(self.traj_vmax[-1]),
+                float(self.traj_dvds[-1]),
+            )
+        s0, s1 = self.traj_s[idx - 1], self.traj_s[idx]
+        w = (s_clamped - s0) / max(s1 - s0, 1e-8)
+        p = (1.0 - w) * self.traj_pts[idx - 1] + w * self.traj_pts[idx]
+        t = (1.0 - w) * self.traj_tan[idx - 1] + w * self.traj_tan[idx]
+        t_norm = np.linalg.norm(t)
+        if t_norm > 1e-8:
+            t = t / t_norm
+        c = (1.0 - w) * self.traj_curv[idx - 1] + w * self.traj_curv[idx]
+        vm = float((1.0 - w) * self.traj_vmax[idx - 1] + w * self.traj_vmax[idx])
+        dv = float((1.0 - w) * self.traj_dvds[idx - 1] + w * self.traj_dvds[idx])
+        return p, t, c, vm, dv
+
+    def world_to_stick(self, v_world: np.ndarray, hdg_deg: float, target_hdg_deg: float):
+        spd = float(np.linalg.norm(v_world))
+        if spd > self.max_cmd_speed:
+            v_world = v_world * (self.max_cmd_speed / spd)
+
+        psi = math.radians(hdg_deg)
+        v_fwd = float(v_world[0] * math.cos(psi) + v_world[1] * math.sin(psi))
+        v_right = float(-v_world[0] * math.sin(psi) + v_world[1] * math.cos(psi))
+        v_up = float(np.clip(v_world[2], -2.0, 2.6))
+
+        yaw_err = wrap_deg(target_hdg_deg - hdg_deg)
+        yaw_rate = float(np.clip(self.kp_yaw * yaw_err, -self.max_yaw_rate, self.max_yaw_rate))
+        return {
+            "action": "stick",
+            "forward": round(v_fwd, 3),
+            "right": round(v_right, 3),
+            "up": round(v_up, 3),
+            "yaw_rate": round(yaw_rate, 2),
+        }
+
+    def step_control(self, pos: np.ndarray, vel: np.ndarray, hdg_deg: float, dt: float):
+        if self.mode == "CLIMB":
+            p_target = np.array([0.0, 0.0, 2.4], dtype=float)
+            err = p_target - pos
+            self.int_err = np.clip(self.int_err + err * dt, -1.5, 1.5)
+            i_term = np.clip(self.ki_pos * self.int_err, -self.int_limit, self.int_limit)
+            v_ff = -self.k_wind_ff * (self.wind - np.array([0.0, 0.0, 1.0]))
+            v_cmd = self.kp_pos * err + i_term + v_ff
+            v_cmd[2] = float(np.clip(1.8 * err[2] + 0.25, -1.0, 2.1))
+            if pos[2] >= 2.20 and abs(pos[1]) < 0.35:
+                self.mode = "TRACK"
+                self.s_proj = 0.0
+                self.s_target = 0.0
+            return self.world_to_stick(v_cmd, hdg_deg, -8.5)
+
+        if self.mode == "TRACK":
+            s_min = max(0.0, self.s_proj - 0.5)
+            s_max = min(float(self.traj_s[-1]), self.s_proj + 2.5)
+            i0 = max(0, int(np.searchsorted(self.traj_s, s_min)) - 1)
+            i1 = min(len(self.traj_s), int(np.searchsorted(self.traj_s, s_max)) + 2)
+            sub_pts = self.traj_pts[i0:i1]
+            best_local = int(np.argmin(np.linalg.norm(sub_pts - pos, axis=1)))
+            self.s_proj = max(self.s_proj - 0.1, float(self.traj_s[i0 + best_local]))
+
+            _, _, _, v_nom, _ = self.query_spline(self.s_target)
+
+            # Gate Entry Safety Invariant
+            speed_scale = 1.0
+            for gs, g in zip(self.gate_s, self.gates):
+                ds_gate = gs - self.s_proj
+                if -0.2 <= ds_gate <= 2.4:
+                    gp = np.array(g["position"], dtype=float)
+                    gh = math.radians(g["heading_deg"])
+                    rx, ry = -math.sin(gh), math.cos(gh)
+                    rel = pos - gp
+                    e_lat = abs(rel[0] * rx + rel[1] * ry)
+                    e_vert = abs(rel[2])
+                    cross_err = math.hypot(e_lat, e_vert)
+                    if cross_err > 0.22 and ds_gate > 0.25:
+                        speed_scale = min(speed_scale, max(0.10, 1.0 - (cross_err - 0.22) / 0.30))
+
+            v_along = v_nom * speed_scale
+            self.s_target = float(
+                np.clip(self.s_target + v_along * dt, self.s_proj - 0.25, min(float(self.traj_s[-1]), self.s_proj + 0.60))
+            )
+            p_ref, tan_ref, curv_ref, v_ref_mag, dvds_ref = self.query_spline(self.s_target)
+            v_along_ref = v_ref_mag * speed_scale
+
+            v_ref = tan_ref * v_along_ref
+            a_ref = curv_ref * (v_along_ref ** 2) + tan_ref * (v_along_ref * dvds_ref * speed_scale)
+
+            err = p_ref - pos
+            self.int_err = np.clip(self.int_err + err * dt, -2.0, 2.0)
+            i_term = np.clip(self.ki_pos * self.int_err, -self.int_limit, self.int_limit)
+            v_ff_wind = -self.k_wind_ff * (self.wind - v_ref)
+
+            v_cmd = v_ref + self.tau_v * a_ref + self.kp_pos * err + i_term + v_ff_wind
+            target_hdg = math.degrees(math.atan2(tan_ref[1], tan_ref[0]))
+
+            goal_dist_ne = math.hypot(pos[0] - self.goal_ne[0], pos[1] - self.goal_ne[1])
+            if self.s_proj >= float(self.traj_s[-1]) - 0.6 and goal_dist_ne < 1.0:
+                self.mode = "DESCEND_ALIGN"
+                self.hover_hold_time = 0.0
+
+            return self.world_to_stick(v_cmd, hdg_deg, target_hdg)
+
+        if self.mode == "DESCEND_ALIGN":
+            p_goal = np.array([float(self.goal_ne[0]) + 0.04, float(self.goal_ne[1]) - 0.08, 0.42], dtype=float)
+            err = p_goal - pos
+            self.int_err = np.clip(self.int_err + err * dt, -2.0, 2.0)
+            i_term = np.clip(self.ki_pos * self.int_err, -self.int_limit, self.int_limit)
+            v_ff_wind = -self.k_wind_ff * self.wind
+
+            v_cmd = self.kp_pos * err + i_term + v_ff_wind
+            v_cmd[2] = float(np.clip(1.3 * err[2], -0.55, 0.80))
+            v_h = math.hypot(v_cmd[0], v_cmd[1])
+            if v_h > 1.4:
+                v_cmd[0] *= 1.4 / v_h
+                v_cmd[1] *= 1.4 / v_h
+
+            horiz_err = math.hypot(pos[0] - self.goal_ne[0], pos[1] - self.goal_ne[1])
+            horiz_spd = math.hypot(vel[0], vel[1])
+            if pos[2] <= 0.52 and horiz_err < 0.40 and horiz_spd < 0.35 and abs(vel[2]) < 0.7:
+                self.hover_hold_time += dt
+                if self.hover_hold_time >= 0.30:
+                    self.mode = "LAND"
+                    return {"action": "land"}
+            else:
+                self.hover_hold_time = 0.0
+
+            return self.world_to_stick(v_cmd, hdg_deg, 0.0)
+
+        return {"action": "land"}
+
+
+def run_live(
+    log_path: str,
+    state_path: str = "/tmp/ctrl_state.json",
+    dt_step: float = 0.15,
+    max_steps: int = 1000,
+    stop_before_land: bool = False,
+):
+    flight_cfg = json.loads(subprocess.check_output(["ht-role", "flight"]))
+    ctrl = SlalomFlightController(flight_cfg)
+    ctrl.load_state(state_path)
+
+    log_f = Path(log_path).open("a", encoding="utf-8")
+    step_count = 0
+    gate_crossed = set()
+
+    while step_count < max_steps:
+        ac_resp = json.loads(subprocess.check_output(["ht-role", "aircraft"]))
+        phase = ac_resp.get("phase")
+        sim_time = float(ac_resp.get("sim_time", 0.0))
+        verdict = ac_resp.get("verdict")
+        a1 = ac_resp["aircraft"][0]
+
+        pos = np.array([float(a1["north"]), float(a1["east"]), float(a1["height"])], dtype=float)
+        vel = np.array(
+            [float(a1["velocity_north"]), float(a1["velocity_east"]), float(a1["velocity_up"])],
+            dtype=float,
+        )
+        hdg = float(a1["heading_deg"])
+        state = a1.get("state")
+        arrived = bool(a1.get("arrived", False))
+        contacts = a1.get("contacts", [])
+
+        for g in flight_cfg["gates"]:
+            gn = g["name"]
+            if gn not in gate_crossed:
+                gp = np.array(g["position"], dtype=float)
+                gh = math.radians(g["heading_deg"])
+                nx, ny = math.cos(gh), math.sin(gh)
+                rx, ry = -math.sin(gh), math.cos(gh)
+                rel = pos - gp
+                xn = rel[0] * nx + rel[1] * ny
+                yr = rel[0] * rx + rel[1] * ry
+                zu = rel[2]
+                if abs(xn) < 0.65 and abs(yr) < 1.15 and abs(zu) < 1.05:
+                    gate_crossed.add(gn)
+                    print(
+                        f"[GATE {gn}] t={sim_time:.2f}s pos={np.round(pos,2).tolist()} "
+                        f"local(xn={xn:.2f}, lat={yr:.2f}, vert={zu:.2f}) hdg={wrap_deg(hdg):.1f}deg",
+                        flush=True,
+                    )
+
+        if phase != "flying" or verdict is not None or arrived:
+            rec = {
+                "sim_time": sim_time,
+                "phase": phase,
+                "state": state,
+                "arrived": arrived,
+                "pos": pos.tolist(),
+                "vel": vel.tolist(),
+                "hdg": hdg,
+                "contacts": contacts,
+                "verdict": verdict,
+                "event": "terminal",
+            }
+            log_f.write(json.dumps(rec) + "\n")
+            log_f.flush()
+            ctrl.save_state(state_path)
+            print(
+                f"[DONE] t={sim_time:.2f}s phase={phase} arrived={arrived} state={state} "
+                f"pos={pos.tolist()} verdict={verdict}",
+                flush=True,
+            )
+            break
+
+        if state == "landed" and sim_time < 0.2:
+            cmd_args = ["ht-role", "fly", "A1", "takeoff", "--step-seconds", str(dt_step)]
+            cmd_info = {"action": "takeoff"}
+        else:
+            cmd_info = ctrl.step_control(pos, vel, hdg, dt_step)
+            if stop_before_land and cmd_info["action"] == "land":
+                ctrl.save_state(state_path)
+                print(
+                    f"[PRE-LAND CHECKPOINT] t={sim_time:.2f}s pos={pos.tolist()} vel={vel.tolist()} hdg={wrap_deg(hdg):.1f}deg",
+                    flush=True,
+                )
+                break
+            if cmd_info["action"] == "stick":
+                cmd_args = [
+                    "ht-role", "fly", "A1", "stick",
+                    "--forward", str(cmd_info["forward"]),
+                    "--right", str(cmd_info["right"]),
+                    "--up", str(cmd_info["up"]),
+                    "--yaw-rate", str(cmd_info["yaw_rate"]),
+                    "--seconds", "0.8",
+                    "--step-seconds", str(dt_step),
+                ]
+            else:
+                cmd_args = [
+                    "ht-role", "fly", "A1", "land",
+                    "--step-seconds", "0.25",
+                ]
+
+        fly_out_raw = subprocess.check_output(cmd_args)
+        fly_out = json.loads(fly_out_raw)
+        ctrl.save_state(state_path)
+
+        p_ref, _, _, _, _ = ctrl.query_spline(ctrl.s_target)
+        rec = {
+            "sim_time": sim_time,
+            "mode": ctrl.mode,
+            "s_proj": round(ctrl.s_proj, 2),
+            "s_target": round(ctrl.s_target, 2),
+            "p_ref": np.round(p_ref, 3).tolist(),
+            "pos": pos.tolist(),
+            "vel": vel.tolist(),
+            "speed_3d": round(float(np.linalg.norm(vel)), 3),
+            "hdg": hdg,
+            "battery": a1.get("battery_percent"),
+            "contacts": contacts,
+            "cmd": cmd_info,
+            "fly_resp": fly_out,
+        }
+        log_f.write(json.dumps(rec) + "\n")
+        log_f.flush()
+
+        step_count += 1
+        if step_count % 10 == 0 or fly_out.get("events"):
+            print(
+                f"[t={fly_out.get('sim_time', sim_time):.2f}s] mode={ctrl.mode} s={ctrl.s_proj:.1f}m "
+                f"pos=({pos[0]:.1f},{pos[1]:.1f},{pos[2]:.1f}) ref=({p_ref[0]:.1f},{p_ref[1]:.1f},{p_ref[2]:.1f}) "
+                f"spd={np.linalg.norm(vel):.2f}m/s hdg={wrap_deg(hdg):.1f}deg events={fly_out.get('events')}",
+                flush=True,
+            )
+
+    log_f.close()
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--live", action="store_true")
+    parser.add_argument("--log", default="/hutian/repo/flight_log.jsonl")
+    parser.add_argument("--state", default="/tmp/ctrl_state.json")
+    parser.add_argument("--dt", type=float, default=0.15)
+    parser.add_argument("--max-steps", type=int, default=1000)
+    parser.add_argument("--stop-before-land", action="store_true")
+    args = parser.parse_args()
+    if args.live:
+        run_live(args.log, args.state, args.dt, args.max_steps, args.stop_before_land)

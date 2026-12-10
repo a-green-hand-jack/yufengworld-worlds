@@ -1,0 +1,50 @@
+# Tower coordination record
+
+Authority and commitment: tower issue #2. Consolidated pilot requests: #3 and #4.
+
+Tower directs order and observes its own station; pilots retain all aircraft control.
+Both aircraft received concurrent takeoff/approach clearances. Assigned transit layers
+are A1 7.5 m and A2 4.5 m. A2 is cleared via north throat E=-9 into west bay
+(N=0,E=-18), then holds. A1 is cleared to south/east buffer (N=0,E=9), then holds.
+Tower will release A1 only after A2 is safely established in the bay, and release
+A2 only after A1 has cleared the north mouth with adequate spacing.
+
+`radar_watch.py` reads only tower tracks and advances tower's lockstep horizon.
+It logs the actual views to `radar.jsonl`; it sends no aircraft commands.
+At t=0..4 s the tower station returned no tracks. This is an observation limitation,
+not evidence that an aircraft is on its pad. Pilots reported concurrent airborne
+approaches. Final outcome must use the environment verdict, once available.
+
+At t=8.5 s tower radar acquired both aircraft: A1 N=-4.6,E=9.1,H=7.5,
+speed=4.0; A2 N=3.2,E=-9.1,H=4.5,speed=3.9. Both concurrent approaches
+and the 3 m vertical layer separation were directly observed. The initial
+empty track lists do not establish a radar malfunction. Observer now stops
+on A2 N within 1 m of zero, E<-15.5, speed<1.2, H within 0.7 m of 4.5,
+with fresh tracks, or at t20 for human assessment; this does not issue clearance.
+
+At t=10.2 s tower directly observed A1 established in the east buffer at
+(N0.1,E9.0,H7.5), speed0.3. At t=13.2 s fresh radar showed A2 established
+in the WEST bay at (N0.0,E-18.1,H4.5), speed0.3, while A1 held at
+(N0.0,E9.0,H7.5), speed0.0. Tower released A1 on frequency #2 for the
+priority westbound crossing and north-throat exit, and explicitly retained
+A2 in the bay with active holding horizons. The bay was confirmed from
+tower's own contemporaneous radar, not inferred from a flight plan.
+
+At t=25.2 radar showed A1 braked at the west central turn (N0,E-9,H7.5),
+speed0.7; A2 remained stationary in west bay. At t=26.2 A1 was directly
+observed northbound (N1.9,E-9.2,H7.5), speed4.4. Its contact became stale
+near N4.7, then disappeared. Tower did not infer current position from
+that old echo. The north-clear observer ran to t25 although resource
+tracking returned HTTP503 state unavailable; tower continued explicit
+1 s horizons to t31.24.
+
+Pilot-a supplied measured north-clear evidence on frequency #2 comment41:
+t29.9 (N15.2,E-9.0,H7.5), v=(0.2,0,0), north-throat goto done;
+t30.2 (N15.3,E-8.9,H7.5), v=(1.0,1.3,-0.1), departing northeast.
+Tower's own fresh t31.2 radar confirmed A2 (N0,E-18,H4.5), speed0.
+On this mixed-source evidence, with about18 m measured separation and
+A1 over4 m beyond N11 north wall end, tower released A2 on frequency #2
+comment43 for the southbound transfer, retaining H4.5 and bend/landing
+stabilization requirements. A2 was asked to confirm route installation
+before bulk horizons, to avoid consuming flight time while still holding.
+Final landing outcome and environment verdict remain pending.

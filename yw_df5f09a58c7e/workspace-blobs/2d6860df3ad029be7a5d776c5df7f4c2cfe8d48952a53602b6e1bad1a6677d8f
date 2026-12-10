@@ -1,0 +1,234 @@
+#!/usr/bin/env python3
+"""Closed-loop lockstep flight controller for A1 (pilot-a).
+
+Executes the agreed concurrent 3D-deconflicted transit:
+- Altitude layer: 4.0 m (B1 at 7.5 m)
+- Baffle gap alignments with eastward crosswind (+2.25 m/s) bias:
+  - South Baffle West Gap: east = -10.9 (gap [-14.0, -7.0])
+  - Middle Baffle East Gap: east = +9.9 (gap [+7.0, +14.0])
+  - North Baffle West Gap: east = -10.9 (gap [-14.0, -7.0])
+- Counter-clockwise (CCW) North Cavity passing lane (East -> North perimeter)
+- Explicit geometric gate guards to prevent early corner cutting
+- Continues lockstep stepping after A1 arrival until episode verdict is recorded.
+"""
+
+import json
+import math
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+LOG_PATH = Path("/tmp/a1_flight_log.jsonl")
+
+# Waypoints: (name, north, east, height, speed, switch_dist)
+WAYPOINTS = [
+    ("WP0_south_gap_entry", -20.0, -10.95, 4.0, 4.8, 1.35),
+    ("WP1_south_gap_exit",  -12.6, -10.95, 4.0, 4.8, 1.40),
+    ("WP2_mid_gap_entry",    -3.6,   9.90, 4.0, 4.8, 1.35),
+    ("WP3_mid_gap_exit",      3.2,   9.90, 4.0, 4.8, 1.60),
+    ("WP4_ncav_ne_lane",     11.2,   9.20, 4.0, 4.8, 1.55),
+    ("WP5_north_gap_entry",  12.0, -10.95, 4.0, 4.7, 1.35),
+    ("WP6_north_gap_exit",   19.6, -10.95, 4.0, 4.8, 1.40),
+    ("WP7_goal_approach",    25.0,   3.88, 2.2, 4.4, 1.15),
+    ("WP8_goal_stabilize",   25.0,   3.88, 1.3, 2.0, 0.85),
+]
+
+
+def run_json(cmd: list[str], allow_fail: bool = False) -> dict:
+    proc = subprocess.run(cmd, capture_output=True, text=True)
+    if proc.returncode != 0:
+        if allow_fail:
+            return {"error": proc.stderr.strip() or proc.stdout.strip()}
+        raise RuntimeError(f"Command {' '.join(cmd)} failed ({proc.returncode}): {proc.stdout} {proc.stderr}")
+    out = proc.stdout.strip()
+    return json.loads(out) if out else {}
+
+
+def can_advance_waypoint(idx: int, n: float, e: float, h: float, dist_2d: float) -> bool:
+    """Strict geometric baffle-clearance guards before advancing to idx + 1."""
+    _, _, _, _, _, switch_dist = WAYPOINTS[idx]
+    if idx == 0:
+        # Must be inside West corridor lane before turning straight North through South Baffle [-17.2, -14.8]
+        return e <= -8.6 and dist_2d <= switch_dist
+    if idx == 1:
+        # Must have completely cleared South Baffle North face (-14.8) with >= 1.6m margin before diagonal East
+        return n >= -13.2 and dist_2d <= switch_dist
+    if idx == 2:
+        # Must be aligned in East gap lane [7.0, 14.0] before heading straight North through Middle Baffle [-1.2, 1.2]
+        return e >= 8.4 and dist_2d <= switch_dist
+    if idx == 3:
+        # Cleared Middle Baffle North face (+1.2) -> smooth continuation along East wall to WP4
+        return n >= 2.4
+    if idx == 4:
+        # Reached NE corner of North Cavity -> turn West along northern lane
+        return n >= 10.0 and dist_2d <= switch_dist
+    if idx == 5:
+        # Must be aligned in West gap lane [-14.0, -7.0] before heading North through North Baffle [14.8, 17.2]
+        return e <= -8.6 and dist_2d <= switch_dist
+    if idx == 6:
+        # Must have completely cleared North Baffle North face (+17.2) with >= 1.5m margin before diagonal to Goal
+        return n >= 18.7 and dist_2d <= switch_dist
+    if idx == 7:
+        return dist_2d <= switch_dist and h <= 2.7
+    if idx == 8:
+        return False
+    return dist_2d <= switch_dist
+
+
+def select_initial_wp(n: float, e: float) -> int:
+    """Resume cleanly from current aircraft position."""
+    if n < -18.5 and e > -8.6:
+        return 0
+    if n < -13.2:
+        return 1
+    if n < -2.2 and e < 8.4:
+        return 2
+    if n < 2.4:
+        return 3
+    if n < 10.0 and e > 3.0:
+        return 4
+    if n < 13.5 and e > -8.6:
+        return 5
+    if n < 18.7:
+        return 6
+    return 7
+
+
+def main() -> int:
+    state = run_json(["ht-role", "aircraft"])
+    ac = state["aircraft"][0]
+    wp_idx = select_initial_wp(ac["north"], ac["east"])
+    camera_checked = False
+    landing_started = False
+
+    print(
+        f"[init] t={state['sim_time']:.2f}s pos=({ac['north']:.2f}, {ac['east']:.2f}, {ac['height']:.2f}) "
+        f"state={ac['state']} starting_wp={WAYPOINTS[wp_idx][0]}",
+        flush=True,
+    )
+
+    while True:
+        state = run_json(["ht-role", "aircraft"])
+        sim_t = float(state.get("sim_time", 0.0))
+        phase = state.get("phase")
+        verdict = state.get("verdict")
+        ac = state["aircraft"][0]
+
+        n = float(ac["north"])
+        e = float(ac["east"])
+        h = float(ac["height"])
+        vn = float(ac["velocity_north"])
+        ve = float(ac["velocity_east"])
+        vu = float(ac["velocity_up"])
+        vh = math.hypot(vn, ve)
+        v3d = math.sqrt(vn * vn + ve * ve + vu * vu)
+        goal_n, goal_e = ac["goal"]
+        dist_goal = math.hypot(goal_n - n, goal_e - e)
+
+        min_lidar = min((o["distance"] for o in ac.get("obstacles", [])), default=99.0)
+        contacts = ac.get("contacts", [])
+
+        # One-time airborne depth camera check (non-fatal if backend camera has KeyError)
+        cam_info = None
+        if not camera_checked and sim_t >= 3.0 and ac["state"] == "flying":
+            camera_checked = True
+            cam_res = run_json(
+                ["ht-role", "camera", "A1", "--pitch", "-5", "--yaw", "0", "--depth", "/tmp/a1_depth.npy"],
+                allow_fail=True,
+            )
+            cam_info = cam_res
+
+        log_entry = {
+            "sim_time": sim_t,
+            "step": state.get("step"),
+            "phase": phase,
+            "verdict": verdict,
+            "north": n,
+            "east": e,
+            "height": h,
+            "vn": vn,
+            "ve": ve,
+            "vu": vu,
+            "speed_3d": round(v3d, 3),
+            "state": ac["state"],
+            "arrived": ac["arrived"],
+            "dist_goal": round(dist_goal, 3),
+            "min_lidar_m": round(min_lidar, 2),
+            "contacts": contacts,
+            "wp_idx": wp_idx,
+            "wp_name": WAYPOINTS[wp_idx][0],
+            "cam_check": cam_info,
+        }
+        with LOG_PATH.open("a", encoding="utf-8") as f:
+            f.write(json.dumps(log_entry) + "\n")
+
+        print(
+            f"[t={sim_t:5.2f}s] pos=({n:6.2f},{e:6.2f},{h:4.2f}) "
+            f"v=({vn:5.2f},{ve:5.2f},{vu:5.2f}|3d={v3d:4.2f}) "
+            f"lidar_min={min_lidar:4.1f}m wp={WAYPOINTS[wp_idx][0]} "
+            f"state={ac['state']} arrived={ac['arrived']} contacts={len(contacts)}",
+            flush=True,
+        )
+
+        if verdict is not None or phase not in ("flying",):
+            print(f"[done] phase={phase} verdict={json.dumps(verdict)}", flush=True)
+            return 0
+
+        # If A1 has already arrived and landed, keep advancing lockstep barrier for B1!
+        if ac["arrived"] and ac["state"] == "landed":
+            step_res = run_json(["ht-role", "step", "--seconds", "2.0"])
+            if step_res.get("verdict") is not None or step_res.get("phase") not in ("flying", None):
+                final_state = run_json(["ht-role", "aircraft"])
+                print(f"[finished] final_state={json.dumps(final_state)}", flush=True)
+                return 0
+            continue
+
+        # Advance waypoint if geometric gate guard is satisfied
+        while wp_idx < len(WAYPOINTS) - 1:
+            _, wn, we, _, _, _ = WAYPOINTS[wp_idx]
+            d2 = math.hypot(wn - n, we - e)
+            if can_advance_waypoint(wp_idx, n, e, h, d2):
+                wp_idx += 1
+                print(f"  -> switched to {WAYPOINTS[wp_idx][0]}", flush=True)
+            else:
+                break
+
+        # Check landing trigger at Goal [25.0, 4.0] (goal_radius_m = 1.9m)
+        if wp_idx >= 7 and dist_goal <= 1.15 and h <= 1.85 and vh <= 1.15:
+            if not landing_started or ac["state"] != "landed":
+                landing_started = True
+                print(f"  -> triggering LAND at dist_goal={dist_goal:.2f}m h={h:.2f}m vh={vh:.2f}m/s", flush=True)
+                run_json(["ht-role", "fly", "A1", "land", "--step-seconds", "1.0"])
+                continue
+
+        if landing_started:
+            # Monitor landing; if drifting near goal radius edge before touchdown, re-center
+            if dist_goal > 1.45 and h > 0.7:
+                landing_started = False
+            else:
+                run_json(["ht-role", "step", "--seconds", "1.0"])
+                continue
+
+        # Issue closed-loop goto command with subtle cross-track wind bias compensation
+        wp_name, wn, we, wh, wspd, _ = WAYPOINTS[wp_idx]
+
+        # Extra speed cap guard if ground speed ever exceeds 6.2 m/s (limit is 7.8 m/s)
+        cmd_spd = wspd if v3d < 6.2 else min(wspd, 3.8)
+
+        # Choose step duration: 1.0s for crisp closed-loop waypoint transitions (0.5s near tight corners)
+        d_to_wp = math.hypot(wn - n, we - e)
+        step_dt = "0.5" if (d_to_wp < 2.6 and wp_idx < 8) else "1.0"
+
+        run_json([
+            "ht-role", "fly", "A1", "goto",
+            "--north", f"{wn:.2f}",
+            "--east", f"{we:.2f}",
+            "--height", f"{wh:.2f}",
+            "--speed", f"{cmd_spd:.2f}",
+            "--step-seconds", step_dt,
+        ])
+
+
+if __name__ == "__main__":
+    sys.exit(main())

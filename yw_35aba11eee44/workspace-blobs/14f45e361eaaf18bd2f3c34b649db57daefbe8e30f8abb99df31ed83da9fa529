@@ -1,0 +1,168 @@
+import os
+import sys
+import json
+import math
+import time
+import urllib.request
+import urllib.error
+
+TOKEN = os.environ.get('HT_RESOURCE_TOKEN', '')
+BASE_URL = 'http://172.17.0.1:37251/r/airspace'
+OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+def ask(path, body=None):
+    url = BASE_URL + path
+    data = None if body is None else json.dumps(body).encode()
+    req = urllib.request.Request(
+        url, data=data,
+        headers={'Authorization': 'Bearer ' + TOKEN, 'Content-Type': 'application/json'}
+    )
+    try:
+        with OPENER.open(req, timeout=10) as resp:
+            return json.loads(resp.read().decode())
+    except urllib.error.HTTPError as e:
+        err_body = e.read().decode('utf-8', 'replace')
+        print(f"HTTPError {e.code} on {path}: {err_body}")
+        raise
+
+def get_status():
+    return ask('/member/status')
+
+def send_command(action, **kwargs):
+    body = {'aircraft': 'A1', 'action': action}
+    body.update(kwargs)
+    if 'height' in body:
+        body['height'] = max(1.0, min(16.0, body['height']))
+    return ask('/member/command', body)
+
+def step_sim(seconds=0.1):
+    return ask('/member/step', {'seconds': seconds})
+
+def run():
+    print("Resuming flight control loop...")
+    status = get_status()
+    print("Status at sim_time:", status.get('sim_time'))
+    
+    prev_barge = None
+    prev_time = None
+    v_barge_n = 0.50
+    v_barge_e = 0.0
+    
+    step_count = 0
+    align_start_time = None
+    land_issued = False
+    
+    while True:
+        status = get_status()
+        sim_time = status.get('sim_time', 0.0)
+        phase = status.get('phase', 'flying')
+        verdict = status.get('verdict')
+        
+        if verdict is not None:
+            print(f"[{sim_time:.2f}s] Flight finished with verdict:", json.dumps(verdict, indent=2))
+            break
+            
+        if phase != 'flying':
+            print(f"[{sim_time:.2f}s] Flight phase changed to: {phase}")
+            print("Status:", json.dumps(status, indent=2))
+            break
+            
+        aircraft_list = status.get('aircraft', [])
+        if not aircraft_list:
+            print("No aircraft found in status!")
+            break
+        a1 = aircraft_list[0]
+        
+        nd, ed, hd = a1['north'], a1['east'], a1['height']
+        vnd, ved, vud = a1['velocity_north'], a1['velocity_east'], a1['velocity_up']
+        speed = math.sqrt(vnd**2 + ved**2 + vud**2)
+        
+        goal = a1.get('goal', [0.0, 0.0])
+        nb, eb = goal[0], goal[1]
+        dist = a1.get('distance_to_goal', math.hypot(nb - nd, eb - ed))
+        arrived = a1.get('arrived', False)
+        a1_state = a1.get('state', '')
+        contacts = a1.get('contacts', [])
+        
+        # Estimate barge velocity
+        if prev_barge is not None and prev_time is not None and sim_time > prev_time:
+            dt = sim_time - prev_time
+            inst_vn = (nb - prev_barge[0]) / dt
+            inst_ve = (eb - prev_barge[1]) / dt
+            v_barge_n = 0.7 * v_barge_n + 0.3 * inst_vn
+            v_barge_e = 0.7 * v_barge_e + 0.3 * inst_ve
+            
+        prev_barge = (nb, eb)
+        prev_time = sim_time
+        
+        # Determine state
+        if land_issued:
+            state = "LAND"
+        elif dist <= 1.2:
+            state = "ALIGN"
+            if align_start_time is None:
+                align_start_time = sim_time
+        elif dist <= 7.0:
+            state = "APPROACH"
+        else:
+            state = "CRUISE"
+            
+        print(f"[{sim_time:.2f}s | step {step_count:3d}] {state:<8} | A1=({nd:5.2f}, {ed:5.2f}, {hd:4.2f}) Spd={speed:4.2f} | Barge=({nb:5.2f}, {eb:5.2f}) Dist={dist:5.2f} | state={a1_state} arrived={arrived}")
+        
+        if arrived or (a1_state == 'landed' and dist <= 2.8 and sim_time > 5.0):
+            print(f"[{sim_time:.2f}s] Touchdown confirmed! a1_state={a1_state}, arrived={arrived}, dist={dist:.2f}m")
+            # Step a little to let environment finalize verdict
+            for _ in range(20):
+                step_sim(0.1)
+                st = get_status()
+                if st.get('verdict') is not None or st.get('phase') != 'flying':
+                    print("Final verdict:", json.dumps(st.get('verdict'), indent=2))
+                    return
+            return
+
+        if state == "CRUISE":
+            target_h = 3.5
+            target_spd = 3.8
+            t_lead = min(1.2, dist / target_spd)
+            target_n = nb + v_barge_n * t_lead
+            target_e = eb + v_barge_e * t_lead
+            send_command('goto', north=target_n, east=target_e, height=target_h, speed=target_spd, step_seconds=0.1)
+
+        elif state == "APPROACH":
+            alpha = max(0.0, min(1.0, (dist - 1.2) / (7.0 - 1.2)))
+            target_h = 1.0 + 2.5 * alpha
+            target_spd = 1.2 + 2.6 * alpha
+            target_n = nb + 0.30
+            target_e = eb
+            send_command('goto', north=target_n, east=target_e, height=target_h, speed=target_spd, step_seconds=0.1)
+
+        elif state == "ALIGN":
+            target_h = 1.0
+            target_spd = max(0.6, min(1.2, 0.8 * dist))
+            target_n = nb + 0.25
+            target_e = eb
+            
+            align_duration = sim_time - (align_start_time or sim_time)
+            ready_land = (
+                (dist <= 0.70 and hd <= 1.20 and abs(vud) <= 0.7) or
+                (dist <= 0.50 and hd <= 1.25) or
+                (align_duration >= 1.5 and dist <= 1.0 and hd <= 1.20)
+            )
+            
+            if ready_land:
+                print(f"[{sim_time:.2f}s] ===> TRIGGERING LAND! dist={dist:.2f}m, hd={hd:.2f}m, vud={vud:.2f}m/s")
+                send_command('land', step_seconds=0.1)
+                land_issued = True
+            else:
+                send_command('goto', north=target_n, east=target_e, height=target_h, speed=target_spd, step_seconds=0.1)
+
+        elif state == "LAND":
+            step_sim(0.1)
+            
+        step_count += 1
+        if step_count > 600:
+            print("Step limit exceeded!")
+            break
+
+if __name__ == '__main__':
+    run()

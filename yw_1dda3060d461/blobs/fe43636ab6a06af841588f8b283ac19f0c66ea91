@@ -1,0 +1,42 @@
+#!/usr/bin/env python3
+"""Fly a path leg in lockstep with monitoring, then scan. usage: leg.py SPEED N E H [N E H ...] [--tmax S] [--noscan]"""
+import json, subprocess, sys, math
+import scan as S
+
+def sh(*a):
+    return subprocess.run(a, capture_output=True, text=True).stdout
+
+args = sys.argv[1:]
+tmax = 20.0; doscan = True; dmin = 1.0
+if '--noscan' in args: args.remove('--noscan'); doscan = False
+if '--tmax' in args: i = args.index('--tmax'); tmax = float(args[i + 1]); del args[i:i + 2]
+if '--dmin' in args: i = args.index('--dmin'); dmin = float(args[i + 1]); del args[i:i + 2]
+speed = args[0]; v = [float(x) for x in args[1:]]
+pts = [v[i:i + 3] for i in range(0, len(v), 3)]
+cmd = ['ht-role', 'fly', 'A1', 'path', '--speed', speed]
+for p in pts: cmd += ['--point'] + [str(x) for x in p]
+st0 = S.state()['aircraft'][0]
+prev = pts[-2] if len(pts) > 1 else [st0['north'], st0['east']]
+cy = -math.degrees(math.atan2(pts[-1][1] - prev[1], pts[-1][0] - prev[0]))
+cy = max(-90, min(90, cy))
+print('camyaw', cy, sh('ht-role', 'camera', 'A1', '--pitch', '0', '--yaw', '%.0f' % cy)[:120])
+print(sh(*cmd)[:200].strip())
+t = 0.0; dt = 0.4; k = 0
+while t < tmax:
+    r = json.loads(sh('ht-role', 'step', '--seconds', str(dt))); t += dt; k += 1
+    st = S.state(); a = st['aircraft'][0]
+    ob = min(a['obstacles'], key=lambda o: o['distance']) if a['obstacles'] else {'distance': 99, 'bearing_deg': -1}
+    d = math.hypot(a['north'] - pts[-1][0], a['east'] - pts[-1][1])
+    sp = math.hypot(a['velocity_north'], a['velocity_east'])
+    if k % 2 == 0 or r.get('events') or st.get('verdict'):
+        print('t=%.1f N=%.2f E=%.2f H=%.2f v=%.1f rp=(%.0f,%.0f) hdg=%.0f min=%.1f@%d L=%.1f R=%.1f cmd=%s %s' % (st['sim_time'], a['north'], a['east'], a['height'], sp, a['roll_deg'], a['pitch_deg'], a['heading_deg'], ob['distance'], ob['bearing_deg'], next((o['distance'] for o in a['obstacles'] if o['bearing_deg'] == 270), -1), next((o['distance'] for o in a['obstacles'] if o['bearing_deg'] == 90), -1), (a.get('command') or {}).get('status'), r.get('events') or ''))
+    if st.get('verdict') or st.get('phase') != 'flying':
+        print('PHASE', st.get('phase'), st.get('verdict')); sys.exit()
+    if ob['distance'] < dmin:
+        print('ABORT hover: obstacle', ob); print(sh('ht-role', 'fly', 'A1', 'hover')[:100]); break
+    if d < 0.5 and sp < 0.5: break
+if doscan:
+    a, st, p = S.scan()
+    print('t=%.1f N=%.2f E=%.2f H=%.2f hdg=%.1f' % (st['sim_time'], a['north'], a['east'], a['height'], a['heading_deg']))
+    print('obst', ' '.join('%d:%.1f' % (o['bearing_deg'], o['distance']) for o in a['obstacles']))
+    print(S.render(a, p, nlo=math.floor(a['north'] - 3), nhi=math.floor(a['north'] + 30)))

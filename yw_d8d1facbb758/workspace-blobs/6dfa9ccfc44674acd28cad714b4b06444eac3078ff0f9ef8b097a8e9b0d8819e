@@ -1,0 +1,75 @@
+import subprocess,json,time,os,math
+import numpy as np
+os.makedirs('record',exist_ok=True)
+log=open('record/flight.jsonl','a',buffering=1)
+def cli(*args):
+ r=subprocess.run(['ht-role',*map(str,args)],capture_output=True,text=True)
+ try:return json.loads(r.stdout)
+ except:return {'error':r.stdout+r.stderr}
+def cmd(n,e,u):return cli('fly','A1','velocity','--north',n,'--east',e,'--up',u,'--seconds',1)
+gates=[]; passed=[]; stage='climb'; bounds=[-9.,9.]; k=0; lastcamera=0; target=None
+while True:
+ t0=time.monotonic();s=cli('aircraft');log.write(json.dumps({'type':'state',**s})+'\n')
+ if not s.get('aircraft'):break
+ a=s['aircraft'][0];n=a['north'];e=a['east'];h=a['height'];t=s.get('sim_time',0)
+ if s.get('verdict') or s.get('phase') not in ('flying','ready'):
+  print('HUTIAN_WAKE: '+json.dumps(s),flush=True);break
+ if a.get('arrived'):break
+ if h>1.5 and time.monotonic()-lastcamera>.4:
+  cp=cli('camera','A1','--pitch',0,'--yaw',0,'--depth','/hutian/repo/record/depth.npy','--output','/hutian/repo/record/latest.jpg');lastcamera=time.monotonic()
+  try:
+   z=np.load('record/depth.npy')[100:200:5,::3]; yy,xx=np.mgrid[100:200:5,0:640:3];x=(xx-320)*z/320;y=(yy-180)*z/320
+   yaw=math.radians(a['heading_deg']);p=math.radians(a['pitch_deg']);r=math.radians(a['roll_deg'])
+   # Camera coordinates: forward Z, right X, up -Y.
+   f=z*math.cos(p)+y*math.sin(p);rt=x*math.cos(r)+y*math.sin(r)
+   ns=n+.25+f*math.cos(yaw)-rt*math.sin(yaw);es=e+f*math.sin(yaw)+rt*math.cos(yaw)
+   good=(z>1)&(z<45)&(ns>n+1)&(np.abs(es)<12)
+   nv=ns[good];ev=es[good]
+   hist,edges=np.histogram(nv,bins=np.arange(0,60,.4))
+   for j in np.argsort(hist)[-8:][::-1]:
+    if hist[j]<70:continue
+    wn=(edges[j]+edges[j+1])/2
+    sel=np.abs(nv-wn)<.5
+    if np.sum(sel)<80:continue
+    lo,hi=np.percentile(ev[sel],[2,98])
+    if hi-lo<3:continue
+    if any(abs(wn-g[0])<1.6 for g in gates+passed):continue
+    # A transverse wall has one free end; choose larger side aperture.
+    side=1 if (bounds[1]-hi)>(lo-bounds[0]) else -1
+    edge=hi if side==1 else lo
+    ge=(edge+bounds[1 if side==1 else 0])/2
+    if abs(ge)>8:continue
+    gates.append([float(wn),float(ge),float(lo),float(hi)])
+   gates.sort()
+   if k%4==0:np.save('record/depth_%03d.npy'%k,z)
+   log.write(json.dumps({'type':'perception','t':t,'gates':gates,'passed':passed})+'\n')
+  except Exception as ex:log.write(json.dumps({'error':str(ex)})+'\n')
+ if h<2 and stage=='climb':vn=0;ve=0;vu=1.5
+ else:
+  stage='fly'
+  while gates and n>gates[0][0]+1.7:passed.append(gates.pop(0))
+  if gates:
+   g=gates[0];tn=g[0]+2.;te=g[1]
+   if abs(e-te)>1.2:tn=min(tn,g[0]-2.5)
+  else:tn=min(n+2.0,48.0);te=0.
+  if n>43:tn=48.;te=0.
+  dn=tn-n;de=te-e;v=np.array([dn,de])*1.3
+  sp=np.linalg.norm(v)
+  if sp>4:v*=4/sp
+  # Measured velocity closes drift/lag loop; lidar adds near-wall repulsion.
+  vn=float(v[0]+.25*(v[0]-a['velocity_north']));ve=float(v[1]+.25*(v[1]-a['velocity_east']))
+  for ob in a.get('obstacles',[]):
+   if ob.get('rises_to',0)<h-.5:continue
+   d=ob['distance'];b=math.radians(ob['bearing_deg'])
+   if d<1.7:
+    vn-=max(0,1.7-d)*2.0*math.cos(b);ve-=max(0,1.7-d)*2.0*math.sin(b)
+  vu=max(-1,min(1,1.2*(2.6-h)-.3*a['velocity_up']))
+  if math.hypot(48-n,e)<1.1:
+   rr=cli('fly','A1','land');log.write(json.dumps({'type':'land','t':t,'response':rr})+'\n');stage='land'
+   # The onboard landing command holds the horizontal location.
+   print('HUTIAN_WAKE: landing requested '+str(t),flush=True)
+   break
+ res=cmd(round(vn,3),round(ve,3),round(vu,3));log.write(json.dumps({'type':'command','t':t,'v':[vn,ve,vu],'response':res})+'\n')
+ k+=1
+ if k%5==0:print(json.dumps({'t':t,'n':n,'e':e,'h':h,'gates':gates,'passed':passed}),flush=True)
+ time.sleep(max(0,.1-(time.monotonic()-t0)))

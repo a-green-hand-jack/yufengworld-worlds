@@ -1,0 +1,124 @@
+"""Closed-loop lockstep flight of A1 through G1 -> G2 -> G3 and to the goal.
+
+Pure pursuit on a polyline through the gate centres, commanded as world-frame
+velocity, one short lockstep horizon per control decision.
+"""
+import json, math, subprocess, sys
+
+NAME = "A1"
+DT = 0.2
+V = 3.5
+LOOK = 2.0
+GATES = [(14.0, -2.6, 3.0), (28.0, 2.6, 4.0), (42.0, -2.6, 3.2)]
+GOAL = (54.0, 0.0, 2.5)
+PATH = [(0.0, 0.0, 3.0)]
+for n, e, h in GATES:
+    PATH += [(n - 3.5, e, h), (n + 2.0, e, h)]
+PATH.append(GOAL)
+LOG = open(sys.argv[1], "a") if len(sys.argv) > 1 else None
+
+
+def run(*args):
+    out = subprocess.run(["ht-role", *args], capture_output=True, text=True)
+    if out.returncode != 0:
+        raise RuntimeError(out.stderr + out.stdout)
+    return json.loads(out.stdout)
+
+
+def state():
+    d = run("aircraft")
+    return d, d["aircraft"][0]
+
+
+seg_len = [math.dist(PATH[i][:2], PATH[i + 1][:2]) for i in range(len(PATH) - 1)]
+cum = [0.0]
+for l in seg_len:
+    cum.append(cum[-1] + l)
+TOTAL = cum[-1]
+
+
+def point(s):
+    s = max(0.0, min(TOTAL, s))
+    for i, l in enumerate(seg_len):
+        if s <= cum[i + 1] or i == len(seg_len) - 1:
+            t = (s - cum[i]) / l
+            a, b = PATH[i], PATH[i + 1]
+            return tuple(a[k] + t * (b[k] - a[k]) for k in range(3))
+
+
+def project(n, e, s0):
+    best, bs = 1e9, s0
+    s = s0
+    while s <= min(TOTAL, s0 + 3.0):
+        p = point(s)
+        d = math.hypot(p[0] - n, p[1] - e)
+        if d < best:
+            best, bs = d, s
+        s += 0.05
+    return bs, best
+
+
+def log(rec):
+    line = json.dumps(rec)
+    print(line, flush=True)
+    if LOG:
+        LOG.write(line + "\n")
+        LOG.flush()
+
+
+def stop(reason):
+    r = run("fly", NAME, "hover")
+    log({"stop": reason, "hover": r})
+    sys.exit(2)
+
+
+s = 0.0
+while True:
+    d, a = state()
+    n, e, h = a["north"], a["east"], a["height"]
+    vn, ve, vu = a["velocity_north"], a["velocity_east"], a["velocity_up"]
+    if d.get("verdict") or a["state"] not in ("flying",):
+        log({"t": d["sim_time"], "state": a["state"], "verdict": d.get("verdict")})
+        sys.exit(1)
+    s, xt = project(n, e, s)
+    # gate safety: about to enter a wall slab off-centre -> brake and hand back
+    for gn, ge, gh in GATES:
+        if gn - 2.5 < n < gn + 0.8:
+            if abs(e - ge) > 1.0 or abs(h - gh) > 0.9:
+                stop(f"off-centre at gate n={gn}: e={e} h={h}")
+    dg = math.hypot(GOAL[0] - n, GOAL[1] - e)
+    if TOTAL - s < LOOK + 0.5:
+        # terminal: position hold on the goal, then land
+        cn, ce = 1.2 * (GOAL[0] - n), 1.2 * (GOAL[1] - e)
+        sp = math.hypot(cn, ce)
+        if sp > V:
+            cn, ce = cn * V / sp, ce * V / sp
+        tgt = GOAL
+        if dg < 0.35 and math.hypot(vn, ve) < 0.4:
+            log({"t": d["sim_time"], "n": n, "e": e, "h": h, "land": True})
+            break
+    else:
+        tgt = point(s + LOOK)
+        dn, de = tgt[0] - n, tgt[1] - e
+        L = math.hypot(dn, de)
+        cn, ce = V * dn / L, V * de / L
+    cu = max(-1.5, min(1.5, 1.5 * (tgt[2] - h)))
+    r = run("fly", NAME, "velocity", "--north", f"{cn:.3f}", "--east", f"{ce:.3f}",
+            "--up", f"{cu:.3f}", "--seconds", "1.0", "--step-seconds", str(DT))
+    log({"t": d["sim_time"], "n": n, "e": e, "h": h, "vn": vn, "ve": ve, "vu": vu,
+         "s": round(s, 2), "xt": round(xt, 2), "cmd": [round(cn, 2), round(ce, 2), round(cu, 2)],
+         "events": r.get("events")})
+    if r.get("events"):
+        stop(f"events {r['events']}")
+
+r = run("fly", NAME, "land", "--step-seconds", "0.5")
+log({"land_cmd": r})
+for _ in range(40):
+    d, a = state()
+    log({"t": d["sim_time"], "n": a["north"], "e": a["east"], "h": a["height"], "vu": a["velocity_up"],
+         "state": a["state"], "arrived": a["arrived"], "verdict": d.get("verdict")})
+    if d.get("verdict") or a["state"] != "flying":
+        break
+    r = run("step", "--seconds", "0.5")
+    if r.get("events"):
+        log({"events": r["events"]})

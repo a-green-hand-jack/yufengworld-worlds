@@ -1,0 +1,20 @@
+import json,math,numpy as np
+from flight_control import observe,command,record
+
+def recent_motion(t):
+    obs=[x['data'] for x in map(json.loads,open('flight-records/control.jsonl')) if x['kind']=='observation']
+    unique={s['sim_time']:s for s in obs if t-1.21<=s['sim_time']<=t}
+    ss=list(unique.values());ts=np.array([s['sim_time']-t for s in ss]);gs=np.array([s['aircraft'][0]['goal'] for s in ss])
+    A=np.array([ts*0+1,ts,ts*ts]).T;c=np.linalg.lstsq(A,gs,rcond=None)[0]
+    return c[1],2*c[2]
+if __name__=='__main__':
+    s=observe()
+    for i in range(15):
+        a=s['aircraft'][0];t=s['sim_time'];vg,ag=recent_motion(t);err=np.array(a['goal'])-[a['north'],a['east']];va=np.array([a['velocity_north'],a['velocity_east']])
+        ready={'time':t,'goal_speed':float(np.linalg.norm(vg)),'relative_speed':float(np.linalg.norm(va-vg)),'position_error':float(np.linalg.norm(err)),'height':a['height'],'goal_velocity':vg.tolist(),'aircraft_velocity':va.tolist()}
+        print(json.dumps(ready),flush=True)
+        if t>=25.3 and ready['goal_speed']<.3 and ready['relative_speed']<.2 and ready['position_error']<.35 and .5<=a['height']<=.8:
+            record('landing_ready',ready);json.dump(ready,open('flight-records/landing-ready.json','w'),indent=2);break
+        if s['phase']!='flying':break
+        v=vg+.25*ag+.85*err;up=max(-.2,min(.2,.8*(.65-a['height'])))
+        command(*v,up,.2);s=observe()

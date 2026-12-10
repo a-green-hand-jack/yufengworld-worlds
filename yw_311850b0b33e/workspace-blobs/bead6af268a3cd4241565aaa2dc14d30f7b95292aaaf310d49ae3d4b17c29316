@@ -1,0 +1,13 @@
+# B1 flight record
+
+Objective: world/pilot-b#1. Commitment: world/pilot-b#2.
+Coordination agreed in world/pilot-b#3 and world/pilot-a#2: pilot-a owns crossing coordination and A1; pilot-b owns B1. A1 first through E4.1,H4; B1 launches concurrently and advances to N10,E-4,H4. B1 waits for A1 N>=10 release, aligns east, then crosses south.
+
+Environment: s5-capped-throat-crossflow, pybullet, lockstep, control 50 Hz / physics 500 Hz. Rules: 56 s, H<=7.5 m, speed<=8 m/s, goal radius 2 m, no resets. B1 starts N19,E0 and goal N-19,E0. Declared wind N0.35,E1.55,U0 m/s. Published center opening E0.8..7.4 for N-2.2..2.2, bounded by wall opening E-1.4..7.4 for N-6..6; selected E4.1.
+
+Direct observations:
+- t=0: B1 landed N19,E0,H0.3, battery 100%, no contacts, no verdict.
+- Initial camera RGB/depth request failed: HTTP 503 RuntimeError KeyError A1. This is missing sensor evidence, not an inferred image result.
+- Commanded takeoff H4 with 2 s step horizon after crossing agreement.
+
+Final environment verdict: pending.

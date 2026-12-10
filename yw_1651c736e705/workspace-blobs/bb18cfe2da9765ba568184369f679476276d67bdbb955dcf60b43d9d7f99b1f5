@@ -1,0 +1,18 @@
+import json, subprocess, pathlib, numpy as np
+root=pathlib.Path('flight-record')
+def call(args):
+ r=subprocess.run(['ht-role',*args],text=True,capture_output=True,check=True)
+ return json.loads(r.stdout)
+s=call(['aircraft']); a=s['aircraft'][0]; t=s['sim_time']; stem=root/f'{t:07.2f}'
+stem.with_suffix('.json').write_text(json.dumps(s,ensure_ascii=False,indent=2))
+call(['camera','A1','--pitch','0','--output',str(stem)+'.jpg','--depth','/tmp/current-depth.npy'])
+d=np.load('/tmp/current-depth.npy'); np.savez_compressed(str(stem)+'-depth.npz',depth=d[::4,::4])
+yaw,pitch,roll=np.radians([a['heading_deg'],a['pitch_deg'],a['roll_deg']])
+cz,sz=np.cos(yaw),np.sin(yaw);cy,sy=np.cos(pitch),np.sin(pitch);cx,sx=np.cos(roll),np.sin(roll)
+R=np.array([[cz,-sz,0],[sz,cz,0],[0,0,1]])@np.array([[cy,0,sy],[0,1,0],[-sy,0,cy]])@np.array([[1,0,0],[0,cx,-sx],[0,sx,cx]])
+print(json.dumps(s,ensure_ascii=False))
+print('CAMERA_HORIZONTAL_POINTS (column,north,east)')
+for u in range(0,640,20):
+ v=180;z=float(np.median(d[v-3:v+4,max(u-2,0):u+3])); p=R@np.array([z+.25,(u-320)*z/320,(v-180)*z/320]);
+ print(u,round(a['north']+p[0],1),round(a['east']+p[1],1),end='; ')
+print('\nIMAGE',str(stem)+'.jpg')

@@ -1,0 +1,21 @@
+from flight_control import *
+def cloud(tag):
+ s=json.loads((OUT/f'{tag}.json').read_text());a=s['aircraft'][0];d=np.load(OUT/f'{tag}.npy')
+ yy,xx=np.mgrid[0:360:3,0:640:3];z=d[::3,::3];valid=(z>.2)&(z<49)
+ cp,sp=np.cos(np.deg2rad(a['pitch_deg'])),np.sin(np.deg2rad(a['pitch_deg']))
+ cr,sr=np.cos(np.deg2rad(a['roll_deg'])),np.sin(np.deg2rad(a['roll_deg']))
+ cy,sy=np.cos(np.deg2rad(a['heading_deg'])),np.sin(np.deg2rad(a['heading_deg']))
+ R=np.array([[cp*cy,sr*sp*cy-cr*sy,-cr*sp*cy-sr*sy],[cp*sy,sr*sp*sy+cr*cy,-cr*sp*sy+sr*cy],[sp,-sr*cp,cr*cp]])
+ gy,gp=np.deg2rad([a['camera_yaw_deg'],a['camera_pitch_deg']]);cg,sg=np.cos(gy),np.sin(gy);cpg,spg=np.cos(gp),np.sin(gp)
+ G=np.array([[cg*cpg,-sg,-cg*spg],[sg*cpg,cg,-sg*spg],[spg,0,cpg]])
+ q=np.stack([z,(xx-320)*z/320,-(yy-180)*z/320],-1)[valid]
+ p=(q@G.T+np.array([.25,0,-.05]))@R.T+np.array([a['north'],a['east'],a['height']]);np.save(OUT/f'{tag}_cloud.npy',p)
+ p=p[(p[:,2]>1)&(p[:,2]<9)]
+ for ax in [0,1]:
+  h,b=np.histogram(p[:,ax],bins=np.arange(-20,61,.25));ix=np.argsort(h)[-12:][::-1];print('axis',ax,[(round(b[i],2),int(h[i])) for i in ix])
+ print('N bands E ranges:')
+ for n in np.arange(0,46,1):
+  q=p[(p[:,0]>n)&(p[:,0]<n+1)]
+  if len(q)>50:print(n,len(q),np.round(np.percentile(q[:,1],[1,10,50,90,99]),2))
+ return p
+if __name__=='__main__':cloud(sys.argv[1])

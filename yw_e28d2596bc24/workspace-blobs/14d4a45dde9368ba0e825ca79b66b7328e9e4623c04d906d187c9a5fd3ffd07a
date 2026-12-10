@@ -1,0 +1,14 @@
+# `pilot-a`: Closed-Loop 3D Corridor & Narrow-Gate Crosswind Flight Controller (`A1`)
+
+## Overview
+
+This repository contains the perception, state estimation, and wind-compensated closed-loop flight control suite for quadrotor `A1` in scene `s1-pinch-gate-crosswind` (`lockstep` mode, `resets: 0`, `time_limit_s: 54.0`).
+
+## Modules
+
+- [`corridor_pilot.py`](./corridor_pilot.py):
+  - Full 3D pinhole + body-Euler (`Rz(heading) Ry(pitch) Rx(roll)`) + gimbal stereo depth unprojection (`640x360`, 90° FOV).
+  - Near-range symmetric plane localization against the corridor floor (`Z = 0.0 m`), West/East corridor walls (`E = -8.50 m, +8.50 m`), and transverse wall faces, paired with online telemetry bias calibration (`north`, `east`, `height`).
+  - Model-reference velocity disturbance observer (`tau_v = 0.35 s`) + fine alignment position integrator to reject strong eastward crosswind (`~3.0 m/s`), headwind (`-0.6 m/s`), and periodic gusts without downwind overshoot or upwind droop.
+- [`gate_detector.py`](./gate_detector.py):
+  - Parallax-free 3D ray-plane intersection detector (`detect_gate_via_raycasting`) that classifies hit vs. pass-through rays across transverse gate planes to extract exact 3D tunnel centers `(E_center, Z_center)` in both world and head-on relative drone coordinates.

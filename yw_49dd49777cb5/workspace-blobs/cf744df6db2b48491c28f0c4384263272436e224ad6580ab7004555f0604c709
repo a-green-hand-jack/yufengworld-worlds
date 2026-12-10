@@ -1,0 +1,59 @@
+"""Thin client for the airspace member routes (same routes as ht-role)."""
+import json, os, urllib.request, urllib.error
+import numpy as np
+
+CTX = json.load(open(os.environ['HT_RESOURCE_CONTEXT']))
+def _url():
+    import subprocess
+    return subprocess.check_output(['ht-resource', 'url', 'airspace']).decode().strip()
+URL = _url()
+TOKEN = os.environ.get('HT_RESOURCE_TOKEN', '')
+_op = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+LOG = open(os.path.join(os.path.dirname(__file__), '..', 'log', 'flight.jsonl'), 'a')
+
+def ask_raw(path, body=None):
+    req = urllib.request.Request(URL.rstrip('/') + path, data=None if body is None else json.dumps(body).encode(),
+                                 headers={'Authorization': 'Bearer ' + TOKEN, 'Content-Type': 'application/json'})
+    try:
+        with _op.open(req, timeout=60) as a:
+            return a.read(), {k.lower(): v for k, v in a.headers.items()}
+    except urllib.error.HTTPError as e:
+        raise RuntimeError(f'{e.code}: {e.read().decode("utf-8", "replace")}')
+
+def ask(path, body=None):
+    return json.loads(ask_raw(path, body)[0])
+
+def status():
+    s = ask('/member/status')
+    LOG.write(json.dumps({'status': s}) + '\n'); LOG.flush()
+    return s
+
+def ac():
+    s = status()
+    return s['aircraft'][0], s
+
+def cmd(action, **kw):
+    body = {'aircraft': 'A1', 'action': action}; body.update(kw)
+    r = ask('/member/command', body)
+    LOG.write(json.dumps({'cmd': body, 'answer': r}) + '\n'); LOG.flush()
+    return r
+
+def step(seconds):
+    r = ask('/member/step', {'seconds': seconds})
+    LOG.write(json.dumps({'step': seconds, 'answer': r}) + '\n'); LOG.flush()
+    return r
+
+def gimbal(pitch=None, yaw=None):
+    b = {'aircraft': 'A1'}
+    if pitch is not None: b['pitch_deg'] = pitch
+    if yaw is not None: b['yaw_deg'] = yaw
+    return ask('/member/gimbal', b)
+
+def depth():
+    raw, h = ask_raw('/member/camera/A1.depth')
+    w, hh = int(h['x-depth-width']), int(h['x-depth-height'])
+    return np.frombuffer(raw, dtype='<f4').reshape(hh, w), float(h.get('x-sim-time', 'nan'))
+
+def jpg(path):
+    raw, _ = ask_raw('/member/camera/A1.jpg')
+    open(path, 'wb').write(raw)

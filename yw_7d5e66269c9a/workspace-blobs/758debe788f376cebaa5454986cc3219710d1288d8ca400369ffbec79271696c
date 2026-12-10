@@ -1,0 +1,30 @@
+import json, subprocess, sys
+def sh(*a):
+    return json.loads(subprocess.check_output(a))
+def st():
+    return sh('ht-role','aircraft')['aircraft'][0]
+prev=None
+DT=1.0
+for i in range(100):
+    a=st()
+    g=a['goal']; t=sh('ht-role','aircraft')['sim_time']
+    if prev:
+        gv=[(g[0]-prev[0][0])/(t-prev[1]),(g[1]-prev[0][1])/(t-prev[1])]
+    else: gv=[0.5,0]
+    prev=(g,t)
+    en=g[0]-a['north']; ee=g[1]-a['east']; d=(en**2+ee**2)**.5
+    lead=min(d/4,4.0)
+    tn=g[0]+gv[0]*lead; te=g[1]+gv[1]*lead
+    en=tn-a['north']; ee=te-a['east']
+    dd=(en**2+ee**2)**.5
+    vmax=min(5.0,max(0.8,0.5*dd+0.0))
+    vn=gv[0]+1.0*en; ve=gv[1]+1.0*ee
+    s=(vn**2+ve**2)**.5
+    if s>vmax: vn*=vmax/s; ve*=vmax/s
+    h=a['height']; hd=3.0 if d>6 else 2.0
+    vu=max(-1.0,min(2.0,0.8*(hd-h)))
+    print(f"t={t:.1f} d={d:.1f} h={h:.1f} gv={gv[0]:.2f},{gv[1]:.2f} v=({vn:.1f},{ve:.1f})",flush=True)
+    if d<1.8 and h<2.6 and i>5:
+        print(sh('ht-role','fly','A1','land','--step-seconds','1')); break
+    r=sh('ht-role','fly','A1','velocity','--north',f'{vn:.2f}','--east',f'{ve:.2f}','--up',f'{vu:.2f}','--seconds','1','--step-seconds',str(DT))
+    if r.get('phase')!='flying': print(r); break

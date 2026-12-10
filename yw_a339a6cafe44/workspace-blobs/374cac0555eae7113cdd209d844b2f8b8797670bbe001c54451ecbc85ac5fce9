@@ -1,0 +1,194 @@
+#!/usr/bin/env python3
+"""
+Autonomous flight controller and closed-loop trajectory tracker for quadrotor A1.
+Task: Labyrinth traversal through 4 asymmetric barrier walls and safe landing at goal.
+"""
+import os
+import sys
+import json
+import time
+import urllib.request
+import numpy as np
+
+URL = os.environ.get('HT_FORGEJO_URL', 'http://172.17.0.1:39977') + '/r/airspace/member'
+TOKEN = os.environ.get('HT_RESOURCE_TOKEN', '')
+
+def ask(path, body=None):
+    req = urllib.request.Request(
+        URL + path,
+        data=None if body is None else json.dumps(body).encode(),
+        headers={'Authorization': 'Bearer ' + TOKEN, 'Content-Type': 'application/json'}
+    )
+    with urllib.request.urlopen(req) as resp:
+        return json.load(resp)
+
+def get_status():
+    data = ask('/status')
+    for a in data.get('aircraft', []):
+        if a['aircraft'] == 'A1':
+            return a, data
+    return None, data
+
+def step_sim(seconds=0.2):
+    return ask('/step', {'seconds': seconds})
+
+def main():
+    print("=== Starting Autonomous Flight Mission for A1 ===")
+    
+    # 1. Check initial status
+    a1, world_data = get_status()
+    print(f"Initial State: pos=({a1['north']:.2f}, {a1['east']:.2f}, {a1['height']:.2f}), "
+          f"state={a1['state']}, arrived={a1['arrived']}, sim_time={world_data['sim_time']:.2f}")
+
+    # Log file
+    log_records = []
+
+    # 2. Define waypoints sequence
+    # Wall 1 opening: E in [5.8, 11.0], center 8.4
+    # Wall 2 opening: E in [-6.7, -1.6], center -4.15
+    # Wall 3 opening: E in [1.8, 6.9], center 4.35
+    # Wall 4 opening: E in [-11.0, -5.8], center -8.4
+    # Goal: [56.0, -1.5]
+    waypoints = [
+        [8.0, 8.4, 2.0],
+        [11.0, 8.4, 2.0],
+        [14.0, 8.4, 2.0],
+        [18.0, -4.15, 2.0],
+        [23.0, -4.15, 2.0],
+        [27.0, -4.15, 2.0],
+        [30.0, 4.35, 2.0],
+        [33.5, 4.35, 2.0],
+        [37.0, 4.35, 2.0],
+        [41.0, -8.4, 2.0],
+        [46.0, -8.4, 2.0],
+        [49.0, -8.4, 2.0],
+        [53.0, -1.5, 2.0],
+        [56.0, -1.5, 2.0]
+    ]
+
+    target_speed = 3.2 # m/s (well within speed limit 7.0 m/s)
+
+    # 3. Issue Path command
+    print(f"Sending PATH command with {len(waypoints)} points at speed {target_speed} m/s...")
+    cmd_res = ask('/command', {
+        'aircraft': 'A1',
+        'action': 'path',
+        'points': waypoints,
+        'speed': target_speed
+    })
+    print("Command response:", cmd_res)
+
+    step_dt = 0.5
+    path_finished = False
+
+    while not path_finished:
+        step_res = step_sim(step_dt)
+        a1, world_data = get_status()
+        sim_t = world_data['sim_time']
+        
+        speed = np.hypot(a1['velocity_north'], a1['velocity_east'])
+        record = {
+            'sim_time': sim_t,
+            'north': a1['north'],
+            'east': a1['east'],
+            'height': a1['height'],
+            'speed': speed,
+            'velocity_up': a1['velocity_up'],
+            'heading_deg': a1['heading_deg'],
+            'battery': a1['battery_percent'],
+            'contacts': a1.get('contacts', []),
+            'state': a1['state'],
+            'arrived': a1['arrived'],
+            'distance_to_goal': a1['distance_to_goal']
+        }
+        log_records.append(record)
+
+        if len(a1.get('contacts', [])) > 0:
+            print(f"WARNING: CONTACT DETECTED at t={sim_t:.2f}s: {a1['contacts']}")
+
+        # Check for path completion
+        events = step_res.get('events', [])
+        for ev in events:
+            if ev.get('aircraft') == 'A1' and 'finished path' in ev.get('text', ''):
+                print(f"Event received at t={sim_t:.2f}s: {ev['text']}")
+                path_finished = True
+
+        cmd_info = a1.get('command')
+        if cmd_info and cmd_info.get('action') == 'path' and cmd_info.get('status') == 'done':
+            path_finished = True
+
+        if a1['distance_to_goal'] < 1.0:
+            print(f"Within 1.0m of goal at t={sim_t:.2f}s (dist={a1['distance_to_goal']:.2f}m).")
+            path_finished = True
+
+        print(f"t={sim_t:5.1f}s | pos=({a1['north']:5.2f}, {a1['east']:5.2f}, {a1['height']:4.2f}) | "
+              f"speed={speed:4.2f}m/s | dist_to_goal={a1['distance_to_goal']:5.2f}m | state={a1['state']}")
+
+        if sim_t > 80.0:
+            print("Time approaching limit! Breaking path loop.")
+            break
+
+    print(f"\nPath execution completed! Current pos=({a1['north']:.2f}, {a1['east']:.2f}, {a1['height']:.2f}), "
+          f"dist_to_goal={a1['distance_to_goal']:.2f}m")
+
+    # 4. Issue Land command
+    print("Issuing LAND command...")
+    land_res = ask('/command', {
+        'aircraft': 'A1',
+        'action': 'land'
+    })
+    print("Land command response:", land_res)
+
+    land_finished = False
+    while not land_finished:
+        step_res = step_sim(0.2)
+        a1, world_data = get_status()
+        sim_t = world_data['sim_time']
+
+        speed = np.hypot(a1['velocity_north'], a1['velocity_east'])
+        record = {
+            'sim_time': sim_t,
+            'north': a1['north'],
+            'east': a1['east'],
+            'height': a1['height'],
+            'speed': speed,
+            'velocity_up': a1['velocity_up'],
+            'heading_deg': a1['heading_deg'],
+            'battery': a1['battery_percent'],
+            'contacts': a1.get('contacts', []),
+            'state': a1['state'],
+            'arrived': a1['arrived'],
+            'distance_to_goal': a1['distance_to_goal']
+        }
+        log_records.append(record)
+
+        print(f"t={sim_t:5.1f}s | pos=({a1['north']:5.2f}, {a1['east']:5.2f}, {a1['height']:4.2f}) | "
+              f"agl={a1['agl_m']:4.2f}m | state={a1['state']} | arrived={a1['arrived']}")
+
+        events = step_res.get('events', [])
+        for ev in events:
+            if ev.get('aircraft') == 'A1' and ('finished land' in ev.get('text', '') or 'arrived' in ev.get('text', '')):
+                print(f"Event: {ev['text']}")
+
+        if a1['state'] == 'landed' or a1['arrived'] or a1['agl_m'] <= 0.35:
+            land_finished = True
+
+        if sim_t > 88.0:
+            print("Approaching time limit!")
+            break
+
+    # Save log
+    with open('/hutian/repo/flight_log.json', 'w') as f:
+        json.dump(log_records, f, indent=2)
+
+    print("\n=== Final Flight Verdict ===")
+    print(f"State: {a1['state']}")
+    print(f"Arrived: {a1['arrived']}")
+    print(f"Distance to goal: {a1['distance_to_goal']:.2f} m (Goal radius: 2.5 m)")
+    print(f"Final sim time: {world_data['sim_time']:.2f} s")
+    print(f"Battery remaining: {a1['battery_percent']:.1f}%")
+    print(f"Contacts count: {len(a1.get('contacts', []))}")
+    print(f"World verdict: {world_data.get('verdict')}")
+
+if __name__ == '__main__':
+    main()

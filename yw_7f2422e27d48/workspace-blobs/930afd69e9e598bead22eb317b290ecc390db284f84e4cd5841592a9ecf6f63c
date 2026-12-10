@@ -1,0 +1,360 @@
+"""Vision-led, lockstep corridor pilot. No obstacle map is used as input."""
+
+import argparse
+import json
+import os
+from pathlib import Path
+import subprocess
+import urllib.request
+
+import numpy as np
+
+
+NAME = 'A1'
+LOG = Path('flight_record.jsonl')
+STATE = Path('.pilot_state.json')
+ALTITUDE = 2.65
+TICK = 0.40
+
+
+class Airspace:
+    def __init__(self):
+        self.url = subprocess.check_output(['ht-resource', 'url', 'airspace'], text=True).strip().rstrip('/')
+        if not self.url:
+            raise RuntimeError('airspace is unavailable')
+        self.opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        self.headers = {'Authorization': 'Bearer ' + os.environ['HT_RESOURCE_TOKEN'],
+                        'Content-Type': 'application/json'}
+        self.brief = self.ask('brief')
+        if self.brief['clock'] != 'lockstep':
+            raise RuntimeError('this controller requires lockstep')
+        self.camera = self.brief['your_aircraft'][NAME]['sensors']['camera']
+
+    def raw(self, route, payload=None):
+        request = urllib.request.Request(self.url + '/member/' + route, headers=self.headers,
+                                         data=None if payload is None else json.dumps(payload).encode())
+        with self.opener.open(request, timeout=40) as response:
+            return response.read()
+
+    def ask(self, route, payload=None):
+        return json.loads(self.raw(route, payload))
+
+    def status(self):
+        return self.ask('status')
+
+    def command(self, action, **fields):
+        return self.ask('command', {'aircraft': NAME, 'action': action, **fields})
+
+    def view(self, heading, capture):
+        self.ask('gimbal', {'aircraft': NAME, 'pitch_deg': 0, 'yaw_deg': heading})
+        depth = np.frombuffer(self.raw(f'camera/{NAME}.depth'), dtype='<f4')
+        if capture:
+            image = self.raw(f'camera/{NAME}.jpg')
+            if not image.startswith(b'\xff\xd8'):
+                raise RuntimeError('RGB response is not JPEG')
+            Path(f'flight-view-{capture}-{heading:+03d}.jpg').write_bytes(image)
+        return depth.reshape(self.camera['height'], self.camera['width'])
+
+
+def rotation(yaw, pitch, roll):
+    yaw_sin, pitch_sin, roll_sin = np.sin(np.deg2rad([yaw, pitch, roll]))
+    yaw_cos, pitch_cos, roll_cos = np.cos(np.deg2rad([yaw, pitch, roll]))
+    return (np.array([[yaw_cos, -yaw_sin, 0], [yaw_sin, yaw_cos, 0], [0, 0, 1]])
+            @ np.array([[pitch_cos, 0, -pitch_sin], [0, 1, 0], [pitch_sin, 0, pitch_cos]])
+            @ np.array([[1, 0, 0], [0, roll_cos, roll_sin], [0, -roll_sin, roll_cos]]))
+
+
+def project(depth, camera, craft, gimbal_yaw):
+    (focal_x, _, center_x), (_, focal_y, center_y), _ = camera['intrinsic_cv']
+    body = rotation(craft['heading_deg'], craft['pitch_deg'], craft['roll_deg'])
+    camera_to_world = body @ rotation(gimbal_yaw, 0, 0)
+    origin = body @ camera['mount_xyz']
+    rows, cols = np.mgrid[78:248:4, 2:depth.shape[1]-2:3]
+    ranges = depth[rows, cols]
+    rays = np.stack((np.ones_like(ranges), (cols - center_x) / focal_x,
+                     (center_y - rows) / focal_y), axis=-1)
+    points = (rays @ camera_to_world.T) * ranges[..., None] + origin
+    above_floor = (points[..., 2] > -min(1.2, craft['agl_m'] - 0.45)) & (points[..., 2] < 1.7)
+    valid = above_floor & (ranges > 0.15) & (ranges < camera['depth']['max_m'])
+    usable = valid.sum(axis=0) >= 4
+    samples = np.nanmedian(np.where(valid[:, usable, None], points[:, usable, :2], np.nan), axis=0)
+    return samples, origin[:2]
+
+
+def planes(points, axis, lower, upper, min_span):
+    transverse = 1 - axis
+    if len(points) < 12 or upper <= lower:
+        return []
+    edges = np.arange(lower, upper + 0.36, 0.18)
+    hist, _ = np.histogram(points[:, axis], edges)
+    weight = np.convolve(hist, [1, 2, 3, 2, 1], mode='same')
+    result = []
+    for index in np.argsort(weight)[::-1]:
+        if weight[index] < 18:
+            break
+        candidate = (edges[index] + edges[index + 1]) * 0.5
+        if any(abs(candidate - found[0]) < 0.85 for found in result):
+            continue
+        good = np.abs(points[:, axis] - candidate) < 0.34
+        sample = points[good]
+        if len(sample) < 6:
+            continue
+        limits = np.quantile(sample[:, transverse], [0.08, 0.92])
+        if limits[1] - limits[0] >= min_span:
+            result.append((float(np.median(sample[:, axis])), int(good.sum()), *map(float, limits)))
+    return result
+
+
+def gap_on_plane(views, front, left, right):
+    lateral = np.arange(left + 0.075, right, 0.15)
+    votes = np.zeros((len(lateral), 2), dtype=int)
+    for points, origin in views:
+        forward = points[:, 0] - origin[0]
+        classified = (forward > 0.2) & ((np.abs(points[:, 0] - front) < 0.43) | (points[:, 0] > front + 0.62))
+        points, forward = points[classified], forward[classified]
+        intercept = origin[1] + (points[:, 1] - origin[1]) * (front - origin[0]) / forward
+        bins = np.floor((intercept - left) / 0.15).astype(int)
+        inside = (bins >= 0) & (bins < len(lateral))
+        np.add.at(votes, (bins[inside], (points[inside, 0] > front + 0.62).astype(int)), 1)
+    opened = (votes[:, 1] > 0) & (votes[:, 1] > votes[:, 0])
+    blocked = (votes[:, 0] > 0) & ~opened
+    if len(opened) < 5:
+        return []
+    neighbor = np.convolve(opened, np.ones(5, dtype=int), 'same')
+    mask = ~blocked & (opened | (neighbor >= 2))
+    changes = np.flatnonzero(np.diff(np.r_[False, mask, False]))
+    gaps = []
+    for start, end in changes.reshape(-1, 2):
+        if end - start < 12 or opened[start:end].sum() < 6:
+            continue
+        start = np.flatnonzero(opened[start:end])[0] + start
+        end = np.flatnonzero(opened[:end])[-1]
+        lo, hi = lateral[start] - 0.075, lateral[end] + 0.075
+        gaps.append((round(float(lo), 3), round(float(hi), 3)))
+    return sorted(gaps, key=lambda limits: limits[1] - limits[0], reverse=True)
+
+
+def scan(api, craft, state, capture=None, reacquire=False):
+    heading = (craft['heading_deg'] + 180) % 360 - 180
+    views = []
+    for azimuth in (-52, 0, 52):
+        gimbal = int(np.clip(round(azimuth - heading), -90, 90))
+        views.append(project(api.view(gimbal, capture), api.camera, craft, gimbal))
+    points = np.concatenate([points for points, _ in views])
+    side_planes = planes(points, 1, -25, 25, 3.0)
+    east = craft['east']
+    if 'sides' in state:
+        left, right = (side - east for side in state['sides'])
+        for index, expected in enumerate((left, right)):
+            options = [item for item in side_planes if abs(item[0] - expected) < 1.0]
+            if options:
+                if index == 0:
+                    left = options[0][0]
+                else:
+                    right = options[0][0]
+    else:
+        left, right = None, None
+        for side in (-1, 1):
+            options = [item for item in side_planes if side * item[0] > 2.2]
+            if options:
+                choice = max(options, key=lambda item: item[1] * min(3.0, (item[3] - item[2]) / 3))
+                if side < 0:
+                    left = choice[0]
+                else:
+                    right = choice[0]
+        if left is None or right is None:
+            return None, {'side_planes': side_planes}
+    state['sides'] = [round(left + east, 3), round(right + east, 3)]
+    inside = points[(points[:, 1] > left + 0.55) & (points[:, 1] < right - 0.55)]
+    fronts = sorted(planes(inside, 0, 0.65, 24, min(3.0, (right - left) * 0.22)))
+    if reacquire:
+        expected = state['wall']['north'] - craft['north']
+        fronts = [item for item in fronts if abs(item[0] - expected) < 1.15]
+    if not fronts:
+        return None, {'sides_rel': [left, right], 'fronts': fronts}
+    front, count, span_left, span_right = fronts[0]
+    gaps = gap_on_plane(views, front, left, right)
+    observation = {'sides_rel': [left, right], 'front_rel': front, 'support': count,
+                   'span': [span_left, span_right], 'gaps_rel': gaps, 'fronts': fronts[:5]}
+    if not gaps or gaps[0][1] - gaps[0][0] < 2.3:
+        return None, observation
+    lo, hi = gaps[0]
+    return {'north': round(craft['north'] + front, 3),
+            'left': round(east + lo, 3), 'right': round(east + hi, 3)}, observation
+
+
+def lidar(craft, limit):
+    result = []
+    for item in craft['obstacles']:
+        if item['distance'] > limit or item['rises_to'] < max(craft['goal_ground_m'] + 0.5, craft['height'] - 0.35):
+            continue
+        distance = item['distance']
+        angle = np.deg2rad(item['bearing_deg'])
+        result.append((float(distance * np.cos(angle)), float(distance * np.sin(angle))))
+    return result
+
+
+def apply_lidar(velocity, craft, state, points, center=True):
+    west = min((-east for north, east in points if east < 0 and abs(north) < 1.35), default=None)
+    east = min((east for north, east in points if east > 0 and abs(north) < 1.35), default=None)
+    ahead = min((north for north, east in points if north > 0 and abs(east) < 0.85), default=None)
+    wall = state.get('wall')
+    if center and wall and state['phase'] == 'cross':
+        half = (wall['right'] - wall['left']) / 2
+        corrections = []
+        for side, measured in ((-1, west), (1, east)):
+            edge = wall['left' if side < 0 else 'right']
+            predicted = (edge - craft['east']) * side
+            if measured is not None and abs(predicted - measured) < 1.1:
+                corrections.append(side * (measured - half))
+        if corrections:
+            velocity[1] += np.clip(0.75 * np.mean(corrections), -0.65, 0.65)
+    if west is not None:
+        velocity[1] = max(velocity[1], -1.5 * (west - 1.2))
+    if east is not None:
+        velocity[1] = min(velocity[1], 1.5 * (east - 1.2))
+    if ahead is not None:
+        velocity[0] = min(velocity[0], 1.35 * (ahead - 1.05))
+    return {'west': west, 'east': east, 'ahead': ahead}
+
+
+def record(event, **fields):
+    line = json.dumps({'event': event, **fields}, ensure_ascii=False, separators=(',', ':'))
+    with LOG.open('a') as handle:
+        handle.write(line + '\n')
+    if event != 'control':
+        print(line, flush=True)
+
+
+def save(state):
+    temporary = STATE.with_suffix('.tmp')
+    temporary.write_text(json.dumps(state) + '\n')
+    temporary.replace(STATE)
+
+
+def steer(api, observation, craft, state, target):
+    position = np.array([craft['north'], craft['east']])
+    measured = np.array([craft['velocity_north'], craft['velocity_east']])
+    error = np.asarray(target) - position
+    phase = state['phase']
+    desired = error * (np.array([1.05, 1.27]) if phase == 'cross' else np.array([1.03, 1.08]))
+    max_speed = 2.2 if phase == 'cross' else 3.05
+    desired *= min(1.0, max_speed / max(0.01, np.linalg.norm(desired)))
+    if phase == 'hold':
+        desired = error * 1.2
+    if phase == 'cross' and state['wall']['north'] - 0.9 < craft['north'] < state['wall']['north'] + 1.5:
+        if abs(error[1]) > 0.68:
+            desired[0] = min(desired[0], 0.6)
+    lidar_limit = api.brief['your_aircraft'][NAME]['sensors']['lidar']['range_m']
+    points = lidar(craft, lidar_limit)
+    clearance = apply_lidar(desired, craft, state, points)
+    residual = np.array(state.get('wind_trim', [0.0, 0.0]))
+    prev = np.array(state.get('previous_desired', [0.0, 0.0]))
+    if state.get('previous_time', -10) > observation['sim_time'] - 0.7:
+        residual = np.clip(residual * 0.94 + 0.075 * (prev - measured), -0.48, 0.48)
+    command = desired + residual + 0.18 * (desired - measured)
+    if any(value is not None for value in clearance.values()):
+        apply_lidar(command, craft, state, points, center=False)
+    heading_error = (craft['heading_deg'] + 180) % 360 - 180
+    psi = np.deg2rad(craft['heading_deg'])
+    forward, right = rotation(-np.rad2deg(psi), 0, 0)[:2, :2] @ command
+    vertical = float(np.clip(0.95 * (ALTITUDE - craft['height']) - 0.23 * craft['velocity_up'], -0.68, 0.68))
+    targets = {'forward': round(float(forward), 3), 'right': round(float(right), 3),
+               'up': round(vertical, 3), 'yaw_rate': round(float(np.clip(-1.6 * heading_error, -35, 35)), 2)}
+    state.update(wind_trim=residual.tolist(), previous_desired=desired.tolist(), previous_time=observation['sim_time'])
+    record('control', t=observation['sim_time'], phase=phase, target=target,
+           position=[*position, craft['height']], measured=measured.tolist(),
+           heading=craft['heading_deg'], lidar=clearance, trim=state['wind_trim'], command=targets)
+    save(state)
+    result = api.command('stick', **targets, seconds=1.0, step_seconds=TICK)
+    if result.get('events') or result.get('phase') != 'flying':
+        record('environment', response=result)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--probe', action='store_true', help='scan without stepping or commanding flight')
+    parser.add_argument('--until', type=float, default=73.0, help='pause at this simulated time')
+    parser.add_argument('--walls', type=int, help='pause after this many crossed walls')
+    parser.add_argument('--land', action='store_true', help='authorize the final descent when aligned')
+    args = parser.parse_args()
+    api = Airspace()
+    state = json.loads(STATE.read_text()) if STATE.exists() else {'phase': 'scan', 'crossed': 0}
+    while True:
+        observation = api.status()
+        craft = next(aircraft for aircraft in observation['aircraft'] if aircraft['aircraft'] == NAME)
+        now = observation['sim_time']
+        if observation['phase'] != 'flying' or craft['arrived']:
+            record('environment', response=observation)
+            return
+        if args.probe:
+            _, diagnostic = scan(api, craft, state, capture=f'{observation["step"]:04d}')
+            print(json.dumps(diagnostic, indent=2))
+            return
+        if now >= args.until or (args.walls is not None and state['crossed'] >= args.walls):
+            record('pause', t=now, phase=state['phase'], crossed=state['crossed'],
+                   north=craft['north'], east=craft['east'])
+            return
+        goal = api.brief['your_aircraft'][NAME]['goal']
+        north, east = craft['north'], craft['east']
+        if state['phase'] == 'scan':
+            wall, diagnostic = scan(api, craft, state, capture=f'{observation["step"]:04d}')
+            record('scan', t=now, position=[north, east], wall=wall, detail=diagnostic)
+            if wall is not None and wall['north'] < goal[0] - 0.45:
+                state.update(phase='align', wall=wall, initial_wall=wall.copy(), last_scan=now)
+            elif diagnostic.get('front_rel', -1) + north > goal[0] + 0.40:
+                state.update(phase='goal', wall=None)
+            else:
+                save(state)
+                print('No positively observed gap or beyond-goal front; simulation left stationary.', flush=True)
+                return
+        wall = state.get('wall')
+        if state['phase'] == 'align' and now - state['last_scan'] >= 0.8 and wall['north'] - north > 2.1:
+            renewed, diagnostic = scan(api, craft, state, reacquire=True)
+            state['last_scan'] = now
+            if renewed and abs((renewed['left'] + renewed['right']) - (wall['left'] + wall['right'])) < 2.65:
+                initial = state.get('initial_wall', wall)
+                wall['north'] = round(0.35 * wall['north'] + 0.65 * renewed['north'], 3)
+                for edge in ('left', 'right'):
+                    if abs(renewed[edge] - initial[edge]) <= 0.95:
+                        wall[edge] = round(0.45 * wall[edge] + 0.55 * renewed[edge], 3)
+                record('refine', t=now, wall=wall, detail=diagnostic)
+        if state['phase'] == 'align':
+            center = (wall['left'] + wall['right']) / 2
+            target = [wall['north'] - 2.45, center]
+            projected_error = center - east - 0.36 * craft['velocity_east']
+            if (abs(center - east) < 0.55 and abs(projected_error) < 0.42
+                    and wall['north'] - 4.0 < north < wall['north'] - 1.4):
+                state['phase'] = 'cross'
+                record('entry', t=now, position=[north, east], wall=wall)
+        if state['phase'] == 'cross':
+            center = (wall['left'] + wall['right']) / 2
+            target = [wall['north'] + 2.95, center]
+            if north > wall['north'] + 2.35:
+                state.update(phase='scan', crossed=state['crossed'] + 1)
+                save(state)
+                record('crossed', t=now, position=[north, east], wall=wall, count=state['crossed'])
+                continue
+        if state['phase'] == 'goal':
+            target = goal
+            if np.linalg.norm(np.asarray(goal) - [north, east]) < 0.69 and np.linalg.norm(
+                    [craft['velocity_north'], craft['velocity_east']]) < 0.71:
+                state['phase'] = 'hold'
+                save(state)
+        if state['phase'] == 'hold':
+            if not args.land:
+                record('landing-ready', t=now, position=[north, east], agl=craft['agl_m'],
+                       reported_distance=craft['distance_to_goal'], battery=craft['battery_percent'])
+                return
+            record('landing-command', t=now, position=[north, east], battery=craft['battery_percent'])
+            result = api.command('land', step_seconds=6.0)
+            record('environment', response=result)
+            while result.get('phase') == 'flying':
+                result = api.ask('step', {'seconds': 2.0})
+                record('environment', response=result)
+            return
+        steer(api, observation, craft, state, target)
+
+
+if __name__ == '__main__':
+    main()

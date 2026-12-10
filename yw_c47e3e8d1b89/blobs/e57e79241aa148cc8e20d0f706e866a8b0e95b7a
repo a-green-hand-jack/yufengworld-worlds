@@ -1,0 +1,19 @@
+# pilot-a — Stepped-Altitude Corridor Gate Traversal (`A1`)
+
+Closed-loop 3D flight controller and telemetry archive for quadrotor `A1` in `stepped_altitude_gates` (`clock: lockstep`, `backend: flightmare`).
+
+## Architecture (`fly_mission.py`)
+
+- **3D Piecewise Quintic + Straight-Tunnel Trajectory**: Smooth $C^2$ minimum-jerk S-curves between gates paired with `4.0 m` straight, level, constant-speed (`2.6 m/s`) due-North segments (`[N_g - 2.2, N_g + 1.8]`) through each `1.4 m`-thick partition wall and `2.5 m x 2.4 m` gate opening.
+- **10 Hz Outer-Loop PI + Acceleration-Lead Controller**: Compensates inner-loop velocity tracking lag (`tau_v ~ 0.30 s`) and steady-state crosswind/headwind drift (`wind = [-0.8, -2.3, 0.0] m/s`), keeping 3D speed `<= 3.1 m/s` (limit `8.0 m/s`) and height `<= 5.95 m` (limit `9.5 m`).
+- **Online 3D Depth-Camera Perception & Pre-Gate Alignment Interlock**: Aims gimbal toward each upcoming gate (`2.0–4.8 m` ahead), back-projects metric depth rays onto the gate plane to verify clear aperture centroid `(E_est, H_est)`, and enforces `|err| <= 0.25 m` lateral/vertical alignment before entering each wall slot.
+
+## Recorded Gate Traversals & Telemetry (`flight_log.json`)
+
+| Gate | True Center `(N, E, H)` | Online Depth Est `(E, H)` | Actual Crossing `(N, E, H)` | Crossing Error `(dE, dH)` | Sim Time |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| `G1` | `(14.0, +3.0, 3.2)` | `(+2.949, 3.115)` | `(14.00, +3.00, 3.20)` | `(+0.00 m, +0.00 m)` | `7.50 s` |
+| `G2` | `(28.0, -3.0, 5.9)` | `(-2.987, 5.750)` | `(28.00, -2.90, 5.90)` | `(+0.10 m, +0.00 m)` | `14.40 s` |
+| `G3` | `(42.0, +2.8, 3.4)` | `(+2.808, 3.505)` | `(42.00, +2.80, 3.40)` | `(+0.00 m, +0.00 m)` | `21.30 s` |
+
+- **Pre-Touchdown Stabilization**: `t = 28.30 s` at `(54.0, 0.0, 0.50)` (`distance_to_goal = 0.0 m`, `contacts = []`), ready for final `0.50 m` vertical touchdown within `goal_radius_m = 1.8 m`.

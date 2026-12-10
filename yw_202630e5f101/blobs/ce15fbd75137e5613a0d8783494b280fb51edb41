@@ -1,0 +1,58 @@
+import json, os, subprocess, urllib.request, math, time
+from pathlib import Path
+import numpy as np
+BASE=subprocess.check_output(['ht-resource','url','airspace'],text=True).strip()
+OPENER=urllib.request.build_opener(urllib.request.ProxyHandler({}))
+LOG=Path('flight.jsonl')
+def api(path, body=None, raw=False):
+ r=urllib.request.Request(BASE+'/member/'+path,data=None if body is None else json.dumps(body).encode(),headers={'Authorization':'Bearer '+os.environ['HT_RESOURCE_TOKEN'],'Content-Type':'application/json'})
+ with OPENER.open(r,timeout=60) as f:
+  data=f.read(); headers=dict(f.headers)
+ return (data,headers) if raw else json.loads(data)
+def record(kind,data):
+ with LOG.open('a') as f: f.write(json.dumps({'kind':kind,'data':data})+'\n')
+def status():
+ s=api('status');record('status',s);return s
+
+def snap(tag,yaw=None,pitch=0):
+ s=status();a=s['aircraft'][0]
+ if yaw is None: yaw=float(np.clip(-((a['heading_deg']+180)%360-180),-90,90))
+ api('gimbal',{'aircraft':'A1','pitch_deg':pitch,'yaw_deg':yaw})
+ # CLI payload uses pitch_deg/yaw_deg; inspect returned pose for confirmation.
+ s=status();a=s['aircraft'][0]
+ b,h=api('camera/A1.jpg',raw=True);Path(tag+'.jpg').write_bytes(b)
+ b,h=api('camera/A1.depth',raw=True)
+ d=np.frombuffer(b,dtype='<f4').reshape(360,640);np.save(tag+'.npy',d)
+ Path(tag+'.json').write_text(json.dumps(s,indent=2))
+ print(json.dumps({'tag':tag,'time':s['sim_time'],'pos':[a['north'],a['east'],a['height']],'att':[a['roll_deg'],a['pitch_deg'],a['heading_deg']],'gimbal':[a['camera_pitch_deg'],a['camera_yaw_deg']]}),flush=True)
+ return s,d
+
+def segment(target,speed=2.5,seconds=3,dt=.2):
+ target=np.array(target,float)
+ s=status();a=s['aircraft'][0]
+ p=np.array([a['north'],a['east'],a['height']]);v=np.array([a['velocity_north'],a['velocity_east'],a['velocity_up']])
+ start=p.copy();delta=target[:2]-start[:2];length=np.linalg.norm(delta);direction=delta/max(length,1e-6)
+ normal=np.array([-direction[1],direction[0]])
+ integral=0.;t0=s['step']*.02;end=t0+seconds
+ while s['step']*.02 < end-1e-5 and s['phase']=='flying':
+  a=s['aircraft'][0];dt_actual=.2
+  measured=np.array([a['north'],a['east'],a['height']]);vel=np.array([a['velocity_north'],a['velocity_east'],a['velocity_up']])
+  p=.55*measured+.45*(p+v*dt_actual);v=.7*vel+.3*v
+  remaining=np.dot(target[:2]-p[:2],direction)
+  cross=np.dot(start[:2]-p[:2],normal)
+  integral=float(np.clip(integral+cross*dt,-1.5,1.5))
+  along=float(np.clip(1.5*remaining,-speed,speed))
+  lateral=float(np.clip(1.4*cross+.18*integral-.2*np.dot(v[:2],normal),-1.5,1.5))
+  cmd=direction*along+normal*lateral
+  up=float(np.clip(1.3*(target[2]-p[2])-.2*v[2],-.8,.8))
+  body={'aircraft':'A1','action':'velocity','north':float(cmd[0]),'east':float(cmd[1]),'up':up,'seconds':1,'step_seconds':dt}
+  result=api('command',body);record('control',{'command':body,'cross':cross,'integral':integral,'result':result})
+  s=status()
+  a=s['aircraft'][0]
+  print(json.dumps({'t':s['sim_time'],'p':[a['north'],a['east'],a['height']],'v':[a['velocity_north'],a['velocity_east'],a['velocity_up']],'cross':round(cross,2),'phase':s['phase'],'events':result.get('events',[])}),flush=True)
+  if s['phase']!='flying' or a['state']!='flying': break
+ return s
+if __name__=='__main__':
+ import sys
+ if sys.argv[1]=='snap':snap(sys.argv[2])
+ elif sys.argv[1]=='segment':segment([float(x) for x in sys.argv[2:5]],float(sys.argv[5]),float(sys.argv[6]))

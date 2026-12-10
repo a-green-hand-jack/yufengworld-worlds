@@ -1,0 +1,42 @@
+"""Range fans: nearest obstacle range per bearing, for a band of heights."""
+import numpy as np
+
+
+def fan(P, heading_deg, lo, hi, width=2.0):
+    """P: Nx3 world points (north, east, up_rel_ground), heading in degrees.
+
+    Returns arrays (bearing_rel_deg, min_horizontal_range, height_at_min).
+    """
+    d = P - np.array([0.0, 0.0, 0.0])
+    if not len(P):
+        return np.zeros(0), np.zeros(0), np.zeros(0)
+    h = P[:, 2]
+    m = (h >= lo) & (h <= hi)
+    if not m.any():
+        return np.zeros(0), np.zeros(0), np.zeros(0)
+    Q = P[m]
+    bearing = np.degrees(np.arctan2(Q[:, 1], Q[:, 0]))
+    rng = np.hypot(Q[:, 0], Q[:, 1])
+    rel = (bearing - heading_deg + 180) % 360 - 180
+    nb = int(round(360 / width))
+    out_r = np.full(nb, np.inf)
+    out_h = np.full(nb, np.nan)
+    idx = np.floor((rel + 180) / width).astype(int)
+    idx = np.clip(idx, 0, nb - 1)
+    for k in np.unique(idx):
+        sel = idx == k
+        j = np.argmin(rng[sel])
+        out_r[k] = rng[sel][j]
+        out_h[k] = Q[:, 2][sel][j]
+    b = -180 + (np.arange(nb) + 0.5) * width
+    return b, out_r, out_h
+
+
+def show(b, r, h, cap=40.0):
+    lines = []
+    for i in range(0, len(b), max(1, len(b) // 60)):
+        rr = min(r[i], cap)
+        bar = '#' * int(round(rr / cap * 40))
+        lines.append('%+6.1f %5.1f m h=%5.2f %s' % (b[i], r[i] if np.isfinite(r[i]) else -1,
+                                                   h[i], bar))
+    return '\n'.join(lines)

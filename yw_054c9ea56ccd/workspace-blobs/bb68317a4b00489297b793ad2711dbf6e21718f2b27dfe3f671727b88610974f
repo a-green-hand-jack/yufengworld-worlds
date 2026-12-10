@@ -1,0 +1,65 @@
+"""Scan with the stereo depth camera at three gimbal yaws and accumulate a 2D north/east point map."""
+import json, subprocess, sys, os, math
+import numpy as np
+
+MAP = '/tmp/scan/points.npy'
+
+def state():
+    a = json.loads(subprocess.check_output(['ht-role', 'aircraft']))
+    return a['aircraft'][0], a
+
+def scan(yaws=(0,)):
+    ac, _ = state()
+    pts = []
+    for y in yaws:
+        f = '/tmp/scan/d.npy'
+        subprocess.check_output(['ht-role', 'camera', 'A1', '--depth', f]); y = ac['camera_yaw_deg']
+        d = np.load(f)
+        band = d[170:190, :]
+        band = np.where(band > 0.3, band, np.nan)
+        z = np.nanmedian(band, axis=0)
+        u = np.arange(d.shape[1])
+        ok = np.isfinite(z) & (z < 45)
+        x = (u - 320.0) / 320.0 * z
+        brg = math.radians(ac['heading_deg'] + y) + np.arctan2(x, z)
+        r = np.hypot(x, z)
+        # camera mount 0.25 m ahead of the centre
+        hn = math.cos(math.radians(ac['heading_deg'])); he = math.sin(math.radians(ac['heading_deg']))
+        n = ac['north'] + 0.25 * hn + r * np.cos(brg)
+        e = ac['east'] + 0.25 * he + r * np.sin(brg)
+        pts.append(np.stack([n[ok], e[ok]], 1))
+    pts = np.concatenate(pts)
+    if os.path.exists(MAP) and '--fresh' not in sys.argv:
+        pts = np.concatenate([np.load(MAP), pts])
+    np.save(MAP, pts)
+    return ac, pts
+
+def show(ac, pts, res=0.5):
+    n0, n1 = -6, 50
+    e0, e1 = -12, 12
+    rows = int((n1 - n0) / res); cols = int((e1 - e0) / res)
+    g = np.zeros((rows, cols), int)
+    i = ((pts[:, 0] - n0) / res).astype(int); j = ((pts[:, 1] - e0) / res).astype(int)
+    ok = (i >= 0) & (i < rows) & (j >= 0) & (j < cols)
+    np.add.at(g, (i[ok], j[ok]), 1)
+    ai = int((ac['north'] - n0) / res); aj = int((ac['east'] - e0) / res)
+    gi = int((44 - n0) / res); gj = int((0 - e0) / res)
+    for r in range(rows - 1, -1, -1):
+        line = ''.join('#' if g[r, c] >= 2 else ('.' if g[r, c] else ' ') for c in range(cols))
+        line = list(line)
+        if r == ai and 0 <= aj < cols: line[aj] = 'A'
+        if r == gi: line[gj] = 'G'
+        s = ''.join(line)
+        if s.strip() or r % 4 == 0:
+            print('%5.1f |%s|' % (n0 + r * res, s))
+    print('       east from %d to %d, %.1f m per column' % (e0, e1, res))
+    print({k: ac[k] for k in ['north', 'east', 'height', 'heading_deg', 'velocity_north', 'velocity_east', 'velocity_up', 'distance_to_goal', 'state']}, ac['command'])
+    print(' '.join('%d:%.1f' % (o['bearing_deg'], o['distance']) for o in ac['obstacles']))
+
+if __name__ == '__main__':
+    args = [a for a in sys.argv[1:] if a != '--fresh']
+    if args:
+        print(subprocess.check_output(['ht-role', 'fly', 'A1'] + args).decode().strip())
+    ac, pts = scan()
+    d = np.load('/tmp/scan/d.npy'); print('bottom row Z', np.round(np.nanmedian(d[355:, 300:340]), 2))
+    show(ac, pts)

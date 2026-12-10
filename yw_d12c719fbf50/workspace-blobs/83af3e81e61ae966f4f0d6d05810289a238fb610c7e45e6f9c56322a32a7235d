@@ -1,0 +1,70 @@
+import subprocess
+import json
+import time
+import sys
+
+def get_status():
+    res = subprocess.run(["ht-role", "aircraft"], capture_output=True, text=True, check=True)
+    return json.loads(res.stdout)
+
+def command_fly(*args):
+    cmd = ["ht-role", "fly", "B1"] + list(args)
+    res = subprocess.run(cmd, capture_output=True, text=True, check=True)
+    return json.loads(res.stdout)
+
+def step(seconds=1.0):
+    res = subprocess.run(["ht-role", "step", "--seconds", str(seconds)], capture_output=True, text=True, check=True)
+    return json.loads(res.stdout)
+
+def main():
+    print("Starting B1 autonomous flight supervisor...", flush=True)
+    land_commanded = False
+    
+    while True:
+        status = get_status()
+        aircraft = status["aircraft"][0]
+        sim_time = status["sim_time"]
+        step_idx = status["step"]
+        phase = status.get("phase")
+        verdict = status.get("verdict")
+        
+        north = aircraft["north"]
+        east = aircraft["east"]
+        height = aircraft["height"]
+        dist = aircraft["distance_to_goal"]
+        state = aircraft["state"]
+        arrived = aircraft.get("arrived", False)
+        contacts = aircraft.get("contacts", [])
+        
+        print(f"t={sim_time:5.1f}s (step {step_idx:4d}) | N={north:6.2f}, E={east:6.2f}, H={height:5.2f}m | state={state:<8} | dist={dist:5.2f}m | contacts={len(contacts)}", flush=True)
+        
+        if contacts:
+            print(f"WARNING: Contacts detected: {contacts}", flush=True)
+            
+        if verdict is not None or phase not in ("flying", None):
+            print(f"Episode finished! phase={phase}, verdict={verdict}", flush=True)
+            break
+            
+        # Check landing condition
+        if not land_commanded:
+            if dist <= 2.0 or (north <= -21.0 and abs(east) <= 1.5):
+                print(f"--> Within landing zone (dist={dist:.2f}m). Commanding land!", flush=True)
+                command_fly("land")
+                land_commanded = True
+        else:
+            if arrived and state == "landed":
+                print("--> Successfully arrived and landed! Flight objective achieved.", flush=True)
+                # Keep stepping or hovering until flight wraps up or partner lands
+                if sim_time >= 35.0:
+                    break
+
+        if sim_time >= 39.5:
+            print("Approaching time limit (40.0s). Ending loop.", flush=True)
+            break
+            
+        step_res = step(1.0)
+        if step_res.get("phase") not in ("flying", None):
+            print(f"Step reported phase: {step_res.get('phase')}", flush=True)
+
+if __name__ == "__main__":
+    main()

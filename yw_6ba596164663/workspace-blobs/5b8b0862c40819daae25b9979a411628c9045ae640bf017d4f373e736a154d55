@@ -1,0 +1,173 @@
+"""Online deck trajectory estimator and aircraft kinematic filter."""
+
+from __future__ import annotations
+
+import math
+import numpy as np
+
+
+class HarmonicDeckEstimator:
+    """Causal online harmonic + drift estimator for a dual-axis oscillating deck.
+
+    Fits each horizontal axis y(t) = c0 + c1 * t + c2 * sin(w * t) + c3 * cos(w * t)
+    from streaming (t, goal_N, goal_E, goal_ground_m) observations, with automatic
+    frequency refinement and fallback blending to a local quadratic Savitzky-Golay
+    estimator if harmonic fit residuals ever exceed threshold.
+    """
+
+    def __init__(self, nominal_omega: float = 2.0 * math.pi / 16.0) -> None:
+        self.t_hist: list[float] = []
+        self.n_hist: list[float] = []
+        self.e_hist: list[float] = []
+        self.z_hist: list[float] = []
+        self.omega_n: float = nominal_omega
+        self.omega_e: float = nominal_omega
+        self.coef_n = np.array([32.0, 0.65, 2.2, 0.0], dtype=float)
+        self.coef_e = np.array([-2.4, 0.18, 0.0, 4.4], dtype=float)
+        self.rmse_n: float = 0.0
+        self.rmse_e: float = 0.0
+        self._last_freq_fit_count: int = 0
+
+    def update(self, t: float, goal_n: float, goal_e: float, goal_z: float) -> None:
+        if self.t_hist and abs(t - self.t_hist[-1]) < 1e-6:
+            return
+        self.t_hist.append(float(t))
+        self.n_hist.append(float(goal_n))
+        self.e_hist.append(float(goal_e))
+        self.z_hist.append(float(goal_z))
+
+        n_pts = len(self.t_hist)
+        if n_pts < 25:
+            return
+
+        t_arr = np.asarray(self.t_hist, dtype=float)
+        gn_arr = np.asarray(self.n_hist, dtype=float)
+        ge_arr = np.asarray(self.e_hist, dtype=float)
+
+        # Periodically refine frequency once enough span (>= 4.0s) is observed
+        if t_arr[-1] - t_arr[0] >= 4.0 and (
+            n_pts - self._last_freq_fit_count >= 50 or self._last_freq_fit_count == 0
+        ):
+            self.omega_n, self.coef_n, self.rmse_n = self._fit_omega_and_coef(
+                t_arr, gn_arr, self.omega_n
+            )
+            self.omega_e, self.coef_e, self.rmse_e = self._fit_omega_and_coef(
+                t_arr, ge_arr, self.omega_e
+            )
+            self._last_freq_fit_count = n_pts
+        else:
+            self.coef_n, self.rmse_n = self._fit_linear_coef(t_arr, gn_arr, self.omega_n)
+            self.coef_e, self.rmse_e = self._fit_linear_coef(t_arr, ge_arr, self.omega_e)
+
+    @staticmethod
+    def _fit_linear_coef(
+        t_arr: np.ndarray, y_arr: np.ndarray, omega: float
+    ) -> tuple[np.ndarray, float]:
+        X = np.column_stack(
+            [np.ones_like(t_arr), t_arr, np.sin(omega * t_arr), np.cos(omega * t_arr)]
+        )
+        coef, *_ = np.linalg.lstsq(X, y_arr, rcond=None)
+        rmse = float(np.sqrt(np.mean((y_arr - X @ coef) ** 2)))
+        return coef, rmse
+
+    def _fit_omega_and_coef(
+        self, t_arr: np.ndarray, y_arr: np.ndarray, omega_init: float
+    ) -> tuple[float, np.ndarray, float]:
+        # Coarse + fine search around candidate frequencies
+        best_w = omega_init
+        best_coef, best_rmse = self._fit_linear_coef(t_arr, y_arr, best_w)
+        for grid in (
+            np.linspace(0.15, 1.50, 271),
+            np.linspace(max(0.05, best_w - 0.02), best_w + 0.02, 201),
+        ):
+            for w in grid:
+                coef, rmse = self._fit_linear_coef(t_arr, y_arr, float(w))
+                if rmse < best_rmse:
+                    best_rmse = rmse
+                    best_w = float(w)
+                    best_coef = coef
+        # Local refinement around updated best_w
+        for w in np.linspace(max(0.05, best_w - 0.002), best_w + 0.002, 201):
+            coef, rmse = self._fit_linear_coef(t_arr, y_arr, float(w))
+            if rmse < best_rmse:
+                best_rmse = rmse
+                best_w = float(w)
+                best_coef = coef
+        return best_w, best_coef, best_rmse
+
+    def _local_poly_kinematics(self, window: int = 35) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        """Fallback local quadratic regression over the most recent `window` samples."""
+        n_pts = len(self.t_hist)
+        if n_pts == 0:
+            return np.zeros(2), np.zeros(2), np.zeros(2)
+        if n_pts < 5:
+            p = np.array([self.n_hist[-1], self.e_hist[-1]], dtype=float)
+            if n_pts >= 2:
+                dt = max(1e-4, self.t_hist[-1] - self.t_hist[0])
+                v = np.array(
+                    [
+                        (self.n_hist[-1] - self.n_hist[0]) / dt,
+                        (self.e_hist[-1] - self.e_hist[0]) / dt,
+                    ],
+                    dtype=float,
+                )
+            else:
+                v = np.zeros(2)
+            return p, v, np.zeros(2)
+
+        k = min(window, n_pts)
+        tau = np.asarray(self.t_hist[-k:], dtype=float) - self.t_hist[-1]
+        yn = np.asarray(self.n_hist[-k:], dtype=float)
+        ye = np.asarray(self.e_hist[-k:], dtype=float)
+        X = np.column_stack([np.ones_like(tau), tau, 0.5 * tau**2])
+        cn, *_ = np.linalg.lstsq(X, yn, rcond=None)
+        ce, *_ = np.linalg.lstsq(X, ye, rcond=None)
+        pos = np.array([cn[0], ce[0]], dtype=float)
+        vel = np.array([cn[1], ce[1]], dtype=float)
+        acc = np.array([cn[2], ce[2]], dtype=float)
+        return pos, vel, acc
+
+    def predict(self, t_query: float) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        """Return predicted horizontal (pos, vel, acc) of the deck at `t_query`."""
+        if len(self.t_hist) < 25 or max(self.rmse_n, self.rmse_e) > 0.03:
+            p0, v0, a0 = self._local_poly_kinematics()
+            dt = t_query - (self.t_hist[-1] if self.t_hist else t_query)
+            return p0 + v0 * dt + 0.5 * a0 * (dt**2), v0 + a0 * dt, a0
+
+        wn = self.omega_n
+        we = self.omega_e
+        cn = self.coef_n
+        ce = self.coef_e
+
+        sn, csn = math.sin(wn * t_query), math.cos(wn * t_query)
+        se, cse = math.sin(we * t_query), math.cos(we * t_query)
+
+        pn = cn[0] + cn[1] * t_query + cn[2] * sn + cn[3] * csn
+        pe = ce[0] + ce[1] * t_query + ce[2] * se + ce[3] * cse
+
+        vn = cn[1] + wn * (cn[2] * csn - cn[3] * sn)
+        ve = ce[1] + we * (ce[2] * cse - ce[3] * se)
+
+        an = -(wn**2) * (cn[2] * sn + cn[3] * csn)
+        ae = -(we**2) * (ce[2] * se + ce[3] * cse)
+
+        return (
+            np.array([pn, pe], dtype=float),
+            np.array([vn, ve], dtype=float),
+            np.array([an, ae], dtype=float),
+        )
+
+
+class AircraftKinematicFilter:
+    """De-quantizing alpha-beta kinematic filter for 0.1m / 0.1m/s aircraft telemetry."""
+
+    def __init__(self, pos_init: np.ndarray, vel_init: np.ndarray) -> None:
+        self.pos = np.array(pos_init, dtype=float)
+        self.vel = np.array(vel_init, dtype=float)
+
+    def update(self, pos_meas: np.ndarray, vel_meas: np.ndarray, dt: float) -> tuple[np.ndarray, np.ndarray]:
+        pos_pred = self.pos + self.vel * dt
+        pos_res = pos_meas - pos_pred
+        self.pos = pos_pred + 0.28 * pos_res
+        self.vel = self.vel + 0.35 * (vel_meas - self.vel) + 0.45 * pos_res
+        return self.pos.copy(), self.vel.copy()

@@ -1,0 +1,7 @@
+# A1 online flight controller
+
+`fly_online.py` runs in a tracked `local-compute` job. It uses only the assigned aircraft's member API: status and lidar summaries, forward RGB images, metric depth, gimbal aiming, and flight commands. No obstacle geometry is loaded.
+
+The controller projects robust horizontal depth returns into a 0.5 m online occupancy grid, clears observed free rays, inflates obstacles by 1.75 m, and replans with A*. It alternates forward and side camera views, uses short command leases, limits translational acceleration, guards against short-range lidar/depth obstacles, maintains 4.5 m altitude, and lands after slowing within 1.1 m of the assigned goal. RGB/depth snapshots and full status samples are saved under `flight_record/`; only the environment can establish the flight verdict.
+
+Runtime: Python 3, NumPy 2.4.6, standard-library HTTP client. Syntax checked with `python3 -m py_compile fly_online.py` before launch. No resets or test flights are available.

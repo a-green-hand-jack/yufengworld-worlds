@@ -1,0 +1,50 @@
+"""Capture depth at several gimbal yaws and print a top-down occupancy map (world N/E)."""
+import json, subprocess, sys
+import numpy as np
+
+FX, CX, CY = 320.0, 320.0, 180.0
+
+def state():
+    d = json.loads(subprocess.check_output(["ht-role", "aircraft"]))
+    return d["aircraft"][0], d["sim_time"]
+
+def points(yaw_g, pitch_g=0.0):
+    out = subprocess.check_output(["ht-role", "camera", "A1", "--pitch", str(pitch_g), "--yaw", str(yaw_g), "--depth", "/tmp/d.npy"])
+    a, t = state()
+    d = np.load("/tmp/d.npy")
+    v, u = np.mgrid[0:d.shape[0]:2, 0:d.shape[1]:2]
+    z = d[::2, ::2]
+    m = (z > 0.3) & (z < 30)
+    z, u, v = z[m], u[m], v[m]
+    x = (u - CX) * z / FX; y = (v - CY) * z / FX
+    p = np.radians(pitch_g)
+    hz = z * np.cos(p) + y * np.sin(p)
+    up = z * np.sin(p) - y * np.cos(p)
+    b = np.radians(a["heading_deg"] + yaw_g)
+    n = a["north"] + hz * np.cos(b) - x * np.sin(b)
+    e = a["east"] + hz * np.sin(b) + x * np.cos(b)
+    h = a["height"] + up
+    return n, e, h, a
+
+if __name__ == "__main__":
+    yaws = [float(s) for s in sys.argv[1].split(",")] if len(sys.argv) > 1 else [-90, -45, 0, 45, 90]
+    lo, hi = (float(sys.argv[2]), float(sys.argv[3])) if len(sys.argv) > 3 else (None, None)
+    N, E = [], []
+    for yw in yaws:
+        n, e, h, a = points(yw)
+        k = (h > 0.6) & (h < 8)
+        N.append(n[k]); E.append(e[k])
+    N = np.concatenate(N); E = np.concatenate(E)
+    np.save("/tmp/pts.npy", np.stack([N, E]))
+    n0 = round(a["north"]); res = 1.0
+    nlo = n0 - 4 if lo is None else lo; nhi = n0 + 26 if hi is None else hi
+    emin, emax = -16, 16
+    print("A1 N=%.1f E=%.1f H=%.1f hdg=%.0f" % (a["north"], a["east"], a["height"], a["heading_deg"]))
+    print("      " + "".join("%-5d" % x for x in range(emin, emax, 5)))
+    for nn in np.arange(nhi, nlo - 1e-6, -res):
+        row = ""
+        for ee in np.arange(emin, emax, res):
+            c = np.sum((N >= nn) & (N < nn + res) & (E >= ee) & (E < ee + res))
+            if abs(nn - a["north"]) < res / 2 + .01 and abs(ee + .5 - a["east"]) < .51: row += "@"
+            else: row += "#" if c > 15 else ("+" if c > 3 else ".")
+        print("%5.0f " % nn + row)

@@ -1,0 +1,142 @@
+#!/usr/bin/env python3
+"""Two-stage wind-compensated terminal hover convergence and gentle precision touchdown."""
+
+from __future__ import annotations
+
+import argparse
+import math
+
+import numpy as np
+
+from corridor_controller import load_ctrl_state, save_ctrl_state
+from flight_client import AirspaceClient
+
+
+def run_hover_low(dt: float = 0.08, max_steps: int = 45) -> None:
+    client = AirspaceClient()
+    client.set_params("A1", {"MPC_Z_VEL_MAX_DN": 0.55, "MPC_XY_P": 1.35})
+    cstate = load_ctrl_state()
+    int_e = np.clip(np.array(cstate["int_e"], dtype=np.float64), -0.8, 0.8)
+
+    target = np.array([47.0, 0.0, 0.38], dtype=np.float64)
+    kp = np.array([1.25, 1.45, 1.05], dtype=np.float64)
+    kd = np.array([0.32, 0.35, 0.22], dtype=np.float64)
+    ki = np.array([0.18, 0.25, 0.12], dtype=np.float64)
+    int_max = np.array([1.0, 1.0, 0.6], dtype=np.float64)
+
+    st = client.status(log=False)
+    stable_count = 0
+
+    for step_i in range(max_steps):
+        if st.get("verdict") is not None or st.get("phase") != "flying":
+            print("FLIGHT ENDED:", st.get("phase"), st.get("verdict"))
+            break
+
+        ac = st["aircraft"][0]
+        p = np.array([ac["north"], ac["east"], ac["height"]], dtype=np.float64)
+        v = np.array([ac["velocity_north"], ac["velocity_east"], ac["velocity_up"]], dtype=np.float64)
+        err = target - p
+        err_xy = float(math.hypot(err[0], err[1]))
+        spd = float(np.linalg.norm(v))
+
+        if err_xy <= 0.30 and p[2] <= 0.45 and spd <= 0.35:
+            stable_count += 1
+        else:
+            stable_count = 0
+
+        if stable_count >= 4:
+            print(
+                f"[HOVER-LOW CONVERGED] t={st['sim_time']:.2f}s pos=({p[0]:.2f},{p[1]:+.2f},{p[2]:.2f}) "
+                f"vel=({v[0]:+.2f},{v[1]:+.2f},{v[2]:+.2f}) err_xy={err_xy:.2f}m"
+            )
+            break
+
+        int_e = np.clip(int_e + err * dt, -int_max, int_max)
+        v_cmd = kp * err - kd * v + ki * int_e
+        v_cmd[0] = float(np.clip(v_cmd[0], -1.2, 1.2))
+        v_cmd[1] = float(np.clip(v_cmd[1], -1.2, 1.2))
+        v_cmd[2] = float(np.clip(v_cmd[2], -0.45, 0.50))
+
+        st = client.command(
+            "A1",
+            "velocity",
+            north=round(float(v_cmd[0]), 3),
+            east=round(float(v_cmd[1]), 3),
+            up=round(float(v_cmd[2]), 3),
+            seconds=1.0,
+            step_seconds=dt,
+        )
+
+        if step_i % 5 == 0:
+            ac2 = st["aircraft"][0]
+            print(
+                f"t={st['sim_time']:5.2f}s pos=({ac2['north']:5.2f},{ac2['east']:+5.2f},{ac2['height']:4.2f}) "
+                f"vel=({ac2['velocity_north']:+4.2f},{ac2['velocity_east']:+4.2f},{ac2['velocity_up']:+4.2f}) "
+                f"cmd=({v_cmd[0]:+4.2f},{v_cmd[1]:+4.2f},{v_cmd[2]:+4.2f})"
+            )
+
+    cstate["int_e"] = [round(float(x), 5) for x in int_e]
+    save_ctrl_state(cstate)
+
+
+def run_touchdown(dt: float = 0.08, max_steps: int = 80) -> None:
+    client = AirspaceClient()
+    cstate = load_ctrl_state()
+    int_e = np.clip(np.array(cstate["int_e"], dtype=np.float64), -0.9, 0.9)
+
+    target_xy = np.array([47.0, 0.0], dtype=np.float64)
+    kp_xy = np.array([1.25, 1.45], dtype=np.float64)
+    kd_xy = np.array([0.30, 0.35], dtype=np.float64)
+    ki_xy = np.array([0.18, 0.25], dtype=np.float64)
+
+    st = client.status(log=False)
+    land_issued = False
+
+    for step_i in range(max_steps):
+        ac = st["aircraft"][0]
+        print(
+            f"t={st['sim_time']:5.2f}s state={ac['state']:7s} arrived={ac['arrived']} "
+            f"pos=({ac['north']:5.2f},{ac['east']:+5.2f},{ac['height']:4.2f}) "
+            f"vel=({ac['velocity_north']:+4.2f},{ac['velocity_east']:+4.2f},{ac['velocity_up']:+4.2f}) "
+            f"verdict={st.get('verdict')}"
+        )
+        if st.get("verdict") is not None or st.get("phase") != "flying" or ac["arrived"] or ac["state"] == "landed":
+            print("FINAL VERDICT STATE:", st)
+            break
+
+        p_xy = np.array([ac["north"], ac["east"]], dtype=np.float64)
+        v_xy = np.array([ac["velocity_north"], ac["velocity_east"]], dtype=np.float64)
+        h = float(ac["height"])
+
+        if h <= 0.14 or land_issued:
+            if not land_issued:
+                st = client.command("A1", "land", step_seconds=0.16)
+                land_issued = True
+            else:
+                st = client.step(0.16)
+            continue
+
+        err_xy = target_xy - p_xy
+        int_e[:2] = np.clip(int_e[:2] + err_xy * dt, -1.0, 1.0)
+        v_xy_cmd = np.clip(kp_xy * err_xy - kd_xy * v_xy + ki_xy * int_e[:2], -0.9, 0.9)
+        vu_cmd = -0.34 if h > 0.22 else -0.26
+
+        st = client.command(
+            "A1",
+            "velocity",
+            north=round(float(v_xy_cmd[0]), 3),
+            east=round(float(v_xy_cmd[1]), 3),
+            up=vu_cmd,
+            seconds=1.0,
+            step_seconds=dt,
+        )
+
+
+if __name__ == "__main__":
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--phase", choices=["hover-low", "touchdown"], required=True)
+    args = ap.parse_args()
+    if args.phase == "hover-low":
+        run_hover_low()
+    else:
+        run_touchdown()

@@ -1,0 +1,51 @@
+#!/usr/bin/env python3
+"""Lockstep feedback supervisor; onboard goto handles 50 Hz stabilization.
+Run one bounded batch at a time. No simulation advances on observation.
+"""
+import argparse, json, math, pathlib, subprocess
+import numpy as np
+ROOT = pathlib.Path(__file__).resolve().parent
+REC = ROOT / 'records'
+
+def call(*args):
+    p = subprocess.run(['ht-role', *map(str,args)], text=True, capture_output=True, check=True)
+    return json.loads(p.stdout)
+
+def log(kind, data):
+    with (REC/'telemetry.jsonl').open('a') as f:
+        f.write(json.dumps({'kind':kind,'data':data})+'\n')
+
+def clearance(a):
+    distances=[]
+    for o in json.loads((REC/'flight.json').read_text())['obstacles']:
+        dn=max(o['north'][0]-a['north'],0,a['north']-o['north'][1])
+        de=max(o['east'][0]-a['east'],0,a['east']-o['east'][1])
+        distances.append(math.hypot(dn,de))
+    return min(distances)
+
+def snapshot(label):
+    out=call('camera','A1','--pitch',0,'--output',REC/f'{label}.jpg','--depth',REC/f'{label}.npy')
+    d=np.load(REC/f'{label}.npy'); good=d[d>0]
+    log('camera',{'label':label,**out,'valid_fraction':float(np.mean(d>0)), 'depth_p10_p50_p90':np.percentile(good,[10,50,90]).tolist() if good.size else []})
+
+p=argparse.ArgumentParser()
+p.add_argument('--target',type=float,nargs=2)
+p.add_argument('--steps',type=int,default=14)
+p.add_argument('--label',default='capture')
+a=p.parse_args()
+if a.target:
+    log('command',call('fly','A1','goto','--north',a.target[0],'--east',a.target[1],'--height',5,'--speed',4))
+snapshot(a.label)
+for i in range(a.steps):
+    s=call('aircraft'); log('state',s); ac=s['aircraft'][0]
+    c=clearance(ac)
+    speed=math.sqrt(sum(ac[k]**2 for k in ['velocity_north','velocity_east','velocity_up']))
+    print(json.dumps({'t':s['sim_time'],'n':ac['north'],'e':ac['east'],'h':ac['height'],'speed':round(speed,2),'clearance':round(c,2),'command':ac['command']['status']}),flush=True)
+    if s['phase']!='flying': break
+    if c<2.0 or ac['height']>11 or speed>7.5 or ac['contacts']:
+        log('abort',call('fly','A1','hover')); raise SystemExit('Safety monitor stopped batch')
+    if ac['command']['status']=='done': break
+    if s['sim_time']>85: raise SystemExit('Reserve landing time; manual review required')
+    log('step',call('step','--seconds',0.5))
+s=call('aircraft');log('state',s)
+print(json.dumps(s),flush=True)

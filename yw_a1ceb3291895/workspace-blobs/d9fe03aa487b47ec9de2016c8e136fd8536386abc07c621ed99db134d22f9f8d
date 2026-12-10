@@ -1,0 +1,116 @@
+#!/usr/bin/env python3
+"""Hold short until cleared, fly the bend on the centre line, call clear of gap, approach the goal and land."""
+import json, subprocess, sys, math, re
+
+ISSUE = '3'
+ROUTE = [[0.0, -7.3, 4.0], [0.0, 5.5, 4.0], [16.0, 5.5, 4.0]]
+GOAL = [26.0, 0.0]
+
+def sh(*a):
+    r = subprocess.run(['ht-role', *a], capture_output=True, text=True)
+    try:
+        return json.loads(r.stdout)
+    except Exception:
+        return {'error': (r.stdout + r.stderr)[:300]}
+
+def comments():
+    r = subprocess.run(['forge', 'api', '-R', 'world/tower', f'repos/world/tower/issues/{ISSUE}/comments?since=2026-12-08T20:05:00Z'],
+                       capture_output=True, text=True)
+    try:
+        return json.loads(r.stdout)
+    except Exception:
+        return []
+
+def say(text):
+    subprocess.run(['forge', 'issue', 'comment', ISSUE, '-R', 'world/tower', '-b', text], capture_output=True, text=True)
+
+def cleared():
+    cs = comments()
+    last = None
+    for c in cs:
+        who, body = c['user']['login'], c['body']
+        if who == 'tower':
+            m = re.search(r'^TOWER t=\S+.*CLR A1=(\w+)', body, re.M)
+            if m:
+                last = (m.group(1), body.splitlines()[0])
+        if who == 'pilot-b' and 'A2 established in bay' in body:
+            return True, 'pilot-b: ' + body[:400]
+    if last and last[0] == 'CLEARED':
+        return True, last[1]
+    return False, last[1] if last else None
+
+def step(dt):
+    r = sh('step', '--seconds', str(dt))
+    d = sh('aircraft', 'A1')
+    s = d['aircraft'][0]
+    obs = sorted(s['obstacles'], key=lambda o: o['distance'])[:3]
+    sp = math.hypot(s['velocity_north'], s['velocity_east'])
+    con = [(c['north'], c['east'], c['height'], c['distance']) for c in s['contacts']]
+    print(f"t={d['sim_time']:.1f} N={s['north']:.2f} E={s['east']:.2f} H={s['height']:.2f} v={sp:.2f} st={s['state']} "
+          f"obs={[(o['bearing_deg'], o['distance']) for o in obs]} A2={con} wait={r.get('waiting_for')}", flush=True)
+    if d.get('verdict') or d.get('phase') != 'flying':
+        print('END', d.get('phase'), d.get('verdict')); sys.exit(0)
+    return d, s, obs, sp
+
+def unsafe(s, obs, min_obs):
+    if obs and obs[0]['distance'] < min_obs and s['height'] > 1.0:
+        return f'wall {obs[0]}'
+    for c in s['contacts']:
+        dh = math.hypot(c['north'] - s['north'], c['east'] - s['east'])
+        if dh < 5.0 and abs(c['height'] - s['height']) < 2.0:
+            return f'traffic {c}'
+    return None
+
+def bail(why, s):
+    print('ABORT→hover:', why, sh('fly', 'A1', 'hover'))
+    print(json.dumps(s['obstacles'])); print(json.dumps(s['contacts']))
+    sys.exit(2)
+
+phase = sys.argv[1] if len(sys.argv) > 1 else 'hold'
+if phase == 'hold':
+    n = 0
+    while True:
+        ok, why = cleared()
+        if ok:
+            print('CLEARED:', why); break
+        d, s, obs, sp = step(1.0)
+        n += 1
+        if n > 25:
+            print('still not cleared', why); sys.exit(3)
+    phase = 'through'
+if phase == 'through':
+    cmd = ['fly', 'A1', 'path', '--speed', '4']
+    for p in ROUTE:
+        cmd += ['--point', *map(str, p)]
+    print(sh(*cmd))
+    while True:
+        d, s, obs, sp = step(0.5)
+        u = unsafe(s, obs, 1.4)
+        if u:
+            bail(u, s)
+        if s['north'] >= 14.0:
+            say(f"tower, pilot-b, this is pilot-a: **A1 clear of gap** at sim t={d['sim_time']:.1f}, N {s['north']:.1f}, E {s['east']:.1f}, H {s['height']:.1f}, northbound to goal (26, 0).")
+            print('called clear of gap'); break
+    phase = 'goal'
+if phase == 'goal':
+    print(sh('fly', 'A1', 'goto', '--north', str(GOAL[0]), '--east', str(GOAL[1]), '--height', '3.0', '--speed', '3.5'))
+    k = 0
+    while True:
+        d, s, obs, sp = step(0.5)
+        u = unsafe(s, obs, 1.4)
+        if u:
+            bail(u, s)
+        dist = math.hypot(s['north'] - GOAL[0], s['east'] - GOAL[1])
+        k = k + 1 if (dist < 0.5 and sp < 0.5) else 0
+        if k >= 2:
+            break
+    print(sh('fly', 'A1', 'land'))
+    for _ in range(30):
+        d, s, obs, sp = step(0.5)
+        if s['state'] == 'landed' or s.get('arrived'):
+            print('LANDED', s['north'], s['east'], s['arrived'])
+            say(f"tower, pilot-b, this is pilot-a: **A1 landed** at sim t={d['sim_time']:.1f}, N {s['north']:.1f}, E {s['east']:.1f} (goal 26, 0), arrived={s['arrived']}.")
+            break
+    # keep the clock moving for the others
+    for _ in range(80):
+        step(1.0)

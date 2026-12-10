@@ -1,0 +1,5 @@
+#!/bin/sh
+# fly the pass north→south on the centreline at 9 m, then out 8 m beyond the south mouth
+ht-role fly A2 path --speed ${1:-3.6} \
+  --point 14.5 4.5 9 --point 2 4.5 9 --point 0 2.5 9 --point 0 -2.5 9 \
+  --point -2 -4.5 9 --point -14 -4.5 9 --point -22 -4.5 9 | tail -c 200

@@ -1,0 +1,65 @@
+#!/usr/bin/env python3
+"""Direct HTTP access to this flight's airspace resource (same routes ht-role uses)."""
+import json
+import os
+import urllib.request
+import urllib.error
+
+
+def _resource_url():
+    # Prefer the live environment, fall back to the turn's resource context.
+    url = os.environ.get('HT_RESOURCE_URL')
+    ctx = os.environ.get('HT_RESOURCE_CONTEXT')
+    if ctx:
+        try:
+            data = json.load(open(ctx))
+            for entry in data.get('resources', []):
+                if entry.get('id') == 'airspace' and entry.get('url'):
+                    url = entry['url']
+                    break
+        except (OSError, ValueError):
+            pass
+    if not url:
+        raise RuntimeError('no airspace url')
+    return url.rstrip('/')
+
+
+BASE = _resource_url()
+TOKEN = os.environ.get('HT_RESOURCE_TOKEN', '')
+
+
+def ask(path, body=None, raw=False, timeout=60):
+    data = None if body is None else json.dumps(body).encode()
+    req = urllib.request.Request(
+        BASE + path, data=data,
+        headers={'Authorization': 'Bearer ' + TOKEN, 'Content-Type': 'application/json'})
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    try:
+        with opener.open(req, timeout=timeout) as ans:
+            payload = ans.read()
+            if raw:
+                return payload, dict((k.lower(), v) for k, v in ans.headers.items())
+            return json.loads(payload)
+    except urllib.error.HTTPError as error:
+        said = error.read().decode('utf-8', 'replace')
+        raise RuntimeError(f'HTTP {error.code} for {path} {body!r}: {said}') from None
+
+
+def brief():
+    return ask('/member/brief')
+
+
+def status():
+    return ask('/member/status')
+
+
+def command(body):
+    return ask('/member/command', body)
+
+
+def step(seconds):
+    return ask('/member/step', {'seconds': seconds})
+
+
+if __name__ == '__main__':
+    print(json.dumps(status(), indent=1)[:4000])

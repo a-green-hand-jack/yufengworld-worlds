@@ -1,0 +1,121 @@
+import sys, os, json, math, time
+sys.path.insert(0, '/tmp/opencode/scan')
+import numpy as np
+from ctl import *
+
+GOAL = (48.0, 0.0)
+PITCH = float(os.environ.get('PITCH', -6.0))
+CRUISE_H = float(os.environ.get('CRUISE_H', 1.9))
+DT = float(os.environ.get('DT', 0.25))
+MAXC = int(os.environ.get('MAXC', '9999'))
+DRY = os.environ.get('DRY') == '1'
+LANE0 = float(os.environ.get('LANE0', 'nan'))
+LOG = open('/tmp/opencode/scan/flight.jsonl', 'a')
+PREV = {'lane': None, 'lane_n': 0.0}
+
+def log(**kw):
+    kw['wall'] = round(time.time(), 2)
+    LOG.write(json.dumps(kw) + '\n'); LOG.flush()
+
+def lane_free(P, pos, e_t, lateral=0.62, rmax=8.0):
+    """free forward distance along the lane north from pos at east e_t"""
+    if len(P) == 0: return rmax
+    d = np.abs(P[:, 1] - e_t)
+    ahead = P[:, 0] > pos[0] + 0.3
+    sel = P[ahead & (d < lateral)]
+    if len(sel) == 0: return rmax
+    dn = sel[:, 0] - pos[0]
+    dn = dn[dn < rmax]
+    return float(np.min(dn)) if len(dn) else rmax
+
+def choose_lane(P, pos, e_pref, prev_lane):
+    best = None
+    for e_t in np.arange(pos[1] - 4.5, pos[1] + 4.5, 0.25):
+        L = lane_free(P, pos, e_t)
+        sc = min(L, 8.0) - 0.22 * abs(e_t - e_pref)
+        if prev_lane is not None:
+            sc -= 0.10 * abs(e_t - prev_lane)
+        if best is None or sc > best[0]:
+            best = (sc, float(e_t), L)
+    return best[1], best[2]
+
+def do(cmd, sec=DT):
+    if DRY: return True
+    body = {'aircraft': 'A1', 'action': cmd['action'], 'step_seconds': sec}
+    body.update({k: v for k, v in cmd.items() if k != 'action'})
+    try:
+        call('/member/command', body); return True
+    except urllib.error.HTTPError as e:
+        log(ev='commanderr', body=body, msg=e.read().decode()[:200], sim=None)
+        return False
+
+call('/member/gimbal', {'aircraft': 'A1', 'pitch_deg': PITCH, 'yaw_deg': 0.0})
+i = 0
+while i < MAXC:
+    i += 1
+    st = status(); a = st['aircraft'][0]
+    pos = (a['north'], a['east'], a['height'])
+    sim = st['sim_time']
+    if a.get('arrived'):
+        log(ev='arrived', sim=sim, pos=list(pos)); break
+    if st.get('phase') != 'flying':
+        log(ev='phase', sim=sim, phase=st.get('phase'), verdict=st.get('verdict')); break
+    if sim > 57.0:
+        log(ev='timeout', sim=sim); break
+    dist_goal = math.hypot(GOAL[0] - pos[0], GOAL[1] - pos[1])
+
+    if dist_goal < 3.0:
+        if pos[2] < 0.55:
+            log(ev='land', sim=round(sim, 2), pos=[round(x, 2) for x in pos], dist_goal=round(dist_goal, 2))
+            do({'action': 'land'}, 0.6)
+            if not DRY:
+                for _ in range(60):
+                    st2 = status(); a2 = st2['aircraft'][0]
+                    if a2.get('arrived') or st2.get('phase') != 'flying' or a2.get('state') == 'landed':
+                        break
+                    call('/member/step', {'seconds': 0.4})
+            continue
+        log(ev='descend', sim=round(sim, 2), pos=[round(x, 2) for x in pos], dist_goal=round(dist_goal, 2))
+        do({'action': 'goto', 'north': GOAL[0], 'east': GOAL[1], 'height': 0.55, 'speed': 0.6}, DT)
+        continue
+
+    P = None
+    for attempt in range(2):
+        d, tsim = depth()
+        Q = points(d, pos, a['heading_deg'], PITCH, 0.0, zmin=max(0.95, pos[2] - 1.35), zmax=pos[2] + 1.7)
+        if len(Q) > 5000:
+            P = Q; break
+    if P is None:
+        P = Q
+        log(ev='fewpts', sim=round(sim, 2), npts=len(P), pos=[round(x, 2) for x in pos])
+    # preferred east: toward the goal when close in north, else keep current lateral and let gaps pull us
+    e_pref = pos[1] + 0.0
+    if abs(GOAL[0] - pos[0]) < 12:
+        e_pref = GOAL[1]
+    prev = None if LANE0 is None or math.isnan(LANE0) else None
+    lane, L = choose_lane(P, pos, e_pref, PREV['lane'])
+    PREV['lane'] = lane
+    adv = min(2.4, max(0.5, L - 0.8))
+    tn = pos[0] + adv
+    ring = {int(o['bearing_deg']): o for o in a['obstacles']}
+    ring_n = ring.get(0, {}).get('distance', 99)
+    if ring_n < 6: L = min(L, ring_n)
+    if L < 1.6:
+        v = 0.0
+    else:
+        v = max(0.5, min(2.4, 1.15 * (L - 1.2)))
+        if sim > 45: v = max(v, 2.2)
+    log(ev='step', i=i, sim=round(sim, 2), pos=[round(x, 2) for x in pos], lane=round(lane, 2), L=round(L, 2),
+        v=round(v, 2), tgt=[round(tn, 2), round(lane, 2)], dist_goal=round(dist_goal, 2), npts=len(P),
+        ring0=round(ring_n, 1))
+    if v <= 0.01:
+        do({'action': 'hover'})
+    else:
+        do({'action': 'goto', 'north': tn, 'east': lane, 'height': CRUISE_H, 'speed': v})
+
+st = status(); a = st['aircraft'][0]
+log(ev='end', sim=st['sim_time'], pos=[round(a['north'], 2), round(a['east'], 2), round(a['height'], 2)],
+    arrived=a.get('arrived'), phase=st.get('phase'), verdict=st.get('verdict'))
+print(json.dumps({'sim': st['sim_time'], 'pos': [round(a['north'], 2), round(a['east'], 2), round(a['height'], 2)],
+                  'arrived': a.get('arrived'), 'phase': st.get('phase'), 'verdict': st.get('verdict'),
+                  'dist_goal': round(a.get('distance_to_goal', -1), 2)}))

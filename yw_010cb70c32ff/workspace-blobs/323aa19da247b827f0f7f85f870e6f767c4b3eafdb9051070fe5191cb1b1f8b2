@@ -1,0 +1,23 @@
+#!/usr/bin/env python3
+"""Step the lockstep clock until sim time reaches the target (or a wake event), then look."""
+import json, subprocess, sys, time
+sys.path.insert(0, '/hutian/repo/tools')
+from look import look, sh
+
+def adv(target):
+    t0 = time.time()
+    while time.time() - t0 < 240:
+        a = json.loads(sh('ht-role', 'aircraft'))
+        now = a['sim_time']
+        if a.get('verdict') or a.get('phase') != 'flying':
+            print('PHASE', a.get('phase'), a.get('verdict')); return
+        if now >= target - 0.01:
+            return
+        r = json.loads(sh('ht-role', 'step', '--seconds', str(round(target - now, 2))))
+        if r.get('events'):
+            print('EVENTS', r['events'])
+            if any(e.get('kind') != 'command' for e in r['events']):
+                return
+
+if __name__ == '__main__':
+    adv(float(sys.argv[1])); look('a')

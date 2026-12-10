@@ -1,0 +1,141 @@
+import urllib.request
+import json
+import os
+import sys
+import numpy as np
+
+BASE_URL = 'http://172.17.0.1:35655/r/airspace'
+HEADERS = {
+    'Authorization': 'Bearer ' + os.environ.get('HT_RESOURCE_TOKEN', ''),
+    'Content-Type': 'application/json'
+}
+
+def ask(path, body=None):
+    data = None if body is None else json.dumps(body).encode('utf-8')
+    req = urllib.request.Request(BASE_URL + path, data=data, headers=HEADERS)
+    with urllib.request.urlopen(req) as resp:
+        return json.loads(resp.read().decode('utf-8'))
+
+def hermite(p0, v0, p1, v1, t):
+    h00 = 2*t**3 - 3*t**2 + 1
+    h10 = t**3 - 2*t**2 + t
+    h01 = -2*t**3 + 3*t**2
+    h11 = t**3 - t**2
+    return np.outer(h00, p0) + np.outer(h10, v0) + np.outer(h01, p1) + np.outer(h11, v1)
+
+def build_trajectory(curr_pos):
+    v_curr = np.array([3.0, 0.0, 0.0])
+
+    g1_pos = np.array([14.0, -2.5, 3.0])
+    g1_dir = np.array([np.cos(np.radians(-16.0)), np.sin(np.radians(-16.0)), 0.0])
+    g1_in = g1_pos - 3.0 * g1_dir
+    g1_out = g1_pos + 3.0 * g1_dir
+
+    g2_pos = np.array([27.0, 2.5, 5.4])
+    g2_dir = np.array([np.cos(np.radians(18.0)), np.sin(np.radians(18.0)), 0.0])
+    g2_in = g2_pos - 3.0 * g2_dir
+    g2_out = g2_pos + 3.0 * g2_dir
+
+    g3_pos = np.array([40.0, -2.5, 2.8])
+    g3_dir = np.array([np.cos(np.radians(-18.0)), np.sin(np.radians(-18.0)), 0.0])
+    g3_in = g3_pos - 3.0 * g3_dir
+    g3_out = g3_pos + 3.0 * g3_dir
+
+    goal_pos = np.array([52.0, 0.0, 1.2])
+    goal_dir = np.array([1.0, 0.0, 0.0])
+
+    points = []
+    # Approach G1
+    points.append(hermite(curr_pos, v_curr * 2.0, g1_in, g1_dir * 3.0 * 2.0, np.linspace(0, 1, 15)))
+    # Through G1
+    points.append((np.outer(1 - np.linspace(0, 1, 15), g1_in) + np.outer(np.linspace(0, 1, 15), g1_out))[1:])
+    # G1 to G2
+    points.append(hermite(g1_out, g1_dir * 3.0 * 2.5, g2_in, g2_dir * 3.0 * 2.5, np.linspace(0, 1, 20))[1:])
+    # Through G2
+    points.append((np.outer(1 - np.linspace(0, 1, 15), g2_in) + np.outer(np.linspace(0, 1, 15), g2_out))[1:])
+    # G2 to G3
+    points.append(hermite(g2_out, g2_dir * 3.0 * 2.5, g3_in, g3_dir * 3.0 * 2.5, np.linspace(0, 1, 20))[1:])
+    # Through G3
+    points.append((np.outer(1 - np.linspace(0, 1, 15), g3_in) + np.outer(np.linspace(0, 1, 15), g3_out))[1:])
+    # G3 to Goal
+    points.append(hermite(g3_out, g3_dir * 3.0 * 2.5, goal_pos, goal_dir * 2.0, np.linspace(0, 1, 20))[1:])
+
+    all_pts = np.vstack(points)
+    return all_pts
+
+def run_flight():
+    status = ask('/member/status')
+    a1 = status['aircraft'][0]
+    print(f"Current sim_time: {status['sim_time']:.2f}s, pos: [{a1['north']:.2f}, {a1['east']:.2f}, {a1['height']:.2f}]")
+    curr_pos = np.array([a1['north'], a1['east'], a1['height']])
+
+    traj = build_trajectory(curr_pos)
+    # Skip point 0 if close to current pos
+    path_points = traj[1:].tolist()
+    print(f"Submitting path with {len(path_points)} points at speed 3.5 m/s")
+
+    cmd_resp = ask('/member/command', {
+        'aircraft': 'A1',
+        'action': 'path',
+        'points': path_points,
+        'speed': 3.5
+    })
+    print("Command response:", cmd_resp)
+
+    # Step simulation while path is following
+    step_dt = 0.5
+    while True:
+        step_resp = ask('/member/step', {'seconds': step_dt})
+        status = ask('/member/status')
+        a1 = status['aircraft'][0]
+        sim_time = status['sim_time']
+        events = step_resp.get('events', [])
+        contacts = a1.get('contacts', [])
+        d_goal = a1['distance_to_goal']
+        speed = np.sqrt(a1['velocity_north']**2 + a1['velocity_east']**2 + a1['velocity_up']**2)
+        print(f"t={sim_time:5.2f}s | pos=[{a1['north']:5.2f}, {a1['east']:5.2f}, {a1['height']:4.2f}] | "
+              f"v={speed:4.2f} m/s | d_goal={d_goal:4.2f}m | cmd={a1['command']['status'] if a1.get('command') else 'none'}")
+        
+        if contacts:
+            print(f"CRITICAL: CONTACTS DETECTED: {contacts}")
+            break
+        if events:
+            for ev in events:
+                print(f"EVENT: {ev}")
+
+        # Check if path is done or drone reached goal area
+        if a1['north'] >= 51.0 and abs(a1['east']) <= 1.0 and a1['height'] <= 2.0:
+            print("Reached goal waypoint area! Switching to land...")
+            break
+        if a1.get('command') and a1['command']['status'] == 'done':
+            print("Path execution marked done!")
+            break
+        if sim_time > 80.0:
+            print("Approaching time limit! Stopping.")
+            break
+
+    # Now land
+    print("Commanding LAND...")
+    land_resp = ask('/member/command', {'aircraft': 'A1', 'action': 'land'})
+    print("Land command response:", land_resp)
+
+    while True:
+        step_resp = ask('/member/step', {'seconds': 0.5})
+        status = ask('/member/status')
+        a1 = status['aircraft'][0]
+        sim_time = status['sim_time']
+        print(f"Landing: t={sim_time:5.2f}s | pos=[{a1['north']:5.2f}, {a1['east']:5.2f}, {a1['height']:4.2f}] | state={a1['state']} | arrived={a1['arrived']}")
+        if a1.get('contacts'):
+            print("Contacts during landing:", a1['contacts'])
+        if a1['state'] == 'landed' or a1['arrived']:
+            print("A1 HAS LANDED!")
+            break
+        if sim_time > 84.0:
+            print("Time limit reached during landing!")
+            break
+
+    final_status = ask('/member/status')
+    print("Final Status:", json.dumps(final_status, indent=2))
+
+if __name__ == '__main__':
+    run_flight()

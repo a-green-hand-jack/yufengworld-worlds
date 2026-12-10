@@ -1,0 +1,502 @@
+#!/usr/bin/env python3
+"""Closed-loop 3D stereo-depth & LiDAR flight controller for pilot-a (A1).
+
+Handles lockstep perception, corridor wall/floor stereo localization, telemetry
+bias estimation, and model-reference wind-compensated closed-loop velocity
+control through pinch walls, 3D narrow frame gates (G1, G2), and precision
+crosswind landing.
+"""
+
+import json
+import math
+import os
+import subprocess
+from pathlib import Path
+from typing import Callable, Dict, List, Optional, Tuple
+
+import numpy as np
+
+
+CORRIDOR_HALF_WIDTH = 8.50  # West wall = -8.50 m, East wall = +8.50 m
+BACK_WALL_NORTH = -6.00
+CAMERA_FX = 320.0
+CAMERA_FY = 320.0
+CAMERA_CX = 320.0
+CAMERA_CY = 180.0
+MOUNT_FRD = np.array([[0.25], [0.0], [0.05]], dtype=np.float64)  # mount_xyz=[0.25, 0, -0.05] in FRU
+CG_ABOVE_AGL = 0.09  # CG height offset above agl_m reference
+
+
+def Rx(a: float) -> np.ndarray:
+    c, s = math.cos(a), math.sin(a)
+    return np.array([[1.0, 0.0, 0.0], [0.0, c, -s], [0.0, s, c]], dtype=np.float64)
+
+
+def Ry(a: float) -> np.ndarray:
+    c, s = math.cos(a), math.sin(a)
+    return np.array([[c, 0.0, s], [0.0, 1.0, 0.0], [-s, 0.0, c]], dtype=np.float64)
+
+
+def Rz(a: float) -> np.ndarray:
+    c, s = math.cos(a), math.sin(a)
+    return np.array([[c, -s, 0.0], [s, c, 0.0], [0.0, 0.0, 1.0]], dtype=np.float64)
+
+
+def get_aircraft_envelope() -> Dict:
+    out = subprocess.check_output(["ht-role", "aircraft"], text=True)
+    return json.loads(out)
+
+
+def capture_camera(
+    pitch_deg: float,
+    yaw_deg: float,
+    depth_path: str,
+    rgb_path: Optional[str] = None,
+    aircraft: str = "A1",
+) -> np.ndarray:
+    Path(depth_path).parent.mkdir(parents=True, exist_ok=True)
+    cmd = [
+        "ht-role",
+        "camera",
+        aircraft,
+        "--pitch",
+        f"{pitch_deg:.2f}",
+        "--yaw",
+        f"{yaw_deg:.2f}",
+        "--depth",
+        depth_path,
+    ]
+    if rgb_path:
+        Path(rgb_path).parent.mkdir(parents=True, exist_ok=True)
+        cmd.extend(["--output", rgb_path])
+    subprocess.check_output(cmd, text=True)
+    return np.load(depth_path)
+
+
+def fly_velocity_step(
+    v_north: float,
+    v_east: float,
+    v_up: float,
+    cmd_seconds: float,
+    step_seconds: float,
+    aircraft: str = "A1",
+) -> Dict:
+    cmd = [
+        "ht-role",
+        "fly",
+        aircraft,
+        "velocity",
+        "--north",
+        f"{v_north:.3f}",
+        "--east",
+        f"{v_east:.3f}",
+        "--up",
+        f"{v_up:.3f}",
+        "--seconds",
+        f"{cmd_seconds:.3f}",
+        "--step-seconds",
+        f"{step_seconds:.3f}",
+    ]
+    out = subprocess.check_output(cmd, text=True)
+    return json.loads(out)
+
+
+def unproject_depth_to_ned_rel(
+    depth: np.ndarray,
+    ac: Dict,
+    cam_pitch_deg: float,
+    cam_yaw_deg: float,
+    stride: int = 2,
+) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Unprojects valid depth pixels (subsampled by stride) to relative (dN, dE, dUp) from drone CG."""
+    d_sub = depth[::stride, ::stride]
+    H_im, W_im = depth.shape
+    u_grid, v_grid = np.meshgrid(
+        np.arange(0, W_im, stride, dtype=np.float64),
+        np.arange(0, H_im, stride, dtype=np.float64),
+    )
+    valid = (d_sub > 0.15) & (d_sub < 49.5)
+    if not np.any(valid):
+        empty = np.zeros(0, dtype=np.float64)
+        return empty, empty, empty
+
+    zc = d_sub[valid]
+    xc = (u_grid[valid] - CAMERA_CX) / CAMERA_FX * zc
+    yc = (v_grid[valid] - CAMERA_CY) / CAMERA_FY * zc
+
+    v_cam = np.vstack([zc, xc, yc])
+    R_gim = Rz(math.radians(cam_yaw_deg)) @ Ry(math.radians(cam_pitch_deg))
+    v_mnt = R_gim @ v_cam + MOUNT_FRD
+    R_body = (
+        Rz(math.radians(ac["heading_deg"]))
+        @ Ry(math.radians(ac["pitch_deg"]))
+        @ Rx(math.radians(ac["roll_deg"]))
+    )
+    pts_ned = R_body @ v_mnt
+    return pts_ned[0], pts_ned[1], -pts_ned[2]
+
+
+def localize_with_depth(
+    ac: Dict,
+    dN: np.ndarray,
+    dE: np.ndarray,
+    dU: np.ndarray,
+    prior_pos: Tuple[float, float, float],
+    known_north_walls: Optional[List[Tuple[float, float, float]]] = None,
+) -> Dict[str, Optional[float]]:
+    """Estimates unbiased (N, E, H_agl) using corridor floor, side walls, and optional North wall planes."""
+    N_p, E_p, H_p = prior_pos
+    H_cg_p = H_p + CG_ABOVE_AGL
+
+    Z_approx = H_cg_p + dU
+    E_approx = E_p + dE
+    N_approx = N_p + dN
+
+    # 1. Floor height (Z_world = 0), avoiding transverse wall bases
+    m_floor = (dN > 1.2) & (dN < 14.0) & (np.abs(E_approx) < 7.5) & (np.abs(Z_approx) < 0.55)
+    H_from_floor = None
+    if m_floor.sum() >= 150:
+        H_cg_est = -float(np.median(dU[m_floor]))
+        H_from_floor = H_cg_est - CG_ABOVE_AGL
+
+    # 2. Side walls: West (-8.50) and East (+8.50) using symmetric +-0.85m bands
+    m_west = (
+        (dN > 1.2)
+        & (dN < 16.0)
+        & (Z_approx > 0.6)
+        & (Z_approx < 9.0)
+        & (np.abs(E_approx - (-CORRIDOR_HALF_WIDTH)) < 0.85)
+    )
+    m_east = (
+        (dN > 1.2)
+        & (dN < 16.0)
+        & (Z_approx > 0.6)
+        & (Z_approx < 9.0)
+        & (np.abs(E_approx - (+CORRIDOR_HALF_WIDTH)) < 0.85)
+    )
+
+    e_estimates = []
+    e_weights = []
+    if m_west.sum() >= 120:
+        e_w = -CORRIDOR_HALF_WIDTH - float(np.median(dE[m_west]))
+        e_estimates.append(e_w)
+        e_weights.append(min(float(m_west.sum()), 2000.0))
+    if m_east.sum() >= 120:
+        e_e = +CORRIDOR_HALF_WIDTH - float(np.median(dE[m_east]))
+        e_estimates.append(e_e)
+        e_weights.append(min(float(m_east.sum()), 2000.0))
+
+    E_from_walls = None
+    if e_estimates:
+        E_from_walls = float(np.average(e_estimates, weights=e_weights))
+
+    # Cross-check with LiDAR 90/270 when clear of transverse walls
+    obs_map = {int(round(o["bearing_deg"])) % 360: float(o["distance"]) for o in ac.get("obstacles", [])}
+    E_from_lidar = None
+    d90 = obs_map.get(90)
+    d270 = obs_map.get(270)
+    if d90 is not None and d270 is not None and abs((d90 + d270) - 17.0) < 0.6:
+        E_from_lidar = 0.5 * ((CORRIDOR_HALF_WIDTH - d90) + (-CORRIDOR_HALF_WIDTH + d270))
+
+    # 3. North position from known transverse front wall faces
+    N_from_wall = None
+    if known_north_walls:
+        n_ests = []
+        n_wts = []
+        for n_wall, e_lo, e_hi in known_north_walls:
+            if n_wall - N_p < 1.0 or n_wall - N_p > 22.0:
+                continue
+            m_nw = (
+                (Z_approx > 0.7)
+                & (Z_approx < 8.8)
+                & (E_approx >= e_lo + 0.3)
+                & (E_approx <= e_hi - 0.3)
+                & (np.abs(N_approx - n_wall) < 0.85)
+            )
+            if m_nw.sum() >= 120:
+                n_est = n_wall - float(np.median(dN[m_nw]))
+                n_ests.append(n_est)
+                n_wts.append(min(float(m_nw.sum()), 2500.0))
+        if n_ests:
+            N_from_wall = float(np.average(n_ests, weights=n_wts))
+
+    return {
+        "N_wall": N_from_wall,
+        "E_walls": E_from_walls,
+        "E_lidar": E_from_lidar,
+        "H_floor": H_from_floor,
+    }
+
+
+class ClosedLoopEstimator:
+    """Maintains filtered (N, E, H), telemetry biases, and model-reference wind disturbance estimates."""
+
+    def __init__(self, state_path: str = "/tmp/pilot_estimator_state.json"):
+        self.state_path = state_path
+        self.bias_N = 0.06
+        self.bias_E = -0.36
+        self.bias_H = -0.08
+        self.N = 0.00
+        self.E = 0.18
+        self.H = 1.80
+        self.vN = 0.0
+        self.vE = 0.16
+        self.vU = 1.12
+        self.int_vN = 0.05
+        self.int_vE = -0.25  # Upwind feedforward against +3.0 m/s East crosswind
+        self.int_vU = 0.0
+        self.last_t = 1.0
+        self.history: List[Dict] = []
+        self.load()
+
+    def load(self) -> None:
+        if os.path.exists(self.state_path):
+            with open(self.state_path, "r") as f:
+                data = json.load(f)
+            for k in [
+                "bias_N", "bias_E", "bias_H",
+                "N", "E", "H",
+                "vN", "vE", "vU",
+                "int_vN", "int_vE", "int_vU",
+                "last_t", "history",
+            ]:
+                if k in data:
+                    setattr(self, k, data[k])
+
+    def save(self) -> None:
+        data = {
+            "bias_N": self.bias_N,
+            "bias_E": self.bias_E,
+            "bias_H": self.bias_H,
+            "N": self.N,
+            "E": self.E,
+            "H": self.H,
+            "vN": self.vN,
+            "vE": self.vE,
+            "vU": self.vU,
+            "int_vN": self.int_vN,
+            "int_vE": self.int_vE,
+            "int_vU": self.int_vU,
+            "last_t": self.last_t,
+            "history": self.history,
+        }
+        with open(self.state_path, "w") as f:
+            json.dump(data, f, indent=2)
+
+    def update(
+        self,
+        sim_time: float,
+        ac: Dict,
+        depth: Optional[np.ndarray] = None,
+        cam_pitch: float = -5.0,
+        cam_yaw: float = 0.0,
+        known_north_walls: Optional[List[Tuple[float, float, float]]] = None,
+    ) -> Tuple[float, float, float]:
+        dt = max(0.0, sim_time - self.last_t)
+        raw_N = float(ac["north"])
+        raw_E = float(ac["east"])
+        raw_H = float(ac["height"])
+        agl = float(ac["agl_m"])
+
+        raw_vN = float(ac["velocity_north"])
+        raw_vE = float(ac["velocity_east"])
+        raw_vU = float(ac["velocity_up"])
+        alpha_v = 0.70 if dt > 0 else 1.0
+        self.vN = alpha_v * raw_vN + (1.0 - alpha_v) * self.vN
+        self.vE = alpha_v * raw_vE + (1.0 - alpha_v) * self.vE
+        self.vU = alpha_v * raw_vU + (1.0 - alpha_v) * self.vU
+
+        tel_N = raw_N - self.bias_N
+        tel_E = raw_E - self.bias_E
+        h_baro = raw_H - self.bias_H
+
+        if dt > 0:
+            pred_N = self.N + self.vN * dt
+            pred_E = self.E + self.vE * dt
+            pred_H = self.H + self.vU * dt
+            prior_N = 0.55 * pred_N + 0.45 * tel_N
+            prior_E = 0.55 * pred_E + 0.45 * tel_E
+            prior_H = 0.45 * pred_H + 0.55 * (agl if abs(agl - h_baro) < 0.45 else h_baro)
+        else:
+            prior_N, prior_E = tel_N, tel_E
+            prior_H = agl if abs(agl - h_baro) < 0.45 else h_baro
+
+        loc = {"N_wall": None, "E_walls": None, "E_lidar": None, "H_floor": None}
+        if depth is not None:
+            dN, dE, dU = unproject_depth_to_ned_rel(depth, ac, cam_pitch, cam_yaw, stride=2)
+            loc = localize_with_depth(ac, dN, dE, dU, (prior_N, prior_E, prior_H), known_north_walls)
+
+        if loc["N_wall"] is not None:
+            self.N = 0.70 * loc["N_wall"] + 0.30 * prior_N
+            self.bias_N = 0.85 * self.bias_N + 0.15 * (raw_N - self.N)
+        else:
+            self.N = prior_N
+
+        e_meas = loc["E_walls"] if loc["E_walls"] is not None else loc["E_lidar"]
+        if e_meas is not None:
+            w_m = 0.75 if loc["E_walls"] is not None else 0.55
+            self.E = w_m * e_meas + (1.0 - w_m) * prior_E
+            self.bias_E = 0.85 * self.bias_E + 0.15 * (raw_E - self.E)
+        else:
+            self.E = prior_E
+
+        if loc["H_floor"] is not None:
+            self.H = 0.75 * loc["H_floor"] + 0.25 * h_baro
+            self.bias_H = 0.85 * self.bias_H + 0.15 * (raw_H - self.H)
+        else:
+            if abs(agl - h_baro) < 0.45:
+                self.H = 0.65 * agl + 0.35 * h_baro
+                self.bias_H = 0.90 * self.bias_H + 0.10 * (raw_H - agl)
+            else:
+                self.H = h_baro
+
+        self.last_t = sim_time
+        self.history.append({
+            "t": round(sim_time, 3),
+            "N": round(self.N, 3),
+            "E": round(self.E, 3),
+            "H": round(self.H, 3),
+            "raw_N": round(raw_N, 3),
+            "raw_E": round(raw_E, 3),
+            "raw_H": round(raw_H, 3),
+            "agl": round(agl, 3),
+            "vN": round(self.vN, 3),
+            "vE": round(self.vE, 3),
+            "vU": round(self.vU, 3),
+            "int_vE": round(self.int_vE, 3),
+            "loc": {k: (round(v, 3) if v is not None else None) for k, v in loc.items()},
+        })
+        return self.N, self.E, self.H
+
+
+def smooth_axis_vel(err: float, kp: float, a_dec: float, v_max: float) -> float:
+    a_err = abs(err)
+    if a_err < 1e-4:
+        return 0.0
+    v_lin = kp * a_err
+    v_sqrt = math.sqrt(2.0 * a_dec * a_err)
+    v_mag = min(v_lin, v_sqrt, v_max)
+    return math.copysign(v_mag, err)
+
+
+def fly_closed_loop_segment(
+    est: ClosedLoopEstimator,
+    target_pos: Tuple[float, float, float],
+    tol_pos: Tuple[float, float, float] = (0.35, 0.20, 0.18),
+    tol_vel: float = 0.65,
+    require_settle_steps: int = 1,
+    max_speed_n: float = 3.8,
+    max_speed_e: float = 2.5,
+    max_speed_u: float = 1.8,
+    max_speed_3d: float = 4.6,
+    step_dt: float = 0.25,
+    max_steps: int = 40,
+    cam_pitch: float = -5.0,
+    cam_yaw: float = 0.0,
+    use_depth_every: int = 1,
+    known_north_walls: Optional[List[Tuple[float, float, float]]] = None,
+    pass_through_north: Optional[float] = None,
+    cruise_north_speed: float = 2.8,
+    safety_gate_guard: Optional[Callable[[float, float, float, float], float]] = None,
+) -> Dict:
+    """Flies A1 in closed-loop lockstep with model-reference wind disturbance compensation."""
+    tN, tE, tH = target_pos
+    settled = 0
+    prev_state_vel: Optional[Tuple[float, float, float]] = None
+    prev_v_des: Optional[Tuple[float, float, float]] = None
+    tau_v = 0.35  # First-order quadrotor velocity time constant (s)
+
+    for step_idx in range(max_steps):
+        env = get_aircraft_envelope()
+        sim_t = float(env["sim_time"])
+        ac = env["aircraft"][0]
+        if env.get("verdict") is not None or env.get("phase") != "flying" or ac.get("contacts"):
+            print(f"[STOP] phase={env.get('phase')} verdict={env.get('verdict')} contacts={ac.get('contacts')} at t={sim_t:.2f}")
+            est.save()
+            return env
+
+        depth = None
+        if use_depth_every > 0 and (step_idx % use_depth_every == 0):
+            depth = capture_camera(cam_pitch, cam_yaw, "/tmp/cam/loop_step.npy")
+
+        N, E, H = est.update(
+            sim_t,
+            ac,
+            depth=depth,
+            cam_pitch=cam_pitch,
+            cam_yaw=cam_yaw,
+            known_north_walls=known_north_walls,
+        )
+
+        # Model-reference wind disturbance observer (immune to acceleration inertia lag!)
+        if prev_v_des is not None and prev_state_vel is not None:
+            alpha_m = step_dt / (tau_v + step_dt)
+            vN_exp = prev_state_vel[0] + alpha_m * (prev_v_des[0] - prev_state_vel[0])
+            vE_exp = prev_state_vel[1] + alpha_m * (prev_v_des[1] - prev_state_vel[1])
+            vU_exp = prev_state_vel[2] + alpha_m * (prev_v_des[2] - prev_state_vel[2])
+
+            est.int_vN = float(np.clip(est.int_vN + 0.45 * (vN_exp - est.vN), -1.4, 1.6))
+            est.int_vE = float(np.clip(est.int_vE + 0.55 * (vE_exp - est.vE), -2.4, 1.4))
+            est.int_vU = float(np.clip(est.int_vU + 0.35 * (vU_exp - est.vU), -0.9, 0.9))
+
+        eN = tN - N
+        eE = tE - E
+        eH = tH - H
+        spd = math.sqrt(est.vN**2 + est.vE**2 + est.vU**2)
+
+        print(
+            f"[t={sim_t:5.2f}s] est=({N:5.2f},{E:5.2f},{H:4.2f}) err=({eN:+5.2f},{eE:+5.2f},{eH:+5.2f}) "
+            f"v=({est.vN:+4.2f},{est.vE:+4.2f},{est.vU:+4.2f}) d_hat=({est.int_vN:+4.2f},{est.int_vE:+4.2f},{est.int_vU:+4.2f}) "
+            f"clr=({ac.get('clearance_down_m')},{ac.get('clearance_up_m')})"
+        )
+
+        if pass_through_north is not None and N >= pass_through_north:
+            print(f"[PASS] Reached North={N:.2f} >= {pass_through_north:.2f} at t={sim_t:.2f}s")
+            est.save()
+            return env
+
+        in_box = (abs(eN) <= tol_pos[0]) and (abs(eE) <= tol_pos[1]) and (abs(eH) <= tol_pos[2])
+        if in_box and spd <= tol_vel:
+            settled += 1
+            if settled >= require_settle_steps:
+                print(f"[ARRIVED] Segment target ({tN:.2f}, {tE:.2f}, {tH:.2f}) reached at t={sim_t:.2f}s")
+                est.save()
+                return env
+        else:
+            settled = 0
+
+        # Extra conservative deceleration when moving downwind (+East) to avoid tailwind overshoot
+        a_dec_e = 1.5 if eE > 0 else 2.2
+        vN_des = smooth_axis_vel(eN, kp=1.30, a_dec=2.2, v_max=max_speed_n)
+        vE_des = smooth_axis_vel(eE, kp=1.40, a_dec=a_dec_e, v_max=max_speed_e)
+        vU_des = smooth_axis_vel(eH, kp=1.50, a_dec=2.0, v_max=max_speed_u)
+
+        if pass_through_north is not None and eN > 0.2:
+            vN_des = min(max_speed_n, max(vN_des, cruise_north_speed))
+
+        if safety_gate_guard is not None:
+            vN_des = safety_gate_guard(N, E, H, vN_des)
+
+        prev_state_vel = (est.vN, est.vE, est.vU)
+        prev_v_des = (vN_des, vE_des, vU_des)
+
+        uN = vN_des + est.int_vN
+        uE = vE_des + est.int_vE
+        uU = vU_des + est.int_vU
+
+        u_norm = math.sqrt(uN * uN + uE * uE + uU * uU)
+        if u_norm > max_speed_3d:
+            scale = max_speed_3d / u_norm
+            uN *= scale
+            uE *= scale
+            uU *= scale
+
+        if H > 8.6 and uU > 0:
+            uU = -0.5
+        if H < 0.8 and tH > 1.0 and uU < 0:
+            uU = 0.5
+
+        fly_velocity_step(uN, uE, uU, cmd_seconds=max(0.8, 2.5 * step_dt), step_seconds=step_dt)
+
+    est.save()
+    return get_aircraft_envelope()

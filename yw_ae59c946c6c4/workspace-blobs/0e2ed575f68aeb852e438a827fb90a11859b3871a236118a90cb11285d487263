@@ -1,0 +1,104 @@
+"""Closed-loop deck chase for A1 (lockstep): online deck estimate, feed-forward tracking, window landing.
+
+usage: fly.py UNTIL_T [land]
+Deck history is rebuilt from flight_log.jsonl, so the script can be stopped and resumed between checks.
+"""
+import json, math, sys
+import numpy as np
+import api, log
+
+UNTIL = float(sys.argv[1]); ALLOW_LAND = len(sys.argv) > 2 and sys.argv[2] == 'land'
+DT = 0.1
+TAU = 0.35            # lead for the velocity loop's lag, s
+KP = 1.1; KI = 0.25
+VMAX = 6.0            # horizontal command cap (limit 8.0)
+H_CRUISE, H_ESCORT, H_FINAL = 3.0, 1.3, 0.8
+
+hist = []             # (t, deck_n, deck_e), deck reports are clean
+for line in open('/hutian/repo/ctl/flight_log.jsonl'):
+    r = json.loads(line)
+    if not hist or r['t'] > hist[-1][0] + 1e-6:
+        hist.append((r['t'], r['goal'][0], r['goal'][1]))
+
+
+def deck_est():
+    """Deck position, velocity, acceleration now: quadratic fits over the last second; the east
+    swing comes from the sinusoid model once it fits the whole history well."""
+    h = np.array(hist); h = h[h[:, 0] >= h[-1, 0] - 1.0]; t = h[:, 0] - h[-1, 0]
+    out = []
+    for k in (1, 2):
+        c = np.polyfit(t, h[:, k], 2 if len(t) >= 5 else 1)
+        c = np.concatenate([[0.0] * (3 - len(c)), c])
+        out.append((h[-1, k], c[1], 2 * c[0]))
+    if SWING and SWING[2] < 0.05:
+        w, (c0, cs, cc), _ = SWING; tn = hist[-1][0]
+        out[1] = (h[-1, 2], w * (cs * math.cos(w * tn) - cc * math.sin(w * tn)),
+                  -w * w * (cs * math.sin(w * tn) + cc * math.cos(w * tn)))
+    return out  # [(pn, vn, an), (pe, ve, ae)]
+
+
+def swing_fit():
+    """East swing as c + d t + a sin(wt) + b cos(wt) over all history; returns (w, coef, rms) or None."""
+    h = np.array(hist)
+    if h[-1, 0] - h[0, 0] < 6.0:
+        return None
+    t, e = h[:, 0], h[:, 2]; best = None
+    for w in np.linspace(0.08, 1.5, 285):
+        A = np.stack([np.ones_like(t), np.sin(w * t), np.cos(w * t)], 1)
+        c, *_ = np.linalg.lstsq(A, e, rcond=None)
+        rms = float(np.sqrt(np.mean((A @ c - e) ** 2)))
+        if best is None or rms < best[2]:
+            best = (float(w), c, rms)
+    return best
+
+
+SWING = swing_fit()
+if SWING: print('swing model w=%.3f rms=%.3f' % (SWING[0], SWING[2]))
+integ = np.zeros(2); landing = False; land_t = None
+s = api.status()
+while True:
+    a = s['aircraft'][0]; t = s['sim_time']
+    if s.get('verdict') or s['phase'] != 'flying' or a['state'] in ('crashed',):
+        print('END', t, s['phase'], s.get('verdict'), a['state']); break
+    if t >= UNTIL:
+        print('PAUSE', t); break
+    (pn, vn, an), (pe, ve, ae) = deck_est()
+    me = np.array([a['north'], a['east']]); mv = np.array([a['velocity_north'], a['velocity_east']])
+    pd = np.array([pn, pe]); vd = np.array([vn, ve]); ad = np.array([an, ae])
+    err = pd + vd * TAU - me; dist = float(np.hypot(*(pd - me)))
+    agl = a['agl_m']
+    blocks = [o for o in a.get('obstacles', []) if o['rises_to'] > max(0.3, a['height'] - 1.0) and o['distance'] < 8.0]
+    note = ''
+    if landing:
+        # land is running: watch it; abort back to tracking if the deck is leaving while still airborne
+        if a['state'] == 'landed' or a['arrived']:
+            note = 'landed'
+        elif dist > 1.7 and agl > 0.35:
+            landing = False; note = 'abort-land'
+    if not landing:
+        near = dist < 2.5
+        integ = np.clip(integ + KI * (pd - me) * DT, -1.5, 1.5) if near else integ * 0.0
+        v = vd + ad * TAU + KP * err + integ
+        sp = float(np.hypot(*v))
+        if sp > VMAX: v *= VMAX / sp
+        htgt = H_CRUISE if dist > 4.0 else H_ESCORT
+        closing = ve * ae < 0          # lateral speed shrinking: turnaround ahead
+        if near and closing and abs(ve) < 0.9: htgt = H_FINAL
+        up = float(np.clip(1.2 * (htgt - agl), -1.0, 1.5))
+        rel = float(np.hypot(*(mv - vd)))
+        if (ALLOW_LAND and dist < 0.6 and rel < 0.8 and agl < 1.1 and closing and abs(ve) < 0.35):
+            # touch down ahead of the deck's drift over the descent
+            r = api.command('land'); landing = True; land_t = t; note = 'LAND ' + json.dumps(r)[:80]
+        else:
+            api.command('velocity', north=float(v[0]), east=float(v[1]), up=up, seconds=1.0)
+    row = log.rec(s, note=note, dist=dist, vd=[float(vn), float(ve)], ad=[float(an), float(ae)], blocks=blocks[:3])
+    if note or round(t / DT) % 5 == 0:
+        print(f"t={t:6.2f} {a['state']:7s} me=({me[0]:6.2f},{me[1]:6.2f}) agl={agl:4.2f} v=({mv[0]:5.2f},{mv[1]:5.2f},{a['velocity_up']:5.2f}) "
+              f"deck=({pn:6.2f},{pe:6.2f}) vd=({vn:5.2f},{ve:5.2f}) ae={ae:5.2f} dist={dist:5.2f} {note} {blocks[:2] if blocks else ''}")
+    st = api.step(0.05 if (landing or dist < 1.0) else DT)
+    for ev in st.get('events', []): print('EVENT', ev)
+    s = api.status()
+    hist.append((s['sim_time'], *s['aircraft'][0]['goal']))
+    if note == 'landed': print('LANDED', s['sim_time'], s['aircraft'][0]['arrived'], s.get('verdict')); break
+f = swing_fit()
+if f: print('swing fit: w=%.3f T=%.1fs c=%s rms=%.3f' % (f[0], 2 * math.pi / f[0], np.round(f[1], 3), f[2]))

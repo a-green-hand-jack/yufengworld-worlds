@@ -1,0 +1,54 @@
+#!/usr/bin/env python3
+"""Top-down map from depth camera sweeps (telemetry frame). usage: scan.py [yaws...]"""
+import json, subprocess, sys, math
+import numpy as np
+
+def sh(*a):
+    return subprocess.run(a, capture_output=True, text=True).stdout
+
+def state():
+    return json.loads(sh('ht-role', 'aircraft'))
+
+def scan(yaws=(None,)):
+    st = state(); a = st['aircraft'][0]
+    n0, e0, hd = a['north'], a['east'], a['heading_deg']
+    pts = []
+    for y in yaws:
+        r = json.loads(sh('ht-role', 'camera', 'A1', '--depth', '/tmp/cam/s.npy'))
+        y = r.get('camera_yaw_deg', a.get('camera_yaw_deg', 0.0))
+        d = np.load('/tmp/cam/s.npy')[60:135]
+        d = np.where(d > 0.3, d, np.nan)
+        z = np.nanmedian(d, axis=0)
+        u = np.arange(d.shape[1])
+        x = z * (u - 320.0) / 320.0
+        br = math.radians(hd + y)
+        n = n0 + z * math.cos(br) - x * math.sin(br)
+        e = e0 + z * math.sin(br) + x * math.cos(br)
+        ok = np.isfinite(z)
+        pts.append(np.stack([n[ok], e[ok]], 1))
+    return a, st, np.concatenate(pts)
+
+def render(a, pts, nlo=None, nhi=None, elo=-10, ehi=10, cell=1.0):
+    n0, e0 = a['north'], a['east']
+    nlo = math.floor(n0 - 6) if nlo is None else nlo
+    nhi = math.floor(n0 + 34) if nhi is None else nhi
+    rows = []
+    for nn in range(int(nhi), int(nlo) - 1, -1):
+        line = ''
+        for ee in np.arange(elo, ehi, cell):
+            c = np.sum((pts[:, 0] >= nn) & (pts[:, 0] < nn + 1) & (pts[:, 1] >= ee) & (pts[:, 1] < ee + cell))
+            ch = '#' if c >= 4 else ('+' if c >= 1 else '.')
+            if nn <= n0 < nn + 1 and ee <= e0 < ee + cell: ch = 'A'
+            if nn <= 66 < nn + 1 and ee <= 0 < ee + cell: ch = 'G'
+            line += ch
+        rows.append('%3d %s' % (nn, line))
+    return '\n'.join(rows)
+
+if __name__ == '__main__':
+    yaws = (None,)
+    a, st, pts = scan(yaws)
+    np.save('/tmp/cam/pts.npy', pts)
+    print('t=%.1f N=%.2f E=%.2f H=%.2f agl=%.2f hdg=%.1f v=(%.2f,%.2f,%.2f) state=%s' % (st['sim_time'], a['north'], a['east'], a['height'], a['agl_m'], a['heading_deg'], a['velocity_north'], a['velocity_east'], a['velocity_up'], a['state']))
+    print('obst', ' '.join('%d:%.1f' % (o['bearing_deg'], o['distance']) for o in a['obstacles']))
+    print('    east -10 .. +10 (1 m cells)')
+    print(render(a, pts))

@@ -1,0 +1,4 @@
+import subprocess,json,datetime
+s=json.loads(subprocess.check_output(['ht-role','aircraft']))
+with open('/hutian/repo/flight-record/observations.jsonl','a') as f:f.write(json.dumps(s)+'\n')
+print(json.dumps(s))

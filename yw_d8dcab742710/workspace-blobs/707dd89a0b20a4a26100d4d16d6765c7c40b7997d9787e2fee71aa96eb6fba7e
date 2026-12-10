@@ -1,0 +1,18 @@
+"""Plot only accumulated stereo endpoint observations; unseen space is blank."""
+import pathlib,numpy as np
+from PIL import Image,ImageDraw
+root=pathlib.Path('/hutian/repo/flight')
+im=Image.new('RGB',(840,900),'white');draw=ImageDraw.Draw(im)
+def xy(n,e):return (int(420+e*28),int(870-n*14))
+for n in range(0,61,5):
+ draw.line([xy(n,-13),xy(n,13)],fill='#dddddd');draw.text(xy(n,-14),str(n),fill='black')
+for e in range(-12,13,2):
+ draw.line([xy(0,e),xy(60,e)],fill='#eeeeee');draw.text(xy(61,e),str(e),fill='black')
+colors=['#222222','#2266aa','#dd5522','#22aa66','#aa22aa','#888800']
+for k,p in enumerate(sorted((root/'observations').glob('*_points.npy'))):
+ a=np.load(p)
+ for n,e in a:
+  if np.isfinite(n+e) and -1<n<62 and abs(e)<15:
+   x,y=xy(n,e);draw.ellipse((x-2,y-2,x+2,y+2),fill=colors[k%len(colors)])
+ draw.text((5,10+k*15),p.stem,fill=colors[k%len(colors)])
+im.save(root/'observed_map.png')

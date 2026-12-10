@@ -1,0 +1,27 @@
+import json, math, subprocess, sys
+from pathlib import Path
+log=Path('flight_records/control.jsonl')
+mem=Path('flight_records/estimate.json')
+prev=json.loads(mem.read_text()) if mem.exists() else {'time':0.,'goal':[24.,-3.]}
+height=float(sys.argv[1]); count=int(sys.argv[2]); cap=float(sys.argv[3]); lead=float(sys.argv[4]) if len(sys.argv)>4 else 0.
+def call(args):
+ p=subprocess.run(['ht-role']+args,capture_output=True,text=True,check=True)
+ return json.loads(p.stdout)
+def record(kind,data):
+ with log.open('a') as f: f.write(json.dumps({'kind':kind,'data':data})+'\n')
+for i in range(count):
+ s=call(['aircraft']); record('observation',s)
+ if s['phase']!='flying': print(json.dumps(s)); break
+ a=s['aircraft'][0]; t=s['sim_time']; g=a['goal']; dt=t-prev['time']
+ vg=[(g[j]-prev['goal'][j])/dt for j in range(2)] if dt>0 else prev.get('vg',[.75,0])
+ prev={'time':t,'goal':g,'vg':vg}; mem.write_text(json.dumps(prev))
+ err=[g[0]-a['north'],g[1]-a['east']]
+ v=[vg[j]+.65*(err[j]+lead*vg[j]) for j in range(2)]
+ norm=math.hypot(*v)
+ if norm>cap: v=[x*cap/norm for x in v]
+ up=max(-.55,min(.7,.8*(height-a['height'])))
+ cmd=['fly','A1','velocity','--north',str(v[0]),'--east',str(v[1]),'--up',str(up),'--seconds','0.5','--step-seconds','0.5']
+ record('command',{'at':t,'args':cmd,'estimated_goal_velocity':vg})
+ r=call(cmd); record('response',r)
+ print(json.dumps({'time':t,'position':[a['north'],a['east'],a['height']],'goal':g,'vg':vg,'velocity':[a['velocity_north'],a['velocity_east'],a['velocity_up']],'command':[v[0],v[1],up],'response':r}))
+ if r.get('phase')!='flying': break

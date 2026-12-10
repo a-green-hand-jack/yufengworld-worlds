@@ -1,0 +1,155 @@
+import urllib.request
+import json
+import os
+import math
+import sys
+
+TOKEN = os.environ.get('HT_RESOURCE_TOKEN', '')
+BASE_URL = 'http://172.17.0.1:42345/r/airspace'
+
+def request_json(path, body=None):
+    data = None if body is None else json.dumps(body).encode('utf-8')
+    req = urllib.request.Request(BASE_URL + path, data=data, headers={
+        'Authorization': 'Bearer ' + TOKEN,
+        'Content-Type': 'application/json'
+    })
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    try:
+        with opener.open(req, timeout=30) as resp:
+            return json.loads(resp.read().decode('utf-8'))
+    except urllib.error.HTTPError as e:
+        body_err = e.read().decode('utf-8', 'replace')
+        print(f"HTTPError {e.code} on {path}: {body_err}", file=sys.stderr)
+        raise
+
+def get_status():
+    return request_json('/member/status')
+
+def command(aircraft, action, step_seconds=None, **kwargs):
+    payload = {'aircraft': aircraft, 'action': action}
+    if step_seconds is not None:
+        payload['step_seconds'] = step_seconds
+    payload.update(kwargs)
+    return request_json('/member/command', payload)
+
+def step(seconds=0.05):
+    return request_json('/member/step', {'seconds': seconds})
+
+def main():
+    st = get_status()
+    print("Initial status at run:")
+    print(f"sim_time: {st['sim_time']}, phase: {st['phase']}")
+    a = st['aircraft'][0]
+    print(f"A1: pos=({a['north']:.2f}, {a['east']:.2f}, {a['height']:.2f}), goal=({a['goal'][0]:.2f}, {a['goal'][1]:.2f}), state={a['state']}")
+
+    prev_goal = list(a['goal'])
+    prev_time = st['sim_time']
+    v_plat = [0.28, 0.0]  # Initial guess from status
+
+    landing_initiated = False
+    step_dt = 0.1
+
+    while True:
+        st = get_status()
+        sim_time = st['sim_time']
+        verdict = st.get('verdict')
+        phase = st.get('phase')
+        a = st['aircraft'][0]
+
+        # Check termination
+        if a.get('arrived', False):
+            print(f">>> SUCCESS: A1 has arrived at sim_time={sim_time:.2f}s!")
+            break
+        if verdict is not None:
+            print(f">>> Verdict recorded: {verdict} at sim_time={sim_time:.2f}s")
+            break
+        if phase != 'flying':
+            print(f">>> Phase changed to {phase} at sim_time={sim_time:.2f}s")
+            break
+        if sim_time > 88.0:
+            print(f">>> Approaching time limit (sim_time={sim_time:.2f}s)")
+            break
+
+        # Estimate platform velocity
+        curr_goal = list(a['goal'])
+        dt_est = sim_time - prev_time
+        if dt_est >= 0.05:
+            inst_v_plat_n = (curr_goal[0] - prev_goal[0]) / dt_est
+            inst_v_plat_e = (curr_goal[1] - prev_goal[1]) / dt_est
+            alpha = 0.5
+            v_plat[0] = alpha * inst_v_plat_n + (1 - alpha) * v_plat[0]
+            v_plat[1] = alpha * inst_v_plat_e + (1 - alpha) * v_plat[1]
+            prev_goal = curr_goal
+            prev_time = sim_time
+
+        v_plat_mag = math.hypot(v_plat[0], v_plat[1])
+
+        # Current aircraft metrics
+        pos_n = a['north']
+        pos_e = a['east']
+        height = a['height']
+        vn = a['velocity_north']
+        ve = a['velocity_east']
+        vu = a['velocity_up']
+        drone_speed = math.hypot(vn, ve, vu)
+
+        # Relative vector to platform
+        d_north = curr_goal[0] - pos_n
+        d_east = curr_goal[1] - pos_e
+        d_xy = math.hypot(d_north, d_east)
+
+        print(f"[t={sim_time:5.2f}s] pos=({pos_n:5.2f}, {pos_e:5.2f}, H={height:4.2f}) "
+              f"vel=({vn:4.2f}, {ve:4.2f}, {vu:4.2f}, spd={drone_speed:4.2f}) "
+              f"goal=({curr_goal[0]:5.2f}, {curr_goal[1]:5.2f}) d_xy={d_xy:4.2f}m "
+              f"v_plat=({v_plat[0]:4.2f}, {v_plat[1]:4.2f}, mag={v_plat_mag:4.2f}) state={a['state']}")
+
+        if landing_initiated:
+            # Landing command already active, step forward in fine increments
+            res = step(0.05)
+            events = res.get('events', [])
+            for ev in events:
+                print(f"EVENT at t={res.get('sim_time', sim_time):.2f}: {ev}")
+            continue
+
+        # Check if ready to land:
+        # Platform radius is 2.3m. Trigger when d_xy <= 1.0m, height <= 1.25m, and speed < 2.2 m/s
+        if d_xy <= 1.0 and height <= 1.25 and drone_speed < 2.2:
+            print(f">>> CRITERIA MET FOR SOFT LANDING! Issuing 'land' at t={sim_time:.2f}s (d_xy={d_xy:.2f}m, H={height:.2f}m, spd={drone_speed:.2f}m/s)")
+            landing_initiated = True
+            res = command('A1', 'land', step_seconds=0.05)
+            continue
+
+        # Determine target altitude, speed, and lead point
+        if d_xy > 5.0:
+            tgt_h = 2.5
+            tgt_speed = 3.5
+            tau_lead = 0.5
+            tgt_n = curr_goal[0] + v_plat[0] * tau_lead
+            tgt_e = curr_goal[1] + v_plat[1] * tau_lead
+        elif d_xy > 1.5:
+            # Transition altitude down to 1.1m (goto requires height >= 1.0)
+            tgt_h = max(1.1, 1.1 + (d_xy - 1.5) * (1.4 / 3.5))
+            tgt_speed = max(1.5, min(2.5, v_plat_mag + 0.6 * (d_xy - 1.0)))
+            tau_lead = 0.35
+            tgt_n = curr_goal[0] + v_plat[0] * tau_lead
+            tgt_e = curr_goal[1] + v_plat[1] * tau_lead
+        else:
+            # Terminal tracking at low altitude (1.05m)
+            tgt_h = 1.05
+            tgt_speed = max(0.8, min(1.8, v_plat_mag + 0.5 * d_xy))
+            tau_lead = 0.3
+            tgt_n = curr_goal[0] + v_plat[0] * tau_lead
+            tgt_e = curr_goal[1] + v_plat[1] * tau_lead
+
+        # Issue goto command
+        command('A1', 'goto', step_seconds=step_dt,
+                north=round(tgt_n, 3), east=round(tgt_e, 3),
+                height=round(tgt_h, 3), speed=round(tgt_speed, 3))
+
+    # Final check
+    final_st = get_status()
+    print("Final Flight Status:")
+    print(json.dumps(final_st, indent=2))
+
+if __name__ == '__main__':
+    main()

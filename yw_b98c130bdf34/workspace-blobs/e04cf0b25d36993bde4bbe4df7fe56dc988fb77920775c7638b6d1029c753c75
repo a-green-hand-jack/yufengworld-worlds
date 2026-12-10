@@ -1,0 +1,7 @@
+import json, subprocess, sys
+d = json.loads(subprocess.run(["ht-role", "aircraft"], capture_output=True, text=True).stdout)
+a = d["aircraft"][0]
+c = a.get("command") or {}
+print(f"t={d['sim_time']} N={a['north']} E={a['east']} H={a['height']} v=({a['velocity_north']},{a['velocity_east']},{a['velocity_up']}) "
+      f"hdg={a['heading_deg']} state={a['state']} cmd={c.get('action')}:{c.get('status')} dgoal={a['distance_to_goal']} "
+      f"contacts={a['contacts']} verdict={d['verdict']} phase={d['phase']}")

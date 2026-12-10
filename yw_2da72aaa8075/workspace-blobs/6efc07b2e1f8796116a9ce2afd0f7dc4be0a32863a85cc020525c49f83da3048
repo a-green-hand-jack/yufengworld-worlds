@@ -1,0 +1,5 @@
+import json, subprocess
+s=json.loads(subprocess.check_output(['ht-role','aircraft']))
+with open('flight-records/a2-observations.jsonl','a') as f: f.write(json.dumps(s)+'\n')
+a=s['aircraft'][0]
+print(json.dumps({k:s.get(k) for k in ['sim_time','step','phase','verdict']} | {k:a.get(k) for k in ['north','east','height','velocity_north','velocity_east','velocity_up','state','arrived','command','roll_deg','pitch_deg','heading_deg','agl_m','distance_to_goal','contacts','obstacles']}))

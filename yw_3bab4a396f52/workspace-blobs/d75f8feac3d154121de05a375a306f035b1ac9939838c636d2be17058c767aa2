@@ -1,0 +1,85 @@
+"""Closed-loop pure-pursuit velocity pilot for A1 (lockstep)."""
+import json, subprocess, sys, math
+import numpy as np
+
+DT = float(sys.argv[1]) if len(sys.argv) > 1 else 0.2
+LOG = open('/hutian/repo/flight/log.jsonl', 'a')
+
+def sh(*a):
+    return subprocess.run(a, capture_output=True, text=True).stdout
+
+def state():
+    return json.loads(sh('ht-role', 'aircraft'))
+
+gates = [((16.0, 4.2, 3.2), 24.0), ((34.0, -4.2, 4.8), -26.0), ((52.0, 4.2, 3.0), 22.0)]
+pts, slow = [(1.5, 0.3, 2.5)], []
+for c, h in gates:
+    d = np.array([math.cos(math.radians(h)), math.sin(math.radians(h)), 0.0])
+    c = np.array(c)
+    for k in (-4.0, -1.5, 0.0, 1.5, 3.0):
+        pts.append(tuple(c + k * d))
+    slow.append(c)
+pts += [(61.0, 1.0, 2.0), (64.0, 0.0, 1.2)]
+P = np.array(pts)
+seg = np.diff(P, axis=0)
+seglen = np.linalg.norm(seg, axis=1)
+cum = np.concatenate([[0], np.cumsum(seglen)])
+TOTAL = cum[-1]
+
+def at(s):
+    s = min(max(s, 0), TOTAL)
+    i = min(np.searchsorted(cum, s, side='right') - 1, len(seg) - 1)
+    return P[i] + seg[i] * (s - cum[i]) / seglen[i]
+
+def project(p, s_prev):
+    best, bs = 1e9, s_prev
+    for i in range(len(seg)):
+        if cum[i + 1] < s_prev - 1.0 or cum[i] > s_prev + 6.0:
+            continue
+        t = np.clip(np.dot(p - P[i], seg[i]) / seglen[i] ** 2, 0, 1)
+        q = P[i] + t * seg[i]
+        dd = np.linalg.norm(p - q)
+        if dd < best:
+            best, bs = dd, cum[i] + t * seglen[i]
+    return max(bs, s_prev)
+
+s = 0.0
+while True:
+    st = state()
+    a = st['aircraft'][0]
+    if st.get('verdict') or st.get('phase') != 'flying':
+        print('END', st.get('phase'), st.get('verdict')); break
+    p = np.array([a['north'], a['east'], a['height']])
+    v = np.array([a['velocity_north'], a['velocity_east'], a['velocity_up']])
+    if a['contacts']:
+        print('CONTACT', a['contacts'])
+    s = project(p, s)
+    q = at(s)
+    rem = TOTAL - s
+    if rem < 0.4 and np.linalg.norm(p[:2] - P[-1][:2]) < 0.6:
+        out = sh('ht-role', 'fly', 'A1', 'land', '--step-seconds', '1.0')
+        print('LAND', out)
+        for _ in range(12):
+            st = state(); a = st['aircraft'][0]
+            print(st['sim_time'], a['state'], a['north'], a['east'], a['height'], a['arrived'], st.get('verdict'))
+            if st.get('verdict') or a['arrived']:
+                break
+            sh('ht-role', 'step', '--seconds', '1.0')
+        break
+    dg = min(np.linalg.norm(p - g) for g in slow)
+    spd = 4.5 if dg > 6 else 3.0
+    spd = min(spd, 0.9 * rem + 0.3)
+    L = 1.2
+    T = at(s + L)
+    dirv = T - p
+    vc = spd * dirv / max(np.linalg.norm(dirv), 1e-3)
+    vc += 1.2 * (q - p) * np.array([1, 1, 1.0])
+    n = np.linalg.norm(vc)
+    if n > 5.5:
+        vc *= 5.5 / n
+    rec = dict(t=st['sim_time'], p=p.round(2).tolist(), v=v.tolist(), s=round(s, 2), q=q.round(2).tolist(), vc=vc.round(2).tolist(),
+               roll=a['roll_deg'], pitch=a['pitch_deg'], contacts=a['contacts'], up=a['clearance_up_m'], down=a['clearance_down_m'])
+    LOG.write(json.dumps(rec) + '\n'); LOG.flush()
+    print(rec['t'], rec['p'], 'err', round(float(np.linalg.norm(q - p)), 2), 's', rec['s'], 'vc', rec['vc'], 'v', v.tolist(), flush=True)
+    sh('ht-role', 'fly', 'A1', 'velocity', '--north', f'{vc[0]:.2f}', '--east', f'{vc[1]:.2f}', '--up', f'{vc[2]:.2f}',
+       '--seconds', '1.0', '--step-seconds', str(DT))

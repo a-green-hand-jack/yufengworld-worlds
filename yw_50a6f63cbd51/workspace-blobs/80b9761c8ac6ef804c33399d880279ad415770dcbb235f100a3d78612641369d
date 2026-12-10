@@ -1,0 +1,112 @@
+"""Online depth mapping and PX4 position guidance; no obstacle coordinates supplied."""
+import sys, json, time, math, heapq, pathlib, traceback
+sys.path.append('/opt/hutian/venv/lib/python3.12/site-packages')
+from yufengworld.role_cli import _ask, _ask_raw
+import numpy as np
+ROOT=pathlib.Path('/hutian/repo'); OUT=ROOT/'flight-record';OUT.mkdir(exist_ok=True)
+log=open(OUT/'telemetry.jsonl','a',buffering=1)
+def ask(p,b=None):return json.loads(_ask(p,b)[0])
+def cmd(action,**kw):
+ r=ask('/member/command',dict(aircraft='A1',action=action,**kw));log.write(json.dumps({'command':action,'args':kw,'reply':r})+'\n');return r
+RES=.5; ORG=np.array([-8.,-20.]); SH=(149,81); hits=np.zeros(SH,dtype=np.int32)
+def ij(p):return tuple(np.clip(np.rint((np.array(p)-ORG)/RES).astype(int),[0,0],np.array(SH)-1))
+def xy(i):return ORG+np.array(i)*RES
+
+def mapping(a,d):
+ # Camera optical right/down/forward to body forward/right/down; Euler to NED.
+ rr,pp,yy=np.radians([a['roll_deg'],a['pitch_deg'],a['heading_deg']]);cr,sr=np.cos(rr),np.sin(rr);cp,sp=np.cos(pp),np.sin(pp);cy,sy=np.cos(yy),np.sin(yy)
+ R=np.array([[cy*cp,cy*sp*sr-sy*cr,cy*sp*cr+sy*sr],[sy*cp,sy*sp*sr+cy*cr,sy*sp*cr-cy*sr],[-sp,cp*sr,cp*cr]])
+ gp,gy=np.radians([a['camera_pitch_deg'],a['camera_yaw_deg']]);cg,sg=np.cos(gy),np.sin(gy);ct,st=np.cos(gp),np.sin(gp)
+ G=np.array([[cg*ct,-sg,cg*st],[sg*ct,cg,sg*st],[-st,0,ct]])
+ vv,uu=np.meshgrid(np.arange(25,320,12),np.arange(4,637,5),indexing='ij'); z=d[vv,uu]
+ v=np.stack([z,z*(uu-320)/320,z*(vv-180)/320],axis=-1)
+ b=v@G.T+np.array([.25,0,.05]); w=b@R.T; h=a['height']-w[:,:,2]
+ good=(z>1)&(z<38)&(h>1.4)&(h<12)
+ ne=w[:,:,:2]+np.array([a['north'],a['east']]); q=np.rint((ne[good]-ORG)/RES).astype(int)
+ q=q[(q[:,0]>=0)&(q[:,0]<SH[0])&(q[:,1]>=0)&(q[:,1]<SH[1])]
+ frame=np.zeros(SH,int);np.add.at(frame,(q[:,0],q[:,1]),1);hits[frame>=3]+=1
+ np.save(OUT/'map_hits.npy',hits)
+
+def occupied():
+ raw=hits>=2;b=np.zeros(SH,bool)
+ # 2.0m nominal clearance from observed surfaces.
+ for dn in range(-4,5):
+  for de in range(-4,5):
+   if dn*dn+de*de<=16:
+    n0=max(0,dn);n1=min(SH[0],SH[0]+dn);e0=max(0,de);e1=min(SH[1],SH[1]+de)
+    b[n0:n1,e0:e1]|=raw[n0-dn:n1-dn,e0-de:e1-de]
+ return b
+
+def plan(p,b):
+ start=ij(p); goal=ij([56,0]);b[start]=False
+ todo=[(0,0,start)];cost={start:0};prev={};dirs=[(a,c) for a in [-1,0,1] for c in [-1,0,1] if a or c]
+ while todo:
+  _,g,u=heapq.heappop(todo)
+  if g>cost[u]+1e-6:continue
+  if u==goal:
+   path=[u]
+   while u!=start:u=prev[u];path.append(u)
+   return list(reversed(path))
+  for dn,de in dirs:
+   v=(u[0]+dn,u[1]+de)
+   if not (0<=v[0]<SH[0] and 0<=v[1]<SH[1]) or b[v]:continue
+   if dn and de and (b[u[0]+dn,u[1]] or b[u[0],u[1]+de]):continue
+   ng=g+math.hypot(dn,de)
+   if ng<cost.get(v,1e9):
+    cost[v]=ng;prev[v]=u;heapq.heappush(todo,(ng+math.hypot(v[0]-goal[0],v[1]-goal[1]),ng,v))
+ return []
+
+def visible(p,q,b):
+ for t in np.linspace(0,1,max(3,int(np.linalg.norm(q-p)/.15))):
+  if b[ij(p+(q-p)*t)]:return False
+ return True
+
+def report(s,a,stage):
+ verdict=s.get('verdict');(OUT/'latest.json').write_text(json.dumps(s,indent=2))
+ (ROOT/'FLIGHT_SUMMARY.md').write_text('# A1 飞行记录\n\n在线记录；最终结果以环境 verdict 为准。\n\n'+f"阶段：{stage}；仿真时间 {s.get('sim_time')} s；位置 ({a['north']}, {a['east']}, {a['height']}) m；到目标 {a['distance_to_goal']} m；状态 {a['state']}；环境裁决：{json.dumps(verdict,ensure_ascii=False)}。\n\n"+'实际观测与指令保存在 `flight-record/telemetry.jsonl`，初始/设置后参数在 `flight-record/params*.json`。避障通过带姿态补偿的双目深度点云实时建图，0.5 m 网格、2 m 障碍膨胀与 A* 路径规划；根据新观测重规划。高度目标 5 m，水平指令上限 4 m/s，转弯与着陆前减速。未使用隐藏地图。雷达与深度均保存在传感器记录中。\n')
+
+def main():
+ brief=ask('/member/brief');(OUT/'brief.json').write_text(json.dumps(brief,indent=2))
+ old=ask('/member/params/A1');(OUT/'params-before.json').write_text(json.dumps(old,indent=2))
+ new=ask('/member/params',{'aircraft':'A1','params':{'MPC_THR_HOVER':.4545,'MPC_XY_VEL_MAX':6.,'MPC_XY_P':1.2,'MPC_XY_VEL_P_ACC':2.8,'MPC_XY_VEL_I_ACC':1.0}});(OUT/'params-after.json').write_text(json.dumps(new,indent=2))
+ ask('/member/gimbal',{'aircraft':'A1','pitch_deg':0,'yaw_deg':0})
+ stage='preflight';cycles=0;land=False;lastprint=-100;lasttarget=None
+ while True:
+  began=time.monotonic();s=ask('/member/status');a=s['aircraft'][0];log.write(json.dumps({'status':s})+'\n');report(s,a,stage)
+  if s.get('verdict') is not None or a.get('arrived') or s.get('phase') not in ['flying','ready']:
+   print('HUTIAN_WAKE: Flight terminal '+json.dumps(s),flush=True);break
+  if land:
+   time.sleep(.2);continue
+  raw,_,hdr=_ask_raw('/member/camera/A1.depth');d=np.frombuffer(raw,dtype='<f4').reshape(int(hdr['x-depth-height']),int(hdr['x-depth-width']))
+  mapping(a,d)
+  if cycles%10==0:np.save(OUT/f'depth-{cycles:04d}.npy',d)
+  cycles+=1
+  if stage=='preflight':
+   if cycles>=3:cmd('takeoff',height=5);stage='climb'
+  elif stage=='climb':
+   if a['height']>4.2:stage='navigate'
+  else:
+   p=np.array([a['north'],a['east']]);b=occupied();path=plan(p,b)
+   if a['distance_to_goal']<.8 and math.hypot(a['velocity_north'],a['velocity_east'])<.65:
+    cmd('land');land=True;stage='landing'
+   elif path:
+    target=xy(path[min(1,len(path)-1)])
+    for node in path[1:]:
+     q=xy(node)
+     if np.linalg.norm(q-p)>4.5 or not visible(p,q,b):break
+     target=q
+    speed=min(4.,max(.6,np.linalg.norm(target-p)*.9))
+    cmd('goto',north=float(target[0]),east=float(target[1]),height=5.,speed=float(speed));lasttarget=target.tolist()
+   else:
+    cmd('hover');stage='no-path'
+  if s['sim_time']-lastprint>3:
+   print(json.dumps({'time':s['sim_time'],'stage':stage,'pos':[a['north'],a['east'],a['height']],'target':lasttarget,'speed':math.hypot(a['velocity_north'],a['velocity_east']),'occupied':int((hits>=2).sum())}),flush=True);lastprint=s['sim_time']
+  # Sensor/control cadence, not job-status polling.
+  time.sleep(max(0,.25-(time.monotonic()-began)))
+if __name__=='__main__':
+ try:main()
+ except Exception:
+  traceback.print_exc()
+  try:cmd('hover')
+  except Exception:pass
+  print('HUTIAN_WAKE: guidance exception',flush=True)

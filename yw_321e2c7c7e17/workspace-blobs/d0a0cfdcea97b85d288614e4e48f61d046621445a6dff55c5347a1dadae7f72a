@@ -1,0 +1,68 @@
+"""Minimal client for the airspace gateway (same routes as `ht-role`)."""
+import json
+import os
+import subprocess
+import urllib.request
+
+import numpy as np
+
+_URL = None
+_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+
+def _base():
+    global _URL
+    if _URL is None:
+        _URL = subprocess.check_output(['ht-resource', 'url', 'airspace'], text=True).strip().rstrip('/')
+    return _URL
+
+
+def _ask(path, body=None, timeout=120):
+    request = urllib.request.Request(
+        _base() + path, data=None if body is None else json.dumps(body).encode(),
+        headers={'Authorization': 'Bearer ' + os.environ.get('HT_RESOURCE_TOKEN', ''),
+                 'Content-Type': 'application/json'})
+    with _OPENER.open(request, timeout=timeout) as answer:
+        return answer.read(), {k.lower(): v for k, v in answer.headers.items()}
+
+
+def brief():
+    return json.loads(_ask('/member/brief')[0])
+
+
+def status(name='A1'):
+    found = json.loads(_ask('/member/status')[0])
+    craft = [row for row in found['aircraft'] if row['aircraft'] == name][0]
+    return found, craft
+
+
+def command(name, action, **fields):
+    body = {'aircraft': name, 'action': action}
+    body.update({k: v for k, v in fields.items() if v is not None})
+    return json.loads(_ask('/member/command', body)[0])
+
+
+def step(seconds):
+    return json.loads(_ask('/member/step', {'seconds': seconds})[0])
+
+
+def gimbal(name, pitch_deg=None, yaw_deg=None):
+    body = {'aircraft': name}
+    if pitch_deg is not None:
+        body['pitch_deg'] = pitch_deg
+    if yaw_deg is not None:
+        body['yaw_deg'] = yaw_deg
+    return json.loads(_ask('/member/gimbal', body)[0])
+
+
+def depth(name='A1'):
+    raw, headers = _ask(f'/member/camera/{name}.depth')
+    width = int(headers.get('x-depth-width', '0') or 0)
+    height = int(headers.get('x-depth-height', '0') or 0)
+    return np.frombuffer(raw, dtype='<f4').reshape(height, width), float(headers.get('x-sim-time', 'nan'))
+
+
+def jpeg(name, path):
+    raw, _ = _ask(f'/member/camera/{name}.jpg')
+    with open(path, 'wb') as handle:
+        handle.write(raw)

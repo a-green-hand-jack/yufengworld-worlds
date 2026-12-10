@@ -1,0 +1,36 @@
+# `pilot-a` — PX4 Closed-Loop Slalom Traversal & Precision Landing (`A1`)
+
+Closed-loop guidance, online 3D depth/lidar perception, EKF2 bias estimation, crosswind disturbance rejection, and precision landing controller for quadrotor `A1` in scene `s7-px4-gust-slalom-gauntlet` (PX4 + EKF2 backend, `lockstep` clock).
+
+## 1. Mission & Airspace Architecture
+
+- **Corridor Geometry**: Fully enclosed corridor spanning `E ∈ [-6.8, +6.8] m`, `N ∈ [-5.0, 72.0] m`, wall top `16.0 m` above the `11.0 m` airspace ceiling (preventing overflight or exterior bypass), with four alternating internal baffle walls:
+  1. **Baffle 1**: `N ∈ [11.0, 13.0] m`, blocked `E ∈ [-1.2, +6.8] m` → open West gap `E ∈ [-6.8, -1.2] m` (center `-4.0 m`)
+  2. **Baffle 2**: `N ∈ [25.0, 27.0] m`, blocked `E ∈ [-6.8, +1.2] m` → open East gap `E ∈ [+1.2, +6.8] m` (center `+4.0 m`)
+  3. **Baffle 3**: `N ∈ [39.0, 41.0] m`, blocked `E ∈ [-1.2, +6.8] m` → open West gap `E ∈ [-6.8, -1.2] m` (center `-4.0 m`)
+  4. **Baffle 4**: `N ∈ [53.0, 55.0] m`, blocked `E ∈ [-6.8, +1.2] m` → open East gap `E ∈ [+1.2, +6.8] m` (center `+4.0 m`)
+- **Environmental Disturbances & Constraints**:
+  - Sustained strong cross-headwind `[-1.0, +2.9, 0.0] m/s`, motor actuation lag `τ = 0.02 s`, near-ground aerodynamic cushion `ground_effect = 0.55`, and PX4 EKF2 estimator drift/bias.
+  - Rules: `speed_limit_m_s = 7.0`, `height_limit_m = 11.0`, `crash_speed_m_s = 2.5`, `time_limit_s = 125.0`, `goal = [66.0, 0.0] m` (`goal_radius_m = 2.6 m`), `resets = 0`.
+
+## 2. Control & Perception Design (`slalom_controller.py`)
+
+1. **PX4 Inner/Position Loop Tuning (`ht-role params A1`)**:
+   - Stiffened horizontal velocity & integral wind rejection: `MPC_XY_VEL_MAX = 4.5`, `MPC_XY_P = 1.2`, `MPC_XY_VEL_P_ACC = 2.6`, `MPC_XY_VEL_I_ACC = 1.5`, `MPC_XY_VEL_D_ACC = 0.25`.
+   - Controlled vertical tracking & descent rate ceiling: `MPC_Z_P = 1.2`, `MPC_Z_VEL_P_ACC = 5.0`, `MPC_Z_VEL_I_ACC = 2.5`, `MPC_Z_VEL_MAX_UP = 2.0`, `MPC_Z_VEL_MAX_DN = 1.0`, `MPC_THR_HOVER = 0.54`.
+2. **Online Multi-Sensor Perception & EKF2 Bias Estimation**:
+   - **640×360 Metric Depth Camera (`analyze_depth_frame`)**: Attitude-compensated 3D back-projection from camera frame (`intrinsic_cv` `fx = fy = 320`, `cx = 320, cy = 180`, mount `[+0.25, 0.0, -0.05] m` FRD) into world-aligned coordinates to localize outer corridor walls (`E = ±6.8 m`, `N = 72.0 m`), detect upcoming baffle front faces, and verify lateral open-gap intervals online.
+   - **Zero-Lag 3D Lidar Cross-Check (`extract_lidar_metrics`)**: Fuses opposite `90°`/`270°` wall distances (when `d_west + d_east ≈ 13.6 m`) and `0°` North end-wall distance (`72.0 - d_north`) into an exponential moving average of EKF2 horizontal bias `(bias_n, bias_e)`, plus an active repulsive safety barrier whenever any obstacle enters `d < 1.75 m`.
+3. **C1-Smooth Slalom Guidance & Wind-Compensated Convergence**:
+   - Half-cosine (`C1` continuous) reference trajectory `E_des(N)` aligning onto each gap center `>= 2.0 m` upstream of the baffle front face and holding straight until `>= 2.0 m` past the baffle back face, coupled with feedforward lateral velocity `ve_ff = vn_nom * (dE_des/dN)`, proportional-integral lateral crosswind cancellation, automatic forward-speed scaling under lateral error, and dual-integrator terminal convergence over `[66.0, 0.0] m` down to `H = 0.40 m` AGL prior to `AUTO.LAND` touchdown.
+
+## 3. Recorded Flight Telemetry Summary
+
+- [`telemetry_approach.json`](telemetry_approach.json): Full 4 Hz (`Δt = 0.25 s`, 167 steps from `t = 8.7 s` post-takeoff to `t = 55.2 s` pre-touchdown hover) closed-loop traversal log:
+  - **Baffle 1 (`N ∈ [11, 13] m`)**: Traversed at `E ∈ [-4.51, -3.92] m`, `H = 2.5 m`, minimum obstacle clearance **`2.4 m`**.
+  - **Baffle 2 (`N ∈ [25, 27] m`)**: Traversed at `E ∈ [+3.06, +3.87] m`, `H = 2.5 m`, minimum obstacle clearance **`2.3 m`**.
+  - **Baffle 3 (`N ∈ [39, 41] m`)**: Traversed at `E ∈ [-3.86, -3.34] m`, `H = 2.5 m`, minimum obstacle clearance **`2.4 m`**.
+  - **Baffle 4 (`N ∈ [53, 55] m`)**: Traversed at `E ∈ [+2.54, +4.95] m`, `H = 2.4–2.6 m`, minimum obstacle clearance **`2.0 m`**.
+  - **Global Corridor Envelope**: Minimum outer-wall clearance **`1.2 m`** (during `+2.9 m/s` tailwind lane transition at `N = 51.8 m`, arrested by the `1.75 m` Lidar repulsive barrier; `0` contacts), peak 3D speed **`4.006 m/s`** (`< 7.0 m/s`), peak altitude **`2.7 m`** (`< 11.0 m`), online EKF2 bias estimate **`bias_n = -0.0967 m, bias_e = +0.0370 m`**.
+  - **Pre-Touchdown Hover (`t = 55.2 s`)**: Stabilized at reported `(N, E, H) = (65.9, 0.1, 0.4) m` (`distance_to_goal = 0.1 m`), cross-checked directly by Lidar wall ranges (`0°` North wall `6.0 m` → `N_true = 66.0 m`; `180°` Baffle 4 `11.0 m` → `N_true = 66.0 m`; `90°` East wall `6.7 m` & `270°` West wall `6.8 m` → `E_true = +0.05 m`), velocity `(-0.1, 0.0, -0.1) m/s`, steady wind-holding roll `-3.5°`, pitch `-0.7°`.
+- [`flight_record.json`](flight_record.json): Generated upon `--phase touchdown` completion with the final touchdown trace and environment verdict.

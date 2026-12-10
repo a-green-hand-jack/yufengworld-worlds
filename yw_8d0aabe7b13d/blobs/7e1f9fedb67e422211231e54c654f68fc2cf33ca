@@ -1,0 +1,479 @@
+#!/usr/bin/env python3
+"""Closed-loop corridor flight controller and sensor verifier for A1 (PX4 lockstep)."""
+
+from __future__ import annotations
+
+import json
+import math
+import subprocess
+import sys
+import time
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+
+
+OBSTACLES = [
+    {"name": "west_wall",  "north": [-10.0, 58.0], "east": [-37.2, -9.2], "bottom": 0.0, "top": 16.0},
+    {"name": "east_wall",  "north": [-10.0, 58.0], "east": [9.2, 37.2],   "bottom": 0.0, "top": 16.0},
+    {"name": "south_wall", "north": [-10.0, -6.0], "east": [-10.0, 10.0], "bottom": 0.0, "top": 16.0},
+    {"name": "north_wall", "north": [54.0, 58.0],  "east": [-10.0, 10.0], "bottom": 0.0, "top": 16.0},
+    {"name": "pillar_1",   "north": [10.6, 13.4],  "east": [-3.0, 3.0],   "bottom": 0.0, "top": 16.0},
+    {"name": "choke_west", "north": [22.8, 25.2],  "east": [-9.2, -3.0],  "bottom": 0.0, "top": 16.0},
+    {"name": "choke_east", "north": [22.8, 25.2],  "east": [3.0, 9.2],    "bottom": 0.0, "top": 16.0},
+    {"name": "pillar_2",   "north": [34.6, 37.4],  "east": [-3.0, 3.0],   "bottom": 0.0, "top": 16.0},
+]
+
+GOAL = np.array([48.0, 0.0], dtype=float)
+GOAL_RADIUS_M = 2.6
+SPEED_LIMIT_M_S = 7.0
+HEIGHT_LIMIT_M = 11.0
+TIME_LIMIT_S = 52.0
+
+
+def run_json(cmd: list[str]) -> dict[str, Any]:
+    res = subprocess.run(cmd, capture_output=True, text=True, check=True)
+    return json.loads(res.stdout)
+
+
+def get_aircraft_state() -> dict[str, Any]:
+    return run_json(["ht-role", "aircraft"])
+
+
+def fly_cmd(args: list[str]) -> dict[str, Any]:
+    return run_json(["ht-role", "fly", "A1", *args])
+
+
+def step_sim(seconds: float) -> dict[str, Any]:
+    return run_json(["ht-role", "step", "--seconds", f"{seconds:.3f}"])
+
+
+def capture_camera(tag: str, out_dir: Path) -> dict[str, Any]:
+    out_dir.mkdir(parents=True, exist_ok=True)
+    rgb_path = out_dir / f"{tag}.jpg"
+    depth_path = out_dir / f"{tag}.npy"
+    info = run_json([
+        "ht-role", "camera", "A1",
+        "--pitch", "0", "--yaw", "0",
+        "--output", str(rgb_path),
+        "--depth", str(depth_path),
+    ])
+    depth = np.load(depth_path)
+    # Analyze forward-facing central band (middle third vertically, left/center/right sectors)
+    h, w = depth.shape
+    band = depth[h // 3 : 2 * h // 3, :]
+    sectors = {}
+    for name, c0, c1 in [("left", 0, w // 3), ("center", w // 3, 2 * w // 3), ("right", 2 * w // 3, w)]:
+        patch = band[:, c0:c1]
+        valid = patch[patch > 0.2]
+        if valid.size > 0:
+            sectors[name] = {
+                "p10_m": round(float(np.percentile(valid, 10)), 2),
+                "median_m": round(float(np.median(valid)), 2),
+                "min_m": round(float(np.min(valid)), 2),
+            }
+        else:
+            sectors[name] = {"p10_m": None, "median_m": None, "min_m": None}
+    info["depth_sectors"] = sectors
+    return info
+
+
+def point_to_box(n: float, e: float, obs: dict[str, Any]) -> tuple[float, np.ndarray]:
+    """Return (distance, outward_unit_vector_from_box_to_point)."""
+    cn = min(max(n, obs["north"][0]), obs["north"][1])
+    ce = min(max(e, obs["east"][0]), obs["east"][1])
+    dn = n - cn
+    de = e - ce
+    dist = math.hypot(dn, de)
+    if dist > 1e-6:
+        return dist, np.array([dn / dist, de / dist], dtype=float)
+    return 0.0, np.array([0.0, 0.0], dtype=float)
+
+
+def min_obstacle_clearance(n: float, e: float) -> tuple[float, str, np.ndarray]:
+    best_d = 1e9
+    best_name = ""
+    best_vec = np.zeros(2, dtype=float)
+    for obs in OBSTACLES:
+        d, vec = point_to_box(n, e, obs)
+        if d < best_d:
+            best_d = d
+            best_name = obs["name"]
+            best_vec = vec
+    return best_d, best_name, best_vec
+
+
+def build_corridor_path(sigma_pts: int = 28) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Build C-infinity smooth S-curve corridor centerline (East of Pillar 1 -> Throat -> West of Pillar 2 -> Goal)."""
+    wps = [
+        (0.0, 0.0),
+        (5.0, 6.1),
+        (18.0, 6.1),
+        (19.5, 0.0),
+        (28.5, 0.0),
+        (30.0, -6.1),
+        (43.0, -6.1),
+        (48.0, 0.0),
+    ]
+    raw = []
+    for i in range(len(wps) - 1):
+        p0 = np.array(wps[i], dtype=float)
+        p1 = np.array(wps[i + 1], dtype=float)
+        dist = float(np.hypot(*(p1 - p0)))
+        m = max(2, int(round(dist / 0.1)))
+        for j in range(m):
+            raw.append(p0 + (p1 - p0) * (j / m))
+    raw.append(np.array(wps[-1], dtype=float))
+    pts = np.array(raw, dtype=float)
+
+    # Gaussian smoothing
+    r = int(3 * sigma_pts)
+    k = np.exp(-0.5 * (np.arange(-r, r + 1) / float(sigma_pts)) ** 2)
+    k /= k.sum()
+    padded = np.vstack([np.repeat(pts[:1], r, axis=0), pts, np.repeat(pts[-1:], r, axis=0)])
+    smooth = np.column_stack([
+        np.convolve(padded[:, 0], k, mode="valid"),
+        np.convolve(padded[:, 1], k, mode="valid"),
+    ])
+    smooth[0] = pts[0]
+    smooth[-1] = pts[-1]
+
+    # Resample to uniform arc length ds = 0.1 m
+    diffs = np.diff(smooth, axis=0)
+    ds = np.hypot(diffs[:, 0], diffs[:, 1])
+    s_cum = np.concatenate([[0.0], np.cumsum(ds)])
+    total_len = float(s_cum[-1])
+    s_uniform = np.linspace(0.0, total_len, int(round(total_len / 0.1)) + 1)
+    n_u = np.interp(s_uniform, s_cum, smooth[:, 0])
+    e_u = np.interp(s_uniform, s_cum, smooth[:, 1])
+    path = np.column_stack([n_u, e_u])
+
+    # Compute curvature at every point
+    d1 = np.gradient(path, s_uniform, axis=0)
+    d2 = np.gradient(d1, s_uniform, axis=0)
+    denom = (d1[:, 0] ** 2 + d1[:, 1] ** 2) ** 1.5
+    kappa = np.abs(d1[:, 0] * d2[:, 1] - d1[:, 1] * d2[:, 0]) / np.maximum(denom, 1e-6)
+    return path, s_uniform, kappa
+
+
+@dataclass
+class ControllerState:
+    path: np.ndarray
+    s_arr: np.ndarray
+    kappa: np.ndarray
+    idx_near: int = 0
+    i_ct: np.ndarray = field(default_factory=lambda: np.zeros(2, dtype=float))
+    i_goal: np.ndarray = field(default_factory=lambda: np.zeros(2, dtype=float))
+    cruise_h: float = 3.0
+    v_cruise: float = 4.2
+    a_lat_max: float = 2.8
+    lookahead_m: float = 2.5
+
+    def compute_velocity(
+        self,
+        n: float,
+        e: float,
+        h: float,
+        vn_meas: float,
+        ve_meas: float,
+        vu_meas: float,
+        dt: float,
+        target_h: float | None = None,
+        terminal_mode: bool = False,
+    ) -> tuple[float, float, float, dict[str, Any]]:
+        pos = np.array([n, e], dtype=float)
+        if target_h is None:
+            target_h = self.cruise_h
+
+        # Advance nearest index monotonically within a forward window
+        hi = min(len(self.path), self.idx_near + 80)
+        lo = max(0, self.idx_near - 5)
+        seg = self.path[lo:hi]
+        dists = np.hypot(seg[:, 0] - n, seg[:, 1] - e)
+        self.idx_near = lo + int(np.argmin(dists))
+
+        s_rem = float(self.s_arr[-1] - self.s_arr[self.idx_near])
+        dist_goal = float(np.hypot(GOAL[0] - n, GOAL[1] - e))
+
+        if terminal_mode or (s_rem < 1.5 and dist_goal < 2.2):
+            e_goal = GOAL - pos
+            # Integrate goal position error to eliminate crosswind offset completely
+            self.i_goal = np.clip(self.i_goal + e_goal * dt, -1.5, 1.5)
+            v_xy = 1.15 * e_goal + 0.45 * self.i_goal
+            sp = float(np.hypot(v_xy[0], v_xy[1]))
+            if sp > 1.8:
+                v_xy = v_xy * (1.8 / sp)
+            mode = "terminal_hold"
+            ct_err = float(np.hypot(e_goal[0], e_goal[1]))
+        else:
+            # Lookahead carrot
+            look_steps = max(5, int(round(self.lookahead_m / 0.1)))
+            idx_look = min(len(self.path) - 1, self.idx_near + look_steps)
+            p_look = self.path[idx_look]
+            p_near = self.path[self.idx_near]
+
+            # Cross-track error vector (from current pos to nearest point on path)
+            e_ct = p_near - pos
+            ct_err = float(np.hypot(e_ct[0], e_ct[1]))
+            self.i_ct = np.clip(self.i_ct + e_ct * dt, -1.2, 1.2)
+
+            # Curvature-aware speed limit looking 3.5 m ahead
+            k_win = self.kappa[self.idx_near : min(len(self.kappa), self.idx_near + 35)]
+            k_max = float(np.max(k_win)) if k_win.size > 0 else 0.0
+            v_curve = math.sqrt(self.a_lat_max / max(k_max, 1e-4))
+            # Smooth terminal deceleration into goal
+            v_goal = math.sqrt(2.0 * 1.1 * max(s_rem, 0.05))
+            v_target = min(self.v_cruise, v_curve, max(0.5, v_goal))
+
+            vec_look = p_look - pos
+            d_look = float(np.hypot(vec_look[0], vec_look[1]))
+            u_look = vec_look / max(d_look, 1e-6)
+            v_xy = v_target * u_look + 0.65 * e_ct + 0.35 * self.i_ct
+            mode = "corridor_track"
+
+        # Obstacle safety barrier (backup shield if clearance ever drops below 1.8 m)
+        min_d, obs_name, out_vec = min_obstacle_clearance(n, e)
+        if min_d < 1.8:
+            rep_mag = 2.2 * (1.8 - min_d)
+            v_xy = v_xy + rep_mag * out_vec
+            if min_d < 1.3:
+                inward = float(np.dot(v_xy, -out_vec))
+                if inward > 0.0:
+                    v_xy = v_xy + inward * out_vec
+
+        # Altitude control
+        vu = float(np.clip(1.2 * (target_h - h), -1.0, 1.8))
+
+        # Global speed cap (well below 7.0 m/s limit)
+        v_meas_3d = math.sqrt(vn_meas ** 2 + ve_meas ** 2 + vu_meas ** 2)
+        v_cap = 4.6 if v_meas_3d < 5.0 else 3.5
+        v_cmd_3d = math.sqrt(v_xy[0] ** 2 + v_xy[1] ** 2 + vu ** 2)
+        if v_cmd_3d > v_cap:
+            scale = v_cap / v_cmd_3d
+            v_xy = v_xy * scale
+            vu *= scale
+
+        diag = {
+            "mode": mode,
+            "s_rem": round(s_rem, 2),
+            "dist_goal": round(dist_goal, 2),
+            "ct_err": round(ct_err, 3),
+            "min_clear_m": round(min_d, 3),
+            "nearest_obs": obs_name,
+            "v_meas_3d": round(v_meas_3d, 3),
+        }
+        return float(v_xy[0]), float(v_xy[1]), float(vu), diag
+
+
+def verify_path_offline() -> None:
+    path, s_arr, kappa = build_corridor_path(sigma_pts=28)
+    min_d = 1e9
+    worst = None
+    for n, e in path:
+        d, name, _ = min_obstacle_clearance(float(n), float(e))
+        if d < min_d:
+            min_d = d
+            worst = (float(n), float(e), name)
+    print(
+        f"Path verified: points={len(path)}, length={s_arr[-1]:.2f}m, "
+        f"min_clearance={min_d:.3f}m at N={worst[0]:.2f},E={worst[1]:.2f} ({worst[2]}), "
+        f"max_kappa={float(np.max(kappa)):.3f} 1/m"
+    )
+    assert min_d >= 2.5, f"Clearance too small: {min_d}"
+    assert s_arr[-1] <= 60.0, f"Path too long: {s_arr[-1]}"
+
+
+def parse_a1(payload: dict[str, Any]) -> dict[str, Any]:
+    for ac in payload.get("aircraft", []):
+        if ac.get("aircraft") == "A1":
+            return ac
+    raise RuntimeError(f"A1 not found in payload: {payload}")
+
+
+def lidar_min_airborne(ac: dict[str, Any]) -> tuple[float | None, float | None]:
+    """Minimum distance from onboard LiDAR/radar returns that rise near or above aircraft altitude."""
+    h = float(ac.get("height", 0.0))
+    best_d = None
+    best_b = None
+    for o in ac.get("obstacles", []):
+        rises_to = float(o.get("rises_to", 0.0))
+        d = float(o.get("distance", 999.0))
+        # Ignore ground returns well below the drone when airborne
+        if h >= 1.5 and rises_to < max(0.5, h - 1.2):
+            continue
+        if best_d is None or d < best_d:
+            best_d = d
+            best_b = float(o.get("bearing_deg", 0.0))
+    return best_d, best_b
+
+
+def main() -> int:
+    mode = sys.argv[1] if len(sys.argv) > 1 else "verify"
+    if mode == "verify":
+        verify_path_offline()
+        return 0
+
+    log_path = Path("/hutian/repo/flight_telemetry.jsonl")
+    cam_dir = Path("/hutian/repo/camera_checks")
+
+    def log_row(row: dict[str, Any]) -> None:
+        with log_path.open("a", encoding="utf-8") as f:
+            f.write(json.dumps(row, ensure_ascii=False) + "\n")
+
+    if mode == "takeoff":
+        print("=== PHASE 1: TAKEOFF ===")
+        resp = fly_cmd(["takeoff", "--step-seconds", "0.5"])
+        print("takeoff init:", json.dumps(resp))
+        for _ in range(14):
+            st = get_aircraft_state()
+            ac = parse_a1(st)
+            sim_t = float(st["sim_time"])
+            h = float(ac["height"])
+            n, e = float(ac["north"]), float(ac["east"])
+            vn, ve, vu = float(ac["velocity_north"]), float(ac["velocity_east"]), float(ac["velocity_up"])
+            lid_d, lid_b = lidar_min_airborne(ac)
+            row = {
+                "phase": "takeoff",
+                "sim_time": round(sim_t, 3),
+                "n": round(n, 3), "e": round(e, 3), "h": round(h, 3),
+                "vn": round(vn, 3), "ve": round(ve, 3), "vu": round(vu, 3),
+                "state": ac["state"],
+                "lidar_min_m": lid_d, "lidar_bearing": lid_b,
+            }
+            log_row(row)
+            print(json.dumps(row))
+            if st.get("verdict") is not None:
+                print("VERDICT:", st["verdict"])
+                return 0
+            if h >= 2.2:
+                break
+            step_sim(0.4)
+        # Capture post-takeoff forward camera & depth check (0 sim time!)
+        cam = capture_camera("post_takeoff", cam_dir)
+        print("camera post_takeoff:", json.dumps(cam))
+        return 0
+
+    if mode == "cruise_to_goal":
+        path, s_arr, kappa = build_corridor_path(sigma_pts=28)
+        ctrl = ControllerState(path=path, s_arr=s_arr, kappa=kappa)
+        dt = 0.25
+        cam_taken = {"throat": False, "pillar2": False, "goal": False}
+        print("=== PHASE 2: CORRIDOR CRUISE & CONVERGENCE ===")
+        for step_i in range(220):
+            st = get_aircraft_state()
+            if st.get("verdict") is not None:
+                print("VERDICT:", json.dumps(st["verdict"]))
+                return 0
+            ac = parse_a1(st)
+            sim_t = float(st["sim_time"])
+            n, e, h = float(ac["north"]), float(ac["east"]), float(ac["height"])
+            vn, ve, vu = float(ac["velocity_north"]), float(ac["velocity_east"]), float(ac["velocity_up"])
+            v_horiz = math.hypot(vn, ve)
+            dist_goal = math.hypot(GOAL[0] - n, GOAL[1] - e)
+
+            # Optional 0-sim-time camera depth checks at key landmarks
+            if not cam_taken["throat"] and n >= 16.0:
+                cam = capture_camera("approaching_throat", cam_dir)
+                print("camera throat:", json.dumps(cam.get("depth_sectors")))
+                cam_taken["throat"] = True
+            if not cam_taken["pillar2"] and n >= 27.0:
+                cam = capture_camera("approaching_pillar2", cam_dir)
+                print("camera pillar2:", json.dumps(cam.get("depth_sectors")))
+                cam_taken["pillar2"] = True
+
+            # Determine target altitude: hold 3.0m during cruise, descend smoothly once aligned near goal
+            terminal = dist_goal < 2.0 and ctrl.idx_near > len(path) - 40
+            if terminal and dist_goal < 1.0:
+                target_h = 0.85
+            elif terminal:
+                target_h = 1.6
+            else:
+                target_h = 3.0
+
+            vn_cmd, ve_cmd, vu_cmd, diag = ctrl.compute_velocity(
+                n, e, h, vn, ve, vu, dt, target_h=target_h, terminal_mode=terminal
+            )
+
+            lid_d, lid_b = lidar_min_airborne(ac)
+            row = {
+                "phase": diag["mode"],
+                "sim_time": round(sim_t, 3),
+                "n": round(n, 3), "e": round(e, 3), "h": round(h, 3),
+                "vn": round(vn, 3), "ve": round(ve, 3), "vu": round(vu, 3),
+                "cmd": [round(vn_cmd, 3), round(ve_cmd, 3), round(vu_cmd, 3)],
+                "dist_goal": diag["dist_goal"],
+                "ct_err": diag["ct_err"],
+                "min_clear_m": diag["min_clear_m"],
+                "nearest_obs": diag["nearest_obs"],
+                "v_3d": diag["v_meas_3d"],
+                "lidar_min_m": lid_d,
+                "lidar_bearing": lid_b,
+                "bat": ac.get("battery_percent"),
+            }
+            log_row(row)
+            if step_i % 4 == 0 or terminal or diag["min_clear_m"] < 2.2:
+                print(json.dumps(row))
+
+            # Stop right before final landing so we can archive flight notes & commit before final touchdown!
+            if terminal and dist_goal < 0.55 and h <= 1.05 and v_horiz < 0.35 and abs(vu) < 0.45:
+                if not cam_taken["goal"]:
+                    cam = capture_camera("goal_ready_to_land", cam_dir)
+                    print("camera goal:", json.dumps(cam.get("depth_sectors")))
+                    cam_taken["goal"] = True
+                print(
+                    f"READY_TO_LAND at sim_time={sim_t:.2f}s, "
+                    f"pos=({n:.2f}, {e:.2f}, {h:.2f}), dist_goal={dist_goal:.3f}m, v_horiz={v_horiz:.3f}m/s"
+                )
+                return 0
+
+            # Safety guard: if time is getting tight (>44s) and we're already well inside goal_radius, initiate landing!
+            if sim_t >= 44.0 and dist_goal < 1.8:
+                print(f"TIME_GUARD_READY_TO_LAND at sim_time={sim_t:.2f}s, dist_goal={dist_goal:.3f}m")
+                return 0
+
+            fly_cmd([
+                "velocity",
+                "--north", f"{vn_cmd:.3f}",
+                "--east", f"{ve_cmd:.3f}",
+                "--up", f"{vu_cmd:.3f}",
+                "--seconds", "1.0",
+                "--step-seconds", f"{dt:.3f}",
+            ])
+        return 0
+
+    if mode == "land":
+        print("=== PHASE 3: FINAL LANDING ===")
+        resp = fly_cmd(["land", "--step-seconds", "0.5"])
+        print("land init:", json.dumps(resp))
+        for _ in range(30):
+            st = get_aircraft_state()
+            ac = parse_a1(st)
+            row = {
+                "phase": "land",
+                "sim_time": round(float(st["sim_time"]), 3),
+                "n": round(float(ac["north"]), 3),
+                "e": round(float(ac["east"]), 3),
+                "h": round(float(ac["height"]), 3),
+                "vn": round(float(ac["velocity_north"]), 3),
+                "ve": round(float(ac["velocity_east"]), 3),
+                "vu": round(float(ac["velocity_up"]), 3),
+                "state": ac["state"],
+                "arrived": ac["arrived"],
+                "dist_goal": round(float(ac["distance_to_goal"]), 3),
+            }
+            log_row(row)
+            print(json.dumps(row))
+            if st.get("verdict") is not None or ac["arrived"] or ac["state"] == "landed":
+                print("FINAL STATUS:", json.dumps({"phase": st.get("phase"), "verdict": st.get("verdict"), "arrived": ac["arrived"]}))
+                return 0
+            step_sim(0.5)
+        return 0
+
+    print(f"Unknown mode: {mode}", file=sys.stderr)
+    return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

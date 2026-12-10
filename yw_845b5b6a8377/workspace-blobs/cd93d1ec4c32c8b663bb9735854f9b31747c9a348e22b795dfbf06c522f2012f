@@ -1,0 +1,257 @@
+#!/usr/bin/env python3
+"""Closed-loop intercept + soft landing on the drifting platform (aircraft A1).
+
+The live platform goal is read from `ht-role aircraft` at every step and a
+linear+sinusoid model is fitted online to the observed goal samples (the flight
+is privileged: the goal is exact).  The fitted model predicts where the platform
+will be at touchdown, so the aircraft can be placed at the platform's future
+position and `land` issued with the correct drift lead instead of chasing the
+current position.
+
+Sim time advances only through explicit `--step-seconds` (lockstep clock).
+"""
+import csv
+import json
+import math
+import subprocess
+import time
+from collections import deque
+import numpy as np
+
+AIRCRAFT = "A1"
+DT = 0.5
+MAX_SPEED = 4.5
+LOG = "flight/log2.csv"
+MODEL = "flight/platform_model.txt"
+GOAL_RADIUS = 2.3
+
+
+def run(args):
+    p = subprocess.run(args, capture_output=True, text=True)
+    if p.returncode != 0:
+        raise RuntimeError(f"{args} -> {p.returncode}: {p.stderr[:800]}")
+    return p.stdout
+
+
+def read_state():
+    d = json.loads(run(["ht-role", "aircraft"]))
+    a = next(x for x in d["aircraft"] if x["aircraft"] == AIRCRAFT)
+    return d, a
+
+
+def clamp(v, lo, hi):
+    return max(lo, min(hi, v))
+
+
+class PlatformModel:
+    """north(t), east(t) = c0 + c1*t + c2*sin(w t) + c3*cos(w t)."""
+
+    def __init__(self):
+        self.samples = []
+        self.w = 2 * math.pi * 0.048
+        self.cn = None
+        self.ce = None
+
+    def add(self, t, n, e):
+        self.samples.append((t, n, e))
+        if len(self.samples) >= 10:
+            self.fit()
+
+    def fit(self):
+        s = np.array(self.samples)
+        t, n, e = s[:, 0], s[:, 1], s[:, 2]
+        best = None
+        for f in np.arange(0.03, 0.12, 0.001):
+            w = 2 * math.pi * f
+            X = np.column_stack([np.ones_like(t), t, np.sin(w * t), np.cos(w * t)])
+            cn = np.linalg.lstsq(X, n, rcond=None)[0]
+            ce = np.linalg.lstsq(X, e, rcond=None)[0]
+            r = float(np.sum((X @ cn - n) ** 2) + np.sum((X @ ce - e) ** 2))
+            if best is None or r < best[0]:
+                best = (r, f, cn, ce)
+        _, f, cn, ce = best
+        self.w = 2 * math.pi * f
+        self.cn, self.ce = cn, ce
+
+    def predict(self, t):
+        w = self.w
+        return (float(self.cn[0] + self.cn[1] * t + self.cn[2] * math.sin(w * t)
+                      + self.cn[3] * math.cos(w * t)),
+                float(self.ce[0] + self.ce[1] * t + self.ce[2] * math.sin(w * t)
+                      + self.ce[3] * math.cos(w * t)))
+
+    def velocity(self, t):
+        w = self.w
+        return (float(self.cn[1] + self.cn[2] * w * math.cos(w * t)
+                      - self.cn[3] * w * math.sin(w * t)),
+                float(self.ce[1] + self.ce[2] * w * math.cos(w * t)
+                      - self.ce[3] * w * math.sin(w * t)))
+
+
+def seed_model_from_old_log(model):
+    try:
+        rows = list(csv.DictReader(open("flight/log.csv")))
+    except FileNotFoundError:
+        return
+    for r in rows:
+        try:
+            model.samples.append((float(r["sim_time"]), float(r["goal_north"]),
+                                  float(r["goal_east"])))
+        except (KeyError, ValueError):
+            pass
+
+
+def takeoff_if_landed(d, a):
+    if a.get("state") == "landed" and not a.get("arrived"):
+        print("takeoff", flush=True)
+        run(["ht-role", "fly", AIRCRAFT, "takeoff", "--step-seconds", "3"])
+
+
+def poll_until_settled():
+    """After `land`, advance until the aircraft reports landed/arrived."""
+    history = []
+    for _ in range(30):
+        d, a = read_state()
+        history.append((d["sim_time"], a["state"], a["arrived"], a["north"],
+                        a["east"], a["height"], a["goal"][0], a["goal"][1],
+                        a["distance_to_goal"]))
+        if a.get("arrived"):
+            return d, a, history
+        if a.get("state") == "landed":
+            # let it settle a couple of steps, then decide
+            d2, a2 = read_state()
+            if a2.get("state") == "landed":
+                return d2, a2, history
+        run(["ht-role", "step", "--seconds", "0.5"])
+    d, a = read_state()
+    return d, a, history
+
+
+def main():
+    model = PlatformModel()
+    seed_model_from_old_log(model)
+    logf = open(LOG, "w")
+    logf.write("sim_time,north,east,height,vn,ve,vu,goal_n,goal_e,dist,"
+               "target_n,target_e,err,phase\n")
+    attempt = 0
+    t0 = time.time()
+    steps = 0
+    while True:
+        d, a = read_state()
+        t = float(d["sim_time"])
+        pn, pe, h = float(a["north"]), float(a["east"]), float(a["height"])
+        vn, ve, vu = (float(a["velocity_north"]), float(a["velocity_east"]),
+                      float(a["velocity_up"]))
+        gn, ge = float(a["goal"][0]), float(a["goal"][1])
+        model.add(t, gn, ge)
+        if model.cn is None:
+            # not enough samples yet: hold
+            run(["ht-role", "step", "--seconds", "0.5"])
+            continue
+        dx, dy = gn - pn, ge - pe
+        dist = math.hypot(dx, dy)
+
+        if a.get("arrived"):
+            print(f"ARRIVED t={t:.2f} pos=({pn:.2f},{pe:.2f},{h:.2f}) "
+                  f"goal=({gn:.2f},{ge:.2f}) dist={dist:.2f} verdict={d.get('verdict')}")
+            logf.write(f"{t},{pn:.3f},{pe:.3f},{h:.3f},{vn:.3f},{ve:.3f},{vu:.3f},"
+                       f"{gn:.3f},{ge:.3f},{dist:.3f},nan,nan,nan,arrived\n")
+            break
+
+        if a.get("state") == "landed":
+            # previous attempt missed the platform; retry while time remains
+            print(f"MISS t={t:.2f} dist={dist:.2f} -> retry", flush=True)
+            if t > 80:
+                print("no time to retry")
+                break
+            takeoff_if_landed(d, a)
+            continue
+
+        # ---------------- guidance ----------------
+        if dist > 8.0:
+            phase = "cruise"
+            Tlead = 0.5
+            h_target = 4.0
+            vmax = MAX_SPEED
+        elif dist > 3.0:
+            phase = "approach"
+            Tlead = clamp((h - 0.3) / 0.5 + 0.3, 0.5, 2.5)
+            h_target = 1.5
+            vmax = 2.5
+        else:
+            phase = "final"
+            Tlead = clamp((h - 0.3) / 0.5 + 0.3, 0.4, 2.0)
+            h_target = 0.55
+            vmax = 2.0
+
+        tn, te = model.predict(t + Tlead)
+        # velocity set-point: platform feed-forward at the predicted arrival time
+        fvn, fve = model.velocity(t + Tlead)
+        kp = 1.1
+        dvn = fvn + kp * (tn - pn)
+        dve = fve + kp * (te - pe)
+        vh = math.hypot(dvn, dve)
+        if vh > vmax and vh > 1e-9:
+            dvn, dve = dvn * vmax / vh, dve * vmax / vh
+        dup = clamp(1.0 * (h_target - h), -0.8, 1.0)
+        err = math.hypot(tn - pn, te - pe)
+
+        logf.write(f"{t:.3f},{pn:.3f},{pe:.3f},{h:.3f},{vn:.3f},{ve:.3f},{vu:.3f},"
+                   f"{gn:.3f},{ge:.3f},{dist:.3f},{tn:.3f},{te:.3f},{err:.3f},{phase}\n")
+        logf.flush()
+
+        if phase == "final" and h < 0.65 and err < 0.55 and abs(vu) < 0.7:
+            print(f"LAND t={t:.2f} pos=({pn:.2f},{pe:.2f},{h:.2f}) "
+                  f"goal=({gn:.2f},{ge:.2f}) target=({tn:.2f},{te:.2f}) "
+                  f"err={err:.2f} v=({vn:.2f},{ve:.2f},{vu:.2f})", flush=True)
+            run(["ht-role", "fly", AIRCRAFT, "land", "--step-seconds", "0.5"])
+            d2, a2, hist = poll_until_settled()
+            g2n, g2e = a2["goal"][0], a2["goal"][1]
+            dtouch = math.hypot(a2["north"] - g2n, a2["east"] - g2e)
+            print(f"TOUCHDOWN t={d2['sim_time']:.2f} state={a2['state']} "
+                  f"arrived={a2['arrived']} pos=({a2['north']:.2f},{a2['east']:.2f},"
+                  f"{a2['height']:.2f}) goal=({g2n:.2f},{g2e:.2f}) dist={dtouch:.2f} "
+                  f"verdict={d2.get('verdict')}", flush=True)
+            with open("flight/touchdowns.txt", "a") as f:
+                f.write(json.dumps({"attempt": attempt, "sim_time": d2["sim_time"],
+                                    "state": a2["state"], "arrived": a2["arrived"],
+                                    "north": a2["north"], "east": a2["east"],
+                                    "height": a2["height"],
+                                    "velocity_north": a2["velocity_north"],
+                                    "velocity_east": a2["velocity_east"],
+                                    "velocity_up": a2["velocity_up"],
+                                    "goal": a2["goal"],
+                                    "dist_to_goal": dtouch,
+                                    "verdict": d2.get("verdict")}) + "\n")
+            attempt += 1
+            if a2.get("arrived") or t > 82:
+                break
+            continue
+
+        run(["ht-role", "fly", AIRCRAFT, "velocity",
+             "--north", f"{dvn:.4f}", "--east", f"{dve:.4f}", "--up", f"{dup:.4f}",
+             "--seconds", f"{DT}", "--step-seconds", f"{DT}"])
+        steps += 1
+        if steps % 10 == 0:
+            print(f"t={t:.1f} pos=({pn:.2f},{pe:.2f},{h:.2f}) "
+                  f"goal=({gn:.2f},{ge:.2f}) d={dist:.2f} tgt=({tn:.2f},{te:.2f}) "
+                  f"err={err:.2f} v=({vn:.2f},{ve:.2f}) {phase} "
+                  f"wall={time.time()-t0:.0f}s", flush=True)
+        if t > 84:
+            print("TIME MARGIN: forcing land", flush=True)
+            run(["ht-role", "fly", AIRCRAFT, "land", "--step-seconds", "0.5"])
+            d2, a2, hist = poll_until_settled()
+            print(f"FORCED t={d2['sim_time']:.2f} arrived={a2['arrived']} "
+                  f"dist={math.hypot(a2['north']-a2['goal'][0],a2['east']-a2['goal'][1]):.2f} "
+                  f"verdict={d2.get('verdict')}")
+            break
+    logf.close()
+    if model.cn is not None:
+        with open(MODEL, "w") as f:
+            f.write(f"w={model.w!r} f_hz={model.w/(2*math.pi)!r}\n")
+            f.write(f"north_coeffs={list(model.cn)!r}\n")
+            f.write(f"east_coeffs={list(model.ce)!r}\n")
+
+
+if __name__ == "__main__":
+    main()

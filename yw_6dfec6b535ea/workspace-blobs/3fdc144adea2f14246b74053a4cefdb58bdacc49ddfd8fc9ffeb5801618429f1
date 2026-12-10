@@ -1,0 +1,75 @@
+import urllib.request
+import json
+import os
+import math
+import sys
+
+TOKEN = os.environ.get('HT_RESOURCE_TOKEN', '')
+URL = 'http://172.17.0.1:38953/r/airspace'
+
+def call_api(path, body=None):
+    req = urllib.request.Request(
+        URL.rstrip('/') + path,
+        data=None if body is None else json.dumps(body).encode(),
+        headers={'Authorization': f'Bearer {TOKEN}', 'Content-Type': 'application/json'}
+    )
+    with urllib.request.urlopen(req, timeout=30) as resp:
+        return json.loads(resp.read().decode())
+
+def get_status():
+    st = call_api('/member/status')
+    return st['aircraft'][0], st['sim_time'], st['events']
+
+def send_goto(north, east, height, speed):
+    body = {
+        'aircraft': 'A1',
+        'action': 'goto',
+        'north': north,
+        'east': east,
+        'height': height,
+        'speed': speed
+    }
+    return call_api('/member/command', body)
+
+def step_sim(seconds):
+    return call_api('/member/step', {'seconds': seconds})
+
+# Phase 1 waypoints:
+# Currently at N=2.06, E=0.52
+waypoints = [
+    {'north': 6.0,  'east': 3.0, 'height': 2.3, 'speed': 3.0, 'switch_dist': 1.2},
+    {'north': 10.0, 'east': 5.7, 'height': 2.3, 'speed': 3.0, 'switch_dist': 1.2},
+    {'north': 14.0, 'east': 5.7, 'height': 2.3, 'speed': 3.0, 'switch_dist': 1.2},
+    {'north': 17.5, 'east': 5.5, 'height': 2.3, 'speed': 3.0, 'switch_dist': 0.8},
+]
+
+ac, sim_time, _ = get_status()
+print(f"Starting Phase 1 from N={ac['north']:.2f}, E={ac['east']:.2f}, H={ac['height']:.2f}, SimTime={sim_time:.2f}")
+
+for i, wp in enumerate(waypoints):
+    print(f"\n--- Heading to WP{i+1}: N={wp['north']}, E={wp['east']}, H={wp['height']}, Spd={wp['speed']} ---")
+    send_goto(wp['north'], wp['east'], wp['height'], wp['speed'])
+    
+    while True:
+        # Step simulation by 0.1s
+        res = step_sim(0.1)
+        ac, sim_time, events = get_status()
+        
+        # Check contacts / crashes
+        if ac.get('contacts'):
+            print(f"CRITICAL: Contacts detected! {ac['contacts']}")
+            sys.exit(1)
+            
+        dist = math.sqrt((ac['north'] - wp['north'])**2 + (ac['east'] - wp['east'])**2)
+        vel_3d = math.sqrt(ac['velocity_north']**2 + ac['velocity_east']**2 + ac['velocity_up']**2)
+        
+        if int(sim_time * 10) % 5 == 0:
+            print(f"Time={sim_time:.2f}s | N={ac['north']:5.2f}, E={ac['east']:5.2f}, H={ac['height']:4.2f} | V={vel_3d:.2f}m/s | Dist to WP={dist:4.2f}m")
+            
+        if dist <= wp['switch_dist']:
+            print(f"Reached WP{i+1} threshold (dist={dist:.2f}m) at SimTime={sim_time:.2f}s")
+            break
+
+print("\nPhase 1 complete! Current state:")
+ac, sim_time, _ = get_status()
+print(f"N={ac['north']:.2f}, E={ac['east']:.2f}, H={ac['height']:.2f}, SimTime={sim_time:.2f}")

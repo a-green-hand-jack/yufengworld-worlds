@@ -1,0 +1,32 @@
+import os,json,urllib.request,subprocess,pathlib,time
+import numpy as np
+BASE=subprocess.check_output(['ht-resource','url','airspace'],text=True).strip()
+OP=urllib.request.build_opener(urllib.request.ProxyHandler({}))
+LOG=pathlib.Path('/hutian/repo/flight-log.jsonl')
+def call(path,body=None,raw=False):
+ req=urllib.request.Request(BASE+path,data=None if body is None else json.dumps(body).encode(),headers={'Authorization':'Bearer '+os.environ.get('HT_RESOURCE_TOKEN',''),'Content-Type':'application/json'})
+ with OP.open(req,timeout=60) as r: data=r.read()
+ if raw:return data
+ ans=json.loads(data)
+ with LOG.open('a') as f:f.write(json.dumps({'path':path,'body':body,'response':ans})+'\n')
+ return ans
+
+def status():return call('/member/status')
+def fly(action,**kwargs):return call('/member/command',{'aircraft':'A1','action':action,**kwargs})
+def step(seconds):return call('/member/step',{'seconds':seconds})
+def rz(deg):
+ a=np.deg2rad(deg);c,s=np.cos(a),np.sin(a)
+ return np.array([[c,-s,0],[s,c,0],[0,0,1]])
+def pitch(deg):
+ a=np.deg2rad(deg);c,s=np.cos(a),np.sin(a)
+ return np.array([[c,0,-s],[0,1,0],[s,0,c]])
+def roll(deg):
+ a=np.deg2rad(deg);c,s=np.cos(a),np.sin(a)
+ return np.array([[1,0,0],[0,c,s],[0,-s,c]])
+def project(file,points,pos,yaw,pit,rol,gp=0,gy=0):
+ d=np.load(file);R=rz(yaw)@pitch(pit)@roll(rol);C=R@rz(gy)@pitch(gp)
+ origin=np.array(pos)+R@np.array([.25,0,-.05]);out=[]
+ for x,y in points:
+  z=np.median(d[y-1:y+2,x-1:x+2]);p=origin+C@np.array([z,(x-320)/320*z,-(y-180)/320*z]);out.append(p)
+ return np.array(out)
+if __name__=='__main__':print(json.dumps(status()))

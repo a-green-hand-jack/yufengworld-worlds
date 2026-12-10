@@ -1,0 +1,16 @@
+import json
+from flight_control import cli,observe,record
+ready=json.load(open('flight-records/landing-ready.json'))
+s=observe()
+assert abs(s['sim_time']-ready['time'])<.001, 'landing readiness is stale'
+record('landing_command',{'action':'land','step_seconds':.1,'readiness':ready})
+r=cli('fly','A1','land','--step-seconds',.1);record('response',r);print(json.dumps(r),flush=True)
+for i in range(40):
+    s=observe();print(json.dumps(s),flush=True)
+    if s['phase']!='flying' or s.get('verdict') is not None or s['aircraft'][0]['arrived']:
+        json.dump(s,open('flight-records/final-state.json','w'),ensure_ascii=False,indent=2)
+        break
+    r=cli('step','--seconds',.1);record('response',r)
+    if r.get('events'):print(json.dumps(r),flush=True)
+else:
+    json.dump(s,open('flight-records/final-state.json','w'),ensure_ascii=False,indent=2)

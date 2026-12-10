@@ -1,0 +1,276 @@
+#!/usr/bin/env python3
+"""Closed-loop flight for pilot-a / A1: cross three offset narrow gates, land at the goal.
+
+Control: 20 Hz outer loop issuing world-frame velocity setpoints through the
+airspace HTTP API; each tick advances the lockstep clock by DT.
+Gate centring: lateral from the published opening centre (matches obstacle map),
+vertical from a depth-camera measurement of the through-hole at a standoff
+point (gimbal pitch compensated to horizontal), which is also a safety check.
+"""
+import json
+import math
+import os
+import subprocess
+import time
+import urllib.error
+import urllib.request
+
+import numpy as np
+
+DT = 0.05                      # control period (s)
+CMD_SECONDS = 0.5              # each velocity setpoint stays valid this long
+SPEED_LIMIT = 8.0
+TIME_LIMIT = 68.0
+FX = FY = 320.0
+CX, CY = 320.0, 180.0
+
+# published gate openings (north, east, height-centre) and standoff / exit points
+GATES = [(14.0, -3.2, 2.8), (27.0, 3.2, 5.2), (40.0, -3.2, 3.0)]
+ALIGN = [(9.5, -3.2, 2.8), (21.5, 3.2, 5.2), (34.5, -3.2, 3.0)]
+EXIT = [(18.0, -3.2, 2.9), (31.0, 3.2, 5.2), (44.0, -3.2, 2.9)]
+FINALE = [(47.0, -1.5, 1.9), (50.5, 0.0, 1.2)]
+
+
+def _url():
+    return subprocess.check_output(["ht-resource", "url", "airspace"], text=True).strip()
+
+
+class Api:
+    def __init__(self):
+        self.url = _url()
+        self.tok = os.environ["HT_RESOURCE_TOKEN"]
+        self.op = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+    def call(self, path, body=None, raw=False):
+        data = None if body is None else json.dumps(body).encode()
+        req = urllib.request.Request(self.url + path, data=data,
+                                     headers={"Authorization": "Bearer " + self.tok,
+                                              "Content-Type": "application/json"})
+        try:
+            with self.op.open(req, timeout=120) as ans:
+                payload = ans.read()
+                return (payload, ans.headers) if raw else json.loads(payload)
+        except urllib.error.HTTPError as exc:
+            raise RuntimeError(f"{path}: {exc.code} {exc.read()[:300]!r}") from None
+
+    def status(self):
+        return self.call("/member/status")
+
+    def velocity(self, vn, ve, vu, step=DT):
+        return self.call("/member/command", {"aircraft": "A1", "action": "velocity",
+                                             "north": vn, "east": ve, "up": vu,
+                                             "seconds": CMD_SECONDS, "step_seconds": step})
+
+    def act(self, action, step, **kw):
+        body = {"aircraft": "A1", "action": action, "step_seconds": step}
+        body.update(kw)
+        return self.call("/member/command", body)
+
+    def gimbal(self, pitch, yaw):
+        return self.call("/member/gimbal", {"aircraft": "A1", "pitch_deg": pitch, "yaw_deg": yaw})
+
+    def depth(self):
+        payload, headers = self.call("/member/camera/A1.depth", raw=True)
+        w = int(headers["X-Depth-Width"])
+        h = int(headers["X-Depth-Height"])
+        return np.frombuffer(payload, dtype="<f4").reshape(h, w).copy()
+
+
+def ac_of(state):
+    return state["aircraft"][0]
+
+
+def pos_control(a, target, vmax, kp, vzmax=1.0, kz=1.4):
+    dn = target[0] - a["north"]
+    de = target[1] - a["east"]
+    dz = target[2] - a["height"]
+    d = math.hypot(dn, de)
+    v = min(vmax, kp * d)
+    if d > 1e-6:
+        vn, ve = v * dn / d, v * de / d
+    else:
+        vn = ve = 0.0
+    vu = max(-vzmax, min(vzmax, kz * dz))
+    return vn, ve, vu
+
+
+def measure_gate(api, a, gate, log):
+    """Aim the camera horizontally north, capture depth, locate the through-hole.
+
+    Returns (dh, de, aperture_height) in metres at the gate plane, or None.
+    """
+    api.gimbal(pitch=-a["pitch_deg"], yaw=-a["heading_deg"])
+    a = ac_of(api.status())
+    d = api.depth()
+    dist = gate[0] - a["north"]
+    if dist < 1.5:
+        return None
+    thr = dist + 1.0
+    mask = d > thr
+    if mask.sum() < 200:
+        return None
+    rows = np.nonzero(mask.any(axis=1))[0]
+    cols = np.nonzero(mask.any(axis=0))[0]
+    # ignore sparse rows/cols (stray rays)
+    cnt_r = mask.sum(axis=1)
+    cnt_c = mask.sum(axis=0)
+    rows = np.nonzero(cnt_r > max(3, 0.1 * cnt_r.max()))[0]
+    cols = np.nonzero(cnt_c > max(3, 0.1 * cnt_c.max()))[0]
+    r_mid = 0.5 * (rows.min() + rows.max())
+    c_mid = 0.5 * (cols.min() + cols.max())
+    dh = (CY - r_mid) / FY * dist
+    de = (c_mid - CX) / FX * dist
+    aperture = (rows.max() - rows.min()) / FY * dist
+    aperture_w = (cols.max() - cols.min()) / FX * dist
+    log("measure", gate_north=gate[0], dist=round(dist, 2), rows=[int(rows.min()), int(rows.max())],
+        cols=[int(cols.min()), int(cols.max())], dh=round(dh, 3), de=round(de, 3),
+        aperture_h=round(aperture, 2), aperture_w=round(aperture_w, 2))
+    return dh, de, aperture
+
+
+def main():
+    api = Api()
+    os.makedirs("/hutian/repo/flight", exist_ok=True)
+    tel = open("/hutian/repo/flight/telemetry.jsonl", "a", encoding="utf-8")
+    events = []
+
+    def log(kind, **kw):
+        rec = {"kind": kind, "wall": round(time.time(), 3), **kw}
+        tel.write(json.dumps(rec) + "\n")
+        tel.flush()
+        print(json.dumps(rec)[:400], flush=True)
+
+    a = ac_of(api.status())
+    log("start", sim=None, north=a["north"], east=a["east"], height=a["height"], state=a["state"])
+
+    plan = []                       # state machine entries
+    for i, g in enumerate(GATES):
+        plan.append(("align", i))
+        plan.append(("verify", i))
+        plan.append(("cross", i))
+        if i + 1 < len(GATES):
+            plan.append(("transit", i + 1))
+    for p in FINALE:
+        plan.append(("goto", p))
+    plan.append(("land", None))
+    idx = 0
+    gate_h = [g[2] for g in GATES]
+    stable = 0
+    verify_tries = [0, 0, 0]
+    last = None
+
+    while True:
+        st = api.status()
+        a = ac_of(st)
+        t = st["sim_time"]
+        phase = st.get("phase")
+        if phase != "flying" or st.get("verdict"):
+            log("end", sim=t, phase=phase, verdict=st.get("verdict"), north=a["north"],
+                east=a["east"], height=a["height"], arrived=a["arrived"])
+            events.append({"end": st.get("verdict"), "sim": t})
+            break
+        if idx >= len(plan):
+            break
+        step = plan[idx]
+        kind = step[0]
+
+        # safety envelope
+        guard = False
+        vn = ve = vu = 0.0
+        if a["height"] > 8.4:
+            vn, ve, vu, guard = 0.0, 0.0, -1.0, True
+        elif a["height"] < 0.45 and kind != "land":
+            vn, ve, vu, guard = 0.0, 0.0, 0.8, True
+        elif abs(a["east"]) > 5.6:
+            vn, ve, vu, guard = 0.0, -math.copysign(1.4, a["east"]), 0.0, True
+
+        if guard:
+            api.velocity(vn, ve, vu)
+            log("guard", sim=t, height=a["height"], east=a["east"])
+            continue
+
+        if kind in ("align", "transit") or kind == "goto":
+            i = step[1]
+            if kind == "align":
+                target = ALIGN[i]
+                vmax, kp = 3.0, 1.1
+            elif kind == "transit":
+                target = ALIGN[i]
+                vmax, kp = 3.5, 1.1
+            else:
+                target = i
+                vmax, kp = 3.2, 1.1
+            vn, ve, vu = pos_control(a, target, vmax, kp)
+            d = math.hypot(target[0] - a["north"], target[1] - a["east"])
+            dz = abs(target[2] - a["height"])
+            api.velocity(vn, ve, vu)
+            if d < 0.55 and dz < 0.30:
+                stable += 1
+                if stable >= 4:
+                    stable = 0
+                    idx += 1
+                    log("reached", sim=t, phase=kind, target=target, north=round(a["north"], 2),
+                        east=round(a["east"], 2), height=round(a["height"], 2))
+            else:
+                stable = 0
+            last = (kind, target)
+
+        elif kind == "verify":
+            i = step[1]
+            # settle to a hover, then look at the gate
+            api.velocity(0.0, 0.0, max(-0.6, min(0.6, 1.2 * (gate_h[i] - a["height"]))), step=0.5)
+            a2 = ac_of(api.status())
+            m = measure_gate(api, a2, GATES[i], log)
+            if m is not None:
+                dh, de, ap = m
+                if abs(dh) > 0.30 and verify_tries[i] < 2:
+                    gate_h[i] = max(0.8, min(8.2, gate_h[i] + dh))
+                    verify_tries[i] += 1
+                    log("adjust_height", gate=i + 1, new_h=round(gate_h[i], 2), dh=round(dh, 3))
+                    idx -= 1
+                    continue
+                log("gate_ok", gate=i + 1, dh=round(dh, 3), aperture_h=round(ap, 2))
+            else:
+                log("gate_measure_missing", gate=i + 1)
+            events.append({"gate": i + 1, "height": round(gate_h[i], 2), "sim": t})
+            idx += 1
+
+        elif kind == "cross":
+            i = step[1]
+            gn, ge, gh = GATES[i][0], GATES[i][1], gate_h[i]
+            vn = 2.6 if gn - a["north"] > 2.0 else 2.2
+            ve = max(-1.2, min(1.2, 2.2 * (ge - a["east"])))
+            vu = max(-0.9, min(0.9, 1.6 * (gh - a["height"])))
+            api.velocity(vn, ve, vu)
+            log("cross", gate=i + 1, sim=t, north=round(a["north"], 2), east=round(a["east"], 3),
+                height=round(a["height"], 2), de=round(ge - a["east"], 3), dh=round(gh - a["height"], 2))
+            if a["north"] > gn + 3.2:
+                log("crossed", gate=i + 1, sim=t, north=round(a["north"], 2), east=round(a["east"], 2),
+                    height=round(a["height"], 2))
+                events.append({"crossed": i + 1, "sim": t, "east": round(a["east"], 3),
+                               "height": round(a["height"], 2)})
+                idx += 1
+
+        elif kind == "land":
+            r = api.act("land", 3.0)
+            a = ac_of(api.status())
+            log("land", sim=r.get("sim_time"), events=[e.get("text") for e in r.get("events", [])],
+                north=round(a["north"], 2), east=round(a["east"], 2), height=round(a["height"], 2),
+                arrived=a["arrived"], state=a["state"])
+            if a["arrived"] or a["state"] == "landed":
+                st2 = api.status()
+                log("done", sim=st2["sim_time"], phase=st2.get("phase"), verdict=st2.get("verdict"),
+                    distance_to_goal=a["distance_to_goal"])
+                events.append({"done": True, "verdict": st2.get("verdict"), "sim": st2["sim_time"]})
+                break
+
+        if t > 60.0 and kind != "land":
+            log("time_guard", sim=t, at=kind)
+            idx = len(plan) - 1
+
+    json.dump({"events": events}, open("/hutian/repo/flight/summary.json", "w"), indent=1)
+    tel.close()
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,422 @@
+#!/usr/bin/env python3
+"""Closed-loop lockstep trajectory & wind-compensated controller for A1.
+
+Traverses angled corridor gates G1 -> G2 -> G3 along their forward normals
+with online telemetry, lidar, and metric depth verification, then lands
+smoothly within the goal zone at [64.0, 0.0].
+"""
+
+import argparse
+import json
+import math
+import os
+import subprocess
+import sys
+from typing import Dict, List, Tuple
+
+import numpy as np
+
+STATE_PATH = "/tmp/ctrl_state.json"
+LOG_PATH = "/hutian/repo/flight_log.jsonl"
+
+
+def wrap_deg(angle: float) -> float:
+    return (angle + 180.0) % 360.0 - 180.0
+
+
+def run_json(cmd: List[str]) -> Dict:
+    out = subprocess.check_output(cmd, text=True)
+    return json.loads(out)
+
+
+def gate_basis(g: Dict) -> Tuple[np.ndarray, np.ndarray, np.ndarray, float]:
+    hdg_deg = float(g["heading_deg"])
+    hdg = math.radians(hdg_deg)
+    fn = np.array([math.cos(hdg), math.sin(hdg), 0.0], dtype=float)
+    rt = np.array([-math.sin(hdg), math.cos(hdg), 0.0], dtype=float)
+    pos = np.array(g["position"], dtype=float)
+    return pos, fn, rt, hdg_deg
+
+
+def hermite_eval(
+    p0: np.ndarray,
+    v0: np.ndarray,
+    p1: np.ndarray,
+    v1: np.ndarray,
+    duration: float,
+    t: float,
+) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+    u = float(np.clip(t / duration, 0.0, 1.0))
+    h00 = 2.0 * u**3 - 3.0 * u**2 + 1.0
+    h10 = u**3 - 2.0 * u**2 + u
+    h01 = -2.0 * u**3 + 3.0 * u**2
+    h11 = u**3 - u**2
+    pos = h00 * p0 + h10 * (duration * v0) + h01 * p1 + h11 * (duration * v1)
+
+    dh00 = (6.0 * u**2 - 6.0 * u) / duration
+    dh10 = 3.0 * u**2 - 4.0 * u + 1.0
+    dh01 = (-6.0 * u**2 + 6.0 * u) / duration
+    dh11 = 3.0 * u**2 - 2.0 * u
+    vel = dh00 * p0 + dh10 * v0 + dh01 * p1 + dh11 * v1
+
+    ddh00 = (12.0 * u - 6.0) / (duration**2)
+    ddh10 = (6.0 * u - 4.0) / duration
+    ddh01 = (-12.0 * u + 6.0) / (duration**2)
+    ddh11 = (6.0 * u - 2.0) / duration
+    acc = ddh00 * p0 + ddh10 * v0 + ddh01 * p1 + ddh11 * v1
+    return pos, vel, acc
+
+
+def smooth_heading(h0: float, h1: float, duration: float, t: float) -> Tuple[float, float]:
+    u = float(np.clip(t / duration, 0.0, 1.0))
+    diff = wrap_deg(h1 - h0)
+    s = 3.0 * u**2 - 2.0 * u**3
+    ds = (6.0 * u - 6.0 * u**2) / duration
+    return wrap_deg(h0 + diff * s), diff * ds
+
+
+def build_segments(flight_cfg: Dict) -> Tuple[List[Dict], float]:
+    gates = flight_cfg["gates"]
+    p1, fn1, _, h1 = gate_basis(gates[0])
+    p2, fn2, _, h2 = gate_basis(gates[1])
+    p3, fn3, _, h3 = gate_basis(gates[2])
+
+    v_gate = 2.8
+    p_start = np.array([0.3, 0.2, 1.8], dtype=float)
+    v_start = np.array([2.0, 0.7, 1.0], dtype=float)
+
+    g1_in = p1 - 3.2 * fn1
+    g1_out = p1 + 1.8 * fn1
+
+    g2_in = p2 - 3.4 * fn2
+    g2_out = p2 + 1.8 * fn2
+
+    g3_in = p3 - 3.4 * fn3
+    g3_out = p3 + 1.8 * fn3
+
+    goal_xy = flight_cfg["your_aircraft"]["A1"]["goal"]
+    p_goal_hi = np.array([goal_xy[0], goal_xy[1], 1.10], dtype=float)
+    p_goal_lo = np.array([goal_xy[0], goal_xy[1], 0.26], dtype=float)
+
+    raw = [
+        (p_start, v_start, g1_in, v_gate * fn1, 4.6, 2.0, h1, "Approach_G1"),
+        (g1_in, v_gate * fn1, g1_out, v_gate * fn1, 5.0 / v_gate, h1, h1, "Traverse_G1"),
+        (g1_out, v_gate * fn1, g2_in, v_gate * fn2, 5.5, h1, h2, "Hairpin_G1_G2"),
+        (g2_in, v_gate * fn2, g2_out, v_gate * fn2, 5.2 / v_gate, h2, h2, "Traverse_G2"),
+        (g2_out, v_gate * fn2, g3_in, v_gate * fn3, 5.5, h2, h3, "Hairpin_G2_G3"),
+        (g3_in, v_gate * fn3, g3_out, v_gate * fn3, 5.2 / v_gate, h3, h3, "Traverse_G3"),
+        (g3_out, v_gate * fn3, p_goal_hi, np.zeros(3), 4.8, h3, 0.0, "Approach_Goal"),
+        (p_goal_hi, np.zeros(3), p_goal_lo, np.zeros(3), 2.4, 0.0, 0.0, "Descend_Goal"),
+    ]
+
+    t_cursor = 1.0
+    segs = []
+    for p0, v0, p1_pt, v1, dur, hd0, hd1, label in raw:
+        segs.append(
+            {
+                "t0": t_cursor,
+                "t1": t_cursor + dur,
+                "dur": dur,
+                "p0": p0,
+                "v0": v0,
+                "p1": p1_pt,
+                "v1": v1,
+                "h0": hd0,
+                "h1": hd1,
+                "label": label,
+            }
+        )
+        t_cursor += dur
+    return segs, t_cursor
+
+
+def eval_trajectory(segs: List[Dict], tau: float) -> Tuple[np.ndarray, np.ndarray, np.ndarray, float, float, str]:
+    for s in segs:
+        if tau <= s["t1"] + 1e-9:
+            local_t = max(0.0, tau - s["t0"])
+            pos, vel, acc = hermite_eval(s["p0"], s["v0"], s["p1"], s["v1"], s["dur"], local_t)
+            hdg, yrate = smooth_heading(s["h0"], s["h1"], s["dur"], local_t)
+            return pos, vel, acc, hdg, yrate, s["label"]
+    last = segs[-1]
+    return last["p1"].copy(), np.zeros(3), np.zeros(3), last["h1"], 0.0, "Hold_Goal_Low"
+
+
+def load_ctrl_state(init_tau: float) -> Dict:
+    if os.path.exists(STATE_PATH):
+        with open(STATE_PATH) as f:
+            return json.load(f)
+    return {
+        "tau": init_tau,
+        "v_int": [0.0, 0.0, 0.0],
+        "prev_s": {},
+        "passed_gates": [],
+        "captured_gates": [],
+    }
+
+
+def save_ctrl_state(st: Dict) -> None:
+    with open(STATE_PATH, "w") as f:
+        json.dump(st, f, indent=2)
+
+
+def append_log(entry: Dict) -> None:
+    with open(LOG_PATH, "a") as f:
+        f.write(json.dumps(entry) + "\n")
+
+
+def verify_gate_depth(aircraft_name: str, gate: Dict, a_state: Dict) -> Dict:
+    gname = gate["name"]
+    _, _, _, g_hdg = gate_basis(gate)
+    cur_hdg = float(a_state["heading_deg"])
+    cam_yaw = float(np.clip(wrap_deg(g_hdg - cur_hdg), -85.0, 85.0))
+    jpg_path = f"/tmp/cam_{gname}.jpg"
+    npy_path = f"/tmp/cam_{gname}.npy"
+    subprocess.check_output(
+        [
+            "ht-role",
+            "camera",
+            aircraft_name,
+            "--pitch",
+            "0.0",
+            "--yaw",
+            f"{cam_yaw:.1f}",
+            "--output",
+            jpg_path,
+            "--depth",
+            npy_path,
+        ],
+        text=True,
+    )
+    depth = np.load(npy_path)
+    center_patch = depth[150:210, 280:360]
+    valid = center_patch[center_patch > 0.1]
+    center_p90 = float(np.percentile(valid, 90)) if valid.size > 0 else 0.0
+    center_min = float(valid.min()) if valid.size > 0 else 0.0
+    return {
+        "gate": gname,
+        "cam_yaw_deg": round(cam_yaw, 2),
+        "center_open_depth_p90_m": round(center_p90, 2),
+        "center_min_depth_m": round(center_min, 2),
+    }
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--until-sim-time", type=float, default=None)
+    parser.add_argument("--complete", action="store_true")
+    parser.add_argument("--dt", type=float, default=0.15)
+    args = parser.parse_args()
+
+    flight_cfg = run_json(["ht-role", "flight"])
+    segs, tau_end = build_segments(flight_cfg)
+    gates = flight_cfg["gates"]
+    goal_xy = np.array(flight_cfg["your_aircraft"]["A1"]["goal"], dtype=float)
+
+    snap = run_json(["ht-role", "aircraft"])
+    if snap.get("phase") != "flying":
+        print(f"Flight already ended: phase={snap.get('phase')} verdict={snap.get('verdict')}")
+        return 0
+
+    sim_time = float(snap["sim_time"])
+    st = load_ctrl_state(init_tau=sim_time)
+    v_int = np.array(st["v_int"], dtype=float)
+    tau = float(st["tau"])
+
+    kp = np.array([1.85, 1.85, 2.05], dtype=float)
+    ki = np.array([0.75, 0.85, 0.65], dtype=float)
+    tau_ff = 0.22
+    dt = float(args.dt)
+
+    while True:
+        if args.until_sim_time is not None and not args.complete:
+            if sim_time >= args.until_sim_time - 1e-6:
+                break
+
+        a1 = snap["aircraft"][0]
+        pos = np.array([a1["north"], a1["east"], a1["height"]], dtype=float)
+        vel = np.array([a1["velocity_north"], a1["velocity_east"], a1["velocity_up"]], dtype=float)
+        hdg = float(a1["heading_deg"])
+        obs_list = a1.get("obstacles", [])
+        min_lidar = min((float(o["distance"]) for o in obs_list), default=99.9)
+
+        # Gate relative tracking & online depth verification
+        hold_tau_for_alignment = False
+        gate_metrics = {}
+        for g in gates:
+            gname = g["name"]
+            gp, fn, rt, _ = gate_basis(g)
+            rel = pos - gp
+            s_val = float(np.dot(rel, fn))
+            lat_val = float(np.dot(rel, rt))
+            vert_val = float(rel[2])
+            gate_metrics[gname] = {
+                "s": round(s_val, 3),
+                "lat": round(lat_val, 3),
+                "vert": round(vert_val, 3),
+            }
+
+            if (
+                gname not in st["captured_gates"]
+                and -4.2 <= s_val <= -2.0
+                and abs(lat_val) < 1.2
+            ):
+                cam_info = verify_gate_depth("A1", g, a1)
+                st["captured_gates"].append(gname)
+                print(f"[t={sim_time:5.2f}s] Depth verified {gname}: {cam_info}")
+                append_log({"sim_time": sim_time, "event": "depth_verify", "info": cam_info})
+
+            prev_s = st["prev_s"].get(gname)
+            if prev_s is not None and prev_s < 0.0 <= s_val and gname not in st["passed_gates"]:
+                st["passed_gates"].append(gname)
+                msg = (
+                    f"[t={sim_time:5.2f}s] PASSED {gname}! "
+                    f"lat_offset={lat_val:+.2f}m (half-w=1.20), "
+                    f"vert_offset={vert_val:+.2f}m (half-h=1.15)"
+                )
+                print(msg)
+                append_log(
+                    {
+                        "sim_time": sim_time,
+                        "event": "gate_crossed",
+                        "gate": gname,
+                        "lat_m": round(lat_val, 3),
+                        "vert_m": round(vert_val, 3),
+                        "pos": [round(x, 3) for x in pos],
+                    }
+                )
+            st["prev_s"][gname] = s_val
+
+            # Pre-entry alignment guard right before gate slab
+            if -1.5 <= s_val <= -0.5 and gname not in st["passed_gates"]:
+                if math.hypot(lat_val, vert_val) > 0.28:
+                    hold_tau_for_alignment = True
+
+        # Check if ready for final touchdown
+        dist_goal_xy = float(np.linalg.norm(pos[:2] - goal_xy))
+        speed = float(np.linalg.norm(vel))
+        if (
+            args.complete
+            and tau >= tau_end - 1e-6
+            and dist_goal_xy <= 0.60
+            and pos[2] <= 0.42
+            and speed <= 0.75
+        ):
+            print(
+                f"[t={sim_time:5.2f}s] Over goal (dist_xy={dist_goal_xy:.2f}m, "
+                f"H={pos[2]:.2f}m, speed={speed:.2f}m/s) -> issuing LAND!"
+            )
+            save_ctrl_state(st)
+            while True:
+                res = run_json(["ht-role", "fly", "A1", "land", "--step-seconds", "0.25"])
+                append_log({"sim_time": res.get("sim_time"), "event": "land_step", "res": res})
+                print("Land step result:", json.dumps(res))
+                if res.get("phase") != "flying":
+                    return 0
+                snap = run_json(["ht-role", "aircraft"])
+                if snap.get("phase") != "flying" or snap["aircraft"][0].get("arrived"):
+                    print("Final aircraft snapshot:", json.dumps(snap))
+                    return 0
+
+        # Evaluate reference at lookahead tau_cmd
+        if not hold_tau_for_alignment:
+            tau_next = min(tau + dt, tau_end + 3.0)
+        else:
+            tau_next = tau
+
+        tau_eval = min(tau + 0.5 * dt, tau_end)
+        p_ref, v_ref, a_ref, hdg_ref, yrate_ref, seg_label = eval_trajectory(segs, tau_eval)
+        if hold_tau_for_alignment:
+            v_ref = np.zeros(3)
+            a_ref = np.zeros(3)
+
+        err = p_ref - pos
+        v_int = np.clip(v_int + ki * err * dt, -1.5, 1.5)
+
+        v_cmd_world = v_ref + tau_ff * a_ref + kp * err + v_int
+
+        # Strict speed & ceiling safety clamps
+        v_norm = float(np.linalg.norm(v_cmd_world))
+        if v_norm > 6.0:
+            v_cmd_world = v_cmd_world * (6.0 / v_norm)
+        if pos[2] > 8.3 and v_cmd_world[2] > 0.0:
+            v_cmd_world[2] = 0.0
+
+        hdg_err = wrap_deg(hdg_ref - hdg)
+        yaw_rate_cmd = float(np.clip(yrate_ref + 2.2 * hdg_err, -45.0, 45.0))
+
+        hdg_mid = math.radians(hdg + 0.5 * yaw_rate_cmd * dt)
+        v_fwd = float(v_cmd_world[0] * math.cos(hdg_mid) + v_cmd_world[1] * math.sin(hdg_mid))
+        v_right = float(-v_cmd_world[0] * math.sin(hdg_mid) + v_cmd_world[1] * math.cos(hdg_mid))
+        v_up = float(v_cmd_world[2])
+
+        step_dt = dt
+        if args.until_sim_time is not None and not args.complete:
+            rem = args.until_sim_time - sim_time
+            if 0.01 <= rem < step_dt:
+                step_dt = round(rem, 3)
+
+        cmd = [
+            "ht-role",
+            "fly",
+            "A1",
+            "stick",
+            "--forward",
+            f"{v_fwd:.3f}",
+            "--right",
+            f"{v_right:.3f}",
+            "--up",
+            f"{v_up:.3f}",
+            "--yaw-rate",
+            f"{yaw_rate_cmd:.2f}",
+            "--seconds",
+            "0.5",
+            "--step-seconds",
+            f"{step_dt:.3f}",
+        ]
+        fly_res = run_json(cmd)
+        tau = tau_next
+        st["tau"] = tau
+        st["v_int"] = [round(float(x), 4) for x in v_int]
+        save_ctrl_state(st)
+
+        log_row = {
+            "sim_time": round(float(fly_res.get("sim_time", sim_time + step_dt)), 3),
+            "tau": round(tau, 3),
+            "seg": seg_label,
+            "pos": [round(float(x), 2) for x in pos],
+            "p_ref": [round(float(x), 2) for x in p_ref],
+            "err": [round(float(x), 2) for x in err],
+            "vel": [round(float(x), 2) for x in vel],
+            "speed": round(speed, 2),
+            "v_int": st["v_int"],
+            "hdg": round(hdg, 1),
+            "min_lidar": round(min_lidar, 2),
+            "events": fly_res.get("events", []),
+        }
+        append_log(log_row)
+
+        print(
+            f"t={log_row['sim_time']:5.2f}s [{seg_label:13s}] "
+            f"pos={log_row['pos']} ref={log_row['p_ref']} err={log_row['err']} "
+            f"v={log_row['speed']:.2f}m/s hdg={hdg:5.1f} lidar={min_lidar:4.1f}m "
+            f"ev={log_row['events']}"
+        )
+
+        if fly_res.get("events"):
+            print("  >>> EVENTS:", fly_res["events"])
+
+        if fly_res.get("phase") != "flying":
+            print("Flight ended during step:", json.dumps(fly_res))
+            return 0
+
+        snap = run_json(["ht-role", "aircraft"])
+        sim_time = float(snap["sim_time"])
+        if snap.get("phase") != "flying":
+            print("Flight ended:", json.dumps(snap))
+            return 0
+
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

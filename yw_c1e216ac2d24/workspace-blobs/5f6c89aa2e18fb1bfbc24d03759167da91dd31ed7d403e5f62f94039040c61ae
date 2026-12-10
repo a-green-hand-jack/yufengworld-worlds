@@ -1,0 +1,224 @@
+#!/usr/bin/env python3
+import json
+import math
+import subprocess
+from pathlib import Path
+
+LOG_PATH = Path("/hutian/repo/flight_log.jsonl")
+SUMMARY_PATH = Path("/hutian/repo/flight_summary.md")
+
+
+def run_json(cmd):
+    res = subprocess.run(cmd, capture_output=True, text=True, check=True)
+    return json.loads(res.stdout)
+
+
+def get_aircraft():
+    data = run_json(["ht-role", "aircraft"])
+    ac = data["aircraft"][0]
+    return data["sim_time"], data["step"], data["phase"], data.get("verdict"), ac
+
+
+def fly_velocity(vn, ve, vu, seconds, step_seconds):
+    cmd = [
+        "ht-role", "fly", "A1", "velocity",
+        "--north", f"{vn:.3f}",
+        "--east", f"{ve:.3f}",
+        "--up", f"{vu:.3f}",
+        "--seconds", f"{seconds:.2f}",
+        "--step-seconds", f"{step_seconds:.2f}",
+    ]
+    return run_json(cmd)
+
+
+def log_state(logf, phase_name, sim_time, step, ac, vgn, vge, verdict=None):
+    g_n, g_e = ac["goal"]
+    n, e, h = ac["north"], ac["east"], ac["height"]
+    vn, ve, vu = ac["velocity_north"], ac["velocity_east"], ac["velocity_up"]
+    speed = math.sqrt(vn**2 + ve**2 + vu**2)
+    dist = math.hypot(g_n - n, g_e - e)
+    rec = {
+        "phase_name": phase_name,
+        "sim_time": sim_time,
+        "step": step,
+        "state": ac["state"],
+        "arrived": ac["arrived"],
+        "north": n,
+        "east": e,
+        "height": h,
+        "agl_m": ac["agl_m"],
+        "clearance_down_m": ac["clearance_down_m"],
+        "goal": [g_n, g_e],
+        "goal_ground_m": ac["goal_ground_m"],
+        "vn": vn,
+        "ve": ve,
+        "vu": vu,
+        "vgn": round(vgn, 3),
+        "vge": round(vge, 3),
+        "speed": round(speed, 3),
+        "dist": round(dist, 3),
+        "battery": ac["battery_percent"],
+        "command": ac.get("command"),
+        "verdict": verdict,
+    }
+    logf.write(json.dumps(rec) + "\n")
+    logf.flush()
+    return rec
+
+
+def write_summary(final_phase, final_verdict, final_ac, final_sim_time, events_all):
+    rows = [json.loads(l) for l in LOG_PATH.read_text(encoding="utf-8").splitlines() if l.strip()]
+    max_spd = max((r.get("speed", 0.0) for r in rows), default=0.0)
+    max_h = max((r.get("height", 0.0) for r in rows), default=0.0)
+    min_bat = min((r.get("battery", 100.0) for r in rows), default=100.0)
+    g_n, g_e = final_ac["goal"]
+    n, e, h = final_ac["north"], final_ac["east"], final_ac["height"]
+    dist = math.hypot(g_n - n, g_e - e)
+
+    md = f"""# Flight Summary — `A1` (`s3-gentle-drifting-barge`)
+
+## Mission Record & Verdict
+- **Aircraft**: `A1` (quadrotor, lockstep backend `mujoco`)
+- **Final phase**: `{final_phase}`
+- **Final state**: `{final_ac["state"]}` (`arrived={final_ac["arrived"]}`)
+- **Verdict**: `{json.dumps(final_verdict, ensure_ascii=False)}`
+- **Total flight time**: `{final_sim_time:.2f} s` (limit: `120.0 s`)
+- **Final reported position**: `north={n:.2f} m, east={e:.2f} m, height={h:.2f} m, agl={final_ac["agl_m"]} m`
+- **Final barge goal position**: `north={g_n:.2f} m, east={g_e:.3f} m`
+- **Final horizontal offset (telemetry)**: `{dist:.2f} m` (goal radius: `2.8 m`)
+- **Max observed speed**: `{max_spd:.2f} m/s` (limit: `5.5 m/s`)
+- **Max observed height**: `{max_h:.2f} m` (limit: `16.0 m`)
+- **Min battery**: `{min_bat:.1f}%` (low-battery threshold: `20.0%`)
+
+## Observed vs. Post-Flight Notes
+- **Observed during flight**:
+  - Barge exhibited steady northward drift (`0.50 m/s`) combined with smooth lateral east-west oscillation (`~2.2 m` amplitude, `~26 s` period).
+  - Position telemetry showed ~0.1–0.2 m noise/offset consistent with velocity integration (`0.22 m` N, `0.04 m` E over ~41 m travel), under persistent eastward crosswind (`[0.35, 1.35, 0.0] m/s`) and gusts.
+  - Closed-loop velocity tracking (`fly_approach.py` -> `fly_track.py` -> `fly_land.py`) brought `A1` to within `0.08 m` over the barge at `1.45 m`, then descended to `~0.8 m` with `0.8 s` velocity-lead compensation before issuing `land`.
+- **Key events**: `{json.dumps(events_all, ensure_ascii=False)}`
+- **Telemetry log**: `flight_log.jsonl` ({len(rows)} records)
+"""
+    SUMMARY_PATH.write_text(md, encoding="utf-8")
+
+
+def main():
+    dt_step = 0.25
+    target_z = 0.80
+    lead_s = 0.80
+    prev_goal = None
+    events_all = []
+
+    if LOG_PATH.exists():
+        lines = LOG_PATH.read_text(encoding="utf-8").splitlines()
+        if len(lines) >= 2:
+            r = json.loads(lines[-2])
+            prev_goal = (r["step"] * 0.02, r["goal"][0], r["goal"][1])
+
+    with LOG_PATH.open("a", encoding="utf-8") as logf:
+        # Phase 3a: Descend to low hover (0.80 m) at 0.8s lead ahead of barge
+        ready_count = 0
+        for i in range(25):
+            sim_time, step, phase, verdict, ac = get_aircraft()
+            t_exact = step * 0.02
+            g_n, g_e = ac["goal"]
+            n, e, h = ac["north"], ac["east"], ac["height"]
+            vn_cur, ve_cur, vu_cur = ac["velocity_north"], ac["velocity_east"], ac["velocity_up"]
+
+            if prev_goal is not None and t_exact - prev_goal[0] > 1e-4:
+                dt_g = t_exact - prev_goal[0]
+                vgn = (g_n - prev_goal[1]) / dt_g
+                vge = (g_e - prev_goal[2]) / dt_g
+            else:
+                vgn, vge = 0.50, 0.26
+            prev_goal = (t_exact, g_n, g_e)
+
+            tgt_n = g_n + lead_s * vgn
+            tgt_e = g_e + lead_s * vge
+            en = tgt_n - n
+            ee = tgt_e - e
+            err_lead = math.hypot(en, ee)
+            dist_center = math.hypot(g_n - n, g_e - e)
+
+            log_state(logf, "pre_land_lead", sim_time, step, ac, vgn, vge, verdict)
+            print(
+                f"[PRE] t={t_exact:5.2f} pos=({n:6.2f},{e:6.2f},{h:4.2f}) agl={ac['agl_m']} "
+                f"goal=({g_n:6.2f},{g_e:6.3f}) tgt=({tgt_n:6.2f},{tgt_e:6.2f}) "
+                f"lead_err={err_lead:4.2f} ctr_dist={dist_center:4.2f} vu={vu_cur:5.2f}",
+                flush=True,
+            )
+
+            if phase != "flying" or verdict is not None:
+                write_summary(phase, verdict, ac, sim_time, events_all)
+                return
+
+            agl = ac["agl_m"] if ac["agl_m"] is not None else h
+            if (agl <= 0.85 and h <= 0.95 and err_lead <= 0.30 and abs(vu_cur) <= 0.25) or agl <= 0.60:
+                ready_count += 1
+            else:
+                ready_count = 0
+
+            if ready_count >= 1:
+                print(f"Ready for landing at t={t_exact:.2f}s, agl={agl}m, h={h:.2f}m, lead_err={err_lead:.2f}m", flush=True)
+                break
+
+            kp = 1.1
+            kd = 0.25
+            vn_cmd = vgn + kp * en - kd * (vn_cur - vgn)
+            ve_cmd = vge + kp * ee - kd * (ve_cur - vge)
+            h_spd = math.hypot(vn_cmd, ve_cmd)
+            if h_spd > 2.2:
+                vn_cmd *= 2.2 / h_spd
+                ve_cmd *= 2.2 / h_spd
+
+            # Gentle descent, never push below agl 0.65
+            z_err = target_z - h
+            vu_cmd = max(-0.45, min(0.35, 0.9 * z_err))
+            if agl <= 0.65 and vu_cmd < 0:
+                vu_cmd = 0.0
+
+            res = fly_velocity(vn_cmd, ve_cmd, vu_cmd, seconds=1.0, step_seconds=dt_step)
+            if res.get("events"):
+                events_all.extend(res["events"])
+                print("Events:", res["events"], flush=True)
+
+        # Phase 3b: Issue land command!
+        print("Issuing LAND command!", flush=True)
+        res = run_json(["ht-role", "fly", "A1", "land", "--step-seconds", "0.5"])
+        if res.get("events"):
+            events_all.extend(res["events"])
+            print("Land events:", res["events"], flush=True)
+
+        for i in range(20):
+            sim_time, step, phase, verdict, ac = get_aircraft()
+            t_exact = step * 0.02
+            g_n, g_e = ac["goal"]
+            if prev_goal is not None and t_exact - prev_goal[0] > 1e-4:
+                dt_g = t_exact - prev_goal[0]
+                vgn = (g_n - prev_goal[1]) / dt_g
+                vge = (g_e - prev_goal[2]) / dt_g
+            else:
+                vgn, vge = 0.50, 0.35
+            prev_goal = (t_exact, g_n, g_e)
+
+            rec = log_state(logf, "landing", sim_time, step, ac, vgn, vge, verdict)
+            print(
+                f"[LAND] t={t_exact:5.2f} state={ac['state']} arrived={ac['arrived']} "
+                f"pos=({ac['north']:6.2f},{ac['east']:6.2f},{ac['height']:4.2f}) agl={ac['agl_m']} "
+                f"goal=({g_n:6.2f},{g_e:6.3f}) dist={rec['dist']:4.2f} vu={ac['velocity_up']:5.2f} "
+                f"phase={phase} verdict={verdict}",
+                flush=True,
+            )
+
+            if ac["arrived"] or ac["state"] == "landed" or phase != "flying" or verdict is not None:
+                write_summary(phase, verdict, ac, sim_time, events_all)
+                print("TOUCHDOWN / END REACHED! Summary written.", flush=True)
+                break
+
+            res = run_json(["ht-role", "step", "--seconds", "0.5"])
+            if res.get("events"):
+                events_all.extend(res["events"])
+                print("Step events:", res["events"], flush=True)
+
+
+if __name__ == "__main__":
+    main()

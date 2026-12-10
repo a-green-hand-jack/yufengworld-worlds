@@ -1,0 +1,204 @@
+#!/usr/bin/env python3
+"""Closed-loop supervised PX4 corridor autopilot for A1 (s7-walled-px4-corridor)."""
+
+import json
+import math
+import os
+import subprocess
+import sys
+import numpy as np
+
+OBSTACLES = [
+    ("east_wall", (-13.0, 69.0), (14.0, 38.0)),
+    ("west_wall", (-13.0, 69.0), (-38.0, -14.0)),
+    ("south_wall", (-13.0, -9.0), (-14.0, 14.0)),
+    ("north_wall", (65.0, 69.0), (-14.0, 14.0)),
+    ("baffle_1_west", (16.0, 20.0), (-14.0, 5.0)),
+    ("baffle_2_east", (36.0, 40.0), (-5.0, 14.0)),
+]
+
+WAYPOINTS = [
+    # (name, north, east, height, speed, xy_tol, z_tol, v_tol, capture_cam)
+    ("WP1_gap1_entry", 11.0, 9.3, 4.5, 4.0, 1.2, 1.0, None, True),
+    ("WP2_gap1_exit", 25.0, 9.3, 4.5, 4.2, 1.2, 1.0, None, False),
+    ("WP3_mid_cross", 28.0, 0.0, 4.5, 4.0, 1.5, 1.0, None, False),
+    ("WP4_gap2_entry", 31.0, -9.7, 4.5, 4.0, 1.2, 1.0, None, True),
+    ("WP5_gap2_exit", 45.0, -9.7, 4.5, 4.2, 1.2, 1.0, None, False),
+    ("WP6_goal_high", 56.0, 0.0, 4.5, 3.8, 0.45, 0.5, 0.5, True),
+    ("WP7_goal_preland", 56.0, 0.0, 1.5, 1.5, 0.25, 0.25, 0.25, False),
+]
+
+
+def run_json(cmd):
+    res = subprocess.run(cmd, capture_output=True, text=True, check=True)
+    return json.loads(res.stdout)
+
+
+def box_distance_2d(n, e, n_rng, e_rng):
+    dn = 0.0
+    if n < n_rng[0]:
+        dn = n_rng[0] - n
+    elif n > n_rng[1]:
+        dn = n - n_rng[1]
+    de = 0.0
+    if e < e_rng[0]:
+        de = e_rng[0] - e
+    elif e > e_rng[1]:
+        de = e - e_rng[1]
+    return math.hypot(dn, de)
+
+
+def min_obstacle_clearance(n, e):
+    best_d = float("inf")
+    best_name = None
+    for name, nr, er in OBSTACLES:
+        d = box_distance_2d(n, e, nr, er)
+        if d < best_d:
+            best_d = d
+            best_name = name
+    return best_d, best_name
+
+
+def capture_camera(tag, pitch=-5.0, yaw=0.0):
+    jpg_path = f"/tmp/flight_depth/{tag}.jpg"
+    npy_path = f"/tmp/flight_depth/{tag}.npy"
+    info = run_json([
+        "ht-role", "camera", "A1",
+        "--pitch", str(pitch),
+        "--yaw", str(yaw),
+        "--output", jpg_path,
+        "--depth", npy_path,
+    ])
+    d = np.load(npy_path)
+    h, w = d.shape
+    mid = d[h // 3 : 2 * h // 3, :]
+    sectors = {}
+    for sname, sl in [("left", mid[:, : w // 3]), ("center", mid[:, w // 3 : 2 * w // 3]), ("right", mid[:, 2 * w // 3 :])]:
+        v = sl[sl > 0]
+        if len(v) > 0:
+            sectors[sname] = {
+                "min_m": round(float(v.min()), 2),
+                "median_m": round(float(np.median(v)), 2),
+                "max_m": round(float(v.max()), 2),
+            }
+        else:
+            sectors[sname] = None
+    return {"tag": tag, "pitch_deg": pitch, "yaw_deg": yaw, "sectors": sectors}
+
+
+def main():
+    telem_path = "/hutian/repo/flight_logs/telemetry.jsonl"
+    sensor_path = "/hutian/repo/flight_logs/sensor_checks.json"
+    sensor_checks = []
+
+    with open(telem_path, "a") as tf:
+        def record_state(wp_name, ac_resp):
+            a = ac_resp["aircraft"][0]
+            n, e, h = a["north"], a["east"], a["height"]
+            vn, ve, vu = a["velocity_north"], a["velocity_east"], a["velocity_up"]
+            v_horiz = math.hypot(vn, ve)
+            v_3d = math.sqrt(vn * vn + ve * ve + vu * vu)
+            clr_m, clr_obs = min_obstacle_clearance(n, e)
+            lidar_obs = a.get("obstacles", [])
+            min_lidar = min((o["distance"] for o in lidar_obs), default=None)
+            row = {
+                "sim_time": ac_resp["sim_time"],
+                "step": ac_resp["step"],
+                "wp": wp_name,
+                "north": n,
+                "east": e,
+                "height": h,
+                "agl_m": a["agl_m"],
+                "vn": vn,
+                "ve": ve,
+                "vu": vu,
+                "v_horiz": round(v_horiz, 3),
+                "v_3d": round(v_3d, 3),
+                "roll_deg": a["roll_deg"],
+                "pitch_deg": a["pitch_deg"],
+                "heading_deg": a["heading_deg"],
+                "battery_percent": a["battery_percent"],
+                "distance_to_goal": a["distance_to_goal"],
+                "min_wall_clearance_m": round(clr_m, 3),
+                "nearest_obstacle": clr_obs,
+                "min_lidar_m": min_lidar,
+                "contacts": a["contacts"],
+                "state": a["state"],
+                "verdict": ac_resp.get("verdict"),
+            }
+            tf.write(json.dumps(row) + "\n")
+            tf.flush()
+            print(
+                f"t={row['sim_time']:5.1f}s [{wp_name:16s}] "
+                f"pos=({n:5.2f},{e:6.2f},{h:4.2f}) "
+                f"v=({vn:5.2f},{ve:5.2f},{vu:5.2f}) |v|={v_3d:4.2f} "
+                f"clr={clr_m:4.2f}m({clr_obs}) lidar_min={min_lidar} "
+                f"roll={a['roll_deg']:5.1f} bat={a['battery_percent']:.1f}%",
+                flush=True,
+            )
+            return row
+
+        # Record initial state before WP1
+        ac = run_json(["ht-role", "aircraft"])
+        record_state("PRE_WP1", ac)
+
+        for wp_name, tn, te, th, spd, xy_tol, z_tol, v_tol, do_cam in WAYPOINTS:
+            cmd = [
+                "ht-role", "fly", "A1", "goto",
+                "--north", str(tn),
+                "--east", str(te),
+                "--height", str(th),
+                "--speed", str(spd),
+            ]
+            run_json(cmd)
+            print(f"--> Commanded goto {wp_name}: N={tn}, E={te}, H={th}, speed={spd}", flush=True)
+
+            max_ticks = 35
+            reached = False
+            for tick in range(max_ticks):
+                step_dt = 0.5 if wp_name in ("WP6_goal_high", "WP7_goal_preland") else 1.0
+                st = run_json(["ht-role", "step", "--seconds", str(step_dt)])
+                ac = run_json(["ht-role", "aircraft"])
+                row = record_state(wp_name, ac)
+
+                if ac.get("verdict") is not None:
+                    print(f"VERDICT RECEIVED: {ac['verdict']}", flush=True)
+                    return
+
+                if row["contacts"]:
+                    print("SAFETY ABORT: contact detected!", flush=True)
+                    run_json(["ht-role", "fly", "A1", "hover"])
+                    sys.exit(2)
+
+                if row["min_wall_clearance_m"] < 2.0 or row["height"] > 11.0 or row["v_3d"] > 7.2:
+                    print(f"SAFETY WARNING: clr={row['min_wall_clearance_m']} h={row['height']} v={row['v_3d']} -> hovering!", flush=True)
+                    run_json(["ht-role", "fly", "A1", "hover"])
+                    sys.exit(2)
+
+                d_xy = math.hypot(row["north"] - tn, row["east"] - te)
+                d_z = abs(row["height"] - th)
+                v_ok = (v_tol is None) or (row["v_3d"] <= v_tol)
+                if d_xy <= xy_tol and d_z <= z_tol and v_ok:
+                    reached = True
+                    print(f"=== Reached {wp_name} (d_xy={d_xy:.2f}m, d_z={d_z:.2f}m, v={row['v_3d']:.2f}m/s) ===", flush=True)
+                    if do_cam:
+                        cam_info = capture_camera(wp_name, pitch=-5.0, yaw=0.0)
+                        cam_info["sim_time"] = row["sim_time"]
+                        cam_info["pos"] = [row["north"], row["east"], row["height"]]
+                        cam_info["heading_deg"] = row["heading_deg"]
+                        sensor_checks.append(cam_info)
+                        print(f"    Camera depth check {wp_name}: {cam_info['sectors']}", flush=True)
+                    break
+
+            if not reached:
+                print(f"WARNING: did not reach {wp_name} within {max_ticks} ticks; hovering.", flush=True)
+                run_json(["ht-role", "fly", "A1", "hover"])
+                break
+
+        with open(sensor_path, "w") as sf:
+            json.dump(sensor_checks, sf, indent=2)
+        print("Finished pre-landing sequence cleanly; hovering at WP7.", flush=True)
+
+
+if __name__ == "__main__":
+    main()

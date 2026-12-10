@@ -1,0 +1,58 @@
+"""Thin client for the airspace HTTP gateway (lockstep flight A1)."""
+import json, os, subprocess, urllib.request, time
+
+TOKEN = os.environ.get("HT_RESOURCE_TOKEN", "")
+
+
+def _url():
+    return subprocess.check_output(["ht-resource", "url", "airspace"], text=True).strip()
+
+
+URL = _url()
+
+
+def ask(path, body=None, timeout=60):
+    data = None if body is None else json.dumps(body).encode()
+    req = urllib.request.Request(URL.rstrip("/") + path, data=data,
+                                 headers={"Authorization": "Bearer " + TOKEN,
+                                          "Content-Type": "application/json"})
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    try:
+        with opener.open(req, timeout=timeout) as r:
+            return json.loads(r.read().decode())
+    except urllib.error.HTTPError as e:
+        raise RuntimeError("%s %s -> %s %s" % (req.get_method(), path, e.code, e.read().decode()[:500]))
+
+
+def status():
+    return ask("/member/status")
+
+
+def command(aircraft, action, **kw):
+    body = {"aircraft": aircraft, "action": action}
+    body.update({k: v for k, v in kw.items() if v is not None})
+    return ask("/member/command", body)
+
+
+def step(seconds):
+    return ask("/member/step", {"seconds": seconds})
+
+
+def fly(aircraft, action, step_s=None, **kw):
+    return command(aircraft, action, step_seconds=step_s, **kw)
+
+
+def ac(st=None):
+    st = st or status()
+    return st["aircraft"][0]
+
+
+def fmt(st=None):
+    st = st or status()
+    a = st["aircraft"][0]
+    return ("t=%.2f step=%d %s n=%.2f e=%.2f h=%.2f vn=%.2f ve=%.2f vu=%.2f "
+            "goal=(%.2f,%.2f) gz=%.2f d=%.2f hdg=%.0f arrived=%s" % (
+                st["sim_time"], st["step"], a["state"], a["north"], a["east"], a["height"],
+                a["velocity_north"], a["velocity_east"], a["velocity_up"],
+                a["goal"][0], a["goal"][1], a.get("goal_ground_m", -1),
+                a["distance_to_goal"], a["heading_deg"], a["arrived"]))

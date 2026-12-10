@@ -1,0 +1,36 @@
+import json, subprocess, time, numpy as np, sys
+def ac():
+    d=json.loads(subprocess.run(["ht-role","aircraft"],capture_output=True,text=True).stdout)
+    return d["sim_time"], d["aircraft"][0], d
+def fly(*a):
+    return subprocess.run(["ht-role","fly","A1",*a],capture_output=True,text=True).stdout.strip()
+hist=[]
+landed_cmd=False
+while True:
+    t,a,d=ac()
+    if d.get("verdict") or a.get("arrived"):
+        print("END",t,json.dumps(a)[:300],d.get("verdict"));break
+    g=np.array(a["goal"]); p=np.array([a["north"],a["east"]]); h=a["height"]
+    hist.append((t,*g)); hist=[x for x in hist if t-x[0]<6]
+    v=np.zeros(2)
+    if len(hist)>=3:
+        H=np.array(hist); 
+        v=np.array([np.polyfit(H[:,0],H[:,i],1)[0] for i in (1,2)])
+        # lateral: local slope from last ~1.5s
+        R=H[H[:,0]>t-1.5]
+        if len(R)>=2: v[1]=np.polyfit(R[:,0],R[:,2],1)[0]
+    lat=0.6
+    gp=g+v*lat
+    e=gp-p; dist=np.linalg.norm(g-p)
+    if landed_cmd:
+        print(f"t={t:.1f} landing h={h:.2f} dist={dist:.2f} state={a['state']}",flush=True)
+        time.sleep(0.2); continue
+    cmd=v+1.2*e
+    n=np.linalg.norm(cmd)
+    if n>7.5: cmd*=7.5/n
+    th= 4.0 if dist>6 else 2.0
+    up=np.clip(1.0*(th-h),-1.2,1.5)
+    print(f"t={t:.1f} p={p.round(1)} g={g.round(1)} v={v.round(2)} dist={dist:.2f} h={h:.2f}",flush=True)
+    if dist<1.0 and h<2.6 and abs(v[1])<1.5:
+        print("LAND",fly("land"),flush=True); landed_cmd=True; continue
+    fly("velocity","--north",f"{cmd[0]:.2f}","--east",f"{cmd[1]:.2f}","--up",f"{up:.2f}","--seconds","1.5")

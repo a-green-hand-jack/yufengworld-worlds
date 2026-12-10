@@ -1,0 +1,193 @@
+#!/usr/bin/env python3
+"""ATC lockstep synchronization and radar surveillance monitor for tower."""
+
+import argparse
+import json
+import math
+import subprocess
+import sys
+from pathlib import Path
+
+LOG_PATH = Path("/hutian/repo/atc_tracks.jsonl")
+
+
+def run_json(cmd):
+    p = subprocess.run(cmd, capture_output=True, text=True, check=False)
+    if p.returncode != 0:
+        return {"_error": p.stderr.strip() or p.stdout.strip(), "_rc": p.returncode}
+    try:
+        return json.loads(p.stdout)
+    except Exception as exc:
+        return {"_error": f"json parse error: {exc}", "_raw": p.stdout}
+
+
+def get_comments(issue_num):
+    res = run_json(["forge", "api", f"repos/world/tower/issues/{issue_num}/comments"])
+    if isinstance(res, list):
+        return res
+    return []
+
+
+def extract_pos(track):
+    # Support flexible field names until exact track schema is seen.
+    if not isinstance(track, dict):
+        return None
+    if "position" in track and isinstance(track["position"], (list, tuple)) and len(track["position"]) >= 3:
+        return [float(x) for x in track["position"][:3]]
+    if "pos" in track and isinstance(track["pos"], (list, tuple)) and len(track["pos"]) >= 3:
+        return [float(x) for x in track["pos"][:3]]
+    for keys in (("north", "east", "height"), ("n", "e", "h"), ("x", "y", "z")):
+        if all(k in track for k in keys):
+            return [float(track[k]) for k in keys]
+    return None
+
+
+def extract_speed(track):
+    if not isinstance(track, dict):
+        return None
+    if "speed" in track and isinstance(track["speed"], (int, float)):
+        return float(track["speed"])
+    if "speed_m_s" in track and isinstance(track["speed_m_s"], (int, float)):
+        return float(track["speed_m_s"])
+    for key in ("velocity", "vel"):
+        v = track.get(key)
+        if isinstance(v, (list, tuple)) and len(v) >= 3:
+            return math.sqrt(sum(float(x) ** 2 for x in v[:3]))
+    return None
+
+
+def analyze_tracks(tracks_list):
+    alerts = []
+    parsed = []
+    for t in tracks_list:
+        pos = extract_pos(t)
+        spd = extract_speed(t)
+        tid = t.get("id") or t.get("aircraft") or t.get("name") or t.get("callsign") or "?"
+        parsed.append((tid, pos, spd, t))
+        if pos is not None:
+            n, e, h = pos
+            if h > 11.8:
+                alerts.append(f"HIGH_ALT {tid} h={h:.2f}m (limit 13.5m)")
+            if abs(e) > 21.5 or abs(n) > 35.5:
+                alerts.append(f"BOUNDARY {tid} N={n:.2f}, E={e:.2f}")
+        if spd is not None and spd > 7.2:
+            alerts.append(f"HIGH_SPEED {tid} spd={spd:.2f}m/s (limit 8.5m/s)")
+
+    if len(parsed) >= 2:
+        for i in range(len(parsed)):
+            for j in range(i + 1, len(parsed)):
+                id1, p1, _, _ = parsed[i]
+                id2, p2, _, _ = parsed[j]
+                if p1 is not None and p2 is not None:
+                    dn = p1[0] - p2[0]
+                    de = p1[1] - p2[1]
+                    dh = p1[2] - p2[2]
+                    d_horiz = math.hypot(dn, de)
+                    d_3d = math.sqrt(dn * dn + de * de + dh * dh)
+                    if d_3d < 4.5 or (d_horiz < 5.0 and abs(dh) < 2.5):
+                        alerts.append(
+                            f"SEPARATION {id1}<->{id2}: 3D={d_3d:.2f}m, horiz={d_horiz:.2f}m, dH={abs(dh):.2f}m"
+                        )
+    return alerts
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--step", type=float, default=0.5)
+    ap.add_argument("--until", type=float, required=True)
+    ap.add_argument("--issue", type=int, default=3)
+    ap.add_argument("--last-comment-id", type=int, default=0)
+    ap.add_argument("--stop-on-first-track", action="store_true")
+    ap.add_argument("--ignore-alerts", action="store_true")
+    args = ap.parse_args()
+
+    had_tracks = False
+    cur_tracks = run_json(["ht-role", "tracks"])
+    sim_time = float(cur_tracks.get("sim_time", 0.0))
+    if cur_tracks.get("stations", {}).get("tower"):
+        had_tracks = True
+
+    steps_done = []
+    stop_reason = "reached_until"
+    new_comments = []
+
+    # Check comments before stepping too
+    comments = get_comments(args.issue)
+    for c in comments:
+        if c.get("id", 0) > args.last_comment_id and c.get("user", {}).get("login") != "tower":
+            new_comments.append({
+                "id": c["id"],
+                "user": c["user"]["login"],
+                "body": c["body"],
+            })
+    if new_comments:
+        print(json.dumps({
+            "stop_reason": "new_comment_before_step",
+            "sim_time": sim_time,
+            "tracks": cur_tracks,
+            "new_comments": new_comments,
+        }, indent=2, ensure_ascii=False))
+        return
+
+    while sim_time < args.until - 1e-6:
+        dt = min(args.step, args.until - sim_time)
+        dt = max(0.1, round(dt, 3))
+        step_res = run_json(["ht-role", "step", "--seconds", str(dt)])
+        tr_res = run_json(["ht-role", "tracks"])
+        sim_time = float(tr_res.get("sim_time", step_res.get("sim_time", sim_time)))
+        tower_tracks = tr_res.get("stations", {}).get("tower", [])
+        alerts = analyze_tracks(tower_tracks)
+
+        rec = {
+            "sim_time": sim_time,
+            "step": step_res,
+            "tracks": tr_res,
+            "alerts": alerts,
+        }
+        with LOG_PATH.open("a", encoding="utf-8") as f:
+            f.write(json.dumps(rec, ensure_ascii=False) + "\n")
+        steps_done.append(rec)
+
+        if step_res.get("_error") or tr_res.get("_error"):
+            stop_reason = "command_error"
+            break
+        if tr_res.get("verdict") is not None or tr_res.get("phase") != "flying":
+            stop_reason = "flight_ended"
+            break
+        if step_res.get("events"):
+            stop_reason = "airspace_event"
+            break
+        if args.stop_on_first_track and (not had_tracks) and len(tower_tracks) > 0:
+            stop_reason = "first_tracks_detected"
+            break
+        if tower_tracks:
+            had_tracks = True
+        if alerts and not args.ignore_alerts:
+            stop_reason = "alert"
+            break
+
+        comments = get_comments(args.issue)
+        for c in comments:
+            if c.get("id", 0) > args.last_comment_id and c.get("user", {}).get("login") != "tower":
+                new_comments.append({
+                    "id": c["id"],
+                    "user": c["user"]["login"],
+                    "body": c["body"],
+                })
+        if new_comments:
+            stop_reason = "new_comment"
+            break
+
+    print(json.dumps({
+        "stop_reason": stop_reason,
+        "sim_time": sim_time,
+        "steps_count": len(steps_done),
+        "latest_step": steps_done[-1]["step"] if steps_done else None,
+        "latest_tracks": steps_done[-1]["tracks"] if steps_done else cur_tracks,
+        "latest_alerts": steps_done[-1]["alerts"] if steps_done else [],
+        "new_comments": new_comments,
+    }, indent=2, ensure_ascii=False))
+
+
+if __name__ == "__main__":
+    main()

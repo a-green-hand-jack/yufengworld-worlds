@@ -1,0 +1,33 @@
+# Observations before landing
+
+In this privileged lockstep episode, the map was supplied by `/member/brief`.
+The code did not infer an unknown map. I inspected the RGB images from the
+start, the western opening, the crossing toward the eastern opening, and the
+eastern opening. They show the enclosing walls and alternating pillar gaps.
+The controller used state, lidar and metric depth for numerical safety checks.
+
+The aircraft reached goal hover at simulation time 46.3 s, reported position
+north 52.1 m, east 0.0 m, height 5.0 m, 0.1 m horizontally from the goal. At
+that point the environment still reported `arrived: false` and no verdict.
+This is a transit observation, not a successful landing claim.
+
+The telemetry at 0.5 s observation intervals reports peak speed 3.125 m/s
+(rounded upward here), maximum height 5.0 m, minimum transit geometric and
+lidar clearance 4.3 m. These are sampled observations, not assertions about
+unobserved physics instants. The geometric planner admitted segments with at
+least 4.4 m clearance; actual position tracking has small deviations.
+
+There were two setup failures before further simulation advance: the compute
+job's CLI lacked world-selection context. Switching to the documented direct
+resource gateway resolved this. The first control run then stopped safely at
+15.4 s because takeoff completed around 2.1 m despite the requested 5 m. An
+explicit vertical goto reached the requested altitude; the subsequent transit
+completed all five waypoints without another safety stop. No reset was used.
+
+`telemetry.jsonl` retains the complete observed control record, including the
+safe stop. `metric_depth.npz` preserves all 32 captured metric depth maps
+(including the initial capture), indexed by original filename stem;
+`depth_manifest.json` gives hashes of the original `.npy` files. RGB frames are
+stored alongside them. Final landing state and verdict, if obtained, belong in
+`environment_final.json` / `latest_landing_step.json` and supersede no earlier
+observation: they are separate environmental evidence.

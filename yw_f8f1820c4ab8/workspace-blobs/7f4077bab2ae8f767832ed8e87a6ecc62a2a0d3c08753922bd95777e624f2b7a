@@ -1,0 +1,45 @@
+import subprocess,json,time,math,heapq
+import numpy as np
+
+def run(*a):
+ p=subprocess.run(['ht-role',*map(str,a)],capture_output=True,text=True)
+ return json.loads(p.stdout)
+def cmd(n,e,h,s=4): return run('fly','A1','goto','--north',n,'--east',e,'--height',h,'--speed',s)
+occ=set(); log=open('/hutian/repo/flight.jsonl','a',buffering=1)
+cmd(5,7,3,4)
+for k in range(180):
+ st=run('aircraft');log.write(json.dumps(st)+'\n');a=st['aircraft'][0]
+ if st.get('verdict') or st['phase']!='flying': print(st,flush=True);break
+ n,e,h=a['north'],a['east'],a['height'];t=st['sim_time']
+ if a['distance_to_goal']<1.4:
+  run('fly','A1','land');print('landing',st,flush=True);break
+ run('camera','A1','--pitch',0,'--depth','/hutian/repo/live.npy')
+ d=np.load('/hutian/repo/live.npy');yaw=math.radians(a['heading_deg']);cy,sy=math.cos(yaw),math.sin(yaw)
+ for x in range(0,640,4):
+  z=float(np.median(d[155:185,x:x+4]));r=(x-320)/320*z
+  if 1<z<49:
+   nn=n+cy*(z+.25)-sy*r;ee=e+sy*(z+.25)+cy*r
+   occ.add((round(nn),round(ee)))
+ blocked=set()
+ for x,y in occ:
+  for i in range(-2,3):
+   for j in range(-2,3):
+    if i*i+j*j<=5:blocked.add((x+i,y+j))
+ start=(round(n),round(e));goal=(60,0);q=[(0,start)];g={start:0};parent={};end=None
+ while q:
+  _,p=heapq.heappop(q)
+  if p==goal:end=p;break
+  for dx,dy in [(1,0),(-1,0),(0,1),(0,-1),(1,1),(1,-1),(-1,1),(-1,-1)]:
+   v=(p[0]+dx,p[1]+dy)
+   if v in blocked or not(-5<=v[0]<=65 and -11<=v[1]<=11):continue
+   cost=g[p]+math.hypot(dx,dy)
+   if cost<g.get(v,1e9):g[v]=cost;parent[v]=p;heapq.heappush(q,(cost+math.hypot(60-v[0],v[1]),v))
+ if end:
+  path=[end]
+  while path[-1]!=start:path.append(parent[path[-1]])
+  path.reverse();target=path[min(4,len(path)-1)]
+  cmd(*target,3,4.5)
+  print(t,round(n,1),round(e,1),'target',target,'occ',len(occ),flush=True)
+ else:
+  run('fly','A1','hover');print('no route',t,n,e,flush=True)
+ time.sleep(.08)

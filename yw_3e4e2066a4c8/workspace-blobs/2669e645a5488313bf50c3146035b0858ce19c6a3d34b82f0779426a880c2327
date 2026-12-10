@@ -1,0 +1,12 @@
+import sys, subprocess, json, datetime
+args = sys.argv[1:]
+p = subprocess.run(['ht-role'] + args, capture_output=True, text=True)
+try:
+    data = json.loads(p.stdout)
+except ValueError:
+    data = p.stdout
+with open('flight-record.jsonl','a') as f:
+    f.write(json.dumps({'utc':datetime.datetime.now(datetime.timezone.utc).isoformat(),'command':args,'response':data,'stderr':p.stderr})+'\n')
+print(json.dumps(data, ensure_ascii=False))
+if p.stderr: print(p.stderr,file=sys.stderr)
+sys.exit(p.returncode)

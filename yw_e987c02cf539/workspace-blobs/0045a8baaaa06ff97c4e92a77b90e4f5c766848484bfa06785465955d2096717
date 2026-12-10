@@ -1,0 +1,13 @@
+# A1 privileged lockstep flight — live observations
+
+Objective: pilot-a issue #1. Commitment: pilot-a issue #2.
+
+The flight configuration in `flight-config.json` reported a single aircraft, no resets, a 60 s deadline, a 12 m height limit, a 6 m/s speed limit and wind [0.5, 2.5, 0] m/s. The privileged configuration supplied exact obstacle geometry, no random sensor noise, zero gust amplitude, and a 0.02 s motor time constant; the more severe disturbances in the generic brief were not reported by this active configuration.
+
+Commanded route at 3 m height and 2.5 m/s maximum waypoint speed (north, east): (5, 5.6), (12.4, 5.6), (12.4, -5.6), (26.4, -5.6), (26.4, 3.8), (40.5, 3.8), (48, 0). Each turn was initiated after observing deceleration near its preceding waypoint. State and onboard obstacle reports were checked between explicit lockstep advances. Camera RGB and depth snapshots were acquired inside the first and third gaps.
+
+Live observations: first gap at t=6.7 s, (9.1, 5.8, 3.0); second gap at t=18.2 s, (23.2, -5.7, 3.0); third gap at t=28.7 s, (37.2, 3.8, 3.0). All recorded airborne observations had empty contact lists. The minimum center-to-obstacle distance among the saved observation samples was 2.2 m; this is a sampled center distance, not a claim about continuous rotor clearance.
+
+At t=34.44 s, the environment emitted `A1 finished goto`; the rounded state was (48.1, 0.0, 3.0) with velocity (0.2, -0.1, 0.0) m/s. Landing remains to be executed. No final verdict is asserted in this pre-landing note. The environment's final record and verdict are authoritative.
+
+`flight-observations.jsonl` preserves command responses and state observations beginning at the first gap approach; initial takeoff and initial alignment were observed in the interactive command record. `flight_step.py` records each subsequent commanded step. No reset was attempted.

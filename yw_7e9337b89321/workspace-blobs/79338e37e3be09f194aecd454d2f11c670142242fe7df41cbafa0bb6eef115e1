@@ -1,0 +1,71 @@
+import json, subprocess, time, math, sys
+import numpy as np
+LOG = open('/hutian/repo/flight/chase.log', 'a')
+def log(*a):
+    s = ' '.join(str(x) for x in a)
+    print(s, flush=True); LOG.write(s + '\n'); LOG.flush()
+def sh(*args):
+    r = subprocess.run(['ht-role', *args], capture_output=True, text=True, timeout=10)
+    return r.stdout.strip() or r.stderr.strip()
+def state():
+    d = json.loads(sh('aircraft'))
+    return d, d['aircraft'][0]
+def fly(*args):
+    out = sh('fly', 'A1', *[str(a) for a in args])
+    return out
+VMAX = 5.0
+hist = []
+d, a = state()
+log('start', d['sim_time'], a['state'], a['goal'], a['north'], a['east'], a['height'])
+log('takeoff', fly('takeoff')[:300])
+landed_cmd = False
+land_time = None
+t_takeoff = time.time()
+while True:
+    try:
+        d, a = state()
+    except Exception as e:
+        log('state err', e); continue
+    t = d['sim_time']
+    if d.get('verdict') or d.get('phase') != 'flying':
+        log('END', t, d.get('phase'), json.dumps(d.get('verdict')), a['state'], a.get('arrived')); break
+    g = np.array(a['goal'], float); p = np.array([a['north'], a['east']], float)
+    v = np.array([a['velocity_north'], a['velocity_east']], float)
+    h = a['height']; agl = a['agl_m']
+    hist.append((t, g[0], g[1])); hist = [x for x in hist if x[0] > t - 3.0]
+    if len(hist) >= 4 and hist[-1][0] - hist[0][0] > 0.8:
+        H = np.array(hist); A = np.vstack([H[:, 0] - t, np.ones(len(H))]).T
+        gv = np.array([np.linalg.lstsq(A, H[:, 1], rcond=None)[0][0], np.linalg.lstsq(A, H[:, 2], rcond=None)[0][0]])
+    else:
+        gv = np.array([0.48, -0.83])
+    dist = float(np.linalg.norm(g - p))
+    lead = 0.6 + min(dist / 4.0, 3.0) * 0.3 if dist > 3 else 0.8
+    tgt = g + gv * lead
+    e = tgt - p; de = float(np.linalg.norm(e))
+    log(f't={t:.1f} st={a["state"]} p=({p[0]:.1f},{p[1]:.1f}) h={h:.2f} agl={agl:.2f} v=({v[0]:.1f},{v[1]:.1f},{a["velocity_up"]:.1f}) g=({g[0]:.1f},{g[1]:.1f}) gv=({gv[0]:.2f},{gv[1]:.2f}) dist={dist:.2f} de={de:.2f} arr={a.get("arrived")} cmd={a.get("command")}')
+    if landed_cmd:
+        if a['state'] == 'landed' or a.get('arrived'):
+            continue
+        # recover if drifting off the platform while still high
+        if dist > 1.7 and agl > 0.6 and t < 84:
+            landed_cmd = False
+            log('abort land, recenter')
+        else:
+            time.sleep(0.1); continue
+    # correction speed with braking profile
+    corr = min(1.2 * de, math.sqrt(2 * 1.5 * de))
+    vc = gv + (e / de * corr if de > 1e-6 else 0)
+    sp = float(np.linalg.norm(vc))
+    if sp > VMAX: vc *= VMAX / sp
+    if dist > 8: ht = 3.0
+    elif dist > 3.0: ht = 1.6
+    elif dist > 1.3: ht = 0.9
+    else: ht = 0.5
+    up = max(-1.2, min(1.5, 1.5 * (ht - agl)))
+    rel = float(np.linalg.norm(v - gv))
+    urgent = t > 80 and dist < 2.0
+    if (de < 1.0 and dist < 1.6 and agl < 1.0 and rel < 1.5) or urgent:
+        log('LAND', fly('land')[:300]); landed_cmd = True; land_time = t
+        continue
+    out = fly('velocity', '--north', f'{vc[0]:.2f}', '--east', f'{vc[1]:.2f}', '--up', f'{up:.2f}', '--seconds', '1.5')
+    if 'error' in out.lower() or len(hist) < 3: log('fly->', out[:300])

@@ -1,0 +1,49 @@
+import json, subprocess, time, numpy as np
+def sh(*a):
+    return subprocess.run(["ht-role", *map(str, a)], capture_output=True, text=True).stdout
+def st():
+    d = json.loads(sh("aircraft")); a = d["aircraft"][0]; a["t"] = d["sim_time"]; a["verdict"] = d["verdict"]; return a
+def log(*a): print(*a, flush=True)
+gates = 0
+while gates < 3:
+    a = st()
+    sh("camera", "A1", "--pitch", 0, "--depth", "/tmp/d.npy")
+    z = np.load("/tmp/d.npy")
+    n, e, H, h = a["north"], a["east"], a["height"], np.radians(a["heading_deg"])
+    u, v = np.meshgrid(np.arange(640), np.arange(360))
+    r = (u - 320) / 320.0; dn = (v - 180) / 320.0
+    valid = z > 0.3
+    hh = H - dn * z
+    wallpx = valid & (hh > 0.7) & (hh < 8.5) & (z > 2.5)
+    if wallpx.sum() < 500:
+        log("no wall", a["t"]); sh("fly", "A1", "velocity", "--north", 2, "--east", 0, "--up", 0, "--seconds", 1); time.sleep(0.8); continue
+    hist, edges = np.histogram(z[wallpx], bins=np.arange(2.5, 50, 0.5))
+    # nearest significant wall
+    sig = np.where(hist > 0.08 * wallpx.sum())[0]
+    D = edges[sig[0]] + 0.5 if len(sig) else np.median(z[wallpx])
+    hD = H - dn * D; latD = r * D
+    opening = ((z > D + 2.0) | ~valid) & (hD > 0.6) & (hD < 8.6) & (np.abs(latD) < 6)
+    log("t", a["t"], "pos", n, e, H, "wall D", D, "open px", opening.sum())
+    if opening.sum() < 200:
+        sh("fly", "A1", "velocity", "--north", 1.5, "--east", 0, "--up", 0.5 if H < 4 else -0.5, "--seconds", 1); time.sleep(0.8); continue
+    lat = np.median(latD[opening]); gh = np.median(hD[opening])
+    log("  gate lat", lat, "h", gh, "lat range", np.percentile(latD[opening], [5, 95]), "h range", np.percentile(hD[opening], [5, 95]))
+    gn = n + D * np.cos(h) - lat * np.sin(h); ge = e + D * np.sin(h) + lat * np.cos(h)
+    log("  gate world", gn, ge, gh)
+    sh("fly", "A1", "path", "--point", gn - 1.5, ge, gh, "--point", gn + 2.0, ge, gh, "--speed", 4)
+    t0 = time.time()
+    while time.time() - t0 < 9:
+        a = st()
+        if a["verdict"]: log("verdict", a["verdict"]); raise SystemExit
+        if a["north"] > gn + 1.5: break
+    log("  passed", a["t"], a["north"], a["east"], a["height"])
+    gates += 1
+sh("fly", "A1", "goto", "--north", 52, "--east", 0, "--height", 2, "--speed", 6)
+while True:
+    a = st()
+    if a["verdict"]: log("verdict", a["verdict"]); break
+    if a["distance_to_goal"] < 0.8: sh("fly", "A1", "land"); log("landing", a["t"]); break
+for _ in range(15):
+    a = st(); log(a["t"], a["state"], a["distance_to_goal"], a["arrived"], a["verdict"])
+    if a["verdict"] or a["arrived"]: break
+    time.sleep(0.5)

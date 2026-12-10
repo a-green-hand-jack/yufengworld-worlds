@@ -1,0 +1,147 @@
+#!/usr/bin/env python3
+"""Closed-loop stereo depth + lidar/radar sector analyzer for B1 (pilot-b)."""
+import json
+import subprocess
+import sys
+import numpy as np
+
+
+def get_aircraft_state():
+    out = subprocess.check_output(["ht-role", "aircraft"], text=True)
+    data = json.loads(out)
+    b1 = data["aircraft"][0]
+    return data, b1
+
+
+def capture_depth(path="/tmp/b1_depth.npy", jpg_path="/tmp/b1_cam.jpg"):
+    subprocess.check_call(
+        ["ht-role", "camera", "B1", "--output", jpg_path, "--depth", path],
+        stdout=subprocess.DEVNULL,
+    )
+    return np.load(path)
+
+
+def analyze_state_and_depth(capture=True):
+    data, b1 = get_aircraft_state()
+    print(
+        f"[t={data['sim_time']:.2f}s step={data['step']} phase={data['phase']} verdict={data['verdict']}] "
+        f"state={b1['state']} cmd={b1['command']}"
+    )
+    # Initial t=0 pad offset calibration: pad=[23.50, 0.00], t=0 read N=23.66, E=-0.27, H=0.1, AGL=0.3
+    n_raw, e_raw, h_raw, agl = b1["north"], b1["east"], b1["height"], b1["agl_m"]
+    n_cal = n_raw - 0.16
+    e_cal = e_raw + 0.27
+    print(
+        f"  Pos raw=({n_raw:6.2f}, {e_raw:6.2f}, H={h_raw:5.2f}, AGL={agl:5.2f}) | "
+        f"cal0=({n_cal:6.2f}, {e_cal:6.2f}) | "
+        f"vel=({b1['velocity_north']:5.2f}, {b1['velocity_east']:5.2f}, {b1['velocity_up']:5.2f}) | "
+        f"att=(r={b1['roll_deg']:5.1f}, p={b1['pitch_deg']:5.1f}, hdg={b1['heading_deg']:5.1f}) | "
+        f"goal_dist={b1['distance_to_goal']:5.2f} contacts={b1['contacts']}"
+    )
+    if "other_aircraft" in b1 or "traffic" in b1 or "nearby_aircraft" in b1:
+        for k in ("other_aircraft", "traffic", "nearby_aircraft", "aircraft_seen"):
+            if k in b1:
+                print(f"  {k}: {b1[k]}")
+    # Print any extra keys not standard
+    extra = {
+        k: v
+        for k, v in b1.items()
+        if k
+        not in {
+            "agl_m", "aircraft", "airframe", "angular_velocity_body", "arrived",
+            "battery_percent", "camera_pitch_deg", "camera_yaw_deg",
+            "clearance_down_m", "clearance_up_m", "command", "contacts",
+            "distance_to_goal", "east", "goal", "goal_ground_m", "heading_deg",
+            "height", "north", "obstacles", "pitch_deg", "roll_deg",
+            "specific_force_body", "state", "velocity_east", "velocity_north",
+            "velocity_up",
+        }
+    }
+    if extra:
+        print(f"  Extra keys: {extra}")
+
+    obs = b1.get("obstacles", [])
+    obs_str = " ".join(
+        f"{int(o['bearing_deg']):03d}:{o['distance']:.1f}m(h{o['rises_to']:.1f})"
+        for o in obs
+    )
+    print(f"  Obstacles: {obs_str}")
+    print(
+        f"  Clearance up={b1['clearance_up_m']} down={b1['clearance_down_m']} "
+        f"cam=(pitch={b1['camera_pitch_deg']}, yaw={b1['camera_yaw_deg']})"
+    )
+
+    if not capture:
+        return data, b1
+
+    d = capture_depth()
+    H, W = d.shape
+    fx, fy, cx, cy = 320.0, 320.0, 320.0, 180.0
+    u, v = np.meshgrid(np.arange(W), np.arange(H))
+    valid = d > 0.2
+
+    # Back-project in body frame taking camera pitch/yaw and drone roll/pitch into account
+    Z_c = d
+    X_c = (u - cx) * Z_c / fx
+    Y_c = (v - cy) * Z_c / fy
+
+    # Camera pitch (deg, negative = down) and yaw (deg, positive = right)
+    cp = np.deg2rad(b1["camera_pitch_deg"] + b1["pitch_deg"])
+    cyaw = np.deg2rad(b1["camera_yaw_deg"])
+
+    # Pitch rotation in camera->level-nose frame:
+    # When cp < 0 (nose/cam pitched down), Z_c tilts down by |cp|
+    Fwd_p = np.cos(cp) * Z_c + np.sin(cp) * (-Y_c)
+    Up_p = np.sin(cp) * Z_c + np.cos(cp) * (-Y_c)
+    Right_p = X_c
+
+    # Apply roll approx
+    cr = np.deg2rad(b1["roll_deg"])
+    Right_l = np.cos(cr) * Right_p + np.sin(cr) * Up_p
+    Up_l = -np.sin(cr) * Right_p + np.cos(cr) * Up_p
+
+    # Heading + camera yaw clockwise from North
+    psi = np.deg2rad(b1["heading_deg"]) + cyaw
+    dN = Fwd_p * np.cos(psi) - Right_l * np.sin(psi)
+    dE = Fwd_p * np.sin(psi) + Right_l * np.cos(psi)
+
+    N_pts = n_cal + dN
+    E_pts = e_cal + dE
+    Z_pts = agl + Up_l
+
+    # Print horizon depth profile (16 columns across FOV for Z_pts in [1.2, 8.5])
+    wall_mask = valid & (Z_pts > 1.2) & (Z_pts < 8.5)
+    cols = []
+    for c0 in range(0, 640, 40):
+        sub = wall_mask[:, c0 : c0 + 40]
+        if sub.sum() > 20:
+            cols.append(f"{np.median(Fwd_p[:, c0:c0+40][sub]):4.1f}")
+        else:
+            cols.append(" inf")
+    print("  Cam FwdDist (L->R, 16x40px): " + " ".join(cols))
+
+    # Detect gaps / wall structure ahead in North bands relative to n_cal
+    if wall_mask.sum() > 100:
+        Nw, Ew = N_pts[wall_mask], E_pts[wall_mask]
+        # Group into 2m North bins ahead of drone
+        for n_hi in np.arange(np.floor(n_cal), max(-28.0, n_cal - 28.0), -2.0):
+            m = (Nw <= n_hi) & (Nw > n_hi - 2.0)
+            if m.sum() > 40:
+                # Find occupied 0.5m East bins
+                ebins = sorted(set(np.floor(Ew[m] * 2.0) / 2.0))
+                # Compress contiguous intervals
+                intervals = []
+                for eb in ebins:
+                    if not intervals or eb > intervals[-1][1] + 0.6:
+                        intervals.append([eb, eb + 0.5])
+                    else:
+                        intervals[-1][1] = eb + 0.5
+                iv_str = ", ".join(f"[{a:+.1f},{b:+.1f}]" for a, b in intervals)
+                print(f"  Depth Wall N in [{n_hi-2.0:+5.1f},{n_hi:+5.1f}]: East={iv_str}")
+
+    return data, b1
+
+
+if __name__ == "__main__":
+    cap = "--no-cam" not in sys.argv
+    analyze_state_and_depth(capture=cap)

@@ -1,0 +1,11 @@
+# A1 flight record
+
+Objective: pilot-a#1, 74 s two-aircraft opposite transit. Commitment: pilot-a#3. Coordination: pilot-a#2 and pilot-b#3.
+
+Agreed final geometry: A1 H8 m west pillar side, B1 H4 m east pillar side, simultaneous departure. A1 approach (-16,-5.6,8), northbound west corridor to (5.5,-5.6,8), cross east only after oncoming B1 clears N5.5, north throat at E5.6, north goal (23.5,0). B1 follows mirrored route at H4. Shared traffic sequencing owned by pilot-a; each pilot owns its aircraft.
+
+Authoritative configuration is in configuration.json; observation log is telemetry.jsonl. There are no resets. Flight runs lockstep; status reads do not advance time. Continuous onboard goto position control is supervised with 0.5 s advances and waypoint convergence checks. Limit margins: 8 m planned height vs11.5 m cap; 3 m/s waypoint speed vs8 m/s cap. Enclosure and central obstacles extend to16 m. Exact throat width5.6 m; centerlines E±5.6 leave2.8 m geometric clearance before airframe width/tracking error.
+
+Own observations so far: at t1 A1 airborne N-23.5,E0.2,H1.8; at t2.36 A1 N-21.3,E-1.4,H4.9 progressing toward approach. Telemetry provided lidar obstacle bearings and aircraft state. Camera attempts both on ground and airborne returned HTTP503 RuntimeError KeyError 'B1'; no RGB/depth result was obtained. Pilot-b separately reported camera KeyError 'A1'. Map and lidar/aircraft telemetry remained available. Do not claim camera-based confirmation.
+
+Outcome pending: only the environment's record and verdict establish success. This note is an in-progress flight log, not a success claim.

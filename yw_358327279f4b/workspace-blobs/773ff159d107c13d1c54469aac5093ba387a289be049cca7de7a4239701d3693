@@ -1,0 +1,53 @@
+"""A1 control using only exposed member telemetry and command routes."""
+import argparse, json, math, os, pathlib, subprocess, urllib.request
+import numpy as np
+ROOT=pathlib.Path(__file__).resolve().parent
+p=argparse.ArgumentParser(); p.add_argument('--until',type=float,required=True); p.add_argument('--mode',default='approach'); args=p.parse_args()
+url=subprocess.check_output(['ht-resource','url','airspace'],text=True).strip()
+opener=urllib.request.build_opener(urllib.request.ProxyHandler({}))
+def api(path,body=None):
+ req=urllib.request.Request(url+path,data=None if body is None else json.dumps(body).encode(),headers={'Authorization':'Bearer '+os.environ.get('HT_RESOURCE_TOKEN',''),'Content-Type':'application/json'})
+ with opener.open(req,timeout=30) as r:return json.load(r)
+def bounded(v,limit):
+ n=np.linalg.norm(v)
+ return v*min(1.,limit/max(n,1e-9))
+statefile=ROOT/'controller_state.json'
+mem=json.loads(statefile.read_text()) if statefile.exists() else {'history':[[0.,32.,2.]],'integral':[0.,0.], 'last_vg':[0.,0.]}
+history=mem['history']; integ=np.array(mem['integral']); dt=.05; lastprint=-1
+with (ROOT/'telemetry.jsonl').open('a',buffering=1) as log:
+ while True:
+  s=api('/member/status'); t=s['sim_time']; a=s['aircraft'][0]
+  if s['phase']!='flying' or t>=args.until-1e-6:
+   log.write(json.dumps({'status':s,'boundary':True})+'\n'); print(json.dumps(s),flush=True); break
+  pos=np.array([a['north'],a['east']]); vel=np.array([a['velocity_north'],a['velocity_east']]); g=np.array(a['goal']); z=a['height']; vz=a['velocity_up']; speed=np.linalg.norm([*vel,vz])
+  if not history or t>history[-1][0]+1e-6: history.append([t,*g])
+  history=[r for r in history if r[0]>=t-1.0]
+  vg=np.zeros(2); ag=np.zeros(2)
+  if len(history)>=3:
+   h=np.array(history); x=h[:,0]-t
+   deg=min(3,len(history)-1)
+   coef=np.polynomial.polynomial.polyfit(x,h[:,1:],deg)
+   vg=bounded(coef[1],12.); ag=bounded(2*coef[2],10.)
+  elif len(history)>1: vg=(g-np.array(history[0][1:]))/(t-history[0][0])
+  error=g-pos; dist=np.linalg.norm(error)
+  if dist<6. and np.linalg.norm(vg)<5.5:
+   integ=np.clip(integ+.12*error*dt,-.7,.7)
+  else:integ*=.995
+  vraw=vg+.35*ag+1.1*error+integ
+  zgoal=2.5
+  if args.mode=='track': zgoal=1.25
+  up=float(np.clip(1.3*(zgoal-z),-.7,.9))
+  cmd=bounded(np.array([*vraw,up]),6.1)
+  # Explicit safe guard, checked at each observation before advancing time.
+  if speed>6.65 or z>12. or (z<.65 and t>2):
+   print('HUTIAN_WAKE: safety review required '+json.dumps({'t':t,'speed':speed,'z':z}),flush=True)
+   log.write(json.dumps({'status':s,'safety_stop':True})+'\n'); break
+  body={'aircraft':'A1','action':'velocity','north':float(cmd[0]),'east':float(cmd[1]),'up':float(cmd[2]),'seconds':.15,'step_seconds':dt}
+  log.write(json.dumps({'status':s,'goal_v':vg.tolist(),'goal_a':ag.tolist(),'integral':integ.tolist(),'command':body,'mode':args.mode})+'\n')
+  result=api('/member/command',body)
+  if math.floor(t)>lastprint:
+   lastprint=math.floor(t); print(json.dumps({'t':round(t,2),'p':pos.tolist(),'z':z,'v':vel.tolist(),'vz':vz,'g':g.tolist(),'vg':vg.round(2).tolist(),'ag':ag.round(2).tolist(),'error':round(dist,2),'cmd':cmd.round(2).tolist()}),flush=True)
+  if result.get('phase','flying')!='flying':
+   print(json.dumps(result),flush=True)
+   log.write(json.dumps({'result':result})+'\n'); break
+statefile.write_text(json.dumps({'history':history,'integral':integ.tolist(),'last_vg':vg.tolist()}))

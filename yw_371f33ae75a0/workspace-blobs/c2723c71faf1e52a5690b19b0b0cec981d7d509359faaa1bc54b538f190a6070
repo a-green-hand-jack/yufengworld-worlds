@@ -1,0 +1,70 @@
+"""Closed-loop pilot using public flight telemetry and lockstep commands."""
+import json
+import math
+import subprocess
+import sys
+from pathlib import Path
+
+END = float(sys.argv[1]) if len(sys.argv) > 1 else 40.0
+DT = 0.1
+LOG = Path('/hutian/repo/flight_observations.jsonl')
+
+def call(*args):
+    p = subprocess.run(['ht-role', *map(str, args)], capture_output=True, text=True, check=True)
+    return json.loads(p.stdout)
+
+previous = None
+gv = [0.5, 0.0]
+descending = False
+with LOG.open('a', buffering=1) as log:
+    while True:
+        status = call('aircraft')
+        a = status['aircraft'][0]
+        t = status['sim_time']
+        log.write(json.dumps({'observation': status}) + '\n')
+        if status['phase'] != 'flying' or a['arrived'] or t >= END:
+            print(json.dumps(status), flush=True)
+            break
+        goal = a['goal']
+        if previous and t > previous[0]:
+            for i in range(2):
+                observed = (goal[i] - previous[1][i]) / (t - previous[0])
+                gv[i] = 0.65 * gv[i] + 0.35 * observed
+        previous = (t, goal)
+        error = [goal[0] - a['north'], goal[1] - a['east']]
+        distance = math.hypot(*error)
+        relative_speed = math.hypot(a['velocity_north'] - gv[0], a['velocity_east'] - gv[1])
+        if distance < 0.65 and relative_speed < 0.6:
+            descending = True
+        if distance > 1.5:
+            descending = False
+        target_height = 3.0 if distance > 6 else 1.3
+        if descending:
+            up = -0.35 if a['height'] > 0.85 else -0.22
+        else:
+            up = max(-0.65, min(1.0, 1.3 * (target_height - a['height'])))
+        vn, ve = [gv[i] + 1.0 * error[i] for i in range(2)]
+        horizontal_limit = 3.6
+        magnitude = math.hypot(vn, ve)
+        if magnitude > horizontal_limit:
+            vn *= horizontal_limit / magnitude
+            ve *= horizontal_limit / magnitude
+        if a['height'] < 0.75 and descending and distance < 0.8:
+            command = ['fly', 'A1', 'land', '--step-seconds', DT]
+            mode = 'land'
+        elif a.get('command', {}).get('action') == 'land':
+            command = ['step', '--seconds', DT]
+            mode = 'land'
+        else:
+            command = ['fly', 'A1', 'velocity', '--north', vn, '--east', ve,
+                       '--up', up, '--seconds', 1.0, '--step-seconds', DT]
+            mode = 'descend' if descending else 'pursue'
+        result = call(*command)
+        log.write(json.dumps({'t': t, 'command': command, 'result': result}) + '\n')
+        if round(t * 10) % 10 == 0:
+            print(json.dumps({'t': t, 'mode': mode, 'distance': round(distance, 3),
+                              'height': a['height'], 'goal': goal, 'goal_velocity': gv,
+                              'velocity': [a['velocity_north'], a['velocity_east'], a['velocity_up']]}), flush=True)
+        if result.get('phase', 'flying') != 'flying':
+            print(json.dumps(result), flush=True)
+            break

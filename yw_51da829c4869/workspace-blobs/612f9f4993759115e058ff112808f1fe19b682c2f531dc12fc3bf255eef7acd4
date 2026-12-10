@@ -1,0 +1,50 @@
+"""A1 pilot: local noisy-telemetry feedback; all coordinates supplied from observations."""
+import json, os, sys, subprocess, urllib.request
+from pathlib import Path
+import numpy as np
+BASE=subprocess.check_output(['ht-resource','url','airspace'],text=True).strip()
+OPENER=urllib.request.build_opener()
+OUT=Path('/hutian/repo/evidence'); OUT.mkdir(exist_ok=True)
+def ask(route,body=None,raw=False):
+ req=urllib.request.Request(BASE+'/member/'+route,data=None if body is None else json.dumps(body).encode(),headers={'Authorization':'Bearer '+os.environ.get('HT_RESOURCE_TOKEN',''),'Content-Type':'application/json'})
+ try:
+  with OPENER.open(req,timeout=60) as r:
+   b=r.read()
+   return b if raw else json.loads(b)
+ except urllib.error.HTTPError as exc:
+  raise RuntimeError(str(exc)+' '+exc.read().decode()) from None
+def status(): return ask('status')
+def command(action,**kw): return ask('command',dict(aircraft='A1',action=action,**kw))
+def record(kind,data):
+ with (OUT/'flight.jsonl').open('a') as f: f.write(json.dumps(dict(kind=kind,data=data))+'\n')
+def snapshot(label):
+ s=status(); record('observation',s)
+ (OUT/(label+'.json')).write_text(json.dumps(s,indent=2))
+ (OUT/(label+'.jpg')).write_bytes(ask('camera/A1.jpg',raw=True))
+ d=np.frombuffer(ask('camera/A1.depth',raw=True),dtype='<f4').reshape(360,640)
+ np.save(OUT/(label+'.npy'),d)
+ return s,d
+def go(target,max_seconds=15,speed=1.7):
+ s=status(); start=s['sim_time']; target=np.array(target,float); integ=np.zeros(3)
+ last_print=-1; stable=0
+ while s['sim_time']-start<max_seconds:
+  a=s['aircraft'][0]; pos=np.array([a['north'],a['east'],a['height']]); vel=np.array([a['velocity_north'],a['velocity_east'],a['velocity_up']]); err=target-pos
+  if s['phase']!='flying': record('verdict',s); print(json.dumps(s),flush=True); return
+  if a.get('contacts'): record('contacts',s); print('CONTACTS '+json.dumps(s),flush=True); return
+  integ=np.clip(integ+err*.2,-.7,.7)
+  v=.9*err-.25*vel+.12*integ
+  h=np.linalg.norm(v[:2]); v[:2]*=min(1,speed/max(h,1e-9)); v[2]=np.clip(v[2],-.7,.7)
+  command('velocity',north=float(v[0]),east=float(v[1]),up=float(v[2]),seconds=.6)
+  record('control',dict(sim_time=s['sim_time'],target=target.tolist(),velocity=v.tolist(),observation=s))
+  event=ask('step',{'seconds':.2}); record('step',event)
+  s=status()
+  if int(s['sim_time'])!=last_print:
+   last_print=int(s['sim_time']); print(json.dumps(dict(t=s['sim_time'],p=pos.tolist(),v=vel.tolist(),err=err.tolist())),flush=True)
+  stable=stable+1 if np.linalg.norm(err[:2])<.22 and abs(err[2])<.25 and np.linalg.norm(vel[:2])<.3 else 0
+  if stable>=3: break
+ command('velocity',north=0.,east=0.,up=0.,seconds=2.)
+ print('SEGMENT '+json.dumps(s),flush=True)
+ snapshot('t'+str(s['sim_time']))
+if __name__=='__main__':
+ if sys.argv[1]=='snapshot': snapshot(sys.argv[2])
+ elif sys.argv[1]=='go': go([float(x) for x in sys.argv[2:5]],float(sys.argv[5]) if len(sys.argv)>5 else 15.)

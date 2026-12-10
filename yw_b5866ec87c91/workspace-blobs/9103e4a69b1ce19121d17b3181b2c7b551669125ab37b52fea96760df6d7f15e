@@ -1,0 +1,127 @@
+import json
+import subprocess
+import numpy as np
+
+# Load flight data
+flight = json.loads(subprocess.check_output(['ht-role', 'flight']))
+obstacles = flight['obstacles']
+gates = flight['gates']
+
+def get_aircraft_pos():
+    ac = json.loads(subprocess.check_output(['ht-role', 'aircraft']))['aircraft'][0]
+    return np.array([ac['north'], ac['east'], ac['height']])
+
+def hermite_spline(P0, P1, T0, T1, n_pts=20):
+    # P0, P1: (3,)
+    # T0, T1: (3,) scaled tangent vectors
+    t = np.linspace(0, 1, n_pts)[:, None]
+    h00 = 2*t**3 - 3*t**2 + 1
+    h10 = t**3 - 2*t**2 + t
+    h01 = -2*t**3 + 3*t**2
+    h11 = t**3 - t**2
+    pts = h00 * P0 + h10 * T0 + h01 * P1 + h11 * T1
+    return pts
+
+def check_collisions(trajectory, margin=0.35):
+    # Drone size is ~0.3-0.5m
+    collisions = []
+    for i, pt in enumerate(trajectory):
+        n, e, h = pt
+        for obs in obstacles:
+            n_min, n_max = obs['north']
+            e_min, e_max = obs['east']
+            h_min = obs['bottom']
+            h_max = obs['top']
+            if (n_min - margin <= n <= n_max + margin and
+                e_min - margin <= e <= e_max + margin and
+                h_min - margin <= h <= h_max + margin):
+                collisions.append((i, pt, obs))
+    return collisions
+
+start_pos = get_aircraft_pos()
+print("Current pos:", start_pos)
+
+# Gate 1
+g1_pos = np.array(gates[0]['position'])
+g1_hdg = np.radians(gates[0]['heading_deg'])
+g1_dir = np.array([np.cos(g1_hdg), np.sin(g1_hdg), 0.0])
+
+# Gate 2
+g2_pos = np.array(gates[1]['position'])
+g2_hdg = np.radians(gates[1]['heading_deg'])
+g2_dir = np.array([np.cos(g2_hdg), np.sin(g2_hdg), 0.0])
+
+# Gate 3
+g3_pos = np.array(gates[2]['position'])
+g3_hdg = np.radians(gates[2]['heading_deg'])
+g3_dir = np.array([np.cos(g3_hdg), np.sin(g3_hdg), 0.0])
+
+# Key waypoints and tangents
+d_straight = 2.2 # meters straight through gate
+wps = [
+    # Waypoint 0: start
+    (start_pos, np.array([3.0, 0.5, 0.2])),
+    
+    # Pre-G1
+    (g1_pos - d_straight * g1_dir, g1_dir * 5.0),
+    # G1 center
+    (g1_pos, g1_dir * 5.0),
+    # Post-G1
+    (g1_pos + d_straight * g1_dir, g1_dir * 5.0),
+    
+    # Transition 1-2 midpoint
+    (np.array([25.0, 0.8, 4.0]), np.array([8.0, -5.0, 1.0])),
+    
+    # Pre-G2
+    (g2_pos - d_straight * g2_dir, g2_dir * 5.0),
+    # G2 center
+    (g2_pos, g2_dir * 5.0),
+    # Post-G2
+    (g2_pos + d_straight * g2_dir, g2_dir * 5.0),
+    
+    # Transition 2-3 midpoint
+    (np.array([43.0, -0.8, 3.9]), np.array([8.0, 5.0, -1.0])),
+    
+    # Pre-G3
+    (g3_pos - d_straight * g3_dir, g3_dir * 5.0),
+    # G3 center
+    (g3_pos, g3_dir * 5.0),
+    # Post-G3
+    (g3_pos + d_straight * g3_dir, g3_dir * 5.0),
+    
+    # Approach goal
+    (np.array([59.0, 2.5, 2.0]), np.array([5.0, -2.5, -1.0])),
+    # Goal hover point
+    (np.array([64.0, 0.0, 1.0]), np.array([2.0, -0.5, -0.5]))
+]
+
+segments = []
+for k in range(len(wps) - 1):
+    p0, t0 = wps[k]
+    p1, t1 = wps[k+1]
+    # scale tangents proportionally to segment distance
+    dist = np.linalg.norm(p1 - p0)
+    t0_scaled = t0 / np.linalg.norm(t0) * dist
+    t1_scaled = t1 / np.linalg.norm(t1) * dist
+    n_pts = max(5, int(dist / 0.3))
+    seg = hermite_spline(p0, p1, t0_scaled, t1_scaled, n_pts=n_pts)
+    if k > 0:
+        seg = seg[1:]
+    segments.append(seg)
+
+traj = np.vstack(segments)
+print(f"Total trajectory points: {len(traj)}")
+collisions = check_collisions(traj, margin=0.35)
+print(f"Collisions detected with margin 0.35m: {len(collisions)}")
+if collisions:
+    for c in collisions[:5]:
+        print("  Collided point:", c[1], "with obs:", c[2])
+else:
+    print("SUCCESS: 0 collisions detected!")
+
+# Check min distance to walls and gates
+for g_idx, g in enumerate(gates):
+    g_p = np.array(g['position'])
+    dists = np.linalg.norm(traj - g_p, axis=1)
+    min_idx = np.argmin(dists)
+    print(f"Min dist to {g['name']} center: {dists[min_idx]:.4f}m at point {traj[min_idx]}")

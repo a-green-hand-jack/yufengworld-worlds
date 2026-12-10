@@ -1,0 +1,100 @@
+"""Closed-loop lockstep controller: chase and land A1 on the moving deck.
+
+Each cycle reads the aircraft status over HTTP, estimates the deck's velocity
+and acceleration from a short history of goal positions (quadratic fit), and
+commands a world-frame velocity: deck feedforward + PI position correction.
+"""
+import json
+import os
+import subprocess
+import sys
+import time
+import urllib.request
+
+import numpy as np
+
+URL = subprocess.check_output(['ht-resource', 'url', 'airspace'], text=True).strip()
+TOKEN = os.environ['HT_RESOURCE_TOKEN']
+DT = float(os.environ.get('DT', '0.1'))
+VMAX = 6.3
+LOG = open(sys.argv[1] if len(sys.argv) > 1 else 'flight_log.jsonl', 'a')
+
+
+def status():
+    req = urllib.request.Request(URL + '/member/status', headers={'Authorization': 'Bearer ' + TOKEN})
+    with urllib.request.urlopen(req, timeout=10) as r:
+        return json.load(r)
+
+
+def fly(vn, ve, vu):
+    out = subprocess.run(['ht-role', 'fly', 'A1', 'velocity', '--north', f'{vn:.3f}', '--east', f'{ve:.3f}',
+                          '--up', f'{vu:.3f}', '--seconds', '1.0', '--step-seconds', str(DT)],
+                         capture_output=True, text=True)
+    return out.stdout.strip() or out.stderr.strip()
+
+
+hist = []  # (t, n, e)
+integ = np.zeros(2)
+phase = 'approach'
+while True:
+    s = status()
+    a = s['aircraft'][0]
+    t = s['sim_time']
+    if s.get('verdict') or s['phase'] != 'flying' or a['arrived'] or a['state'] == 'landed' and t > 2:
+        print('END', json.dumps({k: a[k] for k in ('north', 'east', 'height', 'goal', 'state', 'arrived')}), s.get('verdict'))
+        LOG.write(json.dumps(s) + '\n')
+        break
+    p = np.array([a['north'], a['east']])
+    v = np.array([a['velocity_north'], a['velocity_east']])
+    g = np.array(a['goal'])
+    hist.append((t, g[0], g[1]))
+    hist = [h for h in hist if h[0] > t - 1.2]
+    H = np.array(hist)
+    if len(H) >= 4:
+        tt = H[:, 0] - t
+        A = np.stack([np.ones_like(tt), tt, 0.5 * tt ** 2], 1)
+        coef, *_ = np.linalg.lstsq(A, H[:, 1:], rcond=None)
+        gv, ga = coef[1], coef[2]
+    elif len(H) >= 2:
+        gv, ga = (H[-1, 1:] - H[0, 1:]) / max(H[-1, 0] - H[0, 0], 1e-3), np.zeros(2)
+    else:
+        gv, ga = np.zeros(2), np.zeros(2)
+    ga = np.clip(ga, -3, 3)
+    err = g - p
+    dist = float(np.linalg.norm(err))
+    rel = float(np.linalg.norm(gv - v))
+    agl = a['agl_m']
+    deck_h = a.get('goal_ground_m') or 0.0
+    hab = a['height'] - deck_h  # height above deck surface
+
+    # lead: aim where the deck will be after the response lag
+    lead = 0.35
+    gp = g + gv * lead + 0.5 * ga * lead ** 2
+    e2 = gp - p
+    if dist < 3.0:
+        integ = np.clip(integ + e2 * DT, -2.0, 2.0)
+    kp = 1.2 if dist > 3 else 1.6
+    cmd = gv + ga * lead + kp * e2 + 0.4 * integ
+    # vertical
+    if phase == 'approach':
+        target_h = deck_h + (2.5 if dist > 4 else 1.8)
+        vu = np.clip(1.5 * (target_h - a['height']), -1.5, 2.0)
+        if dist < 0.6 and rel < 0.8:
+            phase = 'descend'
+    if phase == 'descend':
+        if dist > 1.3:
+            phase = 'approach'
+            vu = 0.3
+        else:
+            vu = -0.7 if hab > 0.8 else -0.5
+    sp = np.linalg.norm(cmd)
+    hmax = np.sqrt(max(VMAX ** 2 - vu ** 2, 1.0))
+    if sp > hmax:
+        cmd *= hmax / sp
+    r = fly(cmd[0], cmd[1], vu)
+    rec = dict(t=t, p=p.round(2).tolist(), h=round(a['height'], 2), agl=agl, deck_h=deck_h, g=g.round(2).tolist(),
+               gv=np.round(gv, 2).tolist(), ga=np.round(ga, 2).tolist(), dist=round(dist, 2), rel=round(rel, 2),
+               cmd=np.round(cmd, 2).tolist(), vu=round(float(vu), 2), phase=phase, r=r[:120])
+    LOG.write(json.dumps(rec) + '\n')
+    LOG.flush()
+    print(json.dumps(rec), flush=True)

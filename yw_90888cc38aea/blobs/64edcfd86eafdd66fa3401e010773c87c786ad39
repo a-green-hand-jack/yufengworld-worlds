@@ -1,0 +1,24 @@
+import json,math,os
+from pathlib import Path
+from sense import request,status
+s=status();a=s['aircraft'][0]
+assert a['distance_to_goal']<1.0, 'Not centered for landing'
+hist=[json.loads(x)['status']['aircraft'][0] for x in open('records/telemetry.jsonl')][-10:]
+vn=sum(x['velocity_north'] for x in hist)/len(hist);ve=sum(x['velocity_east'] for x in hist)/len(hist)
+assert math.hypot(vn,ve)<.3, 'Horizontal drift has not settled'
+f=open('records/landing.jsonl','a',buffering=1)
+def record(x):
+ f.write(json.dumps(x,ensure_ascii=False)+'\n');f.flush();os.fsync(f.fileno())
+record({'prelanding':s,'mean_horizontal_velocity':[vn,ve]})
+r=request('/member/command',{'aircraft':'A1','action':'land'});record({'land_command_response':r})
+for i in range(120):
+ r=request('/member/step',{'seconds':.1});record({'step_response':r})
+ s=status();record({'status':s})
+ if s['phase']!='flying' or s.get('verdict'):
+  Path('records/final.json').write_text(json.dumps({'environment_step_response':r,'environment_status':s},ensure_ascii=False,indent=2)+'\n')
+  with open('FLIGHT_LOG.md','a') as log:log.write('\n环境最终状态与裁决原文：`records/final.json`；着陆逐步记录：`records/landing.jsonl`。\n\n```json\n'+json.dumps(s,ensure_ascii=False,indent=2)+'\n```\n')
+  print('HUTIAN_WAKE: '+json.dumps(s,ensure_ascii=False),flush=True)
+  break
+ if s['aircraft'][0]['distance_to_goal']>1.5:
+  print('HUTIAN_WAKE: Landing drift requires pilot review',flush=True);break
+else:print('HUTIAN_WAKE: Landing did not finish in 12 simulation seconds',flush=True)

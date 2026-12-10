@@ -1,0 +1,15 @@
+# A1 in-flight observations
+
+Objective: world/pilot-a#1. Commitments and C1 route negotiation: world/pilot-a#2,#3 and world/pilot-b#3. No final environment verdict yet.
+
+At sim t=0, A1 was landed at (-22,0,0.3). Public map and limits were read. Camera/depth request failed with HTTP503 KeyError B1 at t=0 and t=1.4; radar contacts empty. Lidar returns available. A1 takeoff H4.5 accepted; takeoff completion event occurred at t=1.4 while measured height was 2.1, so commanded completion is not treated as achieved altitude.
+
+At t=1.4, A1 measured (-22,0,2.1), velocity (N=0,E=0,U=.3). No lateral motion commanded until C1 lane agreement is acknowledged.
+
+FINAL-1 settled after crossed role acceptances: pilot-a owns shared sequencing; A1 WEST E=-3,H4.5 first; B1 EAST E=+3,H8, north forward bay then hold at(10,+3,8), release only upon A1 measured N>=8. Both pilots explicitly acknowledged FINAL-1 in pilot-b#3. At t3.0 A1(-16.9,-1.3,4.5), V(5,-1.1,.3), radar contact at(17.7,3.7,5.6),35m. At t5.0 A1(-9.9,-3,4.5),V(.8,-.2,0),radar contact(12,8,8),24.8m. Commanded throat crossing to(10,-3,4.5) speed5 at t5.0. No final verdict yet.
+
+At t7.0 A1(-2,-2.9,4.5), Vn5.1, Ve-.1: entering splitter passage. Lidar measured east splitter about2.0m and west shoulder about2.2m. Radar contact(10.1,3.4,8),range14.1m supports B1 forward hold. A1 kept crossing; B1 remains instructed not to enter throat before explicit release.
+
+At t9.0 A1(7.7,-3,4.5),Vn3.8 did not yet satisfy N>=8 release criterion; advanced only0.3s. At t9.3 measured A1(8.8,-3,4.5),Vn3.1, so issued explicit B1 east-lane release in pilot-b#3. Last radar observation was2.2s old and not represented as current B state. A1 commanded north goal(22,0,H3),speed5 after clearing north shoulder. This preserves route separation while B1 crosses.
+
+At t11.3 A1(17.5,-1.2,3),V(4.7,1.1,0),distance4.7m to north goal. Continued approach, not landing while horizontal speed high. Pilot-b reported release acknowledged and crossing command issued at t9.6; this is peer report, not a fresh direct A1 radar observation.

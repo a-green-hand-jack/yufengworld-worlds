@@ -1,0 +1,76 @@
+#!/usr/bin/env python3
+"""Observed-state deck tracking. No simulator internals or preset deck motion."""
+import argparse, json, math, os, pathlib, subprocess, urllib.request
+import numpy as np
+ROOT=pathlib.Path(__file__).resolve().parent
+REC=ROOT/'records'
+REC.mkdir(exist_ok=True)
+_url = None
+def cli(*args):
+    global _url
+    if _url is None:
+        _url = subprocess.check_output(['ht-resource','url','airspace'],text=True).strip().rstrip('/')
+    body=None
+    if args[0]=='aircraft': path='/member/status'
+    elif args[0]=='step': path='/member/step'; body={'seconds':float(args[2])}
+    elif args[0]=='fly':
+        path='/member/command'; body={'aircraft':args[1],'action':args[2]}
+        for i in range(3,len(args),2): body[args[i].removeprefix('--').replace('-','_')]=float(args[i+1])
+    else: raise ValueError(args[0])
+    req=urllib.request.Request(_url+path,data=None if body is None else json.dumps(body).encode(),headers={'Authorization':'Bearer '+os.environ.get('HT_RESOURCE_TOKEN',''),'Content-Type':'application/json'})
+    with urllib.request.build_opener(urllib.request.ProxyHandler({})).open(req,timeout=60) as r: return json.load(r)
+def append(name,data):
+    with (REC/name).open('a') as f:
+        f.write(json.dumps(data,ensure_ascii=False)+'\n'); f.flush()
+def observe():
+    s=cli('aircraft'); append('telemetry.jsonl',s); return s
+def summary(s, extra):
+    a=s['aircraft'][0]
+    (ROOT/'flight-record.md').write_text(
+        '# A1 飞行与控制记录\n\n'
+        '任务与承诺：pilot-a#1、pilot-a#2。环境配置见 records/flight.json；逐步原始观测见 records/telemetry.jsonl，命令及推进结果见 records/actions.jsonl。\n\n'
+        '实时策略：锁步闭环；由最近目标位置样本拟合局部二次曲线，在线估计速度和加速度；目标速度前馈加位置误差反馈，限制速度并低空抵近。靠近后下降伴飞，在目标横向减速回转窗口，位置误差、速度与高度满足条件后下发 land。未预置目标摆动参数。\n\n'
+        f'最新实时观测：仿真 {s["sim_time"]:.2f} s，位置 N/E/H={a["north"]}/{a["east"]}/{a["height"]} m，目标={a["goal"]}，状态={a["state"]}，arrived={a["arrived"]}。\n\n'
+        f'环境阶段：{s.get("phase")}；环境裁决：{json.dumps(s.get("verdict"),ensure_ascii=False)}。尚无裁决时不宣称成功。\n\n'
+        f'最近控制判断：{json.dumps(extra,ensure_ascii=False)}\n\n'
+        '实时信息与事后结论区分：以上为当时接口观测和控制估计；最终结果仅以记录中的环境 verdict 为准，事后分析须另标明。\n')
+def main():
+    p=argparse.ArgumentParser(); p.add_argument('--until',type=float,default=10); p.add_argument('--allow-land',action='store_true'); args=p.parse_args()
+    history=[]
+    if (REC/'telemetry.jsonl').exists():
+        for l in (REC/'telemetry.jsonl').read_text().splitlines():
+            s=json.loads(l); history.append((s['sim_time'],s['aircraft'][0]['goal']))
+    s=observe(); landing=False
+    while s['phase']=='flying' and s['sim_time']<args.until-1e-6:
+        a=s['aircraft'][0]; t=s['sim_time']; pos=np.array([a['north'],a['east']]); goal=np.array(a['goal']); v=np.array([a['velocity_north'],a['velocity_east']]); err=goal-pos; dist=np.linalg.norm(err)
+        if not history or t>history[-1][0]+1e-7: history.append((t,goal.tolist()))
+        hist=[r for r in history if r[0]>=t-1.2-1e-7]
+        vg=np.zeros(2); ag=np.zeros(2)
+        if len(hist)>=3:
+            ts=np.array([r[0]-t for r in hist]); gs=np.array([r[1] for r in hist]); coef=np.polynomial.polynomial.polyfit(ts,gs,2); vg=coef[1]; ag=2*coef[2]
+        elif len(hist)>=2: vg=(np.array(hist[-1][1])-hist[0][1])/(hist[-1][0]-hist[0][0])
+        # Compensate velocity-servo lag without relying on unknown deck period.
+        desired=vg+0.9*err+0.3*ag
+        vmax=6.8
+        if np.linalg.norm(desired)>vmax: desired*=vmax/np.linalg.norm(desired)
+        target_h=2.0 if dist>4 else 1.1
+        up=float(np.clip(1.2*(target_h-a['height']),-0.55,0.65))
+        dt=min(0.2 if dist>4 else 0.1,args.until-t)
+        info={'t':t,'dist':float(dist),'goal_v':vg.tolist(),'goal_a':ag.tolist(),'v_request':desired.tolist(),'target_h':target_h,'landing':landing}
+        # Landing enabled only after review of approach measurements.
+        eligible=args.allow_land and dist<0.65 and np.linalg.norm(vg)<1.0 and np.linalg.norm(v)<1.5 and a['height']<0.85
+        if eligible or landing:
+            action=['fly','A1','land','--step-seconds',dt] if not landing else ['step','--seconds',dt]
+            landing=True
+        else:
+            action=['fly','A1','velocity','--north',desired[0],'--east',desired[1],'--up',up,'--seconds',max(dt,0.3),'--step-seconds',dt]
+        append('actions.jsonl',{'sim_time':t,'command':list(map(str,action)),'controller':info})
+        summary(s,info)
+        result=cli(*action); append('actions.jsonl',{'result':result})
+        if result.get('phase') not in (None,'flying'):
+            (REC/'terminal-step.json').write_text(json.dumps(result,ensure_ascii=False,indent=2))
+        s=observe()
+        summary(s,info)
+        if round(t*10)%10==0 or landing: print(json.dumps({'t':s['sim_time'],'position':[s['aircraft'][0][k] for k in ('north','east','height')],'goal':s['aircraft'][0]['goal'],'dist':round(dist,2),'vg':vg.tolist(),'phase':s['phase'],'verdict':s.get('verdict')},ensure_ascii=False),flush=True)
+    print('CONTROL SEGMENT COMPLETE '+json.dumps({'sim_time':s['sim_time'],'phase':s['phase'],'verdict':s.get('verdict')}),flush=True)
+if __name__=='__main__': main()

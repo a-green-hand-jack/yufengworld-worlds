@@ -1,0 +1,41 @@
+import json, subprocess, time, math, sys
+def sh(*a):
+    return subprocess.run(a, capture_output=True, text=True).stdout
+def get():
+    return json.loads(sh("ht-role","aircraft"))
+def vel(n,e,u,s=0.6):
+    sh("ht-role","fly","A1","velocity","--north",f"{n:.2f}","--east",f"{e:.2f}","--up",f"{u:.2f}","--seconds",str(s))
+sh("ht-role","fly","A1","takeoff")
+hist=[]; gv=[0.0,0.0]; log=open("/tmp/chase.log","w")
+VMAX=7.0; t0=time.time()
+while True:
+    d=get(); a=d["aircraft"][0]; t=d["sim_time"]
+    if a.get("verdict") or d.get("verdict") or a["arrived"]: print("end",d.get("verdict"),a["state"]); break
+    g=a["goal"]; gn,ge=g[0],g[1]
+    hist.append((t,gn,ge)); hist=[h for h in hist if t-h[0]<4.0]
+    if len(hist)>3 and hist[-1][0]-hist[0][0]>1.0:
+        dt=hist[-1][0]-hist[0][0]
+        vn=(hist[-1][1]-hist[0][1])/dt; ve=(hist[-1][2]-hist[0][2])/dt
+        gv=[0.6*gv[0]+0.4*vn,0.6*gv[1]+0.4*ve]
+    n,e,h=a["north"],a["east"],a["height"]
+    vn_,ve_=a["velocity_north"],a["velocity_east"]
+    en,ee=gn-n,ge-e; dist=math.hypot(en,ee)
+    # lead: time-to-go
+    tl=min(dist/6.0,3.0)
+    en2,ee2=en+gv[0]*tl,ee+gv[1]*tl
+    d2=math.hypot(en2,ee2)
+    k=0.9
+    cn,ce=gv[0]+k*en2,gv[1]+k*ee2
+    sp=math.hypot(cn,ce)
+    if sp>VMAX: cn,ce=cn*VMAX/sp,ce*VMAX/sp
+    # height
+    if dist>8: ht=6.0
+    elif dist>3: ht=3.0
+    elif dist>1.2: ht=1.5
+    else: ht=-1
+    if ht>0: up=max(-2,min(2.5,1.0*(ht-h)))
+    else: up=-0.8
+    if h<0.5 and dist>3: up=max(up,1.5)
+    vel(cn,ce,up)
+    log.write(json.dumps([round(t,1),round(n,1),round(e,1),round(h,1),round(gn,1),round(ge,1),round(dist,1),[round(x,1) for x in gv],round(cn,1),round(ce,1),round(up,1)])+"\n"); log.flush()
+    if t>118: break

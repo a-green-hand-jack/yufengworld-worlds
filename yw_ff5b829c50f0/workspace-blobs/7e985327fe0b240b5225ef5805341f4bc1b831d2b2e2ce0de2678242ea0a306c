@@ -1,0 +1,316 @@
+#!/usr/bin/env python3
+"""
+Deck Landing Controller for Pilot-A
+Task: 强侧风双轴复合摆动舰面预测软着舰
+Quadrotor A1 landing on moving Lissajous deck with wind & noise.
+"""
+
+import os
+import sys
+import json
+import time
+import urllib.request
+import numpy as np
+
+AIRSPACE_URL = os.environ.get('HT_AIRSPACE_URL', 'http://172.17.0.1:38577/r/airspace')
+RESOURCE_TOKEN = os.environ.get('HT_RESOURCE_TOKEN', '')
+
+def api_get(path):
+    req = urllib.request.Request(
+        AIRSPACE_URL.rstrip('/') + path,
+        headers={'Authorization': 'Bearer ' + RESOURCE_TOKEN}
+    )
+    with urllib.request.urlopen(req, timeout=30) as resp:
+        return json.loads(resp.read().decode('utf-8'))
+
+def api_post(path, data):
+    req = urllib.request.Request(
+        AIRSPACE_URL.rstrip('/') + path,
+        data=json.dumps(data).encode('utf-8'),
+        headers={
+            'Authorization': 'Bearer ' + RESOURCE_TOKEN,
+            'Content-Type': 'application/json'
+        }
+    )
+    with urllib.request.urlopen(req, timeout=30) as resp:
+        return json.loads(resp.read().decode('utf-8'))
+
+class GoalKalmanFilter:
+    """Estimates 2D deck position, velocity, and acceleration under measurement noise."""
+    def __init__(self, init_N, init_E):
+        # State: [pN, vN, aN, pE, vE, aE]
+        self.x = np.array([init_N, 1.33, -0.18, init_E, -0.89, -0.56], dtype=np.float64)
+        self.P = np.eye(6, dtype=np.float64) * 0.5
+        self.P[1, 1] = 1.0
+        self.P[4, 4] = 1.0
+        self.P[2, 2] = 2.0
+        self.P[5, 5] = 2.0
+        self.R = np.eye(2, dtype=np.float64) * (0.02**2)
+        self.H = np.array([
+            [1.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+            [0.0, 0.0, 0.0, 1.0, 0.0, 0.0]
+        ], dtype=np.float64)
+
+    def step(self, dt, z_N, z_E):
+        F1 = np.array([
+            [1.0, dt, 0.5 * dt * dt],
+            [0.0, 1.0, dt],
+            [0.0, 0.0, 1.0]
+        ], dtype=np.float64)
+        F = np.block([
+            [F1, np.zeros((3, 3))],
+            [np.zeros((3, 3)), F1]
+        ])
+
+        q_jerk = 12.0
+        dt3 = dt**3 / 6.0
+        dt2 = dt**2 / 2.0
+        Q1 = q_jerk * np.array([
+            [dt**5 / 20.0, dt**4 / 8.0, dt3],
+            [dt**4 / 8.0,  dt**3 / 3.0, dt2],
+            [dt3,          dt2,         dt]
+        ])
+        Q = np.block([
+            [Q1, np.zeros((3, 3))],
+            [np.zeros((3, 3)), Q1]
+        ])
+
+        # Predict
+        self.x = F @ self.x
+        self.P = F @ self.P @ F.T + Q
+
+        # Update
+        y = np.array([z_N, z_E]) - self.H @ self.x
+        S = self.H @ self.P @ self.H.T + self.R
+        K = self.P @ self.H.T @ np.linalg.inv(S)
+        self.x = self.x + K @ y
+        self.P = (np.eye(6) - K @ self.H) @ self.P
+
+    @property
+    def pos(self):
+        return self.x[0], self.x[3]
+
+    @property
+    def vel(self):
+        return self.x[1], self.x[4]
+
+    @property
+    def acc(self):
+        return self.x[2], self.x[5]
+
+def main():
+    print("=== Pilot-A Deck Landing Controller Starting ===", flush=True)
+    
+    status = api_get('/member/status')
+    a1 = status['aircraft'][0]
+    sim_time = status['sim_time']
+    print(f"Initial status at t={sim_time:.2f}s: A1 state={a1['state']}, pos=({a1['north']:.2f}, {a1['east']:.2f}, {a1['height']:.2f}), goal={a1['goal']}, dist={a1['distance_to_goal']:.2f}m", flush=True)
+
+    kf = GoalKalmanFilter(a1['goal'][0], a1['goal'][1])
+
+    I_N = 0.0
+    I_E = 0.0
+    phase = "PURSUIT"
+    step_dt = 0.05  # 20 Hz loop
+    
+    consecutive_good_tracking = 0
+    flight_log = []
+    land_sent = False
+
+    while True:
+        status = api_get('/member/status')
+        sim_time = status['sim_time']
+        verdict = status.get('verdict')
+        a1 = status['aircraft'][0]
+
+        uav_N = a1['north']
+        uav_E = a1['east']
+        uav_H = a1['height']
+        uav_vN = a1['velocity_north']
+        uav_vE = a1['velocity_east']
+        uav_vU = a1['velocity_up']
+        uav_speed = np.sqrt(uav_vN**2 + uav_vE**2 + uav_vU**2)
+        agl = a1.get('agl_m', uav_H)
+        contacts = a1.get('contacts', [])
+        d_to_goal = a1['distance_to_goal']
+
+        record = {
+            'sim_time': sim_time,
+            'phase': phase,
+            'pos': [uav_N, uav_E, uav_H],
+            'vel': [uav_vN, uav_vE, uav_vU],
+            'speed': uav_speed,
+            'agl': agl,
+            'goal_raw': a1['goal'],
+            'dist_to_goal': d_to_goal,
+            'state': a1['state'],
+            'arrived': a1['arrived'],
+            'contacts': len(contacts),
+            'verdict': verdict
+        }
+        flight_log.append(record)
+
+        if verdict is not None:
+            print(f"*** FLIGHT FINISHED with verdict: {verdict} at sim_time={sim_time:.2f}s! ***", flush=True)
+            break
+
+        if a1['arrived']:
+            print(f"*** AIRCRAFT ARRIVED at sim_time={sim_time:.2f}s! ***", flush=True)
+            break
+
+        if a1['state'] == 'landed' and d_to_goal <= 1.7:
+            print(f"*** LANDED within goal radius ({d_to_goal:.2f}m <= 1.7m) at sim_time={sim_time:.2f}s! ***", flush=True)
+            api_post('/member/step', {'seconds': 0.1})
+            status = api_get('/member/status')
+            print(f"Final status verdict: {status.get('verdict')}", flush=True)
+            break
+
+        raw_goal_N = a1['goal'][0]
+        raw_goal_E = a1['goal'][1]
+
+        # Update Kalman Filter
+        kf.step(step_dt, raw_goal_N, raw_goal_E)
+        est_goal_N, est_goal_E = kf.pos
+        est_vel_N, est_vel_E = kf.vel
+        est_acc_N, est_acc_E = kf.acc
+
+        dx = est_goal_N - uav_N
+        dy = est_goal_E - uav_E
+        d_xy = np.sqrt(dx**2 + dy**2)
+
+        rel_vN = est_vel_N - uav_vN
+        rel_vE = est_vel_E - uav_vE
+        rel_vel = np.sqrt(rel_vN**2 + rel_vE**2)
+
+        # State machine
+        if phase == "PURSUIT":
+            if d_xy < 3.2:
+                phase = "ESCORT"
+                print(f"[t={sim_time:.2f}s] Switching to ESCORT phase (d_xy={d_xy:.2f}m)", flush=True)
+
+        elif phase == "ESCORT":
+            if d_xy < 0.50 and rel_vel < 0.55:
+                consecutive_good_tracking += 1
+            else:
+                consecutive_good_tracking = max(0, consecutive_good_tracking - 1)
+
+            # Turnaround window check
+            is_turnaround = (abs(est_vel_E) < 0.40)
+            
+            # Switch to landing
+            if ((consecutive_good_tracking >= 5 and is_turnaround and d_xy < 0.45) or
+                (consecutive_good_tracking >= 10 and d_xy < 0.40) or
+                (sim_time > 18.0 and d_xy < 0.60 and consecutive_good_tracking >= 4)):
+                phase = "LANDING"
+                print(f"[t={sim_time:.2f}s] Switching to LANDING phase! (d_xy={d_xy:.2f}m, rel_vel={rel_vel:.2f}m/s, est_vel_E={est_vel_E:.2f}m/s, good_steps={consecutive_good_tracking})", flush=True)
+
+        # Control synthesis
+        if phase == "PURSUIT":
+            target_H = 2.4
+            t_go = np.clip(d_xy / 4.0, 0.2, 1.5)
+            lead_N = est_goal_N + est_vel_N * t_go
+            lead_E = est_goal_E + est_vel_E * t_go
+
+            err_N = lead_N - uav_N
+            err_E = lead_E - uav_E
+
+            kp_pursuit = 1.6
+            cmd_vN = est_vel_N + kp_pursuit * err_N
+            cmd_vE = est_vel_E + kp_pursuit * err_E
+
+            kp_h = 1.5
+            cmd_vU = np.clip(kp_h * (target_H - uav_H), -1.2, 1.2)
+
+        elif phase == "ESCORT":
+            target_H = 0.85
+
+            tau_lead = 0.12
+            lead_N = est_goal_N + est_vel_N * tau_lead + 0.5 * est_acc_N * (tau_lead**2)
+            lead_E = est_goal_E + est_vel_E * tau_lead + 0.5 * est_acc_E * (tau_lead**2)
+
+            err_N = lead_N - uav_N
+            err_E = lead_E - uav_E
+
+            I_N = np.clip(I_N + err_N * step_dt, -1.8, 1.8)
+            I_E = np.clip(I_E + err_E * step_dt, -1.8, 1.8)
+
+            kp_escort = 2.2
+            ki_escort = 0.85
+            kd_escort = 0.15
+
+            cmd_vN = est_vel_N + est_acc_N * tau_lead + kp_escort * err_N + ki_escort * I_N + kd_escort * rel_vN
+            cmd_vE = est_vel_E + est_acc_E * tau_lead + kp_escort * err_E + ki_escort * I_E + kd_escort * rel_vE
+
+            kp_h = 1.8
+            cmd_vU = np.clip(kp_h * (target_H - uav_H), -0.8, 0.8)
+
+        elif phase == "LANDING":
+            tau_lead = 0.10
+            lead_N = est_goal_N + est_vel_N * tau_lead + 0.5 * est_acc_N * (tau_lead**2)
+            lead_E = est_goal_E + est_vel_E * tau_lead + 0.5 * est_acc_E * (tau_lead**2)
+
+            err_N = lead_N - uav_N
+            err_E = lead_E - uav_E
+
+            I_N = np.clip(I_N + err_N * step_dt, -1.8, 1.8)
+            I_E = np.clip(I_E + err_E * step_dt, -1.8, 1.8)
+
+            kp_land = 2.4
+            ki_land = 0.90
+            kd_land = 0.20
+
+            cmd_vN = est_vel_N + est_acc_N * tau_lead + kp_land * err_N + ki_land * I_N + kd_land * rel_vN
+            cmd_vE = est_vel_E + est_acc_E * tau_lead + kp_land * err_E + ki_land * I_E + kd_land * rel_vE
+
+            # Gentle descent velocity (-0.40 m/s)
+            cmd_vU = -0.40
+
+            # Check touchdown / deck contact
+            if (uav_H <= 0.25) or (len(contacts) > 0) or (agl <= 0.32 and uav_H <= 0.35):
+                print(f"[t={sim_time:.2f}s] Touchdown detected! H={uav_H:.3f}m, agl={agl:.3f}m, contacts={len(contacts)}, d_xy={d_xy:.2f}m", flush=True)
+                api_post('/member/command', {'aircraft': 'A1', 'action': 'land'})
+                api_post('/member/step', {'seconds': 0.1})
+                continue
+
+        # Scurb 3D speed to obey strict 7.0 m/s limit (keep <= 5.5 m/s)
+        cmd_speed_2d = np.sqrt(cmd_vN**2 + cmd_vE**2)
+        if cmd_speed_2d > 5.2:
+            scale = 5.2 / cmd_speed_2d
+            cmd_vN *= scale
+            cmd_vE *= scale
+
+        cmd_speed_3d = np.sqrt(cmd_vN**2 + cmd_vE**2 + cmd_vU**2)
+        if cmd_speed_3d > 5.5:
+            scale = 5.5 / cmd_speed_3d
+            cmd_vN *= scale
+            cmd_vE *= scale
+            cmd_vU *= scale
+
+        # Send command
+        api_post('/member/command', {
+            'aircraft': 'A1',
+            'action': 'velocity',
+            'north': float(cmd_vN),
+            'east': float(cmd_vE),
+            'up': float(cmd_vU),
+            'seconds': float(step_dt * 2.0)
+        })
+
+        # Advance simulation
+        step_res = api_post('/member/step', {'seconds': float(step_dt)})
+
+        if int(sim_time * 20) % 10 == 0:  # Print every 0.5s
+            print(f"t={sim_time:.2f}s | {phase:7s} | pos=({uav_N:.2f}, {uav_E:.2f}, {uav_H:.2f}) | goal=({est_goal_N:.2f}, {est_goal_E:.2f}) | d_xy={d_xy:.2f}m | spd={uav_speed:.2f}m/s | v_cmd=({cmd_vN:.2f}, {cmd_vE:.2f}, {cmd_vU:.2f}) | I=({I_N:.2f}, {I_E:.2f})", flush=True)
+
+        if sim_time > 44.0:
+            print(f"WARNING: Approaching time limit 46.0s! sim_time={sim_time:.2f}s", flush=True)
+            api_post('/member/command', {'aircraft': 'A1', 'action': 'land'})
+            api_post('/member/step', {'seconds': 0.2})
+
+    # Save log
+    with open('/hutian/repo/flight_log.json', 'w') as f:
+        json.dump(flight_log, f, indent=2)
+    print(f"Flight log saved to /hutian/repo/flight_log.json ({len(flight_log)} records)")
+
+if __name__ == "__main__":
+    main()

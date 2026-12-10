@@ -1,0 +1,51 @@
+# A1 移动甲板飞行记录
+
+任务来源：pilot-a #1；承诺：pilot-a #2。后端 MuJoCo，50 Hz 控制，500 Hz 物理，锁步时钟，无重置。
+
+## 控制策略
+
+只采用本机公开含噪遥测和实时 goal 坐标；未使用隐藏地图或预设甲板摆动参数。起飞后，以每 0.25 s 的显式推进闭环控制，保留最近 1.3 s 甲板位置做二次最小二乘拟合，在线估计漂移速度与加速度。水平速度指令为甲板速度前馈 + 1.05 倍位置误差 + 0.32 倍甲板加速度，并限制在 6.7 m/s（近场 5.8 m/s）。接近阶段目标高度 2 m，距甲板 5 m 内降至 1 m 伴飞；下降指令限制 0.65 m/s，低高度加入上升保护。
+
+## 实时观测与着陆决策
+
+仿真 9.2–10.0 s，水平跟踪误差约 0.2–0.4 m。9.7 s 估计甲板速度约北向 0.51、东向 -0.46 m/s，横向加速度约 +0.285 m/s²，横向正在减速；本机水平速度约 0.70 m/s。10.0 s 遥测高度 1.22 m、距目标 0.4 m、北向速度 0.30、东向速度 -0.52、上向速度 0.03 m/s。以上为当时可见的有噪测量，并非真实状态证明。此时选择 land，目标是在横向回转低速窗口内触地。
+
+## 证据
+
+- `records/flight.json`：环境接口与硬限制。
+- `records/initial.json`：初始遥测。
+- `records/telemetry.jsonl`、`records/control.jsonl`、`records/commands.jsonl`：抵近阶段观测、估计、控制与响应。
+- `records/landing.jsonl`、`records/final.json`：由着陆脚本保存的落舰过程与最终环境响应（以实际生成内容为准）。
+
+最终结果以环境 verdict 为准；本记录不以位置误差或下发 land 代替成功判定。
+
+## 着陆后环境记录
+
+```json
+{
+  "events": [
+    {
+      "aircraft": "A1",
+      "kind": "command",
+      "sim_time": 12.1,
+      "text": "A1 finished land",
+      "wake": true
+    },
+    {
+      "aircraft": "A1",
+      "kind": "arrived",
+      "sim_time": 12.1,
+      "text": "A1 has landed at its goal",
+      "wake": true
+    },
+    {
+      "kind": "ended",
+      "sim_time": 12.1,
+      "text": "the flight ended: arrived",
+      "wake": true
+    }
+  ],
+  "phase": "ended",
+  "sim_time": 12.1
+}
+```

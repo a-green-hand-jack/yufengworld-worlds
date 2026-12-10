@@ -1,0 +1,226 @@
+import subprocess
+import json
+import os
+import numpy as np
+
+OBS_DIR = "/tmp/flight_obs"
+os.makedirs(OBS_DIR, exist_ok=True)
+
+
+def run_json(cmd):
+    out = subprocess.check_output(cmd, text=True)
+    return json.loads(out)
+
+
+def rot_wb(roll_deg, pitch_deg, heading_deg):
+    psi = np.radians(heading_deg)
+    th = np.radians(pitch_deg)
+    phi = np.radians(roll_deg)
+    fwd0 = np.array([np.cos(psi), np.sin(psi), 0.0])
+    right0 = np.array([-np.sin(psi), np.cos(psi), 0.0])
+    up0 = np.array([0.0, 0.0, 1.0])
+    fwd1 = np.cos(th) * fwd0 + np.sin(th) * up0
+    up1 = -np.sin(th) * fwd0 + np.cos(th) * up0
+    right1 = right0
+    right2 = np.cos(phi) * right1 - np.sin(phi) * up1
+    up2 = np.sin(phi) * right1 + np.cos(phi) * up1
+    fwd2 = fwd1
+    return np.column_stack([fwd2, right2, up2])
+
+
+def rot_bc(cam_pitch_deg, cam_yaw_deg):
+    a = np.radians(cam_pitch_deg)
+    b = np.radians(cam_yaw_deg)
+    zc = np.array([np.cos(a) * np.cos(b), np.cos(a) * np.sin(b), np.sin(a)])
+    xc = np.array([-np.sin(b), np.cos(b), 0.0])
+    yc = np.array([-np.sin(a) * np.cos(b), -np.sin(a) * np.sin(b), np.cos(a)])
+    return np.column_stack([xc, yc, zc])
+
+
+def capture_depth(cam_pitch_deg, cam_yaw_deg, path="/tmp/flight_obs/live_depth.npy", rgb_path=None):
+    cmd = [
+        "ht-role", "camera", "A1",
+        "--pitch", f"{cam_pitch_deg:.2f}",
+        "--yaw", f"{cam_yaw_deg:.2f}",
+        "--depth", path,
+    ]
+    if rgb_path:
+        cmd.extend(["--output", rgb_path])
+    run_json(cmd)
+    return np.load(path)
+
+
+def estimate_corridor_pose(
+    depth,
+    telem_aircraft,
+    pos_prior,
+    cam_pitch_deg,
+    cam_yaw_deg,
+    north_walls=None,
+):
+    """
+    Estimate drift-free 3D body position [North, East, Height] and R_wb in the
+    corridor (Ground H=0, West wall E=-8, East wall E=+8, and known north_walls
+    [(wall_north, east_min, east_max), ...]).
+    """
+    R_wb0 = rot_wb(
+        telem_aircraft["roll_deg"],
+        telem_aircraft["pitch_deg"],
+        telem_aircraft["heading_deg"],
+    )
+    R_bc = rot_bc(cam_pitch_deg, cam_yaw_deg)
+    R_wc0 = R_wb0 @ R_bc
+    cam_pos0 = np.asarray(pos_prior, dtype=float) + R_wb0 @ np.array([0.25, 0.0, -0.05])
+
+    Z = depth[::2, ::2]
+    u, v = np.meshgrid(np.arange(0, 640, 2), np.arange(0, 360, 2))
+    valid = (Z > 0.40) & (Z < 47.0)
+    zv = Z[valid]
+    if len(zv) < 300:
+        return np.asarray(pos_prior, dtype=float), R_wb0, {"fallback": True}
+
+    pc = np.column_stack([
+        (u[valid] - 320.0) / 320.0 * zv,
+        -(v[valid] - 180.0) / 320.0 * zv,
+        zv,
+    ])
+    pw0 = pc @ R_wc0.T + cam_pos0
+
+    e_north0, e_east0, e_up0 = R_wc0[0], R_wc0[1], R_wc0[2]
+
+    # 1. Ground plane fit -> exact e_up and cam_h
+    gm = (np.abs(pw0[:, 2]) < 0.40) & (np.abs(pw0[:, 1]) < 7.2) & (zv < 24.0)
+    if north_walls:
+        for wn, _, _ in north_walls:
+            gm = gm & (np.abs(pw0[:, 0] - wn) > 0.9)
+
+    cam_h = cam_pos0[2]
+    e_up = e_up0.copy()
+    used_ground = False
+    if np.sum(gm) > 180:
+        pg = pc[gm]
+        n_raw, _, _, _ = np.linalg.lstsq(pg, -np.ones(len(pg)), rcond=None)
+        if np.linalg.norm(n_raw) > 1e-6:
+            eu = n_raw / np.linalg.norm(n_raw)
+            if np.dot(eu, e_up0) < 0:
+                eu = -eu
+            if np.dot(eu, e_up0) > 0.92:  # sanity check (< ~23 deg attitude bias)
+                dg = pg @ eu
+                inl = np.abs(dg - np.median(dg)) < 0.07
+                if np.sum(inl) > 100:
+                    n_raw2, _, _, _ = np.linalg.lstsq(pg[inl], -np.ones(np.sum(inl)), rcond=None)
+                    eu2 = n_raw2 / np.linalg.norm(n_raw2)
+                    if np.dot(eu2, e_up0) < 0:
+                        eu2 = -eu2
+                    if np.dot(eu2, e_up0) > 0.92:
+                        e_up = eu2
+                        cam_h = float(-np.median(pg[inl] @ e_up))
+                        used_ground = True
+
+    if not used_ground and telem_aircraft.get("agl_m") is not None:
+        cam_h = float(telem_aircraft["agl_m"]) - 0.05
+
+    U_w = pc @ e_up + cam_h
+
+    # 2. Side walls (West=-8.0, East=+8.0) -> exact e_east and cam_e
+    wm = (np.abs(pw0[:, 1] - (-8.0)) < 0.80) & (U_w > 0.6) & (U_w < 8.5) & (zv < 28.0)
+    em = (np.abs(pw0[:, 1] - (+8.0)) < 0.80) & (U_w > 0.6) & (U_w < 8.5) & (zv < 28.0)
+    if north_walls:
+        for wn, _, _ in north_walls:
+            wm = wm & (np.abs(pw0[:, 0] - wn) > 0.8)
+            em = em & (np.abs(pw0[:, 0] - wn) > 0.8)
+
+    e_east = e_east0 - np.dot(e_east0, e_up) * e_up
+    e_east /= np.linalg.norm(e_east)
+
+    best_cnt = 0
+    for mask, sign in [(wm, -1.0), (em, +1.0)]:
+        cnt = int(np.sum(mask))
+        if cnt > best_cnt and cnt > 150:
+            pw = pc[mask]
+            n_raw, _, _, _ = np.linalg.lstsq(pw, np.ones(len(pw)), rcond=None)
+            ee = sign * n_raw
+            ee = ee - np.dot(ee, e_up) * e_up
+            if np.linalg.norm(ee) > 1e-6:
+                ee /= np.linalg.norm(ee)
+                if np.dot(ee, e_east0) < 0:
+                    ee = -ee
+                if np.dot(ee, e_east0) > 0.92:
+                    de = pw @ ee
+                    inl = np.abs(de - np.median(de)) < 0.08
+                    if np.sum(inl) > 100:
+                        n_raw2, _, _, _ = np.linalg.lstsq(pw[inl], np.ones(np.sum(inl)), rcond=None)
+                        ee2 = sign * n_raw2
+                        ee2 = ee2 - np.dot(ee2, e_up) * e_up
+                        ee2 /= np.linalg.norm(ee2)
+                        if np.dot(ee2, e_east0) < 0:
+                            ee2 = -ee2
+                        if np.dot(ee2, e_east0) > 0.92:
+                            e_east = ee2
+                            best_cnt = cnt
+
+    e_north = np.cross(e_east, e_up)
+    e_north /= np.linalg.norm(e_north)
+
+    E_rel = pc @ e_east
+    N_rel = pc @ e_north
+
+    east_ests = []
+    weights = []
+    if np.sum(wm) > 80:
+        east_ests.append(-8.0 - float(np.median(E_rel[wm])))
+        weights.append(float(np.sum(wm)))
+    if np.sum(em) > 80:
+        east_ests.append(+8.0 - float(np.median(E_rel[em])))
+        weights.append(float(np.sum(em)))
+
+    if east_ests:
+        cam_e = float(np.average(east_ests, weights=weights))
+        used_east = True
+    else:
+        # Fallback to LiDAR 90/270 if clear of partition walls
+        obs = {int(round(o["bearing_deg"])): o["distance"] for o in telem_aircraft.get("obstacles", [])}
+        if 90 in obs and 270 in obs and abs((obs[90] + obs[270]) - 16.0) < 1.2:
+            cam_e = 0.5 * (obs[270] - obs[90])
+            used_east = True
+        else:
+            cam_e = cam_pos0[1]
+            used_east = False
+
+    E_w = E_rel + cam_e
+
+    # 3. North walls -> exact cam_n
+    cam_n = cam_pos0[0]
+    used_north = False
+    if north_walls:
+        north_ests = []
+        n_weights = []
+        for wn, emin, emax in north_walls:
+            exp_d = wn - cam_pos0[0]
+            if exp_d < 1.2 or exp_d > 42.0:
+                continue
+            pm = (
+                (U_w > 0.8) & (U_w < 8.2)
+                & (E_w > emin) & (E_w < emax)
+                & (np.abs(N_rel - exp_d) < 1.4)
+            )
+            cnt = int(np.sum(pm))
+            if cnt > 90:
+                north_ests.append(wn - float(np.median(N_rel[pm])))
+                n_weights.append(float(cnt))
+        if north_ests:
+            cam_n = float(np.average(north_ests, weights=n_weights))
+            used_north = True
+
+    R_wc = np.vstack([e_north, e_east, e_up])
+    R_wb = R_wc @ R_bc.T
+    body_pos = np.array([cam_n, cam_e, cam_h]) - R_wb @ np.array([0.25, 0.0, -0.05])
+    info = {
+        "ground_px": int(np.sum(gm)),
+        "west_px": int(np.sum(wm)),
+        "east_px": int(np.sum(em)),
+        "used_ground": used_ground,
+        "used_east": used_east,
+        "used_north": used_north,
+    }
+    return body_pos, R_wb, info

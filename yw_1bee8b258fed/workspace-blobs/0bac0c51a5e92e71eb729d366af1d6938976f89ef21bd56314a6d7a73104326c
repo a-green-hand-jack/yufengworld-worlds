@@ -1,0 +1,86 @@
+"""Closed-loop chase and soft landing of A1 on the drifting platform (lockstep)."""
+import json, subprocess, sys, time
+import numpy as np
+
+NAME = "A1"
+LOG = open(sys.argv[1] if len(sys.argv) > 1 else "/hutian/repo/flight/log.jsonl", "a")
+
+
+def sh(*args):
+    out = subprocess.run(["ht-role", *args], capture_output=True, text=True)
+    try:
+        return json.loads(out.stdout)
+    except Exception:
+        return {"raw": out.stdout, "err": out.stderr}
+
+
+def state():
+    a = sh("aircraft")
+    return a, a["aircraft"][0]
+
+
+hist = []  # (t, gN, gE)
+phase = "chase"
+while True:
+    a, x = state()
+    t = a["sim_time"]
+    if a.get("verdict") or x["state"] == "landed" and phase == "landing" or x.get("arrived"):
+        LOG.write(json.dumps({"t": t, "final": x, "verdict": a.get("verdict")}) + "\n"); LOG.flush()
+        print("END", t, x["state"], x["arrived"], a.get("verdict"))
+        break
+    g = np.array(x["goal"], float)
+    hist.append((t, g[0], g[1]))
+    hist = [h for h in hist if t - h[0] <= 4.0]
+    H = np.array(hist)
+    if len(H) >= 3 and H[-1, 0] - H[0, 0] > 0.5:
+        A = np.vstack([H[:, 0] - t, np.ones(len(H))]).T
+        cN = np.linalg.lstsq(A, H[:, 1], rcond=None)[0]
+        cE = np.linalg.lstsq(A, H[:, 2], rcond=None)[0]
+        vg = np.array([cN[0], cE[0]]); gf = np.array([cN[1], cE[1]])
+    else:
+        vg = np.zeros(2); gf = g
+    p = np.array([x["north"], x["east"]])
+    v = np.array([x["velocity_north"], x["velocity_east"]])
+    err = gf - p
+    dist = np.linalg.norm(err)
+    relv = np.linalg.norm(v - vg)
+    agl = x["agl_m"]
+    # horizontal command: feed-forward platform velocity + P on lead-predicted error
+    lead = min(dist / 4.0, 3.0)
+    e_lead = gf + vg * lead - p
+    cmd = vg + 0.9 * e_lead
+    n = np.linalg.norm(cmd)
+    if n > 4.8:
+        cmd *= 4.8 / n
+    if phase == "chase":
+        up = float(np.clip(0.8 * (4.0 - x["height"]), -1.0, 1.5))
+        if dist < 1.2 and relv < 0.8:
+            phase = "descend"
+    if phase == "descend":
+        up = -0.7 if agl > 1.2 else -0.4
+        if dist > 2.0:
+            phase = "chase"
+        elif agl < 0.8 and dist < 0.8 and relv < 0.6:
+            phase = "landing"
+    if phase == "landing":
+        r = sh("fly", NAME, "land", "--step-seconds", "0.2")
+        LOG.write(json.dumps({"t": t, "phase": phase, "p": p.tolist(), "g": gf.tolist(), "vg": vg.tolist(), "v": v.tolist(), "agl": agl, "dist": dist, "r": r}) + "\n"); LOG.flush()
+        # keep stepping while the landing runs
+        while True:
+            a, x = state()
+            LOG.write(json.dumps({"t": a["sim_time"], "phase": "land", "p": [x["north"], x["east"]], "goal": x["goal"], "agl": x["agl_m"], "vu": x["velocity_up"], "state": x["state"], "arrived": x["arrived"], "verdict": a.get("verdict"), "dg": x["distance_to_goal"]}) + "\n"); LOG.flush()
+            print("land", a["sim_time"], x["agl_m"], x["velocity_up"], x["distance_to_goal"], x["state"], x["arrived"], a.get("verdict"), flush=True)
+            if a.get("verdict") or x["arrived"] or x["state"] == "landed" or a.get("phase") != "flying":
+                break
+            if x["distance_to_goal"] > 2.0 and x["agl_m"] > 0.3:
+                phase = "descend"; break
+            r = sh("step", "--seconds", "0.2")
+        if phase == "landing":
+            continue
+    dt = 0.5 if phase == "chase" and dist > 4 else 0.2
+    r = sh("fly", NAME, "velocity", "--north", f"{cmd[0]:.2f}", "--east", f"{cmd[1]:.2f}", "--up", f"{up:.2f}", "--seconds", "2", "--step-seconds", str(dt))
+    rec = {"t": t, "phase": phase, "p": p.tolist(), "h": x["height"], "agl": agl, "g": gf.tolist(), "vg": vg.tolist(), "v": v.tolist(), "dist": round(dist, 2), "cmd": cmd.round(2).tolist(), "up": up, "r": r.get("events")}
+    LOG.write(json.dumps(rec) + "\n"); LOG.flush()
+    print(f"{t:6.2f} {phase:8s} p={p.round(2)} h={x['height']:.2f} agl={agl:.2f} g={gf.round(2)} vg={vg.round(2)} v={v.round(2)} d={dist:.2f} cmd={cmd.round(2)} up={up:.2f} ev={r.get('events')}", flush=True)
+    if r.get("phase") not in (None, "flying"):
+        print("phase", r); break

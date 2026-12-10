@@ -1,0 +1,180 @@
+import os,json,time,urllib.request,subprocess,math,heapq,traceback
+import numpy as np
+import ctypes
+_edt=ctypes.CDLL('/hutian/repo/distance.so').edt
+_edt.argtypes=[ctypes.c_void_p,ctypes.c_void_p,ctypes.c_int,ctypes.c_int,ctypes.c_int]
+def distance_transform_edt(a):
+    a=np.ascontiguousarray(a,np.uint8);out=np.empty(a.shape,np.float64)
+    _edt(a.ctypes.data,out.ctypes.data,*a.shape)
+    return out
+BASE=subprocess.check_output(['ht-resource','url','airspace'],text=True).strip()
+TOKEN=os.environ.get('HT_RESOURCE_TOKEN','')
+opener=urllib.request.build_opener(urllib.request.ProxyHandler({}))
+log=open('/hutian/repo/flight.jsonl','a',buffering=1)
+def req(route,body=None,raw=False):
+    r=urllib.request.Request(BASE+route,data=None if body is None else json.dumps(body).encode(),headers={'Authorization':'Bearer '+TOKEN,'Content-Type':'application/json'})
+    with opener.open(r,timeout=3) as f:
+        b=f.read(); h=dict(f.headers)
+    return (b,h) if raw else json.loads(b)
+def cmd(action,**kw):
+    return req('/member/command',dict(aircraft='A1',action=action,**kw))
+def status():return req('/member/status')
+def record(tag,**kw):
+    row=dict(tag=tag,wall=time.time(),**kw);log.write(json.dumps(row)+'\n')
+    if tag in ['plan','event','error','final']:print(json.dumps(row),flush=True)
+# Metric voxel map in noisy onboard coordinates. Sensor bias is shared by map and control.
+RES=.4; LO=np.array([-3.,-9.,0.]); SH=(140,46,30)
+occ=np.zeros(SH,np.float32);free=np.zeros(SH,bool)
+U,V=np.meshgrid(np.arange(4,640,8),np.arange(4,360,8))
+camray=np.stack([np.ones(U.size),(U.ravel()-320)/320,-(V.ravel()-180)/320],1)
+lastmap=0; lastplan=0; lastsave=0; path=[]; dist=None; smooth=None
+START=None; TAKE=None
+last_target=None
+
+def idx(p):return np.floor((p-LO)/RES).astype(int)
+def pt(i):return LO+(np.array(i)+.5)*RES
+def valid(i):return np.all((i>=0)&(i<np.array(SH)),axis=-1)
+def rot(a):
+    y,p,r=np.deg2rad([a['heading_deg'],a['pitch_deg'],a['roll_deg']]);cy,sy=np.cos(y),np.sin(y);cp,sp=np.cos(p),np.sin(p);cr,sr=np.cos(r),np.sin(r)
+    return np.array([[cy,-sy,0],[sy,cy,0],[0,0,1]])@np.array([[cp,0,-sp],[0,1,0],[sp,0,cp]])@np.array([[1,0,0],[0,cr,sr],[0,-sr,cr]])
+def mapping(a):
+    global dist
+    raw,headers=req('/member/camera/A1.depth',raw=True)
+    d=np.frombuffer(raw,np.float32).reshape(360,640)[V.ravel(),U.ravel()]
+    q=(d>.35)&(d<49); d=d[q];ray=camray[q]
+    R=rot(a)
+    g=np.deg2rad(a.get('camera_pitch_deg',0)); gy=np.deg2rad(a.get('camera_yaw_deg',0))
+    G=np.array([[np.cos(gy),-np.sin(gy),0],[np.sin(gy),np.cos(gy),0],[0,0,1]])@np.array([[np.cos(g),0,-np.sin(g)],[0,1,0],[np.sin(g),0,np.cos(g)]])
+    origin=np.array([a['north'],a['east'],a['height']])+R@np.array([.25,0,.05])
+    rays=ray@(R@G).T
+    ends=origin+rays*d[:,None]
+    # Carve rays only up to well before their endpoints; keep obstacle edge uncertainty occupied.
+    for t in np.arange(.4,min(50,float(d.max()) if len(d) else 0),.4):
+        good=d>t+.35
+        if not good.any():break
+        ii=idx(origin+rays[good]*t);ii=ii[valid(ii)]
+        if len(ii):
+            key=tuple(ii.T);free[key]=True;occ[key]=np.maximum(-3,occ[key]-.18)
+    ii=idx(ends);ii=ii[valid(ii)]
+    if len(ii):
+        # Increment each occupied voxel once per frame, rather than once per pixel.
+        ii=np.unique(ii,axis=0);key=tuple(ii.T);occ[key]=np.minimum(5,occ[key]+1.8)
+    blocked=occ>.8
+    blocked[:,:,0:2]=True;blocked[:,:,-2:]=True
+    dist=distance_transform_edt(~blocked)*RES
+    return len(ii),origin
+
+NEIGH=[(i,j,k) for i,j,k in [(1,0,0),(-1,0,0),(0,1,0),(0,-1,0),(0,0,1),(0,0,-1),(1,1,0),(1,-1,0),(-1,1,0),(-1,-1,0),(1,0,1),(1,0,-1),(0,1,1),(0,1,-1),(0,-1,1),(0,-1,-1)]]
+def plan(pos):
+    s=tuple(idx(pos));goal=idx(np.array([46.,0.,3.8]));starttime=time.monotonic()
+    # Unknown space is allowed in planning, but never flown until observed free.
+    safe=dist>.72
+    ss=idx(pos);lo=np.maximum(ss-1,0);hi=np.minimum(ss+2,SH);safe[tuple(slice(x,y) for x,y in zip(lo,hi))]=True
+    costs=np.where(free,1.,3.8)+.22/np.maximum(dist-.6,.1)
+    def heur(i):
+        z=np.asarray(i)-goal;return float(np.linalg.norm(z))
+    heap=[(heur(s),0.,s)];cost={s:0.};parents={};end=s;best=heur(s)
+    for it in range(38000):
+        if not heap:break
+        f,g,u=heapq.heappop(heap)
+        if g>cost.get(u,1e20):continue
+        h=heur(u)
+        if h<best:best=h;end=u
+        if h<2:end=u;break
+        if it%1500==0 and time.monotonic()-starttime>.35:break
+        for dd in NEIGH:
+            v=(u[0]+dd[0],u[1]+dd[1],u[2]+dd[2])
+            if not(0<=v[0]<SH[0] and 0<=v[1]<SH[1] and 3<=v[2]<SH[2]-3) or not safe[v]:continue
+            factor=math.sqrt(dd[0]**2+dd[1]**2+1.5*dd[2]**2)
+            gg=g+factor*costs[v]
+            if gg<cost.get(v,1e20):
+                cost[v]=gg;parents[v]=u;heapq.heappush(heap,(gg+heur(v)*4.2,gg,v))
+    pp=[end]
+    while pp[-1] in parents:pp.append(parents[pp[-1]])
+    pp.reverse();return np.array([pt(i) for i in pp]),safe
+
+def clearline(a,b,known=True,margin=.7):
+    dd=np.linalg.norm(b-a);p=a+np.linspace(0,1,max(2,int(dd/.16)))[:,None]*(b-a)
+    ii=idx(p)
+    if not valid(ii).all():return False
+    key=tuple(ii.T)
+    # Start vicinity can be unobserved (camera is in front of fuselage).
+    good=dist[key]>margin
+    if known:good &= free[key] | (np.linalg.norm(p-a,axis=1)<.85)
+    return bool(good.all())
+
+def flyloop():
+    global START,TAKE,path,lastplan,lastmap,lastsave,dist
+    s=status();record('event',message='initial status',status=s)
+    if s.get('verdict'):return
+    req('/member/gimbal',dict(aircraft='A1',pitch_deg=0,yaw_deg=0))
+    # Velocity tracking gains for persistent crosswind. Keep standard attitude/rate loops.
+    req('/member/params',dict(aircraft='A1',params={'MPC_XY_VEL_MAX':4.0,'MPC_XY_VEL_P_ACC':3.2,'MPC_XY_VEL_I_ACC':1.2,'MPC_XY_P':1.2,'MPC_Z_VEL_MAX_UP':2.0,'MPC_Z_VEL_MAX_DN':1.2}))
+    result=cmd('takeoff',height=4.2);record('event',message='takeoff',response=result);TAKE=time.monotonic()
+    mode='takeoff';landstart=None;iters=0;stuck=0
+    while time.monotonic()-TAKE<115:
+        tick=time.monotonic();s=status()
+        if s.get('verdict') or s.get('phase') in ['ended','episode_ended','finished']:
+            record('final',status=s);np.savez_compressed('/hutian/repo/map.npz',occ=occ,free=free,lo=LO,res=RES);return
+        a=s['aircraft'][0];pos=np.array([a['north'],a['east'],a['height']]);vel=np.array([a.get('velocity_north',0),a.get('velocity_east',0),a.get('velocity_up',0)])
+        record('state',status=s,mode=mode)
+        elapsed=time.monotonic()-TAKE
+        if mode=='takeoff':
+            if a['height']>3.5 and abs(vel[2])<1.2:
+                mode='navigate';record('event',message='begin navigation',at=pos.tolist())
+            elif elapsed>10 and a['height']<1.0:record('error',message='takeoff stalled')
+        if mode=='navigate':
+            if tick-lastmap>.17:
+                mapping(a);lastmap=tick
+            if tick-lastplan>.55 or len(path)<2:
+                path,safe=plan(pos);lastplan=tick
+                record('plan',t=s['sim_time'],position=pos.tolist(),path=path[::max(1,len(path)//15)].tolist(),elapsed=elapsed)
+            if a['north']>43.7 and np.linalg.norm(pos[:2]-[46,0])<1.6:
+                mode='approach';record('event',message='goal approach',at=pos.tolist())
+            else:
+                # Receding horizon: select a visible safe target up to 2 m along plan.
+                target=pos.copy();look=2.0
+                nearest=int(np.argmin(np.linalg.norm(path-pos,axis=1))) if len(path) else 0
+                for p in path[nearest:]:
+                    if np.linalg.norm(p-pos)>look:break
+                    if clearline(pos,p,True,.70):target=p
+                    else:break
+                delta=target-pos;dd=np.linalg.norm(delta)
+                if dd<.2:
+                    stuck+=1
+                    # Map a wider field while holding station, rather than entering unseen space.
+                    if stuck%10==0:
+                        yaw=[-45,45,0][(stuck//10-1)%3]
+                        req('/member/gimbal',dict(aircraft='A1',pitch_deg=0,yaw_deg=yaw))
+                    vdes=np.zeros(3)
+                else:
+                    stuck=0
+                    if abs(a.get('camera_yaw_deg',0))>.1:req('/member/gimbal',dict(aircraft='A1',pitch_deg=0,yaw_deg=0))
+                    # Slow down near walls and on sharp cross-corridor traversals.
+                    ci=tuple(idx(pos));clear=dist[ci] if valid(np.array(ci)) else 1
+                    speed=min(2.3,max(.8,(clear-.6)*1.7),dd*1.6)
+                    vdes=delta/max(dd,.01)*speed
+                    vdes[2]=np.clip(vdes[2],-1.1,1.1)
+                # Velocity control is closed loop in the PX4 estimator frame.
+                cmd('velocity',north=float(vdes[0]),east=float(vdes[1]),up=float(vdes[2]),seconds=.7)
+                record('control',target=target.tolist(),desired=vdes.tolist(),clearance=float(dist[tuple(idx(pos))]),stuck=stuck)
+        if mode=='approach':
+            d=np.array([46.,0.,2.0])-pos
+            if np.linalg.norm(d[:2])<.65 and np.linalg.norm(vel[:2])<.6:
+                cmd('land');mode='land';landstart=tick;record('event',message='landing',at=pos.tolist())
+            else:
+                v=d*.85;v[:2]=np.clip(v[:2],-1.2,1.2);v[2]=np.clip(v[2],-.8,.5)
+                cmd('velocity',north=float(v[0]),east=float(v[1]),up=float(v[2]),seconds=.7)
+        if mode=='land' and a.get('arrived'):
+            record('final',status=s);return
+        if tick-lastsave>3:
+            np.savez_compressed('/hutian/repo/map.npz',occ=occ,free=free,lo=LO,res=RES);lastsave=tick
+        iters+=1
+        time.sleep(max(0,.16-(time.monotonic()-tick)))
+    record('error',message='controller timeout',status=status())
+try:flyloop()
+except Exception as e:
+    record('error',message=str(e),trace=traceback.format_exc())
+    try:cmd('hover')
+    except:pass
+    raise

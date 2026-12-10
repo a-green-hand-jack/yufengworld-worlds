@@ -1,0 +1,281 @@
+import os
+import sys
+import json
+import time
+import urllib.request
+import numpy as np
+
+URL = 'http://172.17.0.1:37071/r/airspace'
+TOKEN = os.environ.get('HT_RESOURCE_TOKEN', '')
+HEADERS = {'Authorization': f'Bearer {TOKEN}', 'Content-Type': 'application/json'}
+opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+def ask(path, body=None):
+    data = None if body is None else json.dumps(body).encode()
+    req = urllib.request.Request(f'{URL}{path}', data=data, headers=HEADERS)
+    with opener.open(req, timeout=10) as resp:
+        return json.loads(resp.read().decode('utf-8'))
+
+def get_depth():
+    req = urllib.request.Request(f'{URL}/member/camera/A1.depth', headers=HEADERS)
+    with opener.open(req, timeout=10) as resp:
+        raw = resp.read()
+        w = int(resp.headers.get('x-depth-width', 640))
+        h = int(resp.headers.get('x-depth-height', 360))
+    return np.frombuffer(raw, dtype=np.float32).reshape(h, w)
+
+def analyze_depth(d, current_east, last_target_east, last_side):
+    strip = d[150:210, :]
+    valid_strip = np.where((strip > 0.5) & (strip < 45.0), strip, np.nan)
+    col_z = np.nanmedian(valid_strip, axis=0)
+    u = np.arange(640)
+    col_x = (u - 320.0) * col_z / 320.0
+
+    # Center depth ahead (col 280 to 360)
+    center_z = np.nanmedian(col_z[280:360])
+    if np.isnan(center_z):
+        center_z = 20.0
+
+    corridor_left = -8.8 - current_east
+    corridor_right = 8.8 - current_east
+
+    # If center depth is large, path straight ahead is open
+    if center_z > 14.0:
+        return {
+            'clear': True,
+            'center_z': center_z,
+            'target_east': last_target_east,
+            'side': last_side,
+            'reason': f'center_z={center_z:.1f}m > 14m'
+        }
+
+    # Center is blocked by wall at center_z
+    gap_mask = col_z > (center_z + 3.0)
+    right_gaps = int(np.sum(gap_mask[320:]))
+    left_gaps = int(np.sum(gap_mask[:320]))
+
+    side = last_side
+    if right_gaps > left_gaps and right_gaps >= 15:
+        side = 'right'
+    elif left_gaps > right_gaps and left_gaps >= 15:
+        side = 'left'
+
+    if side == 'right':
+        # Scan from col 280 upwards to find edge
+        edge_col = 320
+        for c in range(280, 620):
+            if col_z[c] > (center_z + 3.0):
+                edge_col = c - 1
+                break
+        wall_edge_x = col_x[edge_col]
+        # Passage from wall_edge_x to corridor_right
+        target_body_x = (wall_edge_x + 1.2 + corridor_right - 1.2) / 2.0
+        target_east = np.clip(current_east + target_body_x, -7.0, 7.0)
+        return {
+            'clear': False,
+            'center_z': center_z,
+            'target_east': target_east,
+            'side': 'right',
+            'wall_edge_x': wall_edge_x,
+            'reason': f'right gap: edge_x={wall_edge_x:.2f}, target_east={target_east:.2f}'
+        }
+    elif side == 'left':
+        # Scan from col 340 downwards to find edge
+        edge_col = 320
+        for c in range(340, 20, -1):
+            if col_z[c] > (center_z + 3.0):
+                edge_col = c + 1
+                break
+        wall_edge_x = col_x[edge_col]
+        # Passage from corridor_left to wall_edge_x
+        target_body_x = (corridor_left + 1.2 + wall_edge_x - 1.2) / 2.0
+        target_east = np.clip(current_east + target_body_x, -7.0, 7.0)
+        return {
+            'clear': False,
+            'center_z': center_z,
+            'target_east': target_east,
+            'side': 'left',
+            'wall_edge_x': wall_edge_x,
+            'reason': f'left gap: edge_x={wall_edge_x:.2f}, target_east={target_east:.2f}'
+        }
+    else:
+        # Fallback to last target
+        return {
+            'clear': False,
+            'center_z': center_z,
+            'target_east': last_target_east,
+            'side': last_side,
+            'reason': 'no gap found, keeping last target'
+        }
+
+def run():
+    print("Starting closed-loop flight controller...")
+    dt = 0.2
+    target_height = 2.2
+    goal_north = 48.0
+    goal_east = 0.0
+
+    target_east = 0.0
+    last_side = 'right'
+    integral_east = 0.0
+
+    flight_log = []
+
+    # Check initial status
+    status = ask('/member/status')
+    a = status['aircraft'][0]
+    sim_time = status['sim_time']
+    print(f"Initial state: {a['state']} at North={a['north']:.2f}, East={a['east']:.2f}, Height={a['height']:.2f}, SimTime={sim_time:.2f}s")
+
+    step_count = 0
+    max_steps = 400 # 400 * 0.2 = 80s
+
+    while step_count < max_steps:
+        step_count += 1
+        status = ask('/member/status')
+        a = status['aircraft'][0]
+        sim_time = status['sim_time']
+
+        if status.get('verdict') is not None:
+            print(f"Verdict reached: {status['verdict']} at sim_time={sim_time:.2f}s")
+            break
+
+        if a.get('arrived'):
+            print(f"A1 has arrived! sim_time={sim_time:.2f}s")
+            break
+
+        dist_goal = np.hypot(goal_north - a['north'], goal_east - a['east'])
+
+        # Check if we should land
+        if (dist_goal < 1.8) or (a['north'] >= 47.0 and abs(a['east']) <= 1.8):
+            print(f"Within goal landing zone! North={a['north']:.2f}, East={a['east']:.2f}, Dist={dist_goal:.2f}m. Commanding land...")
+            ask('/member/command', {'aircraft': 'A1', 'action': 'land'})
+            # Step until landed
+            for _ in range(30):
+                step_res = ask('/member/step', {'seconds': 0.5})
+                status = ask('/member/status')
+                a = status['aircraft'][0]
+                print(f"Landing... state={a['state']}, height={a['height']:.2f}, sim_time={status['sim_time']:.2f}s, verdict={status.get('verdict')}")
+                if a['state'] == 'landed' or status.get('verdict') is not None:
+                    break
+            break
+
+        # Get visual depth
+        d = get_depth()
+
+        # If near the goal (> 40.0m North), target East is smoothly steered to 0.0
+        if a['north'] >= 40.0:
+            target_east = goal_east
+            center_z = 20.0
+            clear = True
+            reason = "Final approach to goal"
+        else:
+            depth_res = analyze_depth(d, a['east'], target_east, last_side)
+            target_east = depth_res['target_east']
+            last_side = depth_res['side']
+            center_z = depth_res['center_z']
+            clear = depth_res['clear']
+            reason = depth_res['reason']
+
+        # Vertical control
+        vu = float(np.clip(1.5 * (target_height - a['height']), -0.8, 0.8))
+
+        # Lateral control (East)
+        err_east = target_east - a['east']
+        integral_east = float(np.clip(integral_east + err_east * dt, -3.0, 3.0))
+        ve = 1.2 * err_east + 0.5 * integral_east - 0.2 * a['velocity_east']
+
+        # Forward control (North)
+        base_vn = 1.6
+        align_err = abs(target_east - a['east'])
+
+        if a['north'] >= 40.0:
+            # Slow down on final approach
+            vn = float(np.clip(dist_goal * 0.4, 0.4, base_vn))
+        elif clear or center_z > 8.0:
+            vn = base_vn
+        else:
+            # Obstacle within 8.0m ahead
+            if align_err > 1.2:
+                # Still aligning laterally
+                if center_z < 3.2:
+                    vn = 0.0 # Stop forward motion to avoid collision!
+                else:
+                    scale = max(0.1, (center_z - 3.0) / 5.0)
+                    vn = base_vn * scale * max(0.1, 1.0 - align_err / 2.5)
+            else:
+                # Aligned with opening
+                vn = base_vn
+
+        # LiDAR reactive repulsion and obstacle centering
+        lidar_ve_repulse = 0.0
+        obstacles = a.get('obstacles', [])
+        heading = a.get('heading_deg', 0.0)
+
+        for obs in obstacles:
+            odist = obs['distance']
+            if odist < 3.0:
+                obearing = obs['bearing_deg']
+                rel_b = (obearing - heading) % 360.0
+                if rel_b > 180.0:
+                    rel_b -= 360.0
+                rel_rad = np.radians(rel_b)
+                dx = odist * np.sin(rel_rad) # right (+east)
+                dz = odist * np.cos(rel_rad) # front (+north)
+
+                # Repulse away from lateral obstacles
+                if abs(dx) > 0.1:
+                    repulse_mag = (3.0 - odist) * 1.5
+                    lidar_ve_repulse += - np.sign(dx) * repulse_mag
+
+                # Slow down if obstacle is directly ahead
+                if dz > 0 and abs(dx) < 1.2 and dz < 2.5:
+                    vn = min(vn, max(0.0, (dz - 1.2) * 1.0))
+
+        ve = float(np.clip(ve + lidar_ve_repulse, -2.0, 2.0))
+        vn = float(np.clip(vn, 0.0, 2.0))
+
+        # Command velocity
+        cmd_body = {
+            'aircraft': 'A1',
+            'action': 'velocity',
+            'north': vn,
+            'east': ve,
+            'up': vu,
+            'seconds': dt
+        }
+        ask('/member/command', cmd_body)
+
+        # Step simulation
+        step_res = ask('/member/step', {'seconds': dt})
+
+        # Log
+        log_entry = {
+            'step': step_count,
+            'sim_time': sim_time,
+            'north': round(a['north'], 2),
+            'east': round(a['east'], 2),
+            'height': round(a['height'], 2),
+            'target_east': round(target_east, 2),
+            'vn': round(vn, 2),
+            've': round(ve, 2),
+            'vu': round(vu, 2),
+            'center_z': round(center_z, 2),
+            'lidar_obs_count': len(obstacles),
+            'reason': reason
+        }
+        flight_log.append(log_entry)
+
+        if step_count % 5 == 0 or clear == False:
+            print(f"[{sim_time:5.1f}s] N={a['north']:5.2f} E={a['east']:5.2f} H={a['height']:4.2f} | TgtE={target_east:5.2f} Vn={vn:4.2f} Ve={ve:5.2f} | Z_ahead={center_z:4.1f}m ({last_side}) | Obs={len(obstacles)}")
+
+    # Save flight log
+    with open('/hutian/repo/flight_log.json', 'w') as f:
+        json.dump(flight_log, f, indent=2)
+
+    final_status = ask('/member/status')
+    print("Final status:")
+    print(json.dumps(final_status, indent=2))
+
+if __name__ == '__main__':
+    run()

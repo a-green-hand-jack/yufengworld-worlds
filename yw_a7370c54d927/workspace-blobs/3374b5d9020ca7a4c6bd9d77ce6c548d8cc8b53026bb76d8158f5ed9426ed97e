@@ -1,0 +1,215 @@
+#!/usr/bin/env python3
+"""
+Autonomous flight controller for A1 in privileged lockstep mode.
+Navigates the zigzag corridor with strong crosswinds, passes 4 baffles,
+reaches the target landing zone, stabilizes, and lands safely.
+"""
+
+import os
+import sys
+import json
+import time
+import urllib.request
+import numpy as np
+
+AIRSPACE_URL = "http://172.17.0.1:42079/r/airspace"
+TOKEN = os.environ.get("HT_RESOURCE_TOKEN", "")
+
+def api_call(path, body=None):
+    url = AIRSPACE_URL.rstrip("/") + path
+    data = None if body is None else json.dumps(body).encode("utf-8")
+    req = urllib.request.Request(
+        url,
+        data=data,
+        headers={
+            "Authorization": f"Bearer {TOKEN}",
+            "Content-Type": "application/json"
+        }
+    )
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    with opener.open(req, timeout=60) as resp:
+        content = resp.read().decode("utf-8")
+        return json.loads(content)
+
+def get_status():
+    data = api_call("/member/status")
+    return data
+
+def step_sim(seconds=0.5):
+    return api_call("/member/step", {"seconds": seconds})
+
+def send_command(action, **kwargs):
+    payload = {"aircraft": "A1", "action": action}
+    payload.update(kwargs)
+    return api_call("/member/command", payload)
+
+def capture_camera(output_path=None, depth_path=None):
+    pass  # We can capture images if needed
+
+def main():
+    print("=== A1 Autonomous Flight Controller ===")
+    status = get_status()
+    a1 = status["aircraft"][0]
+    print(f"Initial State: sim_time={status['sim_time']:.2f}s, pos=({a1['north']:.2f}, {a1['east']:.2f}, {a1['height']:.2f})")
+    print(f"Goal: {a1['goal']}, Distance to goal: {a1['distance_to_goal']:.2f}m")
+
+    # Define the 4-baffle zigzag waypoints
+    waypoints = [
+        [6.0, 4.0, 2.0],
+        [7.0, 4.0, 2.0],
+        [8.0, 4.0, 2.0],
+        [9.0, 4.0, 2.0],
+        [10.0, 4.0, 2.0],
+        [11.0, 4.0, 2.0],
+        [11.5, 3.0, 2.0],
+        [12.0, 1.5, 2.0],
+        [12.5, 0.0, 2.0],
+        [13.0, -1.5, 2.0],
+        [13.5, -3.0, 2.0],
+        [14.0, -4.0, 2.0],
+        [15.0, -4.0, 2.0],
+        [16.0, -4.0, 2.0],
+        [17.0, -4.0, 2.0],
+        [18.0, -4.0, 2.0],
+        [19.0, -4.0, 2.0],
+        [19.5, -3.0, 2.0],
+        [20.0, -1.5, 2.0],
+        [20.5, 0.0, 2.0],
+        [21.0, 1.5, 2.0],
+        [21.5, 3.0, 2.0],
+        [22.0, 4.0, 2.0],
+        [23.0, 4.0, 2.0],
+        [24.0, 4.0, 2.0],
+        [25.0, 4.0, 2.0],
+        [26.0, 4.0, 2.0],
+        [27.0, 4.0, 2.0],
+        [27.5, 3.0, 2.0],
+        [28.0, 1.5, 2.0],
+        [28.5, 0.0, 2.0],
+        [29.0, -1.5, 2.0],
+        [29.5, -3.0, 2.0],
+        [30.0, -4.0, 2.0],
+        [31.0, -4.0, 2.0],
+        [32.0, -4.0, 2.0],
+        [33.0, -4.0, 2.0],
+        [34.0, -4.0, 2.0],
+        [35.0, -4.0, 2.0],
+        [36.0, -3.2, 2.0],
+        [37.0, -2.4, 2.0],
+        [38.0, -1.6, 2.0],
+        [39.0, -0.8, 2.0],
+        [40.0, 0.0, 2.0],
+    ]
+
+    flight_history = []
+    flight_history.append({
+        "sim_time": status["sim_time"],
+        "north": a1["north"],
+        "east": a1["east"],
+        "height": a1["height"],
+        "speed": np.hypot(a1["velocity_north"], a1["velocity_east"]),
+        "contacts": a1.get("contacts", [])
+    })
+
+    print(f"Sending 'path' command with {len(waypoints)} waypoints at speed=2.2 m/s...")
+    resp = send_command("path", points=waypoints, speed=2.2)
+    print(f"Command response: {resp}")
+
+    # Track path execution
+    path_done = False
+    step_count = 0
+    while not path_done:
+        step_res = step_sim(0.5)
+        st = get_status()
+        a1 = st["aircraft"][0]
+        step_count += 1
+        speed = np.hypot(a1["velocity_north"], a1["velocity_east"])
+        flight_history.append({
+            "sim_time": st["sim_time"],
+            "north": a1["north"],
+            "east": a1["east"],
+            "height": a1["height"],
+            "speed": speed,
+            "contacts": a1.get("contacts", [])
+        })
+
+        if a1.get("contacts"):
+            print(f"WARNING: Contacts detected at t={st['sim_time']:.2f}s: {a1['contacts']}")
+
+        if step_count % 4 == 0 or a1["command"].get("status") == "done":
+            print(f"t={st['sim_time']:.2f}s: pos=({a1['north']:.2f}, {a1['east']:.2f}, {a1['height']:.2f}), "
+                  f"vel=({a1['velocity_north']:.2f}, {a1['velocity_east']:.2f}, {a1['velocity_up']:.2f}), "
+                  f"dist_goal={a1['distance_to_goal']:.2f}m, cmd_status={a1['command'].get('status')}")
+
+        if a1["command"].get("status") == "done":
+            print("Path navigation complete!")
+            path_done = True
+            break
+
+        if st.get("verdict"):
+            print(f"Episode verdict received early: {st['verdict']}")
+            break
+
+        if st["sim_time"] > 90.0:
+            print("Approaching time limit!")
+            break
+
+    # Stabilize over the goal
+    print("\nStabilizing over goal area...")
+    send_command("goto", north=40.0, east=0.0, height=1.5, speed=1.0)
+    for _ in range(10):
+        step_sim(0.5)
+        st = get_status()
+        a1 = st["aircraft"][0]
+        speed = np.hypot(a1["velocity_north"], a1["velocity_east"])
+        flight_history.append({
+            "sim_time": st["sim_time"],
+            "north": a1["north"],
+            "east": a1["east"],
+            "height": a1["height"],
+            "speed": speed,
+            "contacts": a1.get("contacts", [])
+        })
+        print(f"Stabilizing t={st['sim_time']:.2f}s: pos=({a1['north']:.2f}, {a1['east']:.2f}, {a1['height']:.2f}), speed={speed:.2f}m/s, dist={a1['distance_to_goal']:.2f}m")
+        if speed < 0.2 and a1["distance_to_goal"] < 0.5:
+            print("Drift successfully suppressed, steady above goal.")
+            break
+
+    # Landing
+    print("\nInitiating landing sequence...")
+    send_command("land")
+    landed = False
+    for _ in range(30):
+        step_sim(0.5)
+        st = get_status()
+        a1 = st["aircraft"][0]
+        speed = np.hypot(a1["velocity_north"], a1["velocity_east"])
+        flight_history.append({
+            "sim_time": st["sim_time"],
+            "north": a1["north"],
+            "east": a1["east"],
+            "height": a1["height"],
+            "speed": speed,
+            "contacts": a1.get("contacts", [])
+        })
+        print(f"Landing t={st['sim_time']:.2f}s: pos=({a1['north']:.2f}, {a1['east']:.2f}, {a1['height']:.2f}), state={a1['state']}, arrived={a1['arrived']}")
+        if a1["state"] == "landed" or a1["arrived"] or st.get("verdict"):
+            landed = True
+            print("Touchdown / Arrival confirmed!")
+            break
+
+    # Final check
+    final_status = get_status()
+    print("\n=== Final Status ===")
+    print(json.dumps(final_status, indent=2))
+
+    # Save flight trajectory log
+    with open("/hutian/repo/flight_log.json", "w") as f:
+        json.dump({
+            "final_status": final_status,
+            "history": flight_history
+        }, f, indent=2)
+    print("Flight log saved to /hutian/repo/flight_log.json")
+
+if __name__ == "__main__":
+    main()

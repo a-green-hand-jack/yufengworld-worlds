@@ -1,0 +1,22 @@
+import subprocess, json, numpy as np, os
+def sh(*a):
+    return subprocess.run(['ht-role',*a],capture_output=True,text=True)
+def ac():
+    return json.loads(sh('aircraft').stdout)
+def cam(pitch,yaw,step=0.25):
+    sh('camera','A1','--pitch',str(pitch),'--yaw',str(yaw))
+    sh('step','--seconds',str(step))
+    r=sh('camera','A1','--pitch',str(pitch),'--yaw',str(yaw),'--depth','work/tmp.npy')
+    return np.load('work/tmp.npy')
+a=ac(); x=a['aircraft'][0]
+print('state',x['state'],'N',x['north'],'E',x['east'],'h',x['height'],'agl',x['agl_m'],'hdg',x['heading_deg'])
+fx=fy=320.;cx=320.;cy=180.
+for yaw in [-90,-60,-30,0,30,60,90]:
+    d=cam(-5,yaw)
+    h,w=d.shape
+    u,v=np.meshgrid(np.arange(w),np.arange(h))
+    z=d; X=(u-cx)/fx*z; Y=(v-cy)/fy*z
+    pts=np.stack([X,Y,z],-1).reshape(-1,3); pts=pts[pts[:,2]>0.1]
+    # bin by horizontal angle in camera frame
+    ang=np.degrees(np.arctan2(pts[:,0],pts[:,2]))
+    print('yaw',yaw,'z pct',np.percentile(pts[:,2],[5,25,50]).round(2),'xz spread x',np.percentile(pts[:,0],[5,95]).round(2),'y',np.percentile(pts[:,1],[5,95]).round(2))

@@ -1,0 +1,21 @@
+import json, math
+from pathlib import Path
+from flight_control import cli, observe
+p=Path('/hutian/repo/flight-records')
+s=observe(); a=s['aircraft'][0]
+assert s['phase']=='flying',s
+assert a['distance_to_goal']<.7 and a['height']<.85,(a['distance_to_goal'],a['height'])
+# Touch down after matching platform motion at low height.
+r=cli('fly','A1','land','--step-seconds',.1)
+with (p/'landing.jsonl').open('a') as f:f.write(json.dumps({'step_result':r})+'\n')
+for _ in range(60):
+    s=observe()
+    (p/'latest-state.json').write_text(json.dumps(s,indent=2))
+    with (p/'landing.jsonl').open('a') as f:f.write(json.dumps(s)+'\n')
+    print(json.dumps(s),flush=True)
+    if s['phase']!='flying' or s['aircraft'][0].get('arrived'):break
+    r=cli('step','--seconds',.1)
+    with (p/'landing.jsonl').open('a') as f:f.write(json.dumps({'step_result':r})+'\n')
+    if r.get('events'):print(json.dumps(r),flush=True)
+else:
+    raise RuntimeError('Landing did not complete in 6 simulated seconds')

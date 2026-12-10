@@ -1,0 +1,212 @@
+import argparse
+import json
+import math
+import os
+import subprocess
+import urllib.request
+from pathlib import Path
+
+import numpy as np
+
+
+AIRCRAFT = 'A1'
+HORIZON = 0.10
+CRUISE_NORTH = 1.18
+ALTITUDE = 2.55
+LOG = Path('a1-flight.jsonl')
+
+
+def clip(value, low, high):
+    return max(low, min(value, high))
+
+
+class Airspace:
+    def __init__(self):
+        self.url = subprocess.check_output(['ht-resource', 'url', 'airspace'], text=True).strip()
+        self.opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+    def request(self, path, payload=None):
+        request = urllib.request.Request(
+            self.url + '/member/' + path,
+            data=None if payload is None else json.dumps(payload).encode(),
+            headers={'Authorization': 'Bearer ' + os.environ['HT_RESOURCE_TOKEN'],
+                     'Content-Type': 'application/json'},
+        )
+        with self.opener.open(request, timeout=60) as response:
+            return response.read(), response.headers
+
+    def query(self, path, payload=None):
+        return json.loads(self.request(path, payload)[0])
+
+    def command(self, action, **params):
+        return self.query('command', {'aircraft': AIRCRAFT, 'action': action, **params})
+
+
+def log(kind, **data):
+    with LOG.open('a') as output:
+        output.write(json.dumps({'kind': kind, **data}) + '\n')
+
+
+def openings(brief):
+    walls = [wall for wall in brief['obstacles'] if wall['top'] > brief['rules']['height_limit_m']]
+    bands = sorted({tuple(wall['north']) for wall in walls if wall['north'][1] - wall['north'][0] < 3})
+    gaps = []
+    for front, back in bands:
+        intervals = sorted(wall['east'] for wall in walls if wall['north'][0] <= front < wall['north'][1])
+        clear = [(left[1], right[0]) for left, right in zip(intervals, intervals[1:]) if right[0] > left[1]]
+        if len(clear) != 1:
+            raise ValueError(f'Expected a single gap at {front}, got {clear}')
+        west, east = clear[0]
+        gaps.append({'front': front, 'back': back, 'west': west, 'east': east, 'target': (west + east) / 2})
+    if len(gaps) != 4:
+        raise ValueError('Expected four baffles')
+    return gaps
+
+
+def profile(north, gaps, goal):
+    left_north, left_east = 0.0, 0.0
+    for right_north, end_flat, right_east in [
+        (gap['front'] - 1.10, gap['back'] + 1.10, gap['target']) for gap in gaps
+    ] + [(goal[0] - 0.5, math.inf, goal[1])]:
+        if north < right_north:
+            span = right_north - left_north
+            ratio = clip((north - left_north) / span, 0.0, 1.0)
+            curve = ratio ** 3 * (10 + ratio * (-15 + 6 * ratio))
+            slope = 30 * ratio ** 2 * (1 - ratio) ** 2 / span
+            return left_east + (right_east - left_east) * curve, (right_east - left_east) * slope
+        if north <= end_flat:
+            return right_east, 0.0
+        left_north, left_east = end_flat, right_east
+    raise ValueError('Route profile does not reach goal')
+
+
+def rotation(yaw, pitch, roll):
+    yaw, pitch, roll = map(math.radians, (yaw, pitch, roll))
+    cyaw, syaw = math.cos(yaw), math.sin(yaw)
+    cpitch, spitch = math.cos(pitch), math.sin(pitch)
+    croll, sroll = math.cos(roll), math.sin(roll)
+    return np.array([[cyaw, -syaw, 0.0], [syaw, cyaw, 0.0], [0.0, 0.0, 1.0]]) @ np.array(
+        [[cpitch, 0.0, spitch], [0.0, 1.0, 0.0], [-spitch, 0.0, cpitch]]
+    ) @ np.array([[1.0, 0.0, 0.0], [0.0, croll, -sroll], [0.0, sroll, croll]])
+
+
+def sense_gap(space, gap, aircraft, sensors):
+    north, east, height = (aircraft[key] for key in ('north', 'east', 'height'))
+    heading = aircraft['heading_deg']
+    bearing = math.degrees(math.atan2(gap['target'] - east, gap['front'] - north))
+    yaw = clip((bearing - heading + 180) % 360 - 180, -85, 85)
+    aimed = space.query('gimbal', {'aircraft': AIRCRAFT, 'pitch_deg': 0.0, 'yaw_deg': yaw})
+    raw, headers = space.request(f'camera/{AIRCRAFT}.depth')
+    rows, cols = int(headers['X-Depth-Height']), int(headers['X-Depth-Width'])
+    depth = np.frombuffer(raw, dtype='<f4').reshape(rows, cols)
+    camera = sensors['camera']
+    body = rotation(heading, aircraft['pitch_deg'], aircraft['roll_deg'])
+    orientation = body @ rotation(aimed.get('camera_yaw_deg', yaw), 0.0, 0.0)
+    mount = np.asarray(camera['mount_xyz']) * [1, 1, -1]
+    origin = np.array([north, east, -height]) + body @ mount
+    scan = np.linspace(gap['west'] - 0.40, gap['east'] + 0.40, 121)
+    points = np.column_stack((np.full_like(scan, gap['front'] + 0.28), scan, np.full_like(scan, -height)))
+    forward, right, down = ((points - origin) @ orientation).T
+    focal_x, _, center_x = camera['intrinsic_cv'][0]
+    _, focal_y, center_y = camera['intrinsic_cv'][1]
+    pixels_x = np.rint(center_x + focal_x * right / np.maximum(forward, 0.001)).astype(int)
+    pixels_y = np.rint(center_y + focal_y * down / np.maximum(forward, 0.001)).astype(int)
+    in_view = (forward > 0) & (pixels_x >= 0) & (pixels_x < cols) & (pixels_y >= 0) & (pixels_y < rows)
+    measured = depth[pixels_y.clip(0, rows - 1), pixels_x.clip(0, cols - 1)]
+    clear = in_view & (measured > forward + 0.15)
+    middle = int(np.argmin(abs(scan - gap['target'])))
+    result = {'camera_sim_time': float(headers['X-Sim-Time']), 'center_depth': float(measured[middle]),
+              'center_test_depth': round(float(forward[middle]), 2), 'bearing': round(bearing, 1),
+              'clear_interval': None, 'verified': False}
+    if clear[middle]:
+        left = next((index + 1 for index in range(middle - 1, -1, -1) if not clear[index]), 0)
+        right = next((index - 1 for index in range(middle + 1, len(scan)) if not clear[index]), len(scan) - 1)
+        result['clear_interval'] = [round(float(scan[left]), 2), round(float(scan[right]), 2)]
+        result['verified'] = scan[left] <= gap['target'] - 0.85 and scan[right] >= gap['target'] + 0.85
+        if result['verified'] and left > 0 and right + 1 < len(scan) and in_view[left - 1] and in_view[right + 1]:
+            midpoint = float((scan[left] + scan[right]) / 2)
+            map_center = (gap['west'] + gap['east']) / 2
+            gap['target'] = clip(midpoint, map_center - 0.20, map_center + 0.20)
+    return result
+
+
+def fly(space, until):
+    brief = space.query('brief')
+    rules = brief['rules']
+    spec = brief['your_aircraft'][AIRCRAFT]
+    goal = spec['goal']
+    gaps = openings(brief)
+    verified = set()
+    bias = 0.0
+    for line in LOG.read_text().splitlines() if LOG.exists() else []:
+        entry = json.loads(line)
+        if entry['kind'] == 'depth' and entry['verified']:
+            verified.add(entry['gate'])
+            gaps[entry['gate']]['target'] = entry['target']
+        if entry['kind'] == 'sample':
+            bias = entry['bias']
+    sensed_at = {}
+    while True:
+        status = space.query('status')
+        aircraft = status['aircraft'][0]
+        north, east, height = (aircraft[key] for key in ('north', 'east', 'height'))
+        vnorth, veast, vup = (aircraft[key] for key in ('velocity_north', 'velocity_east', 'velocity_up'))
+        time = status['sim_time']
+        if status['phase'] != 'flying':
+            log('terminal', status=status)
+            print(json.dumps(status), flush=True)
+            return
+        if until is not None and north >= until:
+            print(json.dumps(status), flush=True)
+            return
+        if north > goal[0] - 0.50 and math.hypot(north - goal[0], east - goal[1]) < 0.60 and math.hypot(vnorth, veast) <= 0.16:
+            log('settled', status=status)
+            print(json.dumps(status), flush=True)
+            return
+        try:
+            if height < 1.15 or height > rules['height_limit_m'] - 1 or math.hypot(vnorth, veast, vup) > rules['speed_limit_m_s'] - 1:
+                raise RuntimeError('Altitude or speed violated the planning reserve')
+            if time > rules['time_limit_s'] - 9.0 or abs(east) > 6.2:
+                raise RuntimeError('Time or corridor reserve too low')
+            for index, gap in enumerate(gaps):
+                remaining = gap['front'] - north
+                if 1.7 <= remaining <= 3.9 and index not in verified and time - sensed_at.get(index, -10) >= 0.25:
+                    sensed_at[index] = time
+                    result = sense_gap(space, gap, aircraft, spec['sensors'])
+                    log('depth', time=time, gate=index, north=north, east=east, target=gap['target'],
+                        obstacles=aircraft['obstacles'], radar_contacts=aircraft['contacts'], **result)
+                    if result['verified']:
+                        verified.add(index)
+                        print(f'Gate {index + 1}: {result}, target east {gap["target"]:.2f}', flush=True)
+                if -0.4 <= remaining < 1.7 and index not in verified:
+                    raise RuntimeError(f'Gate {index + 1} did not yield a clear depth corridor')
+                if gap['front'] - 0.4 <= north <= gap['back'] + 0.4:
+                    margin = min(east - gap['west'], gap['east'] - east)
+                    if margin < 0.80:
+                        raise RuntimeError(f'Gate {index + 1} lateral reserve: {margin:.2f} m')
+            target_north = clip((goal[0] - north) * 1.08, -0.55, CRUISE_NORTH)
+            desired_east, slope = profile(north, gaps, goal)
+            _, lead_slope = profile(north + 0.30 * vnorth, gaps, goal)
+            error = desired_east - east
+            bias = clip(bias + 0.24 * HORIZON * error, -0.48, 0.48)
+            target_east = clip(lead_slope * target_north + 1.10 * error + bias - 0.20 * (veast - slope * vnorth), -3.4, 3.4)
+            target_up = clip(1.15 * (ALTITUDE - height) - 0.12 * vup, -0.75, 0.85)
+            log('sample', time=time, step=status['step'], north=north, east=east, height=height, vnorth=vnorth,
+                veast=veast, vup=vup, desired_east=desired_east, bias=bias, target_east=target_east)
+            response = space.command('velocity', north=target_north, east=target_east, up=target_up,
+                                     seconds=0.6, step_seconds=HORIZON)
+            if not response['accepted'] or response['phase'] != 'flying':
+                log('command_result', response=response)
+                print(json.dumps(response), flush=True)
+                return
+        except RuntimeError as error:
+            space.command('hover')
+            log('safety_hold', time=time, reason=str(error), status=status)
+            raise
+
+
+if __name__ == '__main__':
+    parser = argparse.ArgumentParser()
+    parser.add_argument('--until', type=float)
+    args = parser.parse_args()
+    fly(Airspace(), args.until)

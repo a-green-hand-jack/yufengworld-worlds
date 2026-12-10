@@ -1,0 +1,139 @@
+#!/usr/bin/env python3
+"""3D narrow frame gate & pinch opening detector from multi-angle stereo depth scans."""
+
+from typing import Dict, List, Tuple
+import numpy as np
+
+
+def analyze_transverse_wall_opening(
+    X: np.ndarray,
+    Y: np.ndarray,
+    Z: np.ndarray,
+    x_wall_min: float,
+    x_wall_max: float,
+    x_through_min: float,
+    y_range: Tuple[float, float] = (-8.2, 8.2),
+    z_range: Tuple[float, float] = (0.3, 9.0),
+    bin_size: float = 0.20,
+) -> Dict:
+    """Computes a 2D (East x Height) occupancy & pass-through grid on a transverse wall/gate plane.
+
+    A grid cell (E, Z) is classified as:
+      - 'wall' if wall points in [x_wall_min, x_wall_max] dominate,
+      - 'open' if rays pass through (X >= x_through_min) and virtually no wall points block it,
+      - 'unknown' if unilluminated.
+    """
+    y_bins = np.arange(y_range[0], y_range[1] + 1e-6, bin_size)
+    z_bins = np.arange(z_range[0], z_range[1] + 1e-6, bin_size)
+
+    m_wall = (
+        (X >= x_wall_min)
+        & (X <= x_wall_max)
+        & (Y >= y_range[0])
+        & (Y < y_range[1])
+        & (Z >= z_range[0])
+        & (Z < z_range[1])
+    )
+    wall_front_x = float(np.percentile(X[m_wall], 25)) if m_wall.sum() > 100 else 0.5 * (x_wall_min + x_wall_max)
+    wall_med_x = float(np.median(X[m_wall])) if m_wall.sum() > 100 else wall_front_x
+
+    H_wall, _, _ = np.histogram2d(Z[m_wall], Y[m_wall], bins=[z_bins, y_bins])
+
+    # Project far points back toward the wall plane along rays from drone_pos if needed,
+    # OR inspect points directly when scanning nearly head-on / compute ray intersections!
+    return {
+        "wall_front_x": wall_front_x,
+        "wall_med_x": wall_med_x,
+        "y_bins": y_bins,
+        "z_bins": z_bins,
+        "H_wall": H_wall,
+    }
+
+
+def detect_gate_via_raycasting(
+    drone_pos: Tuple[float, float, float],
+    X: np.ndarray,
+    Y: np.ndarray,
+    Z: np.ndarray,
+    wall_x: float,
+    wall_half_thick: float = 1.1,
+    y_range: Tuple[float, float] = (-8.2, 8.2),
+    z_range: Tuple[float, float] = (0.2, 9.2),
+    bin_size: float = 0.20,
+) -> Dict:
+    """Projects every 3D point ray from drone_pos onto the plane X = wall_x!
+
+    - If the point itself has |X - wall_x| <= wall_half_thick, that ray HIT the gate wall/frame at (Y_ray, Z_ray).
+    - If the point has X > wall_x + wall_half_thick + 0.5, that ray PASSED THROUGH the gate opening at (Y_ray, Z_ray)!
+    This exact ray-plane intersection eliminates ALL perspective parallax!
+    """
+    dN0, dE0, dH0 = drone_pos
+    H_cg0 = dH0 + 0.09
+
+    dx = X - dN0
+    valid_fwd = dx > 1.0
+    X_f, Y_f, Z_f, dx_f = X[valid_fwd], Y[valid_fwd], Z[valid_fwd], dx[valid_fwd]
+
+    t_plane = (wall_x - dN0) / dx_f
+    valid_t = t_plane > 0.2
+    X_f, Y_f, Z_f, t_p = X_f[valid_t], Y_f[valid_t], Z_f[valid_t], t_plane[valid_t]
+
+    # Exact (E_plane, Z_plane) where each camera ray pierces X = wall_x!
+    Y_plane = dE0 + t_p * (Y_f - dE0)
+    Z_plane = H_cg0 + t_p * (Z_f - H_cg0)
+
+    is_hit = np.abs(X_f - wall_x) <= wall_half_thick
+    is_through = X_f > (wall_x + wall_half_thick + 0.6)
+
+    y_bins = np.arange(y_range[0], y_range[1] + 1e-6, bin_size)
+    z_bins = np.arange(z_range[0], z_range[1] + 1e-6, bin_size)
+
+    hit_grid, _, _ = np.histogram2d(Z_plane[is_hit], Y_plane[is_hit], bins=[z_bins, y_bins])
+    thru_grid, _, _ = np.histogram2d(Z_plane[is_through], Y_plane[is_through], bins=[z_bins, y_bins])
+
+    # Cell is OPEN if thru_grid >= 10 and thru_grid > 2.0 * hit_grid
+    open_mask = (thru_grid >= 10) & (thru_grid > 2.0 * hit_grid)
+    nz_z, nz_y = np.where(open_mask)
+
+    if len(nz_y) == 0:
+        return {
+            "found": False,
+            "wall_x": wall_x,
+            "y_bins": y_bins,
+            "z_bins": z_bins,
+            "hit_grid": hit_grid,
+            "thru_grid": thru_grid,
+            "open_mask": open_mask,
+        }
+
+    y_centers = 0.5 * (y_bins[:-1] + y_bins[1:])
+    z_centers = 0.5 * (z_bins[:-1] + z_bins[1:])
+
+    # Robust bounding box using columns/rows with strong open support
+    col_open_counts = open_mask.sum(axis=0)
+    row_open_counts = open_mask.sum(axis=1)
+    valid_cols = np.where(col_open_counts >= max(2, int(0.35 * col_open_counts.max())))[0]
+    valid_rows = np.where(row_open_counts >= max(2, int(0.35 * row_open_counts.max())))[0]
+
+    e_min = float(y_bins[valid_cols.min()])
+    e_max = float(y_bins[valid_cols.max() + 1])
+    z_min = float(z_bins[valid_rows.min()])
+    z_max = float(z_bins[valid_rows.max() + 1])
+
+    return {
+        "found": True,
+        "wall_x": wall_x,
+        "e_min": e_min,
+        "e_max": e_max,
+        "e_center": 0.5 * (e_min + e_max),
+        "e_width": e_max - e_min,
+        "z_min": z_min,
+        "z_max": z_max,
+        "z_center": 0.5 * (z_min + z_max),
+        "z_height": z_max - z_min,
+        "y_bins": y_bins,
+        "z_bins": z_bins,
+        "hit_grid": hit_grid,
+        "thru_grid": thru_grid,
+        "open_mask": open_mask,
+    }

@@ -1,0 +1,18 @@
+import json,math
+import numpy as np
+from controller import state,camera
+s=state();a=s['aircraft'][0];camera('scan')
+z=np.load('scan.npy');yaw,pitch,roll=np.radians([a['heading_deg'],a['pitch_deg'],a['roll_deg']]);c,sn=np.cos,np.sin
+f=np.array([c(pitch)*c(yaw),c(pitch)*sn(yaw),sn(pitch)])
+r=np.array([c(yaw)*sn(pitch)*sn(roll)-sn(yaw)*c(roll),sn(yaw)*sn(pitch)*sn(roll)+c(yaw)*c(roll),-c(pitch)*sn(roll)])
+d=np.array([-c(yaw)*sn(pitch)*c(roll)-sn(yaw)*sn(roll),c(yaw)*sn(roll)-sn(yaw)*sn(pitch)*c(roll),-c(pitch)*c(roll)])
+pos=np.array([a['north'],a['east'],a['height']])+.25*f+.05*d
+print(json.dumps(s));print('col,depth,north,east')
+pts=[]
+for u in range(0,640,5):
+ q=z[170:190,u:u+3];q=q[q>0]
+ if not len(q):continue
+ depth=float(np.median(q));p=pos+depth*(f+((u+1-320)/320)*r)
+ pts.append([u,depth,*p.tolist()])
+ if u%20==0:print(u,round(depth,2),round(p[0],2),round(p[1],2))
+np.save('scan_points.npy',pts)

@@ -1,0 +1,268 @@
+"""pilot-a closed-loop flight: pursue and soft-land A1 on the drifting platform.
+
+Every cycle reads the live target position (`goal` in /member/status, which is the
+platform's current position), fits the platform's motion from the samples collected
+so far, predicts where it will be one control lag ahead, and re-commands the aircraft.
+Nothing here is a one-shot open-loop leg from the initial target coordinate.
+
+Phases
+  transit : climb and close the horizontal gap at a capped speed, height ~ transit_alt
+  approach: inside ~6 m, drop to a low hover and match the platform's velocity
+  terminal: inside ~0.8 m, `land` with the platform's drift lead, guarded each tick
+
+Run: python3 flight.py [--max-seconds S]
+"""
+import argparse
+import json
+import math
+import os
+import sys
+
+import sim
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+LOG = os.path.join(HERE, "log.jsonl")
+
+SPEED_CAP = 4.5          # commanded ground speed cap (rule limit is 6.0)
+HEIGHT_CAP = 12.0        # rule limit is 18.0
+TRANSIT_ALT = 4.0
+APPROACH_ALT = 1.6
+TERMINAL_ALT = 1.05
+
+
+# ---------------------------------------------------------------- log helpers
+def append(row):
+    with open(LOG, "a") as fh:
+        fh.write(json.dumps(row, sort_keys=True) + "\n")
+
+
+def load_goal_samples():
+    out = []
+    if not os.path.exists(LOG):
+        return out
+    with open(LOG) as fh:
+        for line in fh:
+            try:
+                row = json.loads(line)
+            except ValueError:
+                continue
+            g = row.get("goal")
+            if g and row.get("t") is not None:
+                out.append((row["t"], g[0], g[1]))
+    # dedupe by time, keep last
+    seen = {}
+    for t, n, e in out:
+        seen[round(t, 4)] = (t, n, e)
+    return [seen[k] for k in sorted(seen)]
+
+
+# ------------------------------------------------------------ platform model
+def _fit(samples, t_ref, window, degree):
+    """Least-squares polynomial of the target position in t around t_ref."""
+    pts = [(t, n, e) for (t, n, e) in samples if t_ref - window <= t <= t_ref + 1e-9]
+    if len(pts) < degree + 1:
+        pts = samples[-max(degree + 1, min(len(samples), 4)):]
+    if len(pts) < 2:
+        return None
+    k = min(degree + 1, len(pts))
+
+    def solve(vals):
+        cols = [[(t - t_ref) ** j for j in range(k)] for (t, _, _) in pts]
+        # normal equations
+        a = [[sum(cols[i][p] * cols[i][q] for i in range(len(pts))) for q in range(k)] for p in range(k)]
+        b = [sum(cols[i][p] * vals[i] for i in range(len(pts))) for p in range(k)]
+        # gaussian elimination with tiny ridge for conditioning
+        for p in range(k):
+            a[p][p] += 1e-9
+        for p in range(k):
+            piv = max(range(p, k), key=lambda r: abs(a[r][p]))
+            if abs(a[piv][p]) < 1e-12:
+                return None
+            if piv != p:
+                a[p], a[piv] = a[piv], a[p]
+                b[p], b[piv] = b[piv], b[p]
+            for r in range(p + 1, k):
+                f = a[r][p] / a[p][p]
+                if f:
+                    for q in range(p, k):
+                        a[r][q] -= f * a[p][q]
+                    b[r] -= f * b[p]
+        x = [0.0] * k
+        for p in range(k - 1, -1, -1):
+            s = b[p] - sum(a[p][q] * x[q] for q in range(p + 1, k))
+            x[p] = s / a[p][p]
+        return x
+
+    cn = solve([n for (_, n, _) in pts])
+    ce = solve([e for (_, _, e) in pts])
+    if cn is None or ce is None:
+        return None
+    return cn, ce
+
+
+def predict(samples, t, tau):
+    """(north, east, vn, ve) of the platform at t+tau."""
+    if not samples:
+        return None
+    if len(samples) < 6:
+        t0, n0, e0 = samples[-1]
+        return n0, e0, 0.0, 0.0
+    span = samples[-1][0] - samples[0][0]
+    degree = 2 if span > 1.2 else 1
+    window = 2.5 if span > 2.5 else span
+    got = _fit(samples, t, window, degree)
+    if got is None:
+        t0, n0, e0 = samples[-1]
+        return n0, e0, 0.0, 0.0
+    cn, ce = got
+    dt = t + tau - t
+    pn = sum(cn[j] * dt ** j for j in range(len(cn)))
+    pe = sum(ce[j] * dt ** j for j in range(len(ce)))
+    vn = sum(j * cn[j] * dt ** (j - 1) for j in range(1, len(cn)))
+    ve = sum(j * ce[j] * dt ** (j - 1) for j in range(1, len(ce)))
+    return pn, pe, vn, ve
+
+
+# ------------------------------------------------------------------- helpers
+def clip(v, lo, hi):
+    return lo if v < lo else hi if v > hi else v
+
+
+def row_of(state):
+    rows = state.get("aircraft") or []
+    return rows[0] if rows else None
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--max-seconds", type=float, default=88.0)
+    ap.add_argument("--dt", type=float, default=0.1)
+    args = ap.parse_args()
+
+    samples = load_goal_samples()
+    print("seed samples: %d" % len(samples), flush=True)
+
+    state = sim.status()
+    a = row_of(state)
+    t0 = state["sim_time"]
+    last_cmd = None
+    phase = "transit"
+    land_t = None
+    guard = 0
+
+    for it in range(20000):
+        t = state["sim_time"]
+        a = row_of(state)
+        if state.get("phase") != "flying" or state.get("verdict"):
+            print("FLIGHT OVER %s verdict=%s" % (state.get("phase"), state.get("verdict")), flush=True)
+            break
+        if t - t0 > args.max_seconds:
+            print("hit my own time budget", flush=True)
+            break
+
+        g = a["goal"]
+        samples.append((t, g[0], g[1]))
+        n, e, h = a["north"], a["east"], a["height"]
+        pn, pe, vpn, vpe = predict(samples, t, 0.28)
+        dn, de = pn - n, pe - e
+        dist = math.hypot(dn, de)
+        pspd = math.hypot(vpn, vpe)
+
+        # ---- choose phase
+        if a["state"] == "landed" or a["arrived"]:
+            print("landed/arrived", flush=True)
+            break
+
+        if land_t is None:
+            if dist > 6.0:
+                phase, h_target = "transit", TRANSIT_ALT
+            elif dist > 1.0 or h > TERMINAL_ALT + 0.9:
+                phase, h_target = "approach", TERMINAL_ALT + 0.15 * min(dist, 4.0)
+            else:
+                phase, h_target = "terminal", TERMINAL_ALT
+
+        # ---- horizontal velocity command (feed-forward + proportional)
+        kp = 1.1
+        vn_cmd = vpn + kp * dn
+        ve_cmd = vpe + kp * de
+        sp = math.hypot(vn_cmd, ve_cmd)
+        cap = SPEED_CAP if phase == "transit" else min(SPEED_CAP, 0.9 + 0.9 * dist)
+        if sp > cap:
+            vn_cmd *= cap / sp
+            ve_cmd *= cap / sp
+        # absolute speed guard from reported velocity
+        cur = math.hypot(a["velocity_north"], a["velocity_east"])
+        if cur > 5.6:
+            vn_cmd *= 0.4
+            ve_cmd *= 0.4
+
+        # ---- vertical command
+        if phase == "transit":
+            vz = clip(0.9 * (TRANSIT_ALT - h), -1.0, 1.2)
+        else:
+            vz = clip(0.8 * (h_target - h), -0.9, 0.8)
+        if h > HEIGHT_CAP:
+            vz = min(vz, -0.5)
+
+        # ---- terminal: issue land with drift lead, then guard the descent
+        if land_t is None and phase == "terminal" and dist < 0.75 and h < TERMINAL_ALT + 0.2:
+            # lead: time to sink h metres at ~0.55 m/s plus one control lag
+            t_sink = max(h, 0.25) / 0.55 + 0.15
+            ln = pn + vpn * t_sink
+            le = pe + vpe * t_sink
+            res = sim.command("A1", "land", step_seconds=0.0)
+            with open(os.path.join(HERE, "land_issue.json"), "w") as fh:
+                json.dump({"t": t, "h": h, "dist": dist, "self": [n, e], "platform": [pn, pe],
+                           "platform_v": [vpn, vpe], "lead_target": [ln, le],
+                           "t_sink": t_sink, "reply": res}, fh, indent=1)
+            land_t = t
+            phase = "landing"
+            print("LAND issued t=%.2f h=%.2f dist=%.2f lead=%.2f" % (t, h, dist, pspd * t_sink), flush=True)
+
+        if land_t is not None:
+            # descending under `land`: step and watch, intervene only to save the touchdown
+            vu = a["velocity_up"]
+            hard = vu < -1.25 or (h < 0.14 and vu < -0.95)
+            lost = dist > 1.6 and h < 0.9
+            append({"t": t, "n": n, "e": e, "h": h, "vn": a["velocity_north"], "ve": a["velocity_east"],
+                    "vu": vu, "goal": g, "dist_goal": a["distance_to_goal"], "pred": [pn, pe],
+                    "pv": [vpn, vpe], "err": dist, "phase": "landing", "state": a["state"],
+                    "arrived": a["arrived"], "cmd": "land" + ("/guard" if hard else "") + ("/abort" if lost else "")})
+            if hard:
+                guard += 1
+                sim.command("A1", "velocity", north=round(vn_cmd, 3), east=round(ve_cmd, 3), up=0.35,
+                            seconds=0.5, step_seconds=args.dt)
+            elif lost:
+                sim.command("A1", "hover", step_seconds=args.dt)
+                land_t = None
+                phase = "approach"
+                print("ABORT land at t=%.2f dist=%.2f h=%.2f" % (t, dist, h), flush=True)
+            else:
+                sim.step(args.dt)
+            state = sim.status()
+            if it % 10 == 0:
+                print("t=%5.2f landing h=%5.2f vu=%+5.2f err=%5.2f state=%s arrived=%s"
+                      % (t, h, vu, dist, a["state"], a["arrived"]), flush=True)
+            continue
+
+        res = sim.command("A1", "velocity", north=round(vn_cmd, 3), east=round(ve_cmd, 3),
+                          up=round(vz, 3), seconds=0.5, step_seconds=args.dt)
+        append({"t": t, "n": n, "e": e, "h": h, "vn": a["velocity_north"], "ve": a["velocity_east"],
+                "vu": a["velocity_up"], "goal": g, "dist_goal": a["distance_to_goal"],
+                "pred": [pn, pe], "pv": [vpn, vpe], "err": dist, "cmd": [vn_cmd, ve_cmd, vz],
+                "phase": phase, "state": a["state"], "arrived": a["arrived"],
+                "hdg": a["heading_deg"], "batt": a["battery_percent"]})
+        state = res if isinstance(res, dict) and res.get("aircraft") else sim.status()
+        if "aircraft" not in state:
+            state = sim.status()
+
+        if it % 20 == 0:
+            print("t=%5.2f %-8s n=%6.2f e=%6.2f h=%5.2f err=%5.2f pv=%.2f%% bat=%.0f state=%s"
+                  % (t, phase, n, e, h, dist, pspd, a["battery_percent"], a["state"]), flush=True)
+
+    final = sim.status()
+    print(json.dumps(final, indent=1)[:1200], flush=True)
+
+
+if __name__ == "__main__":
+    main()

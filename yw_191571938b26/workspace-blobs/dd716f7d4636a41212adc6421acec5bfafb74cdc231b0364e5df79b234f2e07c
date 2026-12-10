@@ -1,0 +1,118 @@
+import urllib.request
+import json
+import os
+import math
+
+TOKEN = os.environ['HT_RESOURCE_TOKEN']
+BASE = 'http://172.17.0.1:45387/r/airspace'
+
+def get_status():
+    req = urllib.request.Request(BASE + '/member/status', headers={'Authorization': 'Bearer ' + TOKEN})
+    with urllib.request.urlopen(req) as resp:
+        return json.load(resp)
+
+def send_command(body):
+    req = urllib.request.Request(BASE + '/member/command', 
+                                 data=json.dumps(body).encode(), 
+                                 headers={'Authorization': 'Bearer ' + TOKEN, 'Content-Type': 'application/json'})
+    try:
+        with urllib.request.urlopen(req) as resp:
+            return json.load(resp)
+    except urllib.error.HTTPError as e:
+        print("send_command HTTPError:", e.code, e.read().decode())
+        raise
+
+def step(seconds):
+    req = urllib.request.Request(BASE + '/member/step', 
+                                 data=json.dumps({'seconds': seconds}).encode(), 
+                                 headers={'Authorization': 'Bearer ' + TOKEN, 'Content-Type': 'application/json'})
+    with urllib.request.urlopen(req) as resp:
+        return json.load(resp)
+
+def main():
+    st = get_status()
+    a = st['aircraft'][0]
+    prev_goal = list(a['goal'])
+    prev_time = st['sim_time']
+    
+    v_barge_n = 0.7
+    v_barge_e = -0.45
+    alpha = 0.3
+    
+    print(f"Starting touchdown loop at t={prev_time:.2f}s, H={a['height']:.2f}m, dist={a['distance_to_goal']:.2f}m")
+    
+    for i in range(40):
+        st = get_status()
+        a = st['aircraft'][0]
+        t = st['sim_time']
+        
+        if st.get('verdict'):
+            print("Verdict reached:", st['verdict'])
+            break
+        if a.get('arrived'):
+            print("Aircraft arrived!", a)
+            break
+            
+        goal_n, goal_e = a['goal']
+        dt = t - prev_time
+        if dt > 0.01:
+            raw_vn = (goal_n - prev_goal[0]) / dt
+            raw_ve = (goal_e - prev_goal[1]) / dt
+            v_barge_n = (1 - alpha) * v_barge_n + alpha * raw_vn
+            v_barge_e = (1 - alpha) * v_barge_e + alpha * raw_ve
+            prev_goal = [goal_n, goal_e]
+            prev_time = t
+            
+        drone_n, drone_e = a['north'], a['east']
+        err_n = goal_n - drone_n
+        err_e = goal_e - drone_e
+        dist = a['distance_to_goal']
+        
+        # Check if already touched down or in contact
+        if len(a['contacts']) > 0 or a['agl_m'] <= 0.35 or a['height'] <= 0.42:
+            print(f"Touchdown condition met! contacts={len(a['contacts'])}, agl={a['agl_m']}, H={a['height']}. Sending land command...")
+            cmd = {'aircraft': 'A1', 'action': 'land'}
+            send_command(cmd)
+            step_res = step(0.1)
+            st_now = get_status()
+            ac = st_now['aircraft'][0]
+            print(f"After land cmd: state={ac['state']}, arrived={ac['arrived']}, contacts={len(ac['contacts'])}, verdict={st_now.get('verdict')}")
+            if st_now.get('verdict'):
+                print("Verdict:", st_now['verdict'])
+                break
+            continue
+            
+        # Closed-loop tracking velocity
+        kp = 1.0
+        cmd_vn = v_barge_n + kp * err_n
+        cmd_ve = v_barge_e + kp * err_e
+        
+        # Descent velocity: gentle -0.3 m/s
+        cmd_vup = -0.30
+        
+        cmd = {
+            'aircraft': 'A1',
+            'action': 'velocity',
+            'north': cmd_vn,
+            'east': cmd_ve,
+            'up': cmd_vup,
+            'seconds': 1.0
+        }
+        send_command(cmd)
+        step_res = step(0.1)
+        
+        st_after = get_status()
+        ac = st_after['aircraft'][0]
+        print(f"t={st_after['sim_time']:.2f}s | H={ac['height']:.2f} | agl={ac['agl_m']} | clr={ac['clearance_down_m']} | "
+              f"v_up={ac['velocity_up']:.2f} | dist={ac['distance_to_goal']:.2f}m | state={ac['state']} | contacts={len(ac['contacts'])}")
+        if step_res.get('events'):
+            print("Events:", step_res['events'])
+        if st_after.get('verdict'):
+            print("Verdict:", st_after['verdict'])
+            break
+        if ac.get('arrived'):
+            print("ARRIVED:", ac)
+            break
+
+if __name__ == '__main__':
+    main()

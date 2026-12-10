@@ -1,0 +1,98 @@
+"""Lockstep noisy-telemetry feedback controller and stereo scan recorder.
+All route points are chosen from observations collected during this flight.
+"""
+import argparse,json,subprocess,time,pathlib,math
+import numpy as np
+ROOT=pathlib.Path('/hutian/repo/flight'); ROOT.mkdir(exist_ok=True)
+
+import os,urllib.request
+BASE=subprocess.check_output(['ht-resource','url','airspace'],text=True).strip()
+OPENER=urllib.request.build_opener(urllib.request.ProxyHandler({}))
+def request(path,body=None):
+ req=urllib.request.Request(BASE+path,data=None if body is None else json.dumps(body).encode(),headers={'Authorization':'Bearer '+os.environ['HT_RESOURCE_TOKEN'],'Content-Type':'application/json'})
+ try:
+  with OPENER.open(req,timeout=30) as response:return response.read(),response.headers
+ except urllib.error.HTTPError as e:raise RuntimeError(e.read().decode()) from e
+def api(path,body=None):return json.loads(request(path,body)[0])
+def cli(*args):
+ if args[0]=='aircraft':return api('/member/status')
+ if args[0]=='camera':
+  opt=dict(zip(args[2::2],args[3::2]));body={'aircraft':args[1]}
+  for key in ['pitch','yaw']:
+   if '--'+key in opt:body[key+'_deg']=float(opt['--'+key])
+  result=api('/member/gimbal',body)
+  if '--output' in opt:pathlib.Path(opt['--output']).write_bytes(request('/member/camera/'+args[1]+'.jpg')[0])
+  if '--depth' in opt:
+   raw,h=request('/member/camera/'+args[1]+'.depth');np.save(opt['--depth'],np.frombuffer(raw,dtype=np.float32).reshape(int(h['X-Depth-Height']),int(h['X-Depth-Width'])))
+  return result
+ if args[0]=='fly':
+  body={'aircraft':args[1],'action':args[2]}
+  for key,val in zip(args[3::2],args[4::2]):body[key[2:].replace('-','_')]=float(val)
+  return api('/member/command',body)
+ raise ValueError(args)
+def log(kind,data):
+ with (ROOT/'record.jsonl').open('a') as f:f.write(json.dumps({'kind':kind,'data':data})+'\n')
+def state():
+ s=cli('aircraft');log('telemetry',s);return s
+
+def scan(label):
+ s=state();a=s['aircraft'][0];out=[]
+ for yaw in [-65,0,65]:
+  base=ROOT/'observations'/f'{label}_{yaw}';base.parent.mkdir(exist_ok=True)
+  cli('camera','A1','--pitch',0,'--yaw',yaw,'--output',str(base)+'.jpg','--depth',str(base)+'.npy')
+  d=np.load(str(base)+'.npy');z=np.nanmedian(np.where(d[145:200]>0,d[145:200],np.nan),axis=0)
+  # Vertical walls: robust central-band median; yaw in world compass frame.
+  bearing=math.radians(a['heading_deg']+yaw);u=np.arange(640)
+  forward=z;right=(u-320)/320*z
+  n=a['north']+.25*math.cos(math.radians(a['heading_deg']))+forward*math.cos(bearing)-right*math.sin(bearing)
+  e=a['east']+.25*math.sin(math.radians(a['heading_deg']))+forward*math.sin(bearing)+right*math.cos(bearing)
+  out.extend(zip(n[::4].tolist(),e[::4].tolist()))
+  summary=[(i,round(float(z[i]),2)) for i in range(0,640,40)]
+  print('SCAN',label,yaw,summary,flush=True)
+  log('scan',{'label':label,'yaw':yaw,'pose':a,'sim_time':s['sim_time'],'file':str(base),'depth_profile':summary})
+ np.save(ROOT/'observations'/f'{label}_points.npy',np.array(out))
+ cli('camera','A1','--pitch',0,'--yaw',0)
+ print('STATE',json.dumps(s),flush=True)
+
+def navigate(points,speed=4.6,label='stage'):
+ filtered=None;vf=None;lastt=None;integ=np.zeros(3);previous_cmd=None
+ for goal in points:
+  goal=np.array(goal,float)
+  for k in range(400):
+   s=state();a=s['aircraft'][0];t=s['sim_time']
+   if s.get('verdict') or s['phase']!='flying':
+    print('VERDICT',json.dumps(s),flush=True);return
+   pos=np.array([a['north'],a['east'],a['height']]);v=np.array([a['velocity_north'],a['velocity_east'],a['velocity_up']])
+   dt=max(.02,t-lastt) if lastt is not None else .2
+   if filtered is None:filtered=pos;vf=v
+   else:
+    filtered=.55*(filtered+vf*dt)+.45*pos
+    vf=.5*vf+.5*v
+   lastt=t;err=goal-filtered;dist=np.linalg.norm(err[:2])
+   if dist<.38 and abs(err[2])<.3 and np.linalg.norm(vf)<.55:
+    cli('fly','A1','velocity','--north',0,'--east',0,'--up',0,'--seconds',1)
+    print('REACHED',goal.tolist(),'time',t,'pos',pos.tolist(),flush=True);break
+   if t>63:raise RuntimeError('Landing reserve reached')
+   desired=1.6*err;mag=np.linalg.norm(desired[:2]);limit=min(speed,math.sqrt(max(0,2*1.65*dist)))
+   if mag>limit:desired[:2]*=limit/mag
+   desired[2]=np.clip(desired[2],-1.2,1.4)
+   # Slowly learn persistent wind tracking residual; bounded so stopping is stable.
+   integ=np.clip(integ+(desired-vf)*dt*.10,-.35,.35)
+   command=desired+integ
+   if previous_cmd is not None:command=previous_cmd+np.clip(command-previous_cmd,-2.0*dt,2.0*dt)
+   previous_cmd=command
+   for obstacle in a.get('obstacles',[]):
+    angle=math.radians(obstacle['bearing_deg'])
+    toward=command[0]*math.cos(angle)+command[1]*math.sin(angle)
+    if obstacle['distance']<1.15 and toward>.3 and obstacle.get('rises_to',0)>a['height']-.5:
+     cli('fly','A1','velocity','--north',0,'--east',0,'--up',0,'--seconds',1)
+     raise RuntimeError('Proximity stop: '+json.dumps(obstacle))
+   log('control',{'time':t,'target':goal.tolist(),'filtered':filtered.tolist(),'velocity':vf.tolist(),'command':command.tolist(),'integral':integ.tolist()})
+   r=cli('fly','A1','velocity','--north',command[0],'--east',command[1],'--up',command[2],'--seconds',.5,'--step-seconds',.2);log('step',r)
+   if k%10==0:print('TRACK',round(t,2),np.round(filtered,2).tolist(),np.round(vf,2).tolist(),flush=True)
+  else:raise RuntimeError('No convergence')
+ scan(label)
+if __name__=='__main__':
+ ap=argparse.ArgumentParser();ap.add_argument('--points',type=json.loads,default=[]);ap.add_argument('--speed',type=float,default=4.6);ap.add_argument('--label',default='scan');args=ap.parse_args()
+ if args.points:navigate(args.points,args.speed,args.label)
+ else:scan(args.label)

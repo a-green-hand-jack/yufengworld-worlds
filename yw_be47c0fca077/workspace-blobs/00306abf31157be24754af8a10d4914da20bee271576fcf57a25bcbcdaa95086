@@ -1,0 +1,21 @@
+# Commitment: A1 Navigation, Throat Corridor Crossing, and Precision Landing
+
+## Role & Aircraft
+- **Role**: `pilot-a`
+- **Aircraft**: Quadrotor `A1`
+- **Start Position**: North = -20.0 m, East = -11.0 m
+- **Goal Position**: North = 20.0 m, East = -3.0 m, Goal Radius = 2.0 m
+
+## Commitment Deliverables & Standards
+1. **Flight Safety & Precision Navigation**:
+   - Safely navigate `A1` from start point through the Z-shaped narrow throat corridor to the destination goal pad.
+   - Touch down accurately within the goal radius of 2.0 m at the destination.
+2. **Constraint Compliance**:
+   - Maintain 3D flight speed strictly below `7.5 m/s`.
+   - Maintain flight altitude strictly below `11.0 m` (cruising at safe altitude, e.g., 3.0 - 5.0 m).
+   - Ensure zero collisions with walls, throat obstacles, and peer aircraft `A2`.
+   - Complete entire mission within the total time limit of `65.0 s`.
+3. **ATC Coordination & Traffic Deconfliction**:
+   - Comply with traffic control directions from `tower` on channel sequencing, holding positions, and corridor transit.
+   - Support concurrent progression with peer aircraft `A2` (using mid-transit lateral waiting bay or altitude separation) to avoid excessive serial waiting.
+   - Actively counteract ambient wind disturbances (wind `[-0.8, 2.1, 0.0]`) during cruise, transit, and holding.

@@ -1,0 +1,57 @@
+#!/usr/bin/env python3
+"""Job: finish the last leg (path already commanded) and land at the goal; logs to final.log."""
+import json, subprocess, math, sys, time
+LOG = open('/hutian/repo/tools/final.log', 'a')
+def log(*a):
+    s = ' '.join(str(x) for x in a); print(s, flush=True); LOG.write(s + '\n'); LOG.flush()
+def sh(*a):
+    for k in range(5):
+        r = subprocess.run(a, capture_output=True, text=True)
+        if r.stdout.strip(): return r.stdout
+        log('retry', a, r.stderr[-300:]); time.sleep(5)
+    return '{}'
+import os, urllib.request
+URL = subprocess.run(['ht-resource', 'url', 'airspace'], capture_output=True, text=True).stdout.strip()
+if not URL.startswith('http'): URL = (os.environ.get('HT_RESOURCE_URL', '').rstrip('/') + '/r/airspace') if '/r/' not in os.environ.get('HT_RESOURCE_URL', '') else os.environ['HT_RESOURCE_URL']
+log('url ok' if URL.startswith('http') else 'NO URL', 'token' if os.environ.get('HT_RESOURCE_TOKEN') else 'NO TOKEN')
+def ask(path, body=None, timeout=900):
+    for k in range(4):
+        try:
+            rq = urllib.request.Request(URL.rstrip('/') + path, data=None if body is None else json.dumps(body).encode(), headers={'Authorization': 'Bearer ' + os.environ.get('HT_RESOURCE_TOKEN', ''), 'Content-Type': 'application/json'})
+            with urllib.request.build_opener(urllib.request.ProxyHandler({})).open(rq, timeout=timeout) as r:
+                return r.read().decode()
+        except Exception as e:
+            body_txt = e.read().decode('utf-8', 'replace')[:300] if hasattr(e, 'read') else ''
+            log('retry', path, repr(e)[:200], body_txt); time.sleep(5)
+    return '{}'
+def sh(*a):
+    if a[1] == 'aircraft': return ask('/member/status')
+    if a[1] == 'step': return ask('/member/step', {'seconds': float(a[3])})
+    if a[3] == 'land': return ask('/member/command', {'aircraft': 'A1', 'action': 'land'})
+    return ask('/member/command', {'aircraft': 'A1', 'action': 'goto', 'north': 66.0, 'east': 0.0, 'height': 2.5, 'speed': 1.5})
+def show(tag):
+    st = json.loads(sh('ht-role', 'aircraft')); a = st['aircraft'][0]
+    ob = {o['bearing_deg']: o['distance'] for o in a['obstacles']}
+    log('%s wall=%s t=%.1f N=%.2f E=%.2f H=%.2f agl=%.2f v=(%.1f,%.1f,%.1f) dgoal=%.2f F=%s L=%s R=%s state=%s arrived=%s cmd=%s phase=%s verdict=%s' % (tag, time.strftime('%H:%M:%S'), st['sim_time'], a['north'], a['east'], a['height'], a['agl_m'], a['velocity_north'], a['velocity_east'], a['velocity_up'], a['distance_to_goal'], ob.get(0.0), ob.get(270.0), ob.get(90.0), a['state'], a['arrived'], json.dumps(a.get('command')), st.get('phase'), json.dumps(st.get('verdict'))))
+    return st, a
+def done(st): return bool(st.get('verdict')) or st.get('phase') != 'flying'
+st, a = show('start')
+for i in range(30):          # ride the path to the goal
+    if done(st) or (a.get('command') or {}).get('status') != 'running': break
+    log('step', sh('ht-role', 'step', '--seconds', '2.0')[:300].strip()); st, a = show('leg')
+for i in range(6):           # settle / re-centre over the goal
+    if done(st): break
+    sp = math.hypot(a['velocity_north'], a['velocity_east'])
+    if a['distance_to_goal'] < 0.7 and sp < 0.4: break
+    if a['distance_to_goal'] > 0.7 and (a.get('command') or {}).get('status') != 'running':
+        log('goto', sh('ht-role', 'fly', 'A1', 'goto', '--north', '66', '--east', '0', '--height', '2.5', '--speed', '1.5')[:200].strip())
+    log('step', sh('ht-role', 'step', '--seconds', '1.5')[:300].strip()); st, a = show('settle')
+if not done(st) and a['distance_to_goal'] < 1.5:
+    log('land', sh('ht-role', 'fly', 'A1', 'land')[:200].strip())
+    for i in range(25):
+        log('step', sh('ht-role', 'step', '--seconds', '2.0')[:300].strip()); st, a = show('land')
+        if done(st): break
+else:
+    log('NOT LANDING: dgoal', a['distance_to_goal'])
+st, a = show('final')
+print('HUTIAN_WAKE: finish job ended; verdict=%s' % json.dumps(st.get('verdict')), flush=True)

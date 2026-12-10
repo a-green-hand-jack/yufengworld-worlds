@@ -1,0 +1,25 @@
+import subprocess, json, numpy as np, math, io
+from PIL import Image
+def sh(*a): return subprocess.run(a,capture_output=True,text=True).stdout
+def state():
+    return json.loads(sh('ht-role','aircraft'))['aircraft'][0]
+def look(pitch=0,yaw=0):
+    sh('ht-role','camera','A1','--pitch',str(pitch),'--yaw',str(yaw),'--output','/tmp/c.jpg','--depth','/tmp/d.npy')
+    return np.array(Image.open('/tmp/c.jpg').convert('RGB')).astype(int), np.load('/tmp/d.npy')
+def find(img,d,st):
+    r,g,b=img[...,0],img[...,1],img[...,2]
+    m=(r>170)&(g>70)&(g<170)&(b<80)&(r-b>120)
+    ys,xs=np.nonzero(m)
+    if len(xs)<30: return None
+    u,v=(xs.min()+xs.max())/2,(ys.min()+ys.max())/2
+    zs=d[ys,xs]; zs=zs[zs>0]
+    z=float(np.median(zs)) if len(zs) else None
+    return dict(u=u,v=v,w=xs.max()-xs.min(),h=ys.max()-ys.min(),n=len(xs),z=z,box=(xs.min(),xs.max(),ys.min(),ys.max()))
+def world(f,st,camyaw=0):
+    z=f['z']; right=(f['u']-320)/320*z; down=(f['v']-180)/320*z
+    h=math.radians(st['heading_deg']+camyaw)
+    n=z*math.cos(h)-right*math.sin(h); e=z*math.sin(h)+right*math.cos(h)
+    return st['north']+n, st['east']+e, st['height']-down
+if __name__=='__main__':
+    st=state(); img,d=look(); f=find(img,d,st); print(st['north'],st['east'],st['height'],st['heading_deg']); print(f)
+    if f and f['z']: print(world(f,st))

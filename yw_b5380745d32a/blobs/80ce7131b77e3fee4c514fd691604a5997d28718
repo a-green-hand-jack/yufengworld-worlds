@@ -1,0 +1,4 @@
+# Flight notes (A1, scene s3-randomized-deck-landing)
+- Deck (reported as A1 `goal`): north = 26 + 0.5 t m (drift 0.5 m/s), east sinusoid, centre ~ -1.2 m, amp ~4.2 m, period ~22 s (peaks 3.0 at t~0/22, trough -5.4 at t~11/33).
+- Plan: takeoff; goto ahead at 8 m; closed-loop `velocity` tracking at 0.25 s steps (feedforward = goal velocity from last 1 s of goal samples, P gain 1.0 on position error, 7 m/s cap) at 6 m AGL; descend at ~1.5 m/s once error <1 m; `land` at <1 m height when error <0.6 m and deck lateral speed <0.6 m/s (near sway turnaround).
+- Result: landed at t=35.1 s, 0.9 m from deck (radius 2.3), descent speed <=0.5 m/s at touch. Scripts: lib.py, chase.py, land.py.

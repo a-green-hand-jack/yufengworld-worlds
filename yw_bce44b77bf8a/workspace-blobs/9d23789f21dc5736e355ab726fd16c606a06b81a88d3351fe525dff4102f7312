@@ -1,0 +1,11 @@
+import subprocess,json,numpy as np,sys
+s=json.loads(subprocess.check_output(['ht-role','aircraft']));a=s['aircraft'][0]
+subprocess.run(['ht-role','camera','A1','--depth','/tmp/a1-scan.npy'],stdout=subprocess.DEVNULL,check=True)
+d=np.load('/tmp/a1-scan.npy');h,p,r,cp,cy=np.radians([a[k] for k in ['heading_deg','pitch_deg','roll_deg','camera_pitch_deg','camera_yaw_deg']]);F=np.array([np.cos(h)*np.cos(p),np.sin(h)*np.cos(p),np.sin(p)]);R0=np.array([-np.sin(h),np.cos(h),0]);U0=np.array([-np.cos(h)*np.sin(p),-np.sin(h)*np.sin(p),np.cos(p)]);R=R0*np.cos(r)-U0*np.sin(r);U=R0*np.sin(r)+U0*np.cos(r);Fc=(F*np.cos(cy)+R*np.sin(cy))*np.cos(cp)+U*np.sin(cp);Rc=-F*np.sin(cy)+R*np.cos(cy);Uc=-(F*np.cos(cy)+R*np.sin(cy))*np.sin(cp)+U*np.cos(cp);O=np.array([a['north'],a['east'],a['height']])+.25*F-.05*U
+out=[]
+for c in range(0,640,16):
+ z=float(np.median(d[175:185,c:c+16]));v=O+z*Fc+z*(c+8-320)/320*Rc
+ out.append([round(float(q),2) for q in v])
+rec={'sim_time':s['sim_time'],'pose':{k:a[k] for k in ['north','east','height','heading_deg','pitch_deg','roll_deg','camera_pitch_deg','camera_yaw_deg']},'scan':out}
+with open('a1-depth-scans.jsonl','a') as f:f.write(json.dumps(rec)+'\n')
+print(json.dumps(rec))

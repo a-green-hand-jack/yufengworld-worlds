@@ -1,0 +1,16 @@
+import numpy as np,sys
+D=np.load(sys.argv[1]); y,x=np.indices(D.shape);m=(D>0)&(D<50)&(y>200);P=np.stack([D,(x-320)*D/320,(180-y)*D/320],axis=-1);p=P[m][::15];rng=np.random.default_rng(2);best=None
+for _ in range(350):
+ a,b,c=p[rng.choice(len(p),3,False)]; n=np.cross(b-a,c-a); n/=np.linalg.norm(n)+1e-8
+ if n[2]<0:n=-n
+ if n[2]<.7:continue
+ off=-n@a
+ if off<1:continue
+ res=np.abs(p@n+off);k=(res<.10).sum()
+ if best is None or k>best[0]:best=(k,n,off)
+k,n,off=best
+for _ in range(3):
+ q=p[np.abs(p@n+off)<.15];cen=q.mean(0);_,_,vv=np.linalg.svd(q-cen,full_matrices=False);n=vv[-1];n*=np.sign(n[2]);off=-n@cen
+print('floor',len(q),'normal',n.round(4),'camera height',round(off,3))
+for uv in sys.argv[2:]:
+ u,v=map(int,uv.split(','));patch=D[max(0,v-2):v+3,max(0,u-2):u+3];z=np.median(patch[patch>0]);a=np.array([z,(u-320)*z/320,(180-v)*z/320]);print((u,v),'depth',round(z,2),'local',a.round(2),'world height',round(n@a+off,2))

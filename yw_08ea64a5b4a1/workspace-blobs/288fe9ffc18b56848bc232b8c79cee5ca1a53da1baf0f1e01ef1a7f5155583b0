@@ -1,0 +1,13 @@
+import sys,json,subprocess,pathlib,time
+p=pathlib.Path('flight-record');p.mkdir(exist_ok=True)
+def run(args):
+ r=subprocess.run(['ht-role']+args,text=True,capture_output=True)
+ try: v=json.loads(r.stdout)
+ except Exception: v={'stdout':r.stdout,'stderr':r.stderr,'returncode':r.returncode}
+ with (p/'observations.jsonl').open('a') as f:f.write(json.dumps({'command':args,'response':v},ensure_ascii=False)+'\n')
+ return v
+if len(sys.argv)>1:
+ print(json.dumps(run(sys.argv[1:]),ensure_ascii=False))
+ if sys.argv[1] in ['fly','step']:
+  state=run(['aircraft']);print(json.dumps(state,ensure_ascii=False))
+  t=state.get('sim_time',time.time());run(['camera','A1','--pitch','0','--output',str(p/f'{t}.jpg'),'--depth',str(p/f'{t}.npy')])

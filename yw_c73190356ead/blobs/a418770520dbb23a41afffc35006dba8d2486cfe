@@ -1,0 +1,34 @@
+#!/usr/bin/env python3
+"""Monitored landing; only run after cruise job exits above the destination."""
+import json, math
+import flight_control as fc
+
+def main():
+    state=fc.cli('aircraft')
+    a=state['aircraft'][0]
+    assert math.hypot(a['north']-56,a['east']+1.5)<1.0, 'not centered at landing goal'
+    assert math.hypot(a['velocity_north'],a['velocity_east'])<1.0, 'horizontal speed too high'
+    samples=[]
+    for line in (fc.OUT/'telemetry.jsonl').read_text().splitlines():
+        item=json.loads(line)
+        if 'speed' in item:samples.append(item)
+    fc.cli('fly','A1','land')
+    with (fc.OUT/'landing.jsonl').open('a',buffering=1) as log:
+        for _ in range(50):
+            response=json.loads(fc.request('/member/step',{'seconds':0.2})[0])
+            log.write(json.dumps({'environment_step':response})+'\n')
+            print(json.dumps({'environment_step':response}),flush=True)
+            (fc.OUT/'latest-environment-response.json').write_text(json.dumps(response,indent=2)+'\n')
+            state=fc.cli('aircraft');log.write(json.dumps(state)+'\n')
+            a=state['aircraft'][0]
+            samples.append({'time':state['sim_time'],'speed':math.sqrt(sum(a['velocity_'+d]**2 for d in ['north','east','up'])),
+                            'height':a['height'],'clearance':fc.clearance([a['north'],a['east']])})
+            done=state['phase']!='flying' or bool(state.get('verdict')) or a['arrived']
+            fc.write_report(state,samples,done)
+            print(json.dumps({'sim_time':state['sim_time'],'phase':state['phase'],'verdict':state.get('verdict'),'aircraft':a}),flush=True)
+            if done:
+                (fc.OUT/'final-status.json').write_text(json.dumps(state,ensure_ascii=False,indent=2)+'\n')
+                return
+    raise RuntimeError('landing did not finish within ten seconds')
+
+if __name__=='__main__':main()

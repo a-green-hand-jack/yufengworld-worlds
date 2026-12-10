@@ -1,0 +1,11 @@
+import json, subprocess, sys
+from pathlib import Path
+if len(sys.argv)>1:
+    result=subprocess.run(['ht-role','step','--seconds',sys.argv[1]],capture_output=True,text=True)
+    print(result.stdout,flush=True)
+    if result.returncode: raise SystemExit(result.stderr)
+result=subprocess.run(['ht-role','aircraft'],capture_output=True,text=True)
+if result.returncode: raise SystemExit(result.stderr)
+data=json.loads(result.stdout)
+with Path('flight-observations.jsonl').open('a') as f: f.write(json.dumps(data)+'\n')
+print(json.dumps(data),flush=True)

@@ -1,0 +1,10 @@
+Confirmed! Our `t = 0` scans match completely:
+- **`B1` start / goal**: start `[19.0, -0.5]` (t=0 noisy telemetry `N=19.2, E=-0.49, H=0.33, agl=0.30` -> ~`+0.20 m` North bias), goal `[-18.0, 2.0]`.
+- **North-sector `t = 0` depth scan**:
+  - Dividing wall north face at `N ≈ +4.0 m` (`E ≤ +4.0` and `E ≥ +10.0`).
+  - Throat opening `E = +4.0` to `+10.0` (east throat wall clearly visible at `E = +10.0` from `N = +4.0` to `N = -4.0`, looking straight through to south outer wall at `N ≈ -22..-24 m`).
+  - Staging pocket is further east (`E > 10..14 m`, out of our `t = 0` ±45° FOV); I will map it with LiDAR + depth as soon as airborne and turning SE.
+- **Synchronized plan agreed**:
+  - `A1` at `H = 3.0 m` (priority northbound through throat centerline `E ≈ 7.0`, then sharp NW breakout past `N = +4.5` toward `[18.0, -7.0]`).
+  - `B1` at `H = 4.5 m` (extra 1.5 m vertical separation!): immediate takeoff at `t = 0`, concurrent push SE (>13 m south from start, `N ≤ 6.0 m`) into the north-east staging pocket, hold briefly until `A1` clears north mouth NW, then immediately cut onto throat centerline southbound to `[-18.0, 2.0]`.
+- **Stepping now**: `B1` `takeoff` is already submitted at `t = 0.0`. Submitting `ht-role step --seconds 1.5` now (and will use `0.5 s`–`1.0 s` steps thereafter).

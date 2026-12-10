@@ -1,0 +1,120 @@
+import os,json,time,math,urllib.request,subprocess,heapq
+import numpy as np
+BASE=subprocess.check_output(['ht-resource','url','airspace'],text=True).strip()
+TOKEN=os.environ['HT_RESOURCE_TOKEN']
+opener=urllib.request.build_opener(urllib.request.ProxyHandler({}))
+def req(path,body=None,raw=False):
+ r=opener.open(urllib.request.Request(BASE+path,data=None if body is None else json.dumps(body).encode(),headers={'Authorization':'Bearer '+TOKEN,'Content-Type':'application/json'}),timeout=3)
+ b=r.read()
+ return (b,dict(r.headers)) if raw else json.loads(b)
+def cmd(action,**kw):return req('/member/command',dict(aircraft='A1',action=action,**kw))
+log=open('/hutian/repo/flight/telemetry.jsonl','a',buffering=1)
+def emit(x):log.write(json.dumps(x)+'\n');print(json.dumps(x),flush=True)
+# 0.5 m occupancy grid; observations alone populate it.
+res=.5; nmin=-6; emin=-20; shape=(168,80)
+score=np.zeros(shape); last_depth=None
+
+def grid(n,e):return (int(round((n-nmin)/res)),int(round((e-emin)/res)))
+def pos(p):return np.array([p[0]*res+nmin,p[1]*res+emin])
+def map_depth(a):
+ global last_depth
+ b,h=req('/member/camera/A1.depth',raw=True)
+ d=np.frombuffer(b,dtype='<f4').reshape(360,640);last_depth=d
+ # Use a narrow central band to reject terrain; median suppresses stereo noise.
+ z=np.median(d[155:195,:].reshape(40,160,4),axis=(0,2))
+ u=np.arange(160)*4+1.5
+ good=(z>1)&(z<49)
+ z=z[good];u=u[good]
+ # Mount points forward, right, up, corrected for measured yaw/pitch.
+ yaw=np.deg2rad(a['heading_deg']); pitch=np.deg2rad(a['pitch_deg'])
+ f=z*np.cos(pitch)+.25;right=(u-320)/320*z
+ ns=a['north']+np.cos(yaw)*f-np.sin(yaw)*right
+ es=a['east']+np.sin(yaw)*f+np.cos(yaw)*right
+ # Median depth bins retain physical planes with limited speckle.
+ for n,e in zip(ns,es):
+  i,j=grid(n,e)
+  if 0<=i<shape[0] and 0<=j<shape[1]:score[i,j]+=1
+ return d
+
+def route(a):
+ occupied=score>=2
+ # Inflate horizontally by 1m and longitudinally by 0.5m.
+ block=np.zeros(shape,dtype=bool)
+ for di in range(-2,3):
+  for dj in range(-2,3):
+   if di*di+dj*dj>5:continue
+   src=(slice(max(0,-di),min(shape[0],shape[0]-di)),slice(max(0,-dj),min(shape[1],shape[1]-dj)))
+   dst=(slice(max(0,di),min(shape[0],shape[0]+di)),slice(max(0,dj),min(shape[1],shape[1]+dj)))
+   block[dst]|=occupied[src]
+ start=grid(a['north'],a['east']);goal=grid(66,0)
+ block[start]=False
+ q=[(0,0,start)];dist={start:0};prev={}
+ steps=[(1,0),(0,1),(0,-1),(-1,0),(1,1),(1,-1),(-1,1),(-1,-1)]
+ while q:
+  _,g,p=heapq.heappop(q)
+  if p==goal:break
+  if g!=dist[p]:continue
+  for di,dj in steps:
+   s=(p[0]+di,p[1]+dj)
+   if not(0<=s[0]<shape[0] and 0<=s[1]<shape[1]) or block[s]:continue
+   if di and dj and (block[p[0]+di,p[1]] or block[p[0],p[1]+dj]):continue
+   ng=g+math.hypot(di,dj)+.015*abs(pos(s)[1])
+   if ng<dist.get(s,1e9):
+    dist[s]=ng;prev[s]=p;heapq.heappush(q,(ng+math.hypot(goal[0]-s[0],goal[1]-s[1]),ng,s))
+ else:return None,block
+ path=[goal]
+ while path[-1]!=start:path.append(prev[path[-1]])
+ return list(reversed(path)),block
+
+try:
+ req('/member/gimbal',dict(aircraft='A1',pitch_deg=0,yaw_deg=0))
+ emit({'event':'start','status':req('/member/status')})
+ cmd('takeoff',height=5)
+ t0=time.monotonic(); cycle=0
+ while time.monotonic()-t0<110:
+  started=time.monotonic();s=req('/member/status');a=s['aircraft'][0]
+  if s.get('verdict') is not None or s.get('phase') not in ('flying',None):
+   emit({'event':'verdict','status':s});break
+  if a['state']=='crashed':emit({'event':'crashed','status':s});break
+  if a['height']<3.8 and time.monotonic()-t0<7:
+   emit({'event':'climb','status':s});time.sleep(.18);continue
+  if a['north']>63 and abs(a['east'])<1.6:
+   emit({'event':'landing','status':s});cmd('land')
+   # This is the flight control loop, not a world/job polling loop.
+   while True:
+    time.sleep(.2);s=req('/member/status');emit({'event':'land_status','status':s})
+    if s.get('verdict') is not None or s['aircraft'][0]['arrived'] or s['aircraft'][0]['state']=='crashed':break
+   break
+  map_depth(a);path,block=route(a)
+  if path is None:
+   cmd('hover');emit({'event':'no_path','status':s});time.sleep(.1);continue
+  # Choose visible path target 2.5m ahead, avoiding corner cutting.
+  p0=np.array([a['north'],a['east']]);target=p0
+  for cell in path[1:]:
+   candidate=pos(cell)
+   if np.linalg.norm(candidate-p0)>3.0:break
+   visible=True
+   for f in np.linspace(0,1,15):
+    ij=grid(*(p0*(1-f)+candidate*f))
+    if block[ij]:visible=False;break
+   if not visible:break
+   target=candidate
+  vec=target-p0;distance=np.linalg.norm(vec)
+  v=vec/max(distance,.01)*min(2.6,1.5*distance)
+  # Fixed altitude with vertical feedback and short command watchdog.
+  up=float(np.clip(1.5*(5-a['height'])-.35*a['velocity_up'],-1.4,1.4))
+  cmd('velocity',north=float(v[0]),east=float(v[1]),up=up,seconds=.8)
+  emit({'event':'control','status':s,'target':target.tolist(),'velocity':v.tolist(),'cells':int((score>=2).sum())})
+  if cycle%5==0:
+   b,_=req('/member/camera/A1.jpg',raw=True);open(f'/hutian/repo/flight/rgb_{cycle:04}.jpg','wb').write(b)
+   np.save(f'/hutian/repo/flight/depth_{cycle:04}.npy',last_depth)
+  cycle+=1
+  time.sleep(max(0,.18-(time.monotonic()-started)))
+ finally_dummy=0
+except Exception as e:
+ emit({'event':'exception','error':repr(e)})
+ try:cmd('hover')
+ except:pass
+ raise
+finally:
+ np.save('/hutian/repo/flight/map_score.npy',score)

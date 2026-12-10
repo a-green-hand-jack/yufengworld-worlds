@@ -1,0 +1,77 @@
+"""Closed-loop chase of the moving deck for A1, then land on it.
+
+Each cycle: read aircraft state, estimate the deck velocity from successive
+goal positions, command a world-frame velocity = deck velocity + P * error,
+and advance the lockstep clock by DT. Lands when aligned, slow and low.
+"""
+import json
+import subprocess
+import sys
+
+import numpy as np
+
+DT = 0.2
+KP = 1.3
+T_END = 44.0
+LAND_ERR = 0.45
+LAND_REL_V = 0.6
+LOW_AGL = 0.9
+
+
+def sh(*args):
+    out = subprocess.run(args, capture_output=True, text=True)
+    return out.stdout
+
+
+def state():
+    a = json.loads(sh("ht-role", "aircraft"))
+    return a["sim_time"], a["aircraft"][0], a.get("verdict"), a.get("phase")
+
+
+hist = []  # (t, north, east)
+landing = False
+while True:
+    t, x, verdict, phase = state()
+    g = x["goal"]
+    if not hist or hist[-1][0] != t:
+        hist.append((t, g[0], g[1]))
+    if verdict or phase != "flying" or x["arrived"] or t > T_END:
+        print("END", t, verdict, phase, x["state"], x["arrived"], flush=True)
+        break
+    # deck velocity: north from a linear fit, east from the latest difference
+    if len(hist) >= 3:
+        h = np.array(hist[-8:])
+        vn = np.polyfit(h[:, 0], h[:, 1], 1)[0]
+        h2 = np.array(hist[-3:])
+        ve = np.polyfit(h2[:, 0], h2[:, 2], 1)[0]
+        ae = (hist[-1][2] - 2 * hist[-2][2] + hist[-3][2]) / max(
+            (hist[-1][0] - hist[-2][0]) * (hist[-2][0] - hist[-3][0]), 1e-3)
+    else:
+        vn, ve, ae = 0.5, 0.0, 0.0
+    # aim a little ahead to cover command latency
+    lead = 0.3
+    pn = g[0] + vn * lead
+    pe = g[1] + ve * lead + 0.5 * ae * lead * lead
+    en, ee = pn - x["north"], pe - x["east"]
+    err = float(np.hypot(g[0] - x["north"], g[1] - x["east"]))
+    vcn = vn + KP * en
+    vce = ve + KP * ee
+    sp = np.hypot(vcn, vce)
+    if sp > 6.5:
+        vcn, vce = vcn * 6.5 / sp, vce * 6.5 / sp
+    agl = x["agl_m"]
+    rel_v = float(np.hypot(x["velocity_north"] - vn, x["velocity_east"] - ve))
+    target = 2.5 if err > 3.0 else (1.6 if err > 1.2 else LOW_AGL)
+    vz = float(np.clip(1.2 * (target - agl), -1.5, 1.0))
+    line = dict(t=t, n=x["north"], e=x["east"], h=x["height"], agl=agl, gn=g[0], ge=g[1],
+                vn=round(vn, 2), ve=round(ve, 2), err=round(err, 2), relv=round(rel_v, 2),
+                state=x["state"], contacts=x["contacts"])
+    print(json.dumps(line), flush=True)
+    if not landing and err < LAND_ERR and rel_v < LAND_REL_V and agl < LOW_AGL + 0.35:
+        landing = True
+        print("LAND", t, flush=True)
+    if landing:
+        # keep tracking horizontally while sinking onto the deck
+        vz = -0.7
+    sh("ht-role", "fly", "A1", "velocity", "--north", "%.3f" % vcn, "--east", "%.3f" % vce,
+       "--up", "%.3f" % vz, "--seconds", "1.0", "--step-seconds", str(DT))

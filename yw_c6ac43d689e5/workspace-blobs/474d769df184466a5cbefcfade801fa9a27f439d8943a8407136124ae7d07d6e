@@ -1,0 +1,15 @@
+import json, subprocess, sys, math
+def role(*args, check=True):
+    p = subprocess.run(["ht-role"]+[str(a) for a in args], capture_output=True, text=True)
+    if p.returncode != 0:
+        raise RuntimeError("ht-role failed: %s\n%s\n%s" % (args, p.stdout, p.stderr))
+    out = p.stdout.strip()
+    try:
+        return json.loads(out)
+    except Exception:
+        return out
+def state():
+    a = role("aircraft")["aircraft"][0]
+    return a
+def fly(*args):
+    return role("fly", "A1", *args)

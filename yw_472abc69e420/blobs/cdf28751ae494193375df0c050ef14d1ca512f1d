@@ -1,0 +1,45 @@
+"""Lockstep A1 control and depth-based mapping, using only member sensor APIs."""
+import os, json, urllib.request, subprocess, pathlib, math
+import numpy as np
+BASE=subprocess.check_output(['ht-resource','url','airspace'],text=True).strip()
+OPENER=urllib.request.build_opener(urllib.request.ProxyHandler({}))
+LOG=pathlib.Path('flight-data'); LOG.mkdir(exist_ok=True)
+def api(path,body=None,raw=False):
+ req=urllib.request.Request(BASE+path,data=None if body is None else json.dumps(body).encode(),headers={'Authorization':'Bearer '+os.environ['HT_RESOURCE_TOKEN'],'Content-Type':'application/json'})
+ with OPENER.open(req,timeout=60) as r:
+  data=r.read(); headers=dict(r.headers)
+ return (data,headers) if raw else json.loads(data)
+def status():
+ s=api('/member/status')
+ with (LOG/'telemetry.jsonl').open('a') as f:f.write(json.dumps(s)+'\n')
+ return s
+def command(action,**kw): return api('/member/command',dict(aircraft='A1',action=action,**kw))
+def rotation(roll,pitch,yaw):
+ r,p,y=np.radians([roll,pitch,yaw]); cr,sr=np.cos(r),np.sin(r); cp,sp=np.cos(p),np.sin(p);cy,sy=np.cos(y),np.sin(y)
+ return np.array([[cy*cp,cy*sp*sr-sy*cr,cy*sp*cr+sy*sr],[sy*cp,sy*sp*sr+cy*cr,sy*sp*cr-cy*sr],[-sp,cp*sr,cp*cr]])
+def capture(tag='scan',yaw=0):
+ api('/member/gimbal',{'aircraft':'A1','pitch_deg':0,'yaw_deg':yaw})
+ s=status(); a=s['aircraft'][0]
+ raw,h=api('/member/camera/A1.depth',raw=True)
+ z=np.frombuffer(raw,dtype='<f4').reshape(360,640).copy(); np.save(LOG/(tag+'.npy'),z)
+ rgb,_=api('/member/camera/A1.jpg',raw=True);(LOG/(tag+'.jpg')).write_bytes(rgb)
+ (LOG/(tag+'.json')).write_text(json.dumps(s,indent=2))
+ v,u=np.mgrid[40:270:3,5:635:3];d=z[v,u];valid=(d>0.3)&(d<45)
+ body=np.stack([d,(u-320)/320*d,(v-180)/320*d],-1)[valid]
+ body=body@rotation(0,0,yaw).T+np.array([.25,0,.05])
+ ned=body@rotation(a['roll_deg'],a['pitch_deg'],a['heading_deg']).T
+ pts=ned+np.array([a['north'],a['east'],-a['height']]);pts=pts[(-pts[:,2]>.7)&(-pts[:,2]<7)]
+ np.save(LOG/(tag+'-cloud.npy'),pts)
+ return s,pts
+def planes(pts):
+ for dim,name in [(0,'N'),(1,'E')]:
+  bins=np.arange(-10,60,.15); hist,_=np.histogram(pts[:,dim],bins)
+  ids=np.argsort(hist)[-14:][::-1]; picked=[]
+  for i in ids:
+   if any(abs(i-j)<4 for j in picked):continue
+   picked.append(i);m=np.abs(pts[:,dim]-(bins[i]+.075))<.3;other=pts[m,1-dim]
+   print(name,round(bins[i]+.075,2),'count',int(m.sum()),'extent',np.round(np.percentile(other,[1,5,50,95,99]),2).tolist())
+if __name__=='__main__':
+ import sys
+ s,p=capture(sys.argv[1] if len(sys.argv)>1 else 'scan',float(sys.argv[2]) if len(sys.argv)>2 else 0)
+ print(json.dumps(s));planes(p)

@@ -1,0 +1,226 @@
+"""A1 corridor pilot: depth-camera occupancy map, Dijkstra replanning, velocity tracking with wind integral.
+
+Lockstep: every loop advances the simulation by DT through /member/step.
+"""
+import heapq, json, math, sys, time
+import numpy as np
+import air
+
+DT = 0.1
+GOAL = (44.0, 0.0)
+CRUISE_H = 2.0
+RES = 0.2
+N0, N1 = -3.0, 52.0
+E0, E1 = -10.0, 10.0
+NN, NE = int((N1 - N0) / RES), int((E1 - E0) / RES)
+INFLATE = 0.85          # cells closer than this to an obstacle are forbidden
+SOFT = 2.2              # cost rises inside this distance to an obstacle
+HIT_MIN = 3
+GIMBAL_YAWS = [0, -40, 0, 40]
+
+hits = np.zeros((NN, NE), np.int32)
+log = open(sys.argv[1] if len(sys.argv) > 1 else 'flight_log.jsonl', 'a')
+
+
+def cell(n, e):
+    return int((n - N0) / RES), int((e - E0) / RES)
+
+
+def center(i, j):
+    return N0 + (i + 0.5) * RES, E0 + (j + 0.5) * RES
+
+
+def add_depth(d, pn, pe, ph, heading, cam_yaw, cam_pitch):
+    v, u = np.mgrid[100:240:3, 0:640:2]
+    Z = d[v, u]
+    ok = (Z > 0.3) & (Z < 22.0)
+    Z, u, v = Z[ok], u[ok], v[ok]
+    x = Z * (u - 320) / 320.0
+    y = Z * (v - 180) / 320.0
+    # camera pitch (positive up): rotate forward/down
+    cp = math.radians(cam_pitch)
+    fwd = Z * math.cos(cp) - y * math.sin(cp)
+    down = Z * -math.sin(cp) + y * math.cos(cp)
+    yaw = math.radians(heading + cam_yaw)
+    hy = math.radians(heading)
+    cn = pn + 0.25 * math.cos(hy)
+    ce = pe + 0.25 * math.sin(hy)
+    wn = cn + fwd * math.cos(yaw) - x * math.sin(yaw)
+    we = ce + fwd * math.sin(yaw) + x * math.cos(yaw)
+    wu = ph - 0.05 - down
+    keep = (wu > 0.5) & (wu < ph + 2.5)
+    i = ((wn[keep] - N0) / RES).astype(int)
+    j = ((we[keep] - E0) / RES).astype(int)
+    inb = (i >= 0) & (i < NN) & (j >= 0) & (j < NE)
+    np.add.at(hits, (i[inb], j[inb]), 1)
+
+
+def dist_field(occ):
+    """Approximate Euclidean distance (m) to nearest occupied cell (two-pass chamfer)."""
+    INF = 1e9
+    d = np.where(occ, 0.0, INF)
+    a, b = 1.0, math.sqrt(2)
+    n, m = d.shape
+    # row-vectorized chamfer passes
+    for i in range(n):
+        row = d[i]
+        if i > 0:
+            p = d[i - 1]
+            row = np.minimum(row, p + a)
+            row[1:] = np.minimum(row[1:], p[:-1] + b)
+            row[:-1] = np.minimum(row[:-1], p[1:] + b)
+        for jj in range(1, m):
+            if row[jj - 1] + a < row[jj]:
+                row[jj] = row[jj - 1] + a
+        d[i] = row
+    for i in range(n - 1, -1, -1):
+        row = d[i]
+        if i < n - 1:
+            p = d[i + 1]
+            row = np.minimum(row, p + a)
+            row[1:] = np.minimum(row[1:], p[:-1] + b)
+            row[:-1] = np.minimum(row[:-1], p[1:] + b)
+        for jj in range(m - 2, -1, -1):
+            if row[jj + 1] + a < row[jj]:
+                row[jj] = row[jj + 1] + a
+        d[i] = row
+    return d * RES
+
+
+def plan(pn, pe):
+    occ = hits >= HIT_MIN
+    df = dist_field(occ)
+    cost = 1.0 + 8.0 * np.clip(SOFT - df, 0, None) ** 2
+    blocked = df < INFLATE
+    si, sj = cell(pn, pe)
+    gi, gj = cell(*GOAL)
+    si, sj = min(max(si, 0), NN - 1), min(max(sj, 0), NE - 1)
+    g = np.full((NN, NE), np.inf)
+    prev = {}
+    g[si, sj] = 0
+    pq = [(0.0, si, sj)]
+    nb = [(-1, 0, 1), (1, 0, 1), (0, -1, 1), (0, 1, 1), (1, 1, 1.414), (1, -1, 1.414), (-1, 1, 1.414), (-1, -1, 1.414)]
+    cl = cost.tolist()
+    bl = blocked.tolist()
+    found = False
+    while pq:
+        c, i, j = heapq.heappop(pq)
+        if c > g[i, j]:
+            continue
+        if i == gi and j == gj:
+            found = True
+            break
+        for di, dj, w in nb:
+            a, b = i + di, j + dj
+            if 0 <= a < NN and 0 <= b < NE and not bl[a][b]:
+                nc = c + w * cl[a][b] + 0.05 * abs(dj)
+                if nc < g[a, b]:
+                    g[a, b] = nc
+                    prev[(a, b)] = (i, j)
+                    h = math.hypot(a - gi, b - gj) * 0.0
+                    heapq.heappush(pq, (nc, a, b))
+    if not found:
+        return None, df
+    path = [(gi, gj)]
+    while path[-1] != (si, sj):
+        path.append(prev[path[-1]])
+    path.reverse()
+    return [center(i, j) for i, j in path], df
+
+
+def lookahead(path, pn, pe, L):
+    # nearest index then walk L metres
+    best = min(range(len(path)), key=lambda k: (path[k][0] - pn) ** 2 + (path[k][1] - pe) ** 2)
+    acc = 0.0
+    k = best
+    while k + 1 < len(path) and acc < L:
+        acc += math.hypot(path[k + 1][0] - path[k][0], path[k + 1][1] - path[k][1])
+        k += 1
+    return path[k]
+
+
+def main():
+    st = air.full()
+    a = st['aircraft'][0]
+    pn, pe = a['north'], a['east']
+    fvn, fve = a['velocity_north'], a['velocity_east']
+    iwn = iwe = 0.0
+    path = None
+    df = None
+    k = 0
+    mode = 'cruise'
+    land_t = 0.0
+    air.gimbal(pitch=0, yaw=0)
+    while True:
+        st = air.full()
+        if st.get('verdict') or st.get('phase') not in ('flying',):
+            print('END', json.dumps(st)[:800]); break
+        a = st['aircraft'][0]
+        t = st['sim_time']
+        # complementary filter on position, low-pass on velocity
+        fvn += 0.5 * (a['velocity_north'] - fvn)
+        fve += 0.5 * (a['velocity_east'] - fve)
+        pn += fvn * DT; pe += fve * DT
+        pn += 0.2 * (a['north'] - pn); pe += 0.2 * (a['east'] - pe)
+        h = a['height']
+        if k % 2 == 0:
+            try:
+                d, _ = air.depth()
+                add_depth(d, pn, pe, h, a['heading_deg'], a['camera_yaw_deg'], a['camera_pitch_deg'])
+            except Exception as ex:
+                print('depth fail', ex)
+            air.gimbal(pitch=0, yaw=GIMBAL_YAWS[(k // 2 + 1) % len(GIMBAL_YAWS)])
+            p, df = plan(pn, pe)
+            if p is not None:
+                path = p
+        dg = math.hypot(GOAL[0] - pn, GOAL[1] - pe)
+        ci, cj = cell(pn, pe)
+        clear = float(df[min(max(ci, 0), NN - 1), min(max(cj, 0), NE - 1)]) if df is not None else 9
+        if mode == 'cruise' and dg < 0.6 and math.hypot(fvn, fve) < 0.5:
+            mode = 'descend'
+        if mode == 'cruise':
+            if dg < 4.0 or path is None:
+                tn, te = GOAL
+                spd = min(3.0, 0.9 * dg)
+            else:
+                tn, te = lookahead(path, pn, pe, 2.0)
+                spd = 3.2 if clear > 2.0 else (2.2 if clear > 1.4 else 1.4)
+            dn, de = tn - pn, te - pe
+            dl = math.hypot(dn, de) or 1e-6
+            spd = min(spd, 1.2 * dl + 0.2) if dg < 4.0 else spd
+            vdn, vde = spd * dn / dl, spd * de / dl
+            up = max(-1.0, min(1.0, 1.2 * (CRUISE_H - h)))
+        else:
+            vdn = 0.8 * (GOAL[0] - pn); vde = 0.8 * (GOAL[1] - pe)
+            vdn = max(-0.8, min(0.8, vdn)); vde = max(-0.8, min(0.8, vde))
+            agl = a.get('agl_m') or h
+            up = -0.7 if agl > 0.8 else -0.35
+        # integral of velocity error (wind)
+        iwn = max(-2.5, min(2.5, iwn + 0.6 * (vdn - fvn) * DT))
+        iwe = max(-2.5, min(2.5, iwe + 0.6 * (vde - fve) * DT))
+        cn, ce = vdn + iwn, vde + iwe
+        sp = math.hypot(cn, ce)
+        if sp > 5.0:
+            cn, ce = cn * 5.0 / sp, ce * 5.0 / sp
+        if mode == 'descend' and (a.get('agl_m') or h) < 0.25:
+            air.cmd(action='land')
+        else:
+            air.cmd(action='velocity', north=round(cn, 3), east=round(ce, 3), up=round(up, 3), seconds=0.5)
+        log.write(json.dumps({'t': t, 'mode': mode, 'meas': [a['north'], a['east'], h], 'est': [round(pn, 2), round(pe, 2)],
+                              'v': [a['velocity_north'], a['velocity_east'], a['velocity_up']], 'cmd': [round(cn, 2), round(ce, 2), round(up, 2)],
+                              'des': [round(vdn, 2), round(vde, 2)], 'clear': round(clear, 2), 'contacts': a['contacts'],
+                              'roll': a['roll_deg'], 'pitch': a['pitch_deg'], 'state': a['state'], 'agl': a.get('agl_m')}) + '\n')
+        log.flush()
+        if k % 5 == 0:
+            print(f"t={t:.1f} {mode} est=({pn:.1f},{pe:.1f},{h:.1f}) v=({fvn:.1f},{fve:.1f}) cmd=({cn:.1f},{ce:.1f},{up:.1f}) clear={clear:.1f} dg={dg:.1f} c={a['contacts']} {a['state']}", flush=True)
+        if a.get('arrived'):
+            print('ARRIVED');
+        r = air.step(DT)
+        for ev in r.get('events') or []:
+            print('EVENT', ev, flush=True)
+        k += 1
+        np.save('/hutian/work/hits.npy', hits) if k % 10 == 0 else None
+
+
+if __name__ == '__main__':
+    main()

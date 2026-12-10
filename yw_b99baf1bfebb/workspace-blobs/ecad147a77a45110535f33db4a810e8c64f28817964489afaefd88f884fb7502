@@ -1,0 +1,46 @@
+import json, subprocess, sys, numpy as np
+
+def sh(*a):
+    r = subprocess.run(['ht-role', *a], capture_output=True, text=True)
+    try:
+        return json.loads(r.stdout)
+    except Exception:
+        return {'error': r.stdout + r.stderr}
+
+def state():
+    d = sh('aircraft'); a = d['aircraft'][0]; a['sim_time'] = d['sim_time']; a['verdict'] = d.get('verdict'); a['phase'] = d.get('phase')
+    return a
+
+def cloud(a=None, yaw=None, pitch=None, tag='d'):
+    """world points (N,E,H) from one depth capture"""
+    args = ['camera', 'A2', '--depth', f'/tmp/{tag}.npy']
+    if yaw is not None: args += ['--yaw', str(yaw)]
+    if pitch is not None: args += ['--pitch', str(pitch)]
+    r = sh(*args)
+    if 'error' in r: print(r); return None
+    a = state() if a is None else a
+    d = np.load(f'/tmp/{tag}.npy')
+    cp = np.radians(a['camera_pitch_deg']); cy = np.radians(a['camera_yaw_deg'])
+    v, u = np.mgrid[0:360:4, 0:640:4]
+    z = d[::4, ::4]; ok = (z > 0.3) & (z < 45)
+    x = (u - 320) / 320.0 * z; y = (v - 180) / 320.0 * z
+    fwd = z * np.cos(cp) + y * np.sin(cp); up = z * np.sin(cp) - y * np.cos(cp); right = x
+    h = np.radians(a['heading_deg']) + cy
+    n = a['north'] + fwd * np.cos(h) - right * np.sin(h)
+    e = a['east'] + fwd * np.sin(h) + right * np.cos(h)
+    hh = a['height'] + up
+    return np.stack([n[ok], e[ok], hh[ok]], 1)
+
+def ascii_map(P, n0, n1, e0, e1, res=1.0, hmin=1.0, hmax=10.5, mark=None):
+    P = P[(P[:, 2] > hmin) & (P[:, 2] < hmax)]
+    rows = []
+    for n in np.arange(n1, n0, -res):
+        row = ''
+        for e in np.arange(e0, e1, res):
+            c = np.sum((P[:, 0] >= n - res) & (P[:, 0] < n) & (P[:, 1] >= e) & (P[:, 1] < e + res))
+            ch = '#' if c > 8 else ('+' if c > 1 else '.')
+            if mark is not None and n - res <= mark[0] < n and e <= mark[1] < e + res: ch = 'A'
+            row += ch
+        rows.append(f'{n-res:6.1f} ' + row)
+    print('       E from', e0, 'to', e1, 'res', res)
+    print('\n'.join(rows))

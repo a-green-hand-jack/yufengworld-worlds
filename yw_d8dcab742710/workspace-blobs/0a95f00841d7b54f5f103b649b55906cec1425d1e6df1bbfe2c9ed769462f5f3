@@ -1,0 +1,15 @@
+"""Export only observed stereo endpoints. Blank space is not verified free space."""
+import pathlib,numpy as np
+root=pathlib.Path('/hutian/repo/flight');rows=['<svg xmlns="http://www.w3.org/2000/svg" width="840" height="950" viewBox="0 0 840 950"><rect width="840" height="950" fill="white"/>']
+def xy(n,e):return (420+e*28,900-n*14)
+for n in range(0,61,5):
+ x,y=xy(n,-13);rows.append(f'<path d="M{x},{y}h728" stroke="#ddd"/><text x="5" y="{y}">{n} N</text>')
+for e in range(-12,13,2):
+ x,y=xy(0,e);rows.append(f'<path d="M{x},{y}v-840" stroke="#ddd"/><text x="{x}" y="925">{e} E</text>')
+for k,p in enumerate(sorted((root/'observations').glob('*_points.npy'))):
+ color=['#222','#26a','#d52','#2a6','#a2a'][k%5]
+ for n,e in np.load(p):
+  if np.isfinite(n+e) and -1<n<62 and abs(e)<15:
+   x,y=xy(n,e);rows.append(f'<circle cx="{x:.1f}" cy="{y:.1f}" r="2" fill="{color}"/>')
+ rows.append(f'<text x="5" y="{15+k*15}" fill="{color}">{p.stem}</text>')
+rows.append('</svg>');(root/'observed_map.svg').write_text('\n'.join(rows))

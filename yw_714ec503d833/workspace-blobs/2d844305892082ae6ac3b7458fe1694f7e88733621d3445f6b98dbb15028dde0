@@ -1,0 +1,26 @@
+import subprocess,json,time,math
+f=open('/hutian/repo/flight.jsonl','a',buffering=1)
+def cli(*a):
+ r=subprocess.run(['ht-role',*a],capture_output=True,text=True)
+ try:return json.loads(r.stdout)
+ except: return {'error':r.stdout+r.stderr}
+prev=None; gv=[.5,0.0]
+for _ in range(200):
+ s=cli('aircraft'); f.write(json.dumps(s)+'\n')
+ if s.get('verdict') is not None: print(json.dumps(s),flush=True);break
+ if not s.get('aircraft'):print(s,flush=True);break
+ a=s['aircraft'][0];t=s['sim_time'];g=a['goal'];h=a['height']
+ if prev and t>prev[0]:
+  dt=t-prev[0]
+  for i in range(2):gv[i]=.7*gv[i]+.3*(g[i]-prev[1][i])/dt
+ prev=(t,g)
+ d=[g[0]-a['north'],g[1]-a['east']];dist=math.hypot(*d)
+ vn=gv[0]+.95*d[0];ve=gv[1]+.95*d[1]
+ speed=math.hypot(vn,ve)
+ if speed>3.9:vn*=3.9/speed;ve*=3.9/speed
+ targeth=1.8 if dist>7 else (.8 if dist>2 else -.15)
+ up=max(-.65,min(.8,1.2*(targeth-h)))
+ if a.get('arrived'):print(json.dumps(s),flush=True);break
+ c=cli('fly','A1','velocity','--north',str(vn),'--east',str(ve),'--up',str(up),'--seconds','1')
+ f.write(json.dumps({'t':t,'dist':dist,'v':[vn,ve,up],'response':c})+'\n')
+ print(json.dumps({'t':t,'d':round(dist,2),'h':h,'v':[round(vn,2),round(ve,2),round(up,2)],'state':a['state']}),flush=True)

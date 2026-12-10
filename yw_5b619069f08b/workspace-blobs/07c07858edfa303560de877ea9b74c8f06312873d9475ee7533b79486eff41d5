@@ -1,0 +1,155 @@
+import urllib.request
+import urllib.error
+import json
+import os
+import sys
+import time
+import math
+import subprocess
+
+try:
+    AIRSPACE_URL = subprocess.check_output(['ht-resource', 'url', 'airspace']).decode().strip()
+except Exception:
+    AIRSPACE_URL = os.environ.get('HT_RESOURCE_AIRSPACE_URL') or f"{os.environ.get('HT_FORGEJO_URL')}/r/airspace"
+
+TOKEN = os.environ.get('HT_RESOURCE_TOKEN', '')
+FORGEJO_URL = os.environ.get('HT_FORGEJO_URL', '')
+FORGEJO_TOKEN = os.environ.get('FORGEJO_TOKEN', '')
+
+print(f"Airspace URL: {AIRSPACE_URL}", flush=True)
+
+def post_airspace(path, data):
+    req = urllib.request.Request(
+        AIRSPACE_URL + path,
+        data=json.dumps(data).encode(),
+        headers={'Authorization': 'Bearer ' + TOKEN, 'Content-Type': 'application/json'}
+    )
+    with urllib.request.urlopen(req, timeout=30) as res:
+        return json.loads(res.read().decode())
+
+def get_airspace(path):
+    req = urllib.request.Request(
+        AIRSPACE_URL + path,
+        headers={'Authorization': 'Bearer ' + TOKEN}
+    )
+    with urllib.request.urlopen(req, timeout=30) as res:
+        return json.loads(res.read().decode())
+
+def radio_comment(body):
+    url = f"{FORGEJO_URL}/api/v1/repos/world/tower/issues/3/comments"
+    req = urllib.request.Request(
+        url,
+        data=json.dumps({'body': body}).encode(),
+        headers={'Authorization': 'Bearer ' + FORGEJO_TOKEN, 'Content-Type': 'application/json'}
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=15) as res:
+            print(f"[RADIO POSTED] {body}", flush=True)
+    except Exception as e:
+        print(f"[RADIO ERROR] {e}", flush=True)
+
+def send_goto(north, east, height, speed):
+    cmd = {
+        'aircraft': 'A1',
+        'action': 'goto',
+        'north': float(north),
+        'east': float(east),
+        'height': float(height),
+        'speed': float(speed)
+    }
+    return post_airspace('/member/command', cmd)
+
+def send_land():
+    cmd = {'aircraft': 'A1', 'action': 'land'}
+    return post_airspace('/member/command', cmd)
+
+def step_sim(seconds=0.5):
+    return post_airspace('/member/step', {'seconds': seconds})
+
+def main():
+    print("Starting A1 Northbound Corridor Navigation & Landing...", flush=True)
+    status = get_airspace('/member/status')
+    a = status['aircraft'][0]
+    print(f"Current state: t={status['sim_time']:.1f}s, pos=({a['north']:.2f}, {a['east']:.2f}, {a['height']:.2f})", flush=True)
+
+    waypoints = [
+        (6.0, -8.5, 5.5, 3.5),
+        (10.0, -8.0, 5.5, 4.0),
+        (13.5, -7.0, 5.5, 3.5),   # North Entrance
+        (17.5, -4.0, 4.5, 3.5),   # Exiting canyon mouth
+        (21.5, -1.0, 3.0, 3.0),   # Pad approach
+        (23.8, 0.0, 1.5, 2.0)     # Centering over pad
+    ]
+
+    wp_idx = 0
+    reported_exit = False
+    reported_landed = False
+    land_commanded = False
+
+    while True:
+        try:
+            status = get_airspace('/member/status')
+        except Exception as e:
+            print(f"Error getting status: {e}", flush=True)
+            time.sleep(1)
+            continue
+
+        if status.get('verdict') is not None:
+            print(f"HUTIAN_WAKE: Flight verdict received: {status['verdict']}", flush=True)
+            print(f"Final status: {status}", flush=True)
+            break
+
+        a = status['aircraft'][0]
+        sim_time = status['sim_time']
+        pn, pe, ph = a['north'], a['east'], a['height']
+        vn, ve, vu = a['velocity_north'], a['velocity_east'], a['velocity_up']
+        h_speed = math.hypot(vn, ve)
+
+        # Check landed status
+        if a.get('arrived', False) and a.get('state') == 'landed':
+            if not reported_landed:
+                print(f"[{sim_time:.1f}s] Touchdown confirmed! A1 arrived and landed safely.", flush=True)
+                radio_comment(f"[Tower] [Pilot-A / A1] Touchdown confirmed on North Pad [24.0, 0.0] at sim_time {sim_time:.1f}s. A1 safely landed. Main corridor all clear for A2.")
+                reported_landed = True
+            # Keep stepping simulation so pilot-b can finish transit and flight completes
+            res = step_sim(1.0)
+            print(f"[{sim_time:.1f}s] A1 waiting on pad, stepped sim -> {res.get('sim_time', sim_time):.1f}s", flush=True)
+            continue
+
+        # Check north entrance exit report
+        if pn >= 13.5 and not reported_exit:
+            radio_comment(f"[Tower] [Pilot-A / A1] A1 has cleared North Entrance at [{pn:.1f}, {pe:.1f}], proceeding to North Pad [24.0, 0.0]. Main corridor all clear.")
+            reported_exit = True
+
+        # Guidance logic
+        if wp_idx < len(waypoints):
+            target = waypoints[wp_idx]
+            dist = math.hypot(pn - target[0], pe - target[1])
+            send_goto(target[0], target[1], target[2], target[3])
+            if dist < 1.3:
+                print(f"[{sim_time:.1f}s] Reached waypoint {wp_idx}: target=({target[0]}, {target[1]}), pos=({pn:.2f}, {pe:.2f})", flush=True)
+                wp_idx += 1
+        else:
+            # Landing guidance
+            dist_goal = math.hypot(pn - 24.0, pe - 0.0)
+            if dist_goal < 0.8 and h_speed < 0.8 and ph < 2.0:
+                if not land_commanded:
+                    print(f"[{sim_time:.1f}s] Stable over North Pad [24.0, 0.0]. Commanding LAND.", flush=True)
+                    send_land()
+                    land_commanded = True
+            else:
+                send_goto(24.0, 0.0, 1.2, 1.5)
+
+        # Step simulation
+        try:
+            res = step_sim(0.5)
+            new_sim_time = res.get('sim_time', sim_time)
+            print(f"[{new_sim_time:.1f}s] Pos=({pn:.2f}, {pe:.2f}, {ph:.2f}), V=({vn:.2f}, {ve:.2f}), WpIdx={wp_idx}, DistGoal={a.get('distance_to_goal', 0):.1f}", flush=True)
+        except Exception as e:
+            print(f"Error stepping sim: {e}", flush=True)
+            time.sleep(1)
+
+    print("Mission complete. Controller exiting.", flush=True)
+
+if __name__ == '__main__':
+    main()

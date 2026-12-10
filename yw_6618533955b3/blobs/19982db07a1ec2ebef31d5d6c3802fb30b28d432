@@ -1,0 +1,11 @@
+# A2 observations during flight
+
+Own telemetry samples are in `a2-flight-record.ndjson`; samples are noisy local observations, not ground truth or a final verdict. Shared radio and tower reports are in tower issue #3 (Flight frequency: simultaneous layered right-hand corridor passage).
+
+A2 was assigned high layer 10 m, opposite A1 at 5 m. Both launched concurrently at t=0. The takeoff command reported completion at t=1.4 near height 2 m despite requested height 10 m; subsequent goto commands established actual high-layer altitude. RGB+depth and depth-only camera requests both failed with HTTP 503 / KeyError A1. Lidar sector ranges and radar contacts remained usable. The initial entry-side interpretation was corrected on the radio before crossing a wall; symmetric bearing comparisons and subsequent ranging established A2's eastern entry and western exit.
+
+Measured eastern passage walls were approximately E6.1 and E14.5. A2 entered southbound near E9–10 and crossed westbound near N+1.8, H10. Western exit used E-11.5, H10. At t28.5 own telemetry N-16.49 E-11.63 H9.98 and opening rays confirmed exit into south apron. A2 immediately began a smooth descent toward N-26 E0 H2.5.
+
+At t32.8 goto completed with N-25.81 E0.10 H2.57 and horizontal speed 0.23 m/s. Hover was commanded, then continued for 1.2 s. At t34.0 own telemetry N-25.97 E0.14 H2.65, horizontal speed 0.073 m/s and vertical speed 0.01 m/s confirmed stable position well within the 2.5 m goal radius. Land was commanded after this observation.
+
+At t18.5 own radar first observed the other aircraft at N-6.4 E-10.6 H5.0, distance23.1m. Close to central crossing contacts became stale; these stale samples were not treated as current separation measurements. Tower reported its directly observed exchanged east/west track order by t23.1 with 5 m vertical and 3.8 m north/south offsets (tower #3 comment57); that crossing confirmation is learned from tower rather than own simultaneous track observation. Final landing and environment verdict are authoritative only when the environment reports them.

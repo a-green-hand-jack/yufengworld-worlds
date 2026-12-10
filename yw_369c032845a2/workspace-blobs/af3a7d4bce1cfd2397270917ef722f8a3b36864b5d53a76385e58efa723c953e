@@ -1,0 +1,102 @@
+import sys, json, math, time
+sys.path.insert(0, '/hutian/work')
+import numpy as np
+from air import *
+import jpg as jpgdec
+U, V = np.meshgrid(np.arange(640), np.arange(360))
+XN = (U - 320) / 320.0; YN = (V - 180) / 320.0
+def ac():
+    s = status(); a = s['aircraft'][0]; a['t'] = s['sim_time']; a['verdict'] = s['verdict']; a['phase'] = s['phase']
+    return a
+def ground_fit(dep):
+    """plane fit on lower image: returns unit normal (camera frame x right,y down,z fwd) and height"""
+    m = (V > 230) & (dep > 0.3) & (dep < 15)
+    P = np.stack([XN[m] * dep[m], YN[m] * dep[m], dep[m]], 1)[::7]
+    if len(P) < 200: return None
+    n = np.array([0, 1.0, 0]); h = np.median(P @ n)
+    for _ in range(4):
+        r = P @ n - h; Q = P[np.abs(r) < 0.25]
+        if len(Q) < 100: return None
+        c = Q.mean(0); u, s, vt = np.linalg.svd(Q - c, full_matrices=False); n = vt[2]
+        if n[1] < 0: n = -n
+        h = c @ n
+    return n, h
+def see(a=None, stab=False):
+    """find nearest orange gate; returns dict in reported world frame"""
+    a = a or ac()
+    raw, _ = ask('/member/camera/A1.jpg'); dep, _ = depth()
+    Y, Cb, Cr = jpgdec.decode(raw)
+    m = (Cr > 160) & (Cb < 105)
+    out = {'npx': int(m.sum()), 'a': a, 'dep': dep, 'mask': m}
+    mv = m & (dep > 0.3)
+    if mv.sum() < 40: return out
+    d = dep[mv]; d0 = np.percentile(d, 3)
+    sel = mv & (dep < d0 + 3.5) & (dep > d0 - 0.5)
+    rs, cs = np.nonzero(sel)
+    out['bbox'] = (int(cs.min()), int(cs.max()), int(rs.min()), int(rs.max()))
+    out['full'] = cs.min() > 3 and cs.max() < 636 and rs.min() > 3 and rs.max() < 356
+    d = dep[sel]
+    # camera frame -> body (fwd,right,up)
+    f = d + 0.25; r = XN[sel] * d; up = -YN[sel] * d - 0.05
+    if not stab:
+        th = math.radians(a['pitch_deg']); ph = math.radians(a['roll_deg'])
+        # pitch up positive rotates fwd toward up; roll right positive lowers right side
+        f, up = f * math.cos(th) - up * math.sin(th), f * math.sin(th) + up * math.cos(th)
+        r, up = r * math.cos(ph) + up * math.sin(ph), -r * math.sin(ph) + up * math.cos(ph)
+    hd = math.radians(a['heading_deg'])
+    N = a['north'] + f * math.cos(hd) - r * math.sin(hd)
+    E = a['east'] + f * math.sin(hd) + r * math.cos(hd)
+    Hh = a['height'] + up
+    P = np.stack([N, E], 1); c = P.mean(0)
+    u, s, vt = np.linalg.svd(P - c, full_matrices=False); t = vt[0]
+    if t[1] < 0: t = -t           # tangent pointing east
+    n = np.array([t[1], -t[0]])   # normal pointing north-ish
+    if n[0] < 0: n = -n
+    al = (P - c) @ t; lo, hi = np.percentile(al, [1.5, 98.5])
+    ctr = c + t * (lo + hi) / 2
+    hl, hh = np.percentile(Hh, [1.5, 98.5])
+    out.update(ctr=ctr, h=(hl + hh) / 2, n=n, w=hi - lo, ht=hh - hl, rng=float(np.median(d)), nsel=int(sel.sum()))
+    return out
+def show(o):
+    if 'ctr' not in o: return f"npx={o['npx']} none"
+    return (f"ctr=({o['ctr'][0]:.2f},{o['ctr'][1]:.2f},{o['h']:.2f}) n=({o['n'][0]:.2f},{o['n'][1]:.2f}) w={o['w']:.2f} ht={o['ht']:.2f} "
+            f"rng={o['rng']:.1f} full={o['full']} bbox={o['bbox']} n={o['nsel']}")
+
+def see2(a=None):
+    """gate observation using the ground-plane fit for the vertical when it is sane"""
+    a = a or ac()
+    raw, _ = ask('/member/camera/A1.jpg'); dep, _ = depth()
+    Y, Cb, Cr = jpgdec.decode(raw)
+    m = (Cr > 160) & (Cb < 105)
+    out = {'npx': int(m.sum()), 'a': a}
+    mv = m & (dep > 0.3)
+    if mv.sum() < 60: return out
+    d = dep[mv]; d0 = np.percentile(d, 3)
+    sel = mv & (dep < d0 + 3.5) & (dep > d0 - 0.5)
+    rs, cs = np.nonzero(sel)
+    out['bbox'] = (int(cs.min()), int(cs.max()), int(rs.min()), int(rs.max()))
+    out['full'] = bool(cs.min() > 3 and cs.max() < 636 and rs.min() > 3 and rs.max() < 356)
+    d = dep[sel]; P = np.stack([XN[sel] * d, YN[sel] * d, d], 1)
+    g = ground_fit(dep); agl = a.get('agl_m') or a['height']
+    if g is not None and g[0][1] > 0.9 and abs(g[1] - (agl - 0.05)) < 0.5:
+        ng, h = g; out['gf'] = True
+    else:
+        th = math.radians(a['pitch_deg']); ph = math.radians(a['roll_deg'])
+        # body up in camera coords, from reported attitude (pitch sign: nose up positive)
+        ng = np.array([-math.sin(ph) * math.cos(th), math.cos(ph) * math.cos(th), math.sin(th)])
+        ng /= np.linalg.norm(ng); h = agl - 0.05; out['gf'] = False
+    z = np.array([0, 0, 1.0]); fh = z - (z @ ng) * ng; fh /= np.linalg.norm(fh); rh = np.cross(ng, fh)
+    f = P @ fh + 0.25; r = P @ rh; Hh = h - P @ ng
+    hd = math.radians(a['heading_deg'])
+    N = a['north'] + f * math.cos(hd) - r * math.sin(hd)
+    E = a['east'] + f * math.sin(hd) + r * math.cos(hd)
+    Q = np.stack([N, E], 1); c = Q.mean(0)
+    u, s, vt = np.linalg.svd(Q - c, full_matrices=False); t = vt[0]
+    n = np.array([t[1], -t[0]])
+    if n[0] < 0: n = -n; 
+    t = np.array([-n[1], n[0]])
+    al = (Q - c) @ t; lo, hi = np.percentile(al, [1.5, 98.5])
+    ctr = c + t * (lo + hi) / 2
+    hl, hh = np.percentile(Hh, [1.5, 98.5])
+    out.update(ctr=ctr, h=(hl + hh) / 2, n=n, w=hi - lo, ht=hh - hl, rng=float(np.median(d)), nsel=int(sel.sum()))
+    return out

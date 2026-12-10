@@ -1,0 +1,149 @@
+#!/usr/bin/env python3
+"""Closed-loop corridor flight for A1 (PX4 backend, lockstep clock).
+
+Outer loop at 5 Hz over `ht-role`: read state, command a world-frame velocity
+(path tangent feed-forward + cross-track P/I + height P), advance 0.2 s.
+Map from `ht-role flight` (privileged form): wall 1 gap east 1.5..7.5 at
+north 10..12, gate G1 east 3.25..5.75 / height 2.95..5.45 at north 21.4..22.6,
+wall 2 gap east -7.5..-1.5 at north 35..37, goal (48, 0).
+"""
+import json
+import math
+import subprocess
+import sys
+
+DT = 0.2
+GATE_E, GATE_H = 4.5, 4.2
+PATH = [(0.0, 0.0), (11.0, 4.5), (24.0, 4.5), (34.0, -4.5), (38.0, -4.5), (48.0, 0.0)]
+GOAL = PATH[-1]
+KP_CT, KI_CT, KP_Z = 1.0, 0.4, 1.5
+ACC_LIM = 3.5  # m/s^2 slew on commanded horizontal velocity
+LOG = open("flight/log.jsonl", "a")
+
+
+def run(*args):
+    out = subprocess.run(["ht-role", *args], capture_output=True, text=True)
+    if out.returncode != 0:
+        print("ERR", args, out.stdout[-500:], out.stderr[-500:], flush=True)
+        return None
+    return json.loads(out.stdout)
+
+
+def state():
+    d = run("aircraft")
+    a = d["aircraft"][0]
+    a["sim_time"], a["verdict"], a["phase"] = d["sim_time"], d["verdict"], d["phase"]
+    return a
+
+
+def clamp(x, lo, hi):
+    return max(lo, min(hi, x))
+
+
+def segment(n):
+    for i in range(len(PATH) - 1):
+        if n < PATH[i + 1][0] - 1.0:
+            return i
+    return len(PATH) - 2
+
+
+def main():
+    integ = [0.0, 0.0]
+    cmd = [0.0, 0.0]
+    mode = "climb"
+    while True:
+        s = state()
+        n, e, h = s["north"], s["east"], s["height"]
+        vn, ve, vu = s["velocity_north"], s["velocity_east"], s["velocity_up"]
+        t = s["sim_time"]
+        if s["verdict"] is not None or s["phase"] != "flying" or s["arrived"]:
+            print("END", t, s["phase"], s["verdict"], s["state"], n, e, h, flush=True)
+            LOG.write(json.dumps({"end": s}) + "\n")
+            return
+        dgoal = math.hypot(GOAL[0] - n, GOAL[1] - e)
+        hspd = math.hypot(vn, ve)
+
+        if mode == "climb" and t > 10.0 and h < 0.3:
+            print("NO TAKEOFF", t, s, flush=True)
+            return
+        if mode == "climb" and h > 1.5:
+            mode = "path"
+        if mode == "path" and dgoal < 0.7 and hspd < 0.8:
+            mode = "descend"
+        if mode == "descend" and h < 0.8:
+            mode = "land"
+            r = run("fly", "A1", "land", "--step-seconds", str(DT))
+            print("LAND", t, n, e, h, r, flush=True)
+            continue
+        if mode in ("climb", "land"):
+            r = run("step", "--seconds", str(DT))
+            row = {"t": t, "mode": mode, "n": n, "e": e, "h": h, "vn": vn, "ve": ve, "vu": vu,
+                   "state": s["state"], "ev": r and r.get("events")}
+            LOG.write(json.dumps(row) + "\n")
+            LOG.flush()
+            print(row, flush=True)
+            continue
+
+        if mode == "descend":
+            want = [clamp(1.0 * (GOAL[0] - n), -1.5, 1.5), clamp(1.0 * (GOAL[1] - e), -1.5, 1.5)]
+            want = [want[0] + integ[0], want[1] + integ[1]]
+            vz = -1.5 if h > 1.6 else -0.8
+            ect = 0.0
+        else:
+            i = segment(n)
+            (an, ae), (bn, be) = PATH[i], PATH[i + 1]
+            L = math.hypot(bn - an, be - ae)
+            tn, te = (bn - an) / L, (be - ae) / L
+            # cross-track error vector (from aircraft to the line)
+            along = (n - an) * tn + (e - ae) * te
+            cn, ce = an + along * tn - n, ae + along * te - e
+            ect = math.hypot(cn, ce)
+            speed = 4.0
+            h_ref = GATE_H if n < 23.6 else 3.0
+            if i == 1 and n > 14.0:
+                speed = 3.0
+                aligned = abs(e - GATE_E) < 0.45 and abs(h - GATE_H) < 0.5 and abs(ve) < 0.6
+                if n < 20.0 and not aligned:
+                    speed = clamp(1.0 * (19.0 - n), -1.0, 3.0)
+            if i == len(PATH) - 2:
+                speed = min(speed, 0.8 * dgoal + 0.2)
+                if dgoal < 4.0:
+                    h_ref = 2.2
+            integ[0] = clamp(integ[0] + KI_CT * cn * DT, -1.5, 1.5)
+            integ[1] = clamp(integ[1] + KI_CT * ce * DT, -1.5, 1.5)
+            if i == len(PATH) - 2 and dgoal < 3.0:
+                # final approach: go straight for the goal
+                gn, ge = (GOAL[0] - n) / max(dgoal, 1e-3), (GOAL[1] - e) / max(dgoal, 1e-3)
+                want = [speed * gn + integ[0], speed * ge + integ[1]]
+            else:
+                want = [speed * tn + clamp(KP_CT * cn, -1.5, 1.5) + integ[0],
+                        speed * te + clamp(KP_CT * ce, -1.5, 1.5) + integ[1]]
+            vz = clamp(KP_Z * (h_ref - h), -1.5, 2.5)
+
+        # slew limit, then cap magnitude well under the 7 m/s speed limit
+        dn, de = want[0] - cmd[0], want[1] - cmd[1]
+        dmag = math.hypot(dn, de)
+        if dmag > ACC_LIM * DT:
+            dn, de = dn * ACC_LIM * DT / dmag, de * ACC_LIM * DT / dmag
+        cmd = [cmd[0] + dn, cmd[1] + de]
+        mag = math.hypot(*cmd)
+        if mag > 5.5:
+            cmd = [cmd[0] * 5.5 / mag, cmd[1] * 5.5 / mag]
+
+        r = run("fly", "A1", "velocity", "--north", f"{cmd[0]:.3f}", "--east", f"{cmd[1]:.3f}",
+                "--up", f"{vz:.3f}", "--seconds", "1.0", "--step-seconds", str(DT))
+        row = {"t": t, "mode": mode, "n": n, "e": e, "h": h, "vn": vn, "ve": ve, "vu": vu,
+               "cmd": [round(cmd[0], 2), round(cmd[1], 2), round(vz, 2)], "ect": round(ect, 2),
+               "integ": [round(integ[0], 2), round(integ[1], 2)], "state": s["state"],
+               "ev": r and r.get("events")}
+        LOG.write(json.dumps(row) + "\n")
+        LOG.flush()
+        print(row, flush=True)
+        if r is None or r.get("events"):
+            print("EVENT/ERR", r, flush=True)
+            if r is None:
+                return
+
+
+if __name__ == "__main__":
+    sys.exit(main())

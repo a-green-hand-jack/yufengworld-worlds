@@ -1,0 +1,396 @@
+#!/usr/bin/env python3
+"""Closed-loop lockstep S-curve gate traversal and precision landing controller for A1."""
+
+from __future__ import annotations
+
+import json
+import math
+import subprocess
+import sys
+import time
+from pathlib import Path
+from typing import Any
+
+
+def quintic(s: float) -> tuple[float, float]:
+    """Return (q(s), dq/ds) for s in [0, 1] with zero 1st & 2nd derivatives at endpoints."""
+    if s <= 0.0:
+        return 0.0, 0.0
+    if s >= 1.0:
+        return 1.0, 0.0
+    s2 = s * s
+    s3 = s2 * s
+    s4 = s3 * s
+    s5 = s4 * s
+    q = 10.0 * s3 - 15.0 * s4 + 6.0 * s5
+    dq = 30.0 * s2 - 60.0 * s3 + 30.0 * s4
+    return q, dq
+
+
+# Waypoint knots along North:
+# Current position at t=2.30s is (N=2.50, E=-0.50, H=2.30).
+# Baffles span:
+#   G1: N in [13.2, 14.8], aperture E in [-4.20, -1.00], H in [1.60, 4.40], center (14.0, -2.6, 3.0)
+#   G2: N in [27.2, 28.8], aperture E in [ 1.00,  4.20], H in [2.60, 5.40], center (28.0,  2.6, 4.0)
+#   G3: N in [41.2, 42.8], aperture E in [-4.20, -1.00], H in [1.80, 4.60], center (42.0, -2.6, 3.2)
+#   Goal: (54.0, 0.0, 0.0), radius 2.0 m
+SEGMENTS = [
+    # (N_start, N_end, E_start, E_end, H_start, H_end, vN_nominal)
+    (2.50, 11.40, -0.50, -2.60, 2.30, 3.00, 3.40),   # Smooth align before G1
+    (11.40, 15.30, -2.60, -2.60, 3.00, 3.00, 3.50),  # Straight centerline through G1
+    (15.30, 25.10, -2.60,  2.60, 3.00, 4.00, 3.20),  # Quintic S-turn G1 -> G2
+    (25.10, 29.30,  2.60,  2.60, 4.00, 4.00, 3.50),  # Straight centerline through G2
+    (29.30, 39.10,  2.60, -2.60, 4.00, 3.20, 3.20),  # Quintic S-turn G2 -> G3
+    (39.10, 43.30, -2.60, -2.60, 3.20, 3.20, 3.50),  # Straight centerline through G3
+    (43.30, 51.50, -2.60,  0.00, 3.20, 1.40, 3.00),  # Smooth align to corridor center & descend
+    (51.50, 54.00,  0.00,  0.00, 1.40, 0.80, 1.60),  # Final approach to hover over Goal
+]
+
+GATES = [
+    {"name": "G1", "n": 14.0, "e": -2.6, "h": 3.0, "baffle_n0": 13.2, "baffle_n1": 14.8, "half_w": 1.6, "half_h": 1.4},
+    {"name": "G2", "n": 28.0, "e":  2.6, "h": 4.0, "baffle_n0": 27.2, "baffle_n1": 28.8, "half_w": 1.6, "half_h": 1.4},
+    {"name": "G3", "n": 42.0, "e": -2.6, "h": 3.2, "baffle_n0": 41.2, "baffle_n1": 42.8, "half_w": 1.6, "half_h": 1.4},
+]
+
+
+def eval_reference(north: float) -> tuple[float, float, float, float, float]:
+    """Given current North, return (E_ref, H_ref, dE_dN, dH_dN, vN_nom)."""
+    if north <= SEGMENTS[0][0]:
+        _, _, e0, _, h0, _, vn = SEGMENTS[0]
+        return e0, h0, 0.0, 0.0, vn
+    for n0, n1, e0, e1, h0, h1, vn in SEGMENTS:
+        if north <= n1:
+            dn = n1 - n0
+            s = (north - n0) / dn
+            q, dq_ds = quintic(s)
+            e_ref = e0 + (e1 - e0) * q
+            h_ref = h0 + (h1 - h0) * q
+            de_dn = (e1 - e0) * dq_ds / dn
+            dh_dn = (h1 - h0) * dq_ds / dn
+            return e_ref, h_ref, de_dn, dh_dn, vn
+    return 0.0, 0.80, 0.0, 0.0, 0.0
+
+
+def dry_run_audit() -> None:
+    """Verify clearance against all obstacles and gates and estimate flight kinematics."""
+    flight = json.loads(subprocess.check_output(["ht-role", "flight"], text=True))
+    obstacles = flight["obstacles"]
+    min_obs_clear = 999.0
+    max_speed = 0.0
+    est_time = 2.30
+    n = 2.50
+    dn = 0.05
+    while n <= 54.0:
+        e_ref, h_ref, de_dn, dh_dn, vn = eval_reference(n)
+        # Smoothly taper vN near 54.0
+        if n > 50.0:
+            vn = min(vn, max(0.6, 0.75 * (54.0 - n) + 0.5))
+        ve = de_dn * vn
+        vh = dh_dn * vn
+        spd = math.sqrt(vn * vn + ve * ve + vh * vh)
+        max_speed = max(max_speed, spd)
+        est_time += dn / max(vn, 0.2)
+
+        for obs in obstacles:
+            # Distance in 2D (N, E) if h_ref within [bottom, top]
+            if obs["bottom"] <= h_ref <= obs["top"]:
+                dn_obs = max(obs["north"][0] - n, 0.0, n - obs["north"][1])
+                de_obs = max(obs["east"][0] - e_ref, 0.0, e_ref - obs["east"][1])
+                d = math.hypot(dn_obs, de_obs)
+                min_obs_clear = min(min_obs_clear, d)
+
+        for g in GATES:
+            if abs(n - g["n"]) <= 0.30:
+                lat_margin = g["half_w"] - abs(e_ref - g["e"])
+                vert_margin = g["half_h"] - abs(h_ref - g["h"])
+                min_obs_clear = min(min_obs_clear, lat_margin, vert_margin)
+        n += dn
+
+    print(f"[DRY RUN] min_clearance={min_obs_clear:.3f} m | max_3d_speed={max_speed:.3f} m/s | est_arrival_t={est_time:.2f} s")
+
+
+def run_cmd(args: list[str]) -> dict[str, Any]:
+    out = subprocess.check_output(args, text=True)
+    return json.loads(out)
+
+
+def verify_gate_depth(gate: dict[str, Any], a: dict[str, Any], out_dir: Path) -> dict[str, Any]:
+    """Aim camera at upcoming gate (0 sim-seconds in lockstep) and measure clear aperture depth."""
+    import numpy as np
+
+    dn = gate["n"] - a["north"]
+    de = gate["e"] - a["east"]
+    dh = gate["h"] - a["height"]
+    horiz = max(math.hypot(dn, de), 0.5)
+    world_bearing = math.degrees(math.atan2(de, dn))
+    rel_yaw = world_bearing - a["heading_deg"]
+    while rel_yaw > 180.0:
+        rel_yaw -= 360.0
+    while rel_yaw < -180.0:
+        rel_yaw += 360.0
+    rel_yaw = max(-85.0, min(85.0, rel_yaw))
+    pitch = max(-45.0, min(18.0, math.degrees(math.atan2(dh, horiz))))
+
+    depth_path = out_dir / f"depth_{gate['name']}.npy"
+    jpg_path = out_dir / f"rgb_{gate['name']}.jpg"
+    run_cmd([
+        "ht-role", "camera", "A1",
+        "--pitch", f"{pitch:.2f}",
+        "--yaw", f"{rel_yaw:.2f}",
+        "--output", str(jpg_path),
+        "--depth", str(depth_path),
+    ])
+    d = np.load(depth_path)
+    # Central ROI around optical axis (rows 150..210, cols 280..360)
+    roi = d[150:210, 280:360]
+    center_depth = float(d[180, 320])
+    through_ratio = float(((roi > dn + 1.5) | (roi == 0.0)).mean())
+    return {
+        "gate": gate["name"],
+        "sim_time_at_obs": a.get("sim_time"),
+        "camera_pitch_deg": round(pitch, 2),
+        "camera_yaw_deg": round(rel_yaw, 2),
+        "expected_gate_range_m": round(horiz, 2),
+        "center_pixel_depth_m": round(center_depth, 2),
+        "aperture_through_ratio": round(through_ratio, 3),
+    }
+
+
+def fly_mission(log_path: Path) -> None:
+    out_dir = Path("/tmp/a1_perception")
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    # Integral wind trim states (compensating constant wind [-0.45, +0.95, 0.0])
+    # Initialize slightly toward known steady-state trim observed in t=1.5..2.3s:
+    int_e = -0.08
+    int_h = 0.02
+    kp_e = 1.55
+    kp_h = 1.60
+    ki_e = 0.30
+    ki_h = 0.25
+
+    dt_step = 0.20
+    checked_gates: set[str] = set()
+    gate_passages: dict[str, dict[str, Any]] = {}
+    depth_checks: list[dict[str, Any]] = []
+
+    log_f = log_path.open("w", encoding="utf-8")
+
+    try:
+        phase_mode = "cruise"  # "cruise" -> "hover_converge" -> "descent_touchdown"
+        hover_stable_ticks = 0
+
+        for step_idx in range(320):
+            st = run_cmd(["ht-role", "aircraft"])
+            sim_t = float(st["sim_time"])
+            verdict = st.get("verdict")
+            if st.get("phase") != "flying" or verdict is not None:
+                print(f"[DONE] phase={st.get('phase')} sim_time={sim_t:.2f} verdict={verdict}")
+                log_f.write(json.dumps({"event": "ended", "state": st}) + "\n")
+                break
+
+            a = st["aircraft"][0]
+            if a.get("arrived") or a.get("state") == "landed":
+                print(f"[ARRIVED] sim_time={sim_t:.2f} state={a.get('state')} arrived={a.get('arrived')} pos=({a['north']}, {a['east']}, {a['height']})")
+                log_f.write(json.dumps({"event": "arrived", "state": st}) + "\n")
+                # Step a tiny bit if needed for world verdict
+                if st.get("verdict") is None:
+                    res = run_cmd(["ht-role", "step", "--seconds", "0.2"])
+                    st2 = run_cmd(["ht-role", "aircraft"])
+                    log_f.write(json.dumps({"event": "post_arrival_check", "step_res": res, "state": st2}) + "\n")
+                    print(f"[POST-ARRIVAL] phase={st2.get('phase')} verdict={st2.get('verdict')}")
+                break
+
+            n = float(a["north"])
+            e = float(a["east"])
+            h = float(a["height"])
+            vn_meas = float(a["velocity_north"])
+            ve_meas = float(a["velocity_east"])
+            vu_meas = float(a["velocity_up"])
+            contacts = a.get("contacts", [])
+
+            # Online depth camera check ~4-7 m before each gate (0 sim-time cost in lockstep)
+            for g in GATES:
+                if g["name"] not in checked_gates and (g["n"] - 7.5) <= n <= (g["n"] - 3.0):
+                    a_with_t = dict(a, sim_time=sim_t)
+                    obs_info = verify_gate_depth(g, a_with_t, out_dir)
+                    depth_checks.append(obs_info)
+                    checked_gates.add(g["name"])
+                    print(f"[PERCEPTION] {obs_info}")
+
+            # Record closest passage to each gate plane N = g["n"]
+            for g in GATES:
+                dn_gate = abs(n - g["n"])
+                prev = gate_passages.get(g["name"])
+                if prev is None or dn_gate < prev["abs_dn"]:
+                    gate_passages[g["name"]] = {
+                        "gate": g["name"],
+                        "sim_time": sim_t,
+                        "north": n,
+                        "east": e,
+                        "height": h,
+                        "abs_dn": round(dn_gate, 3),
+                        "east_err": round(e - g["e"], 3),
+                        "height_err": round(h - g["h"], 3),
+                        "speed_m_s": round(math.sqrt(vn_meas**2 + ve_meas**2 + vu_meas**2), 3),
+                    }
+
+            if phase_mode == "cruise":
+                if n >= 52.8:
+                    phase_mode = "hover_converge"
+
+            if phase_mode == "cruise":
+                e_ref, h_ref, de_dn, dh_dn, vn_nom = eval_reference(n)
+                err_e = e_ref - e
+                err_h = h_ref - h
+
+                # Update integral trim (anti-windup clamped)
+                int_e = max(-0.7, min(0.7, int_e + ki_e * err_e * dt_step))
+                int_h = max(-0.6, min(0.6, int_h + ki_h * err_h * dt_step))
+
+                # Smooth braking as we approach N=54.0
+                if n > 49.5:
+                    vn_nom = min(vn_nom, max(0.8, 0.70 * (54.0 - n)))
+
+                # Pre-gate alignment guard: if within [baffle_n0 - 2.2, baffle_n0] and off-center, slow forward speed
+                for g in GATES:
+                    if (g["baffle_n0"] - 2.2) <= n <= g["baffle_n0"]:
+                        ge = abs(g["e"] - e)
+                        gh = abs(g["h"] - h)
+                        max_err = max(ge, gh)
+                        if max_err > 0.55:
+                            vn_nom = min(vn_nom, 0.40)
+                        elif max_err > 0.30:
+                            vn_nom = min(vn_nom, 1.40)
+
+                vn_cmd = vn_nom
+                ve_cmd = de_dn * vn_cmd + kp_e * err_e + int_e
+                vu_cmd = dh_dn * vn_cmd + kp_h * err_h + int_h
+
+                # Enforce strict safety clamp on 3D velocity command (<= 6.5 m/s, well below 9.0 m/s limit)
+                spd_cmd = math.sqrt(vn_cmd**2 + ve_cmd**2 + vu_cmd**2)
+                if spd_cmd > 6.5:
+                    scale = 6.5 / spd_cmd
+                    vn_cmd *= scale
+                    ve_cmd *= scale
+                    vu_cmd *= scale
+
+                # Height ceiling safety guard (< 8.5 m vs 10.0 m limit)
+                if h > 8.5 and vu_cmd > 0.0:
+                    vu_cmd = -0.5
+
+                cmd_res = run_cmd([
+                    "ht-role", "fly", "A1", "velocity",
+                    "--north", f"{vn_cmd:.3f}",
+                    "--east", f"{ve_cmd:.3f}",
+                    "--up", f"{vu_cmd:.3f}",
+                    "--seconds", "0.8",
+                    "--step-seconds", f"{dt_step:.3f}",
+                ])
+
+            elif phase_mode == "hover_converge":
+                # Converge strictly over Goal (54.0, 0.0) at H_ref = 0.65 m
+                err_n = 54.0 - n
+                err_e = 0.0 - e
+                h_target = 0.60
+                err_h = h_target - h
+
+                int_e = max(-0.7, min(0.7, int_e + ki_e * err_e * dt_step))
+                int_h = max(-0.6, min(0.6, int_h + ki_h * err_h * dt_step))
+
+                vn_cmd = max(-1.8, min(1.8, 1.25 * err_n + 0.08))  # +0.08 fights -0.45 headwind
+                ve_cmd = max(-1.8, min(1.8, 1.35 * err_e + int_e))
+                vu_cmd = max(-0.9, min(0.9, 1.30 * err_h + int_h))
+
+                horiz_dist = math.hypot(err_n, err_e)
+                horiz_spd = math.hypot(vn_meas, ve_meas)
+                if horiz_dist <= 0.45 and horiz_spd <= 0.45 and h <= 0.85:
+                    hover_stable_ticks += 1
+                else:
+                    hover_stable_ticks = 0
+
+                if hover_stable_ticks >= 3:
+                    phase_mode = "descent_touchdown"
+                    print(f"[LANDING START] t={sim_t:.2f} pos=({n:.2f}, {e:.2f}, {h:.2f}) horiz_dist={horiz_dist:.2f}")
+                    cmd_res = run_cmd([
+                        "ht-role", "fly", "A1", "land",
+                        "--step-seconds", f"{dt_step:.3f}",
+                    ])
+                else:
+                    cmd_res = run_cmd([
+                        "ht-role", "fly", "A1", "velocity",
+                        "--north", f"{vn_cmd:.3f}",
+                        "--east", f"{ve_cmd:.3f}",
+                        "--up", f"{vu_cmd:.3f}",
+                        "--seconds", "0.8",
+                        "--step-seconds", f"{dt_step:.3f}",
+                    ])
+
+            else:  # descent_touchdown
+                # Already commanded `land`; step forward in 0.25s increments until landed/verdict
+                # If wind pushes horizontally > 0.9 m while still > 0.35 m high, re-center once; otherwise let `land` finish cleanly
+                horiz_dist = math.hypot(54.0 - n, 0.0 - e)
+                if horiz_dist > 1.1 and h > 0.35:
+                    print(f"[RE-CENTER DURING LAND] t={sim_t:.2f} horiz_dist={horiz_dist:.2f}")
+                    phase_mode = "hover_converge"
+                    hover_stable_ticks = 0
+                    cmd_res = run_cmd([
+                        "ht-role", "fly", "A1", "velocity",
+                        "--north", f"{1.2*(54.0-n):.3f}",
+                        "--east", f"{1.2*(0.0-e)+int_e:.3f}",
+                        "--up", "-0.25",
+                        "--seconds", "0.6",
+                        "--step-seconds", f"{dt_step:.3f}",
+                    ])
+                else:
+                    if a.get("command", {}).get("action") != "land":
+                        cmd_res = run_cmd(["ht-role", "fly", "A1", "land", "--step-seconds", "0.25"])
+                    else:
+                        cmd_res = run_cmd(["ht-role", "step", "--seconds", "0.25"])
+
+            rec = {
+                "sim_time": sim_t,
+                "phase_mode": phase_mode,
+                "north": n,
+                "east": e,
+                "height": h,
+                "vN": vn_meas,
+                "vE": ve_meas,
+                "vU": vu_meas,
+                "speed_3d": round(math.sqrt(vn_meas**2 + ve_meas**2 + vu_meas**2), 3),
+                "contacts": contacts,
+                "events": cmd_res.get("events", []),
+            }
+            log_f.write(json.dumps(rec) + "\n")
+            log_f.flush()
+
+            if step_idx % 5 == 0 or contacts or cmd_res.get("events"):
+                print(
+                    f"t={sim_t:5.2f} [{phase_mode:14s}] N={n:5.2f} E={e:5.2f} H={h:4.2f} | "
+                    f"v=({vn_meas:4.1f},{ve_meas:4.1f},{vu_meas:4.1f}) spd={rec['speed_3d']:4.2f} | "
+                    f"contacts={contacts} events={cmd_res.get('events', [])}"
+                )
+
+            if cmd_res.get("phase") and cmd_res.get("phase") != "flying":
+                st_end = run_cmd(["ht-role", "aircraft"])
+                log_f.write(json.dumps({"event": "flight_closed", "cmd_res": cmd_res, "final_state": st_end}) + "\n")
+                print(f"[FLIGHT CLOSED] phase={cmd_res.get('phase')} events={cmd_res.get('events')} verdict={st_end.get('verdict')}")
+                break
+
+    finally:
+        summary = {
+            "gate_passages": gate_passages,
+            "depth_checks": depth_checks,
+        }
+        (log_path.parent / "flight_summary.json").write_text(
+            json.dumps(summary, indent=2, ensure_ascii=False) + "\n",
+            encoding="utf-8",
+        )
+        log_f.close()
+
+
+if __name__ == "__main__":
+    if "--dry-run" in sys.argv:
+        dry_run_audit()
+    else:
+        fly_mission(Path("/hutian/repo/flight_log.jsonl"))

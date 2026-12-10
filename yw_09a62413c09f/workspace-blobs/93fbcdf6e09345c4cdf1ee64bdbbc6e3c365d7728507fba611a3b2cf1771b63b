@@ -1,0 +1,444 @@
+#!/usr/bin/env python3
+import json
+import math
+import sys
+import numpy as np
+from flight_lib import (
+    get_aircraft,
+    get_depth,
+    depth_to_world_points,
+    fly_cmd,
+    step_sim,
+    render_ascii_map,
+)
+
+
+def clamp(v, lo, hi):
+    return max(lo, min(hi, v))
+
+
+def wrap_deg(a):
+    while a > 180.0:
+        a -= 360.0
+    while a < -180.0:
+        a += 360.0
+    return a
+
+
+def scan_world_bearings(ac, est_n, est_e, est_h, bearings_deg, pitch_deg=0.0, stride=2):
+    """Aim gimbal to requested world bearings (clamped to +/-90 relative to heading) and return world 3D points."""
+    hdg = ac["heading_deg"]
+    clouds = []
+    used_yaws = []
+    for b in bearings_deg:
+        rel_yaw = clamp(wrap_deg(b - hdg), -90.0, 90.0)
+        # Skip duplicate yaw within 5 deg
+        if any(abs(rel_yaw - u) < 5.0 for u in used_yaws):
+            continue
+        used_yaws.append(rel_yaw)
+        d = get_depth("A1", pitch_deg=pitch_deg, yaw_deg=rel_yaw)
+        pts = depth_to_world_points(d, est_n, est_e, est_h, hdg, pitch_deg, rel_yaw, stride=stride)
+        if len(pts):
+            clouds.append(pts)
+    if not clouds:
+        return np.zeros((0, 3), dtype=np.float32)
+    return np.vstack(clouds)
+
+
+def measure_gap_e(pts, n_lo, n_hi, z_lo=2.0, z_hi=7.0, e_search_lo=-12.0, e_search_hi=12.0):
+    """Find largest open gap in East coordinate within N in [n_lo, n_hi], Z in [z_lo, z_hi]."""
+    m = (
+        (pts[:, 0] >= n_lo)
+        & (pts[:, 0] <= n_hi)
+        & (pts[:, 2] >= z_lo)
+        & (pts[:, 2] <= z_hi)
+        & (pts[:, 1] >= e_search_lo)
+        & (pts[:, 1] <= e_search_hi)
+    )
+    sub = pts[m]
+    if len(sub) < 50:
+        return None
+    bins = np.arange(e_search_lo, e_search_hi + 0.25, 0.25)
+    hist, _ = np.histogram(sub[:, 1], bins=bins)
+    # Occupied bin: >= 8 points
+    occ = hist >= 8
+    # Find longest contiguous run of False (open) between two True (walls) or bounded by search
+    best_len = 0
+    best_pair = None
+    i = 0
+    n_b = len(occ)
+    while i < n_b:
+        if not occ[i]:
+            j = i
+            while j < n_b and not occ[j]:
+                j += 1
+            # Require at least one wall adjacent or within range
+            left_has_wall = i > 0 and occ[i - 1]
+            right_has_wall = j < n_b and occ[j]
+            if (left_has_wall or right_has_wall) and (j - i) > best_len:
+                best_len = j - i
+                best_pair = (float(bins[i]), float(bins[j]))
+            i = j
+        else:
+            i += 1
+    if best_pair is None or (best_pair[1] - best_pair[0]) < 2.0:
+        return None
+    return best_pair
+
+
+def analyze_mid_chamber(pts, z_lo=2.0, z_hi=7.0):
+    """Extract West wall, central pillar bounds, and North choke south face from mid-chamber depth cloud."""
+    mid = pts[(pts[:, 2] >= z_lo) & (pts[:, 2] <= z_hi)]
+    info = {}
+    if len(mid) < 100:
+        return info
+
+    # 1. West mid-corridor wall: N in [-8, +8], E in [-10.5, -7.0]
+    w_pts = mid[(mid[:, 0] >= -8.0) & (mid[:, 0] <= 8.0) & (mid[:, 1] >= -10.5) & (mid[:, 1] <= -7.0)]
+    if len(w_pts) > 30:
+        info["e_west_wall"] = float(np.median(w_pts[:, 1]))
+
+    # 2. Central splitter pillar: N in [-6.5, +6.5], E in [-5.0, +5.0]
+    p_pts = mid[(mid[:, 0] >= -6.5) & (mid[:, 0] <= 6.5) & (mid[:, 1] >= -5.0) & (mid[:, 1] <= 5.0)]
+    if len(p_pts) > 40:
+        info["pil_n_min"] = float(np.percentile(p_pts[:, 0], 5))
+        info["pil_n_max"] = float(np.percentile(p_pts[:, 0], 95))
+        info["pil_e_min"] = float(np.percentile(p_pts[:, 1], 5))
+        info["pil_e_max"] = float(np.percentile(p_pts[:, 1], 95))
+
+    # 3. North choke wall south face: N in [7.5, 13.5], E in [-8.0, +2.0]
+    nc_pts = mid[(mid[:, 0] >= 7.5) & (mid[:, 0] <= 13.5) & (mid[:, 1] >= -8.0) & (mid[:, 1] <= 2.0)]
+    if len(nc_pts) > 40:
+        info["n_choke_south"] = float(np.percentile(nc_pts[:, 0], 15))
+
+    # 4. North choke opening: N in [8.5, 13.5], E in [1.0, 9.5]
+    gap_n = measure_gap_e(mid, 8.5, 13.5, z_lo=z_lo, z_hi=z_hi, e_search_lo=1.0, e_search_hi=9.5)
+    if gap_n:
+        info["gap_n"] = gap_n
+
+    return info
+
+
+def check_forward_obstacle(ac, est_n, est_e, est_h, tgt_n, tgt_e):
+    """Quick single-frame forward depth check along direction toward target. Returns min distance in safety tube."""
+    dn = tgt_n - est_n
+    de = tgt_e - est_e
+    dist_tgt = math.hypot(dn, de)
+    if dist_tgt < 0.5:
+        return 99.0, 0.0
+    bearing = math.degrees(math.atan2(de, dn))
+    rel_yaw = clamp(wrap_deg(bearing - ac["heading_deg"]), -90.0, 90.0)
+    d = get_depth("A1", pitch_deg=0.0, yaw_deg=rel_yaw)
+    pts = depth_to_world_points(d, est_n, est_e, est_h, ac["heading_deg"], 0.0, rel_yaw, stride=4)
+    if len(pts) == 0:
+        return 99.0, 0.0
+    # Project points onto unit vector along path (u_n, u_e) and right vector (u_e, -u_n)
+    un, ue = dn / dist_tgt, de / dist_tgt
+    rn, re = -ue, un  # right perpendicular
+    rel_n = pts[:, 0] - est_n
+    rel_e = pts[:, 1] - est_e
+    rel_z = pts[:, 2] - est_h
+    along = rel_n * un + rel_e * ue
+    lat = rel_n * rn + rel_e * re
+    # Points in flight tube: |rel_z| < 1.0, |lat| < 1.1, along in (0.5, min(5.0, dist_tgt))
+    tube = (np.abs(rel_z) < 1.0) & (np.abs(lat) < 1.1) & (along > 0.5) & (along < min(5.0, dist_tgt))
+    if np.sum(tube) < 8:
+        return 99.0, 0.0
+    min_along = float(np.percentile(along[tube], 5))
+    mean_lat = float(np.mean(lat[tube]))  # + means obstacle on right, - means obstacle on left
+    return min_along, mean_lat
+
+
+def measure_side_walls_e(ac, est_n, est_e, est_h):
+    """In open south/north staging zones (|N| > 14), measure outer West (-14) and East (+14) walls to get exact E_true."""
+    hdg = ac["heading_deg"]
+    # Can look West (270) and East (90) if within gimbal +/-90 of heading
+    pts = scan_world_bearings(ac, est_n, est_e, est_h, [-90.0, 90.0], pitch_deg=0.0, stride=3)
+    if len(pts) < 100:
+        return None
+    mid = pts[(pts[:, 2] >= 2.0) & (pts[:, 2] <= 7.0) & (np.abs(pts[:, 0] - est_n) < 5.0)]
+    w = mid[mid[:, 1] < est_e - 2.0]
+    e = mid[mid[:, 1] > est_e + 2.0]
+    if len(w) < 30 or len(e) < 30:
+        return None
+    # Relative distances from est_e
+    e_w_obs = float(np.median(w[:, 1]))
+    e_e_obs = float(np.median(e[:, 1]))
+    d_left = est_e - e_w_obs
+    d_right = e_e_obs - est_e
+    width = d_left + d_right
+    if abs(width - 28.0) > 2.0:
+        return None
+    e_true = 0.5 * (d_left - d_right)
+    return e_true, width
+
+
+def main():
+    DT = 0.5
+    H_CRUISE = 4.5
+    GOAL_N, GOAL_E = 23.5, 0.0
+
+    # Geometry parameters (updated live from depth scans!)
+    e_choke_s = -5.4
+    e_west_wall = -8.4
+    e_west_lane = -5.4
+    n_pil_max = 3.0
+    n_nchoke_south = 10.5
+    n_cross_east = 7.0
+    e_choke_n = 5.4
+
+    # Running smoothed position and bias estimate
+    ac = get_aircraft("A1")
+    est_n = ac["north"]
+    est_e = ac["east"]
+    est_h = ac["agl_m"]
+    bias_e_est = 0.0
+    bias_e_calibrated = False
+
+    # Integral cross-track trim for East crosswind
+    int_e = 0.0
+
+    stage = "APPROACH_SOUTH_CHOKE"
+    scanned_south = False
+    scanned_mid_entry = False
+    scanned_mid_north = False
+    scanned_north_choke = False
+    land_cmd_sent = False
+
+    print(f"=== FLY A1 CONTROLLER START t={ac['_sim_time']:.2f} stage={stage} meas=({est_n:.2f},{est_e:.2f},{est_h:.2f}) ===", flush=True)
+
+    max_steps = 160  # 80s safety bound
+    for step_idx in range(max_steps):
+        ac = get_aircraft("A1")
+        t = ac["_sim_time"]
+        phase = ac["_phase"]
+        if phase != "flying":
+            print(f"FLIGHT ENDED at t={t:.2f}: phase={phase}, verdict={ac['_verdict']}", flush=True)
+            break
+        if ac["arrived"]:
+            print(f"A1 ARRIVED at t={t:.2f}! pos=({ac['north']:.2f},{ac['east']:.2f}) agl={ac['agl_m']:.2f} dist_goal={ac['distance_to_goal']:.2f}", flush=True)
+            break
+
+        # Complementary filter for noisy telemetry
+        if step_idx == 0:
+            est_n = ac["north"]
+            est_e = ac["east"] - bias_e_est
+            est_h = ac["agl_m"]
+        else:
+            pred_n = est_n + ac["velocity_north"] * DT
+            pred_e = est_e + ac["velocity_east"] * DT
+            est_n = 0.55 * ac["north"] + 0.45 * pred_n
+            est_e = 0.55 * (ac["east"] - bias_e_est) + 0.45 * pred_e
+            est_h = 0.7 * ac["agl_m"] + 0.3 * ac["height"]
+
+        vn, ve, vu = ac["velocity_north"], ac["velocity_east"], ac["velocity_up"]
+        spd = math.hypot(vn, ve)
+
+        # ---- Check contacts (B1) for safety/downwash avoidance ----
+        b1_alert = False
+        b1_info = ""
+        for c in ac.get("contacts", []):
+            cd = c.get("distance", 99.0)
+            b1_info += f"[{c.get('id','?')} d={cd:.1f} brg={c.get('bearing_deg',0):.0f} h={c.get('height',0):.1f}]"
+            ch = c.get("height", 8.5)
+            if cd < 7.5 and abs(ch - est_h) < 2.5:
+                b1_alert = True
+
+        # ---- Stage transitions & active depth perception ----
+        if stage == "APPROACH_SOUTH_CHOKE":
+            if est_n > -16.5 and not scanned_south:
+                scanned_south = True
+                pts = scan_world_bearings(ac, est_n, est_e, est_h, [0.0], pitch_deg=0.0, stride=2)
+                gap_s = measure_gap_e(pts, -13.5, -10.5, z_lo=2.0, z_hi=7.0, e_search_lo=-10.0, e_search_hi=-1.0)
+                print(f"[SCAN SOUTH CHOKE t={t:.2f}] gap_s={gap_s}", flush=True)
+                if gap_s:
+                    center = 0.5 * (gap_s[0] + gap_s[1])
+                    e_choke_s = clamp(center, -6.0, -4.8)
+                    print(f"  -> refined e_choke_s = {e_choke_s:.2f}", flush=True)
+            if est_n > -15.0 and abs(est_e - e_choke_s) < 1.2:
+                stage = "TRANSIT_SOUTH_CHOKE"
+                int_e = 0.0
+                print(f">>> STAGE -> {stage} at t={t:.2f}", flush=True)
+
+        elif stage == "TRANSIT_SOUTH_CHOKE":
+            if est_n >= -9.8:
+                stage = "WEST_CORRIDOR"
+                int_e = 0.0
+                print(f">>> STAGE -> {stage} at t={t:.2f}", flush=True)
+                if not scanned_mid_entry:
+                    scanned_mid_entry = True
+                    pts = scan_world_bearings(ac, est_n, est_e, est_h, [-35.0, 0.0, 40.0], pitch_deg=0.0, stride=2)
+                    info = analyze_mid_chamber(pts)
+                    print(f"[SCAN MID ENTRY t={t:.2f}] info={info}", flush=True)
+                    print(render_ascii_map(pts, z_lo=2.0, z_hi=7.0, n_min=-12, n_max=15, n_step=1.0), flush=True)
+                    if "e_west_wall" in info:
+                        e_west_wall = clamp(info["e_west_wall"], -9.5, -7.5)
+                    if "pil_e_min" in info:
+                        e_west_lane = clamp(0.5 * (e_west_wall + info["pil_e_min"]), -6.2, -4.6)
+                    if "pil_n_max" in info:
+                        n_pil_max = clamp(info["pil_n_max"], 0.5, 6.0)
+                    if "n_choke_south" in info:
+                        n_nchoke_south = clamp(info["n_choke_south"], 8.5, 12.0)
+                    if "gap_n" in info:
+                        e_choke_n = clamp(0.5 * (info["gap_n"][0] + info["gap_n"][1]), 4.5, 6.2)
+                    n_cross_east = clamp(0.5 * (n_pil_max + n_nchoke_south), 5.2, 8.2)
+                    print(
+                        f"  -> mid plan: e_west_wall={e_west_wall:.2f}, e_west_lane={e_west_lane:.2f}, "
+                        f"n_pil_max={n_pil_max:.2f}, n_nchoke_south={n_nchoke_south:.2f}, "
+                        f"n_cross_east={n_cross_east:.2f}, e_choke_n={e_choke_n:.2f}",
+                        flush=True,
+                    )
+
+        elif stage == "WEST_CORRIDOR":
+            if est_n >= 1.5 and not scanned_mid_north:
+                scanned_mid_north = True
+                pts = scan_world_bearings(ac, est_n, est_e, est_h, [0.0, 45.0, 85.0], pitch_deg=0.0, stride=2)
+                info = analyze_mid_chamber(pts)
+                print(f"[SCAN MID NORTH t={t:.2f}] info={info}", flush=True)
+                print(render_ascii_map(pts, z_lo=2.0, z_hi=7.0, n_min=-4, n_max=16, n_step=1.0), flush=True)
+                if "pil_n_max" in info:
+                    n_pil_max = clamp(info["pil_n_max"], 0.5, 6.5)
+                if "n_choke_south" in info:
+                    n_nchoke_south = clamp(info["n_choke_south"], 8.5, 12.0)
+                if "gap_n" in info:
+                    e_choke_n = clamp(0.5 * (info["gap_n"][0] + info["gap_n"][1]), 4.5, 6.2)
+                n_cross_east = clamp(0.5 * (n_pil_max + n_nchoke_south), max(n_pil_max + 2.0, 5.2), min(n_nchoke_south - 2.2, 8.5))
+                print(
+                    f"  -> refined north turn: n_pil_max={n_pil_max:.2f}, n_nchoke_south={n_nchoke_south:.2f}, "
+                    f"n_cross_east={n_cross_east:.2f}, e_choke_n={e_choke_n:.2f}",
+                    flush=True,
+                )
+            if est_n >= n_cross_east - 0.8:
+                stage = "SHIFT_EAST_TO_NORTH_CHOKE"
+                int_e = 0.0
+                print(f">>> STAGE -> {stage} at t={t:.2f} (n_cross_east={n_cross_east:.2f}, e_choke_n={e_choke_n:.2f})", flush=True)
+
+        elif stage == "SHIFT_EAST_TO_NORTH_CHOKE":
+            if est_e >= e_choke_n - 1.1:
+                stage = "TRANSIT_NORTH_CHOKE"
+                int_e = 0.0
+                print(f">>> STAGE -> {stage} at t={t:.2f}", flush=True)
+                if not scanned_north_choke:
+                    scanned_north_choke = True
+                    pts = scan_world_bearings(ac, est_n, est_e, est_h, [0.0], pitch_deg=0.0, stride=2)
+                    gap_n = measure_gap_e(pts, 9.5, 13.5, z_lo=2.0, z_hi=7.0, e_search_lo=1.0, e_search_hi=9.5)
+                    print(f"[SCAN NORTH CHOKE t={t:.2f}] gap_n={gap_n}", flush=True)
+                    if gap_n:
+                        e_choke_n = clamp(0.5 * (gap_n[0] + gap_n[1]), 4.5, 6.2)
+                        print(f"  -> refined e_choke_n = {e_choke_n:.2f}", flush=True)
+
+        elif stage == "TRANSIT_NORTH_CHOKE":
+            if est_n >= 14.5:
+                stage = "APPROACH_GOAL"
+                int_e = 0.0
+                print(f">>> STAGE -> {stage} at t={t:.2f}", flush=True)
+
+        elif stage == "APPROACH_GOAL":
+            if est_n >= 18.0 and not bias_e_calibrated:
+                res_e = measure_side_walls_e(ac, est_n, est_e, est_h)
+                if res_e is not None:
+                    e_true, w_meas = res_e
+                    bias_e_est = clamp(ac["east"] - e_true, -1.2, 1.2)
+                    est_e = e_true
+                    bias_e_calibrated = True
+                    print(f"[NORTH WALL CAL t={t:.2f}] width={w_meas:.2f} E_true={e_true:.2f} meas_E={ac['east']:.2f} -> bias_e={bias_e_est:+.2f}", flush=True)
+            dist_goal_est = math.hypot(GOAL_N - est_n, GOAL_E - est_e)
+            if dist_goal_est < 1.4:
+                stage = "DESCEND_AND_LAND"
+                print(f">>> STAGE -> {stage} at t={t:.2f} dist_est={dist_goal_est:.2f}", flush=True)
+
+        # ---- Compute target waypoint & speed for current stage ----
+        tgt_n, tgt_e, tgt_h, cmd_spd = GOAL_N, GOAL_E, H_CRUISE, 3.4
+        use_east_trim = False
+
+        if stage == "APPROACH_SOUTH_CHOKE":
+            tgt_n, tgt_e, tgt_h, cmd_spd = -14.2, e_choke_s, H_CRUISE, 3.4
+            use_east_trim = True
+        elif stage == "TRANSIT_SOUTH_CHOKE":
+            tgt_n, tgt_e, tgt_h, cmd_spd = -8.0, e_choke_s, H_CRUISE, 3.5
+            use_east_trim = True
+        elif stage == "WEST_CORRIDOR":
+            tgt_n, tgt_e, tgt_h, cmd_spd = n_cross_east, e_west_lane, H_CRUISE, 3.6
+            use_east_trim = True
+        elif stage == "SHIFT_EAST_TO_NORTH_CHOKE":
+            # Keep strictly south of North choke wall while moving East!
+            safe_n = min(n_cross_east, n_nchoke_south - 2.3)
+            tgt_n, tgt_e, tgt_h, cmd_spd = safe_n, e_choke_n, H_CRUISE, 3.4
+        elif stage == "TRANSIT_NORTH_CHOKE":
+            tgt_n, tgt_e, tgt_h, cmd_spd = 15.8, e_choke_n, H_CRUISE, 3.6
+            use_east_trim = True
+        elif stage == "APPROACH_GOAL":
+            tgt_n, tgt_e, tgt_h, cmd_spd = GOAL_N, GOAL_E, H_CRUISE, 3.6
+        elif stage == "DESCEND_AND_LAND":
+            tgt_n, tgt_e, tgt_h, cmd_spd = GOAL_N, GOAL_E, 1.3, 1.5
+
+        # Gentle cross-track integral trim on straight North segments to counter East crosswind
+        cmd_e = tgt_e + bias_e_est
+        if use_east_trim:
+            err_e = est_e - tgt_e
+            int_e = clamp(int_e + err_e * DT * 0.25, -0.8, 0.8)
+            cmd_e = tgt_e + bias_e_est - clamp(0.35 * err_e + int_e, -1.0, 1.0)
+        cmd_n = tgt_n
+        cmd_h = tgt_h
+
+        # ---- Safety shield: forward depth check every 2 steps during transit ----
+        obs_note = ""
+        if stage in ("APPROACH_SOUTH_CHOKE", "TRANSIT_SOUTH_CHOKE", "WEST_CORRIDOR", "SHIFT_EAST_TO_NORTH_CHOKE", "TRANSIT_NORTH_CHOKE"):
+            if step_idx % 2 == 0:
+                min_d, obs_lat = check_forward_obstacle(ac, est_n, est_e, est_h, tgt_n, tgt_e)
+                if min_d < 3.0:
+                    obs_note = f" OBS_AHEAD(d={min_d:.2f},lat={obs_lat:+.2f})"
+                    # Slow down and nudge laterally away from obstacle
+                    cmd_spd = min(cmd_spd, 1.8)
+                    nudge = -1.0 if obs_lat >= 0 else 1.0
+                    # Apply nudge perpendicular to motion
+                    dn, de = tgt_n - est_n, tgt_e - est_e
+                    dist_t = max(0.5, math.hypot(dn, de))
+                    rn, re = -de / dist_t, dn / dist_t
+                    cmd_n = est_n + 0.5 * dn + nudge * rn
+                    cmd_e = (est_e + bias_e_est) + 0.5 * de + nudge * re
+
+        # ---- B1 separation alert ----
+        if b1_alert:
+            obs_note += " B1_YIELD"
+            # Hold position at safe altitude H=3.5m (further below B1's 8.5m layer)
+            cmd_n, cmd_e, cmd_h, cmd_spd = est_n, est_e + bias_e_est, 3.5, 1.5
+
+        # ---- Log status ----
+        print(
+            f"t={t:5.2f} [{stage[:12]:12s}] est=({est_n:6.2f},{est_e:5.2f},{est_h:4.2f}) "
+            f"vel=({vn:+5.2f},{ve:+5.2f},{vu:+4.2f}) spd={spd:4.2f} -> cmd=({cmd_n:5.1f},{cmd_e:5.2f},{cmd_h:3.1f}@{cmd_spd:.1f}) "
+            f"b1={b1_info or '-'}{obs_note}",
+            flush=True,
+        )
+
+        # ---- Send flight command & advance lockstep ----
+        if stage == "DESCEND_AND_LAND":
+            dist_goal_est = math.hypot(GOAL_N - est_n, GOAL_E - est_e)
+            if land_cmd_sent:
+                step_sim(DT)
+            elif est_h <= 2.1 and dist_goal_est < 1.3 and spd < 1.0:
+                land_cmd_sent = True
+                print(f">>> COMMANDING LAND at t={t:.2f} est=({est_n:.2f},{est_e:.2f},{est_h:.2f}) dist={dist_goal_est:.2f} spd={spd:.2f}", flush=True)
+                fly_cmd("A1", "land", step_seconds=DT)
+            else:
+                fly_cmd(
+                    "A1",
+                    "goto",
+                    ["--north", f"{cmd_n:.2f}", "--east", f"{cmd_e:.2f}", "--height", f"{cmd_h:.2f}", "--speed", f"{cmd_spd:.2f}"],
+                    step_seconds=DT,
+                )
+        else:
+            fly_cmd(
+                "A1",
+                "goto",
+                ["--north", f"{cmd_n:.2f}", "--east", f"{cmd_e:.2f}", "--height", f"{cmd_h:.2f}", "--speed", f"{cmd_spd:.2f}"],
+                step_seconds=DT,
+            )
+
+    ac = get_aircraft("A1")
+    print(f"=== CONTROLLER FINISHED t={ac['_sim_time']:.2f} phase={ac['_phase']} arrived={ac['arrived']} verdict={ac['_verdict']} ===", flush=True)
+
+
+if __name__ == "__main__":
+    main()

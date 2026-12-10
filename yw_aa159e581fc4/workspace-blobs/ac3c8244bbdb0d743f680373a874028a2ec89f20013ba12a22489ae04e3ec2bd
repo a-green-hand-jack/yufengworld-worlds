@@ -1,0 +1,11 @@
+import sys
+exec(open('/hutian/repo/fly_route.py').read().split('for w in route:')[0])
+clearance=Path('/hutian/repo/A2-clearance.json')
+while not clearance.exists():
+    call(['step','--seconds','0.5'])
+    d,s=read()
+    if d['sim_time']>=35:
+        print('HUTIAN_WAKE: A2 still awaiting clearance at t35',flush=True);raise SystemExit(2)
+print('A2 executing explicit tower clearance',flush=True)
+sys.argv=[sys.argv[0],str(clearance)]
+exec(compile(open('/hutian/repo/fly_route_pi.py').read(),'/hutian/repo/fly_route_pi.py','exec'))

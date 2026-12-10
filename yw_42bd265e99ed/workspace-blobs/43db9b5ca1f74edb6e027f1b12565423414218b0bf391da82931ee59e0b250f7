@@ -1,0 +1,12 @@
+import json,subprocess,sys,numpy as np
+a=json.loads(subprocess.run(['ht-role','aircraft'],capture_output=True,text=True).stdout)
+s=a['aircraft'][0];print('t',a['sim_time'],'N%.1f E%.1f H%.1f hdg%.0f'%(s['north'],s['east'],s['height'],s['heading_deg']),s['state'],'obs',[(o['bearing_deg'],o['distance']) for o in s['obstacles'] if o['distance']<3])
+subprocess.run(['ht-role','camera','A1','--pitch','0','--depth','/tmp/d.npy'],capture_output=True)
+d=np.load('/tmp/d.npy');h=np.radians(s['heading_deg'])
+row=np.median(d[160:200],axis=0)
+out=[]
+for c in range(0,640,16):
+  z=row[c];x=(c-320)/320*z
+  n=s['north']+z*np.cos(h)-x*np.sin(h);e=s['east']+z*np.sin(h)+x*np.cos(h)
+  out.append('%d:z%.1f(N%.1f,E%.1f)'%(c,z,n,e))
+print(' '.join(out))

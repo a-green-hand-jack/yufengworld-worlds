@@ -1,0 +1,150 @@
+import urllib.request
+import json
+import os
+import sys
+import time
+import math
+
+token = os.environ.get('HT_RESOURCE_TOKEN', '')
+headers = {
+    'Authorization': 'Bearer ' + token,
+    'Content-Type': 'application/json'
+}
+base_url = 'http://172.17.0.1:44791/r/airspace'
+
+def ask(path, body=None, timeout=65):
+    url = base_url + path
+    req = urllib.request.Request(
+        url,
+        data=None if body is None else json.dumps(body).encode(),
+        headers=headers
+    )
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        return json.loads(resp.read())
+
+def get_status():
+    data = ask('/member/status')
+    ac = data['aircraft'][0]
+    return data, ac
+
+def send_command(body):
+    return ask('/member/command', body)
+
+def step(seconds=0.5):
+    return ask('/member/step', {'seconds': seconds})
+
+# Waypoints: [North, East, Height, Speed, radius_threshold]
+WAYPOINTS = [
+    [-6.0, 7.0, 3.0, 3.5, 1.8],    # WP0: Approach south throat entrance
+    [-3.5, 7.0, 3.0, 3.5, 1.5],    # WP1: Throat south entrance
+    [0.0, 7.0, 3.0, 3.5, 1.5],     # WP2: Throat midpoint
+    [3.5, 7.0, 3.0, 3.5, 1.5],     # WP3: Throat north exit
+    [6.0, 7.0, 3.0, 3.5, 1.5],     # WP4: Throat north clearance
+    [9.0, 0.0, 3.0, 3.5, 2.0],     # WP5: Clear northwest
+    [14.0, -4.0, 3.0, 3.5, 2.0],   # WP6: En route to goal
+    [18.0, -7.0, 3.0, 2.0, 0.7],   # WP7: Directly above goal [18.0, -7.0]
+]
+
+GOAL_N = 18.0
+GOAL_E = -7.0
+
+def main():
+    print("=== Flight Controller Started ===", flush=True)
+    wp_idx = 0
+    land_commanded = False
+    
+    # Check initial status
+    data, ac = get_status()
+    print(f"Initial State: sim_time={data['sim_time']:.1f}s, pos=({ac['north']:.2f}, {ac['east']:.2f}, {ac['height']:.2f}), state={ac['state']}", flush=True)
+
+    max_steps = 150
+    step_count = 0
+    
+    while step_count < max_steps:
+        step_count += 1
+        data, ac = get_status()
+        sim_time = data.get('sim_time', 0.0)
+        north = ac['north']
+        east = ac['east']
+        height = ac['height']
+        state = ac['state']
+        arrived = ac['arrived']
+        phase = data.get('phase')
+        verdict = data.get('verdict')
+
+        print(f"[{sim_time:.1f}s] pos=({north:.2f}, {east:.2f}, {height:.2f}) state={state} arrived={arrived} phase={phase}", flush=True)
+
+        if verdict is not None:
+            print(f"HUTIAN_WAKE: Flight Verdict reached: {verdict}", flush=True)
+            break
+
+        if arrived and state == 'landed':
+            print("HUTIAN_WAKE: A1 successfully landed at goal!", flush=True)
+            # Advance simulation a little more if needed for world evaluation
+            if phase == 'flying':
+                try:
+                    step_res = step(0.5)
+                    if step_res.get('verdict') is not None:
+                        print(f"HUTIAN_WAKE: Flight finished with verdict: {step_res.get('verdict')}", flush=True)
+                        break
+                except Exception as e:
+                    print(f"Step exception after landing: {e}", flush=True)
+                    break
+            else:
+                break
+
+        # Check goal distance
+        dist_to_goal = math.hypot(north - GOAL_N, east - GOAL_E)
+
+        if wp_idx >= len(WAYPOINTS) or (wp_idx >= 6 and dist_to_goal < 0.8):
+            # We are over the goal!
+            if not land_commanded:
+                print(f"Over goal (dist={dist_to_goal:.2f}m, h={height:.2f}m). Commanding LAND...", flush=True)
+                send_command({'aircraft': 'A1', 'action': 'land'})
+                land_commanded = True
+        else:
+            target = WAYPOINTS[wp_idx]
+            tn, te, th, tspeed, trad = target
+            
+            # Distance to current waypoint
+            dist_to_wp = math.hypot(north - tn, east - te)
+            if dist_to_wp < trad:
+                wp_idx += 1
+                if wp_idx < len(WAYPOINTS):
+                    target = WAYPOINTS[wp_idx]
+                    tn, te, th, tspeed, trad = target
+                    print(f"Advanced to Waypoint {wp_idx}: target=({tn}, {te}, {th})", flush=True)
+                else:
+                    print("Reached final waypoint above goal. Ready to land.", flush=True)
+
+            if wp_idx < len(WAYPOINTS):
+                # Cross-track wind compensation in throat
+                cmd_e = te
+                if -5.0 <= north <= 5.0 and te == 7.0:
+                    # Wind is eastward -2.0 (blowing west). Correct cross-track error.
+                    err_e = 7.0 - east
+                    cmd_e = 7.0 + max(-0.8, min(0.8, 1.2 * err_e))
+
+                cmd = {
+                    'aircraft': 'A1',
+                    'action': 'goto',
+                    'north': round(tn, 2),
+                    'east': round(cmd_e, 2),
+                    'height': round(th, 2),
+                    'speed': round(tspeed, 2)
+                }
+                send_command(cmd)
+
+        # Step simulation
+        try:
+            step_res = step(0.5)
+            if step_res.get('waiting_for'):
+                print(f"Waiting for: {step_res.get('waiting_for')}", flush=True)
+        except Exception as err:
+            print(f"Step error: {err}", flush=True)
+            time.sleep(1)
+
+    print("=== Flight Controller Finished ===", flush=True)
+
+if __name__ == '__main__':
+    main()

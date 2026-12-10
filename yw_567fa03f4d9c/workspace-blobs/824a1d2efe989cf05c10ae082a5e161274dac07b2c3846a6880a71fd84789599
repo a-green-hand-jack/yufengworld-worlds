@@ -1,0 +1,20 @@
+#!/usr/bin/env python3
+"""Map only what blocks flight at ~2m: points in a height band."""
+import sys
+import numpy as np
+from perceive import state, depth_capture, depth_to_world, ascii_map
+
+pitches = [float(x) for x in sys.argv[1].split(",")] if len(sys.argv) > 1 else [-2.0, 6.0]
+yaws = [-85, -50, -20, 0, 20, 50, 85]
+st = state()
+sets = []
+for p in pitches:
+    for y in yaws:
+        d = depth_capture("/tmp/opencode/scan/q.jpg", p, y)
+        sets.append(depth_to_world(d, p, y, st))
+pts = np.concatenate(sets)
+np.save("/tmp/opencode/scan/band_pts.npy", pts)
+band = pts[(pts[:, 2] > 1.2) & (pts[:, 2] < 3.4)]
+print("state", {k: st[k] for k in ("north", "east", "height", "heading_deg")})
+print(ascii_map(band, (st["north"], st["east"]), half_n=30, half_e=30,
+                mark=(st["north"], st["east"])))

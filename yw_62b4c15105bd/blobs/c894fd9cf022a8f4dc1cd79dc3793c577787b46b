@@ -1,0 +1,33 @@
+import json,subprocess,sys,numpy as np
+from pathlib import Path
+out=Path('flight');out.mkdir(exist_ok=True)
+def run(args):
+ p=subprocess.run(args,text=True,capture_output=True,check=True)
+ try:r=json.loads(p.stdout)
+ except: r=p.stdout
+ with (out/'record.jsonl').open('a') as f:f.write(json.dumps({'args':args,'result':r},ensure_ascii=False)+'\n')
+ return r
+def rotation(yaw,pitch,roll):
+ y,p,r=np.radians([yaw,pitch,roll]);cy,sy=np.cos(y),np.sin(y);cp,sp=np.cos(p),np.sin(p);cr,sr=np.cos(r),np.sin(r)
+ return np.array([[cy*cp,cy*sp*sr-sy*cr,cy*sp*cr+sy*sr],[sy*cp,sy*sp*sr+cy*cr,sy*sp*cr-cy*sr],[-sp,cp*sr,cp*cr]])
+def sense(tag,pitch=0,yaw=0):
+ s=run(['ht-role','aircraft']);a=s['aircraft'][0]
+ (out/(tag+'.json')).write_text(json.dumps(s))
+ if s['verdict'] is not None:return s,None
+ run(['ht-role','camera','A1','--pitch',str(pitch),'--yaw',str(yaw),'--output',str(out/(tag+'.jpg')),'--depth',str(out/(tag+'.npy'))])
+ d=np.load(out/(tag+'.npy'));v,u=np.mgrid[:360:3,:640:3];z=d[::3,::3];valid=z>0
+ cam=np.stack([z,(u-320)*z/320,(v-180)*z/320],-1)[valid]
+ R=rotation(a['heading_deg'],a['pitch_deg'],a['roll_deg'])
+ G=rotation(yaw,pitch,0)
+ pts=(cam@G.T+np.array([.25,0,.05]))@R.T
+ pts[:,2]*=-1;pts+=np.array([a['north'],a['east'],a['height']])
+ np.save(out/(tag+'_points.npy'),pts)
+ p=pts[(pts[:,2]>1)&(pts[:,2]<9)]
+ h,e=np.histogram(p[:,0],bins=np.arange(-10,65,.5));inds=np.argsort(h)[-10:][::-1]
+ print('STATE',json.dumps({k:a[k] for k in ['north','east','height','velocity_north','velocity_east','velocity_up','heading_deg','pitch_deg','roll_deg']}),'time',s['sim_time'])
+ for i in inds[:8]:
+  if h[i] == 0: continue
+  q=p[(p[:,0]>=e[i])&(p[:,0]<e[i+1])]
+  print('PLANE',round(e[i],1),len(q),'E',np.round(np.percentile(q[:,1],[0,5,50,95,100]),2).tolist(),'H',np.round(np.percentile(q[:,2],[0,50,100]),2).tolist())
+ return s,pts
+if __name__=='__main__':sense(sys.argv[1],float(sys.argv[2]) if len(sys.argv)>2 else 0,float(sys.argv[3]) if len(sys.argv)>3 else 0)

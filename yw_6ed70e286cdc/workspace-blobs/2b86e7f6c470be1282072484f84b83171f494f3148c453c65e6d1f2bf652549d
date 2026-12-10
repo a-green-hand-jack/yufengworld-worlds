@@ -1,0 +1,311 @@
+import argparse
+import json
+import math
+import subprocess
+import sys
+import time
+import numpy as np
+
+GATES = [
+    {"name": "G1", "position": np.array([16.0, 4.2, 3.2]), "heading_deg": 24.0, "width_m": 2.4, "height_m": 2.3, "thickness_m": 0.3},
+    {"name": "G2", "position": np.array([34.0, -4.2, 4.8]), "heading_deg": -26.0, "width_m": 2.4, "height_m": 2.3, "thickness_m": 0.3},
+    {"name": "G3", "position": np.array([52.0, 4.2, 3.0]), "heading_deg": 22.0, "width_m": 2.4, "height_m": 2.3, "thickness_m": 0.3},
+]
+
+OBSTACLES = [
+    {"bottom": 0.0, "east": [-42.0, -8.0], "north": [-16.0, 76.0], "top": 14.0},
+    {"bottom": 0.0, "east": [8.0, 42.0], "north": [-16.0, 76.0], "top": 14.0},
+    {"bottom": 0.0, "east": [-42.0, 42.0], "north": [-16.0, -8.0], "top": 14.0},
+    {"bottom": 0.0, "east": [-42.0, 42.0], "north": [68.0, 76.0], "top": 14.0},
+    {"bottom": 0.0, "east": [-8.0, 1.8], "north": [15.2, 16.8], "top": 14.0},
+    {"bottom": 0.0, "east": [6.4, 8.0], "north": [15.2, 16.8], "top": 14.0},
+    {"bottom": 0.0, "east": [-1.8, 8.0], "north": [33.2, 34.8], "top": 14.0},
+    {"bottom": 0.0, "east": [-8.0, -6.4], "north": [33.2, 34.8], "top": 14.0},
+    {"bottom": 0.0, "east": [-8.0, 1.8], "north": [51.2, 52.8], "top": 14.0},
+    {"bottom": 0.0, "east": [6.4, 8.0], "north": [51.2, 52.8], "top": 14.0},
+]
+
+GOAL = np.array([64.0, 0.0, 0.0])
+
+def gate_frame(g):
+    th = math.radians(g["heading_deg"])
+    n_hat = np.array([math.cos(th), math.sin(th), 0.0])
+    r_hat = np.array([-math.sin(th), math.cos(th), 0.0])
+    u_hat = np.array([0.0, 0.0, 1.0])
+    return n_hat, r_hat, u_hat
+
+def dist_to_aabb(p, obs):
+    dn = max(obs["north"][0] - p[0], 0.0, p[0] - obs["north"][1])
+    de = max(obs["east"][0] - p[1], 0.0, p[1] - obs["east"][1])
+    dh = max(obs["bottom"] - p[2], 0.0, p[2] - obs["top"])
+    return math.sqrt(dn*dn + de*de + dh*dh)
+
+def min_wall_dist(p):
+    return min(dist_to_aabb(p, o) for o in OBSTACLES)
+
+def eval_hermite(p0, v0, p1, v1, T, t):
+    u = t / T
+    u2 = u * u
+    u3 = u2 * u
+    h00 = 2*u3 - 3*u2 + 1
+    h10 = u3 - 2*u2 + u
+    h01 = -2*u3 + 3*u2
+    h11 = u3 - u2
+    p = h00*p0 + h10*T*v0 + h01*p1 + h11*T*v1
+
+    dh00 = (6*u2 - 6*u) / T
+    dh10 = (3*u2 - 4*u + 1)
+    dh01 = (-6*u2 + 6*u) / T
+    dh11 = (3*u2 - 2*u)
+    v = dh00*p0 + dh10*v0 + dh01*p1 + dh11*v1
+    return p, v
+
+def build_spline(p_start, v_start):
+    v_gate = 3.4
+    lead = 2.6
+    trail = 2.6
+
+    wps = [(p_start.copy(), v_start.copy(), 0.0)]
+    for idx, g in enumerate(GATES):
+        n_hat, _, _ = gate_frame(g)
+        c = g["position"]
+        p_pre = c - lead * n_hat
+        p_post = c + trail * n_hat
+        v_g = v_gate * n_hat
+
+        p_prev = wps[-1][0]
+        dist = float(np.linalg.norm(p_pre - p_prev))
+        avg_spd = 3.4 if idx == 0 else 3.7
+        t_seg = max(dist / avg_spd, 1.5)
+        wps.append((p_pre, v_g, t_seg))
+
+        t_gate = (lead + trail) / v_gate
+        wps.append((p_post, v_g, t_gate))
+
+    p_goal_hover = np.array([64.0, 0.0, 1.5])
+    dist_end = float(np.linalg.norm(p_goal_hover - wps[-1][0]))
+    t_end = max(dist_end / 3.0, 2.5)
+    wps.append((p_goal_hover, np.array([0.0, 0.0, 0.0]), t_end))
+
+    # Sample at 100 Hz for fast lookup
+    dt = 0.01
+    ts, ps, vs = [], [], []
+    t_cum = 0.0
+    for i in range(len(wps) - 1):
+        p0, v0, _ = wps[i]
+        p1, v1, T = wps[i + 1]
+        n_steps = max(1, int(round(T / dt)))
+        for k in range(n_steps):
+            tau = k * T / n_steps
+            p, v = eval_hermite(p0, v0, p1, v1, T, tau)
+            ts.append(t_cum + tau)
+            ps.append(p)
+            vs.append(v)
+        t_cum += T
+    ts.append(t_cum)
+    ps.append(wps[-1][0])
+    vs.append(wps[-1][1])
+    return np.array(ts), np.array(ps), np.array(vs), wps
+
+def run_cli(cmd):
+    res = subprocess.run(cmd, capture_output=True, text=True, check=True)
+    return json.loads(res.stdout)
+
+def get_state():
+    data = run_cli(["ht-role", "aircraft"])
+    ac = data["aircraft"][0]
+    p = np.array([ac["north"], ac["east"], ac["height"]], dtype=float)
+    v = np.array([ac["velocity_north"], ac["velocity_east"], ac["velocity_up"]], dtype=float)
+    return data, ac, p, v
+
+def fly_velocity(v_cmd, hold_s, step_s):
+    return run_cli([
+        "ht-role", "fly", "A1", "velocity",
+        "--north", f"{v_cmd[0]:.3f}",
+        "--east", f"{v_cmd[1]:.3f}",
+        "--up", f"{v_cmd[2]:.3f}",
+        "--seconds", f"{hold_s:.2f}",
+        "--step-seconds", f"{step_s:.2f}",
+    ])
+
+def fly_land(step_s):
+    return run_cli([
+        "ht-role", "fly", "A1", "land",
+        "--step-seconds", f"{step_s:.2f}",
+    ])
+
+def step_sim(step_s):
+    return run_cli(["ht-role", "step", "--seconds", f"{step_s:.2f}"])
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--dry-run", action="store_true")
+    parser.add_argument("--stop-north", type=float, default=None, help="Pause once north >= stop_north")
+    parser.add_argument("--dt", type=float, default=0.15)
+    parser.add_argument("--log", type=str, default="/hutian/repo/flight_log.jsonl")
+    args = parser.parse_args()
+
+    # Fixed spline anchored from nominal post-takeoff point so resuming across invocations uses the EXACT same spline!
+    p_anchor = np.array([0.1, 0.1, 2.1])
+    v_anchor = np.array([1.2, 0.4, 0.4])
+    ts, ps, vs, wps = build_spline(p_anchor, v_anchor)
+
+    if args.dry_run:
+        speeds = np.linalg.norm(vs, axis=1)
+        min_w = min(min_wall_dist(p) for p in ps)
+        print(f"Spline T={ts[-1]:.2f}s, max_speed={speeds.max():.2f}m/s, min_wall={min_w:.3f}m")
+        for g in GATES:
+            n_hat, r_hat, u_hat = gate_frame(g)
+            k = int(np.argmin([abs(np.dot(p - g["position"], n_hat)) for p in ps]))
+            d = ps[k] - g["position"]
+            print(f"  {g['name']} at s={ts[k]:.2f}s: lr={np.dot(d, r_hat):+.4f}m, lu={np.dot(d, u_hat):+.4f}m, v={np.linalg.norm(vs[k]):.2f}m/s")
+        return
+
+    dt = args.dt
+    hold_s = max(0.6, dt * 4.0)
+
+    data, ac, p, v = get_state()
+    print(f"START t={data['sim_time']:.2f}s pos={p.round(2)} vel={v.round(2)} state={ac['state']}", flush=True)
+
+    # Find initial closest index on spline
+    dists_all = np.linalg.norm(ps - p, axis=1)
+    idx = int(np.argmin(dists_all))
+
+    # PI state
+    e_int = np.zeros(3)
+    kp = np.array([1.6, 1.8, 1.8])
+    ki = np.array([0.35, 0.45, 0.40])
+    v_max_cmd = 5.4
+
+    all_events = []
+
+    with open(args.log, "a") as flog:
+        # Phase 1: Track spline to goal hover (64.0, 0.0, 1.5)
+        while True:
+            if data.get("phase") != "flying" or data.get("verdict") is not None:
+                print(f"ENDED EARLY: phase={data.get('phase')} verdict={data.get('verdict')}", flush=True)
+                return
+
+            if args.stop_north is not None and p[0] >= args.stop_north:
+                print(f"PAUSED at stop_north={args.stop_north}: t={data['sim_time']:.2f}s pos={p.round(2)} vel={v.round(2)}", flush=True)
+                return
+
+            # Search forward window on spline for closest point
+            i_end = min(len(ps) - 1, idx + 150)  # up to 1.5s ahead
+            window = ps[idx:i_end + 1]
+            local_k = int(np.argmin(np.linalg.norm(window - p, axis=1)))
+            idx = idx + local_k
+
+            p_ref = ps[idx]
+            # Lookahead slightly on tangent velocity for smooth turn anticipation
+            idx_la = min(len(ps) - 1, idx + 18)  # 0.18s lookahead
+            v_ff = vs[idx_la].copy()
+
+            e_pos = p_ref - p
+            # Update integral (leaky + anti-windup)
+            e_int = np.clip(e_int * 0.96 + e_pos * dt, -1.2, 1.2)
+
+            # Check gate proximity & enforce centering guard!
+            alpha_ff = 1.0
+            gate_info = ""
+            for g in GATES:
+                n_hat, r_hat, u_hat = gate_frame(g)
+                d = p - g["position"]
+                ln = float(np.dot(d, n_hat))
+                lr = float(np.dot(d, r_hat))
+                lu = float(np.dot(d, u_hat))
+                if -3.5 <= ln <= 1.2:
+                    gate_info = f"{g['name']}(ln={ln:+.2f},lr={lr:+.2f},lu={lu:+.2f})"
+                    if -3.5 <= ln <= -0.3:
+                        # Before crossing gate: ensure super tight lateral & vertical centering!
+                        err_trans = math.hypot(lr, lu)
+                        if err_trans > 0.35:
+                            alpha_ff = 0.25
+                        elif err_trans > 0.20:
+                            alpha_ff = 0.55
+                        elif err_trans > 0.12:
+                            alpha_ff = 0.80
+                    # Extra precision feedback directly toward gate centerline when close
+                    if -2.6 <= ln <= 1.2:
+                        e_pos = (g["position"] + ln * n_hat) - p
+                        v_ff = 3.4 * n_hat
+
+            v_cmd = alpha_ff * v_ff + kp * e_pos + ki * e_int
+
+            # Soften near goal hover point
+            dist_hover = float(np.linalg.norm(ps[-1] - p))
+            if idx >= len(ps) - 25 or dist_hover < 1.2:
+                e_hover = ps[-1] - p
+                v_cmd = 1.5 * e_hover + 0.3 * e_int
+                if float(np.linalg.norm(p[:2] - GOAL[:2])) < 0.30 and abs(p[2] - 1.5) < 0.30 and float(np.linalg.norm(v)) < 0.45:
+                    print(f"REACHED GOAL HOVER at t={data['sim_time']:.2f}s pos={p.round(2)} vel={v.round(2)}", flush=True)
+                    break
+
+            # Hard safety clamps
+            v_cmd[2] = float(np.clip(v_cmd[2], -2.2, 2.2))
+            if p[2] > 7.8:
+                v_cmd[2] = min(v_cmd[2], -0.2)
+            elif p[2] < 0.9:
+                v_cmd[2] = max(v_cmd[2], 0.5)
+
+            spd_cmd = float(np.linalg.norm(v_cmd))
+            if spd_cmd > v_max_cmd:
+                v_cmd = v_cmd * (v_max_cmd / spd_cmd)
+
+            res = fly_velocity(v_cmd, hold_s, dt)
+            evts = res.get("events", [])
+            if evts:
+                all_events.extend(evts)
+                print(f"  EVENTS @ t={res.get('sim_time')}: {evts}", flush=True)
+
+            data, ac, p, v = get_state()
+            spd = float(np.linalg.norm(v))
+            mw = min_wall_dist(p)
+            rec = {
+                "t": data["sim_time"], "step": data["step"],
+                "pos": p.tolist(), "vel": v.tolist(), "spd": round(spd, 3),
+                "cmd": [round(float(x), 3) for x in v_cmd],
+                "err": [round(float(x), 3) for x in e_pos],
+                "min_wall": round(mw, 3), "bat": ac["battery_percent"],
+                "gate": gate_info, "events": evts,
+            }
+            flog.write(json.dumps(rec) + "\n")
+            flog.flush()
+            print(f"t={data['sim_time']:5.2f} pos=({p[0]:5.2f},{p[1]:5.2f},{p[2]:4.2f}) v=({v[0]:+4.1f},{v[1]:+4.1f},{v[2]:+4.1f}) |v|={spd:4.2f} wall={mw:4.2f} {gate_info}", flush=True)
+
+            if data["sim_time"] > 54.0:
+                print("TIME GUARD: breaking to land!", flush=True)
+                break
+
+        # Phase 2: Controlled centered descent to height 0.65m above GOAL, then official `land`
+        print("PHASE 2: Centered descent over goal...", flush=True)
+        while p[2] > 0.65 and data.get("phase") == "flying" and data.get("verdict") is None:
+            e_xy = GOAL[:2] - p[:2]
+            v_xy = np.clip(1.6 * e_xy + 0.35 * e_int[:2], -1.5, 1.5)
+            e_int[:2] = np.clip(e_int[:2] * 0.95 + e_xy * dt, -0.8, 0.8)
+            vz = -0.75 if p[2] > 1.0 else -0.55
+            v_cmd = np.array([v_xy[0], v_xy[1], vz])
+            res = fly_velocity(v_cmd, hold_s, dt)
+            evts = res.get("events", [])
+            if evts:
+                print(f"  EVENTS @ t={res.get('sim_time')}: {evts}", flush=True)
+            data, ac, p, v = get_state()
+            print(f"DESCENT t={data['sim_time']:5.2f} pos=({p[0]:5.2f},{p[1]:5.2f},{p[2]:4.2f}) v=({v[0]:+4.1f},{v[1]:+4.1f},{v[2]:+4.1f}) d_goal={ac['distance_to_goal']}", flush=True)
+
+        # Phase 3: Official land command
+        print("PHASE 3: Executing `land`...", flush=True)
+        res = fly_land(0.3)
+        print(f"  LAND CMD: {res}", flush=True)
+        for _ in range(40):
+            data, ac, p, v = get_state()
+            print(f"LANDING t={data['sim_time']:5.2f} pos=({p[0]:5.2f},{p[1]:5.2f},{p[2]:4.2f}) v=({v[0]:+4.1f},{v[1]:+4.1f},{v[2]:+4.1f}) state={ac['state']} arrived={ac['arrived']} phase={data['phase']} verdict={data['verdict']}", flush=True)
+            if data.get("verdict") is not None or data.get("phase") != "flying" or ac.get("arrived"):
+                break
+            res = step_sim(0.3)
+            if res.get("events"):
+                print(f"  EVENTS @ t={res.get('sim_time')}: {res.get('events')}", flush=True)
+
+        print(f"FINAL STATE: phase={data.get('phase')} verdict={data.get('verdict')} sim_time={data.get('sim_time')}", flush=True)
+
+if __name__ == "__main__":
+    main()

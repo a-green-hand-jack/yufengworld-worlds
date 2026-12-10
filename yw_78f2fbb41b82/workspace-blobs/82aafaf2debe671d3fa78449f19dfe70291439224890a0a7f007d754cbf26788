@@ -1,0 +1,103 @@
+#!/usr/bin/env python3
+"""3D stereo depth unprojection and corridor/portal slice perception for A1."""
+
+import numpy as np
+
+
+def unproject_depth_to_world(
+    depth: np.ndarray,
+    north: float,
+    east: float,
+    agl_m: float,
+    heading_deg: float,
+    cam_pitch_deg: float,
+    cam_yaw_deg: float,
+    stride: int = 2,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Unproject stereo Z-depth image (360x640) to world (North, East, Up_AGL) points.
+
+    Verified from hover floor geometry:
+    - Camera intrinsics: fx=320, fy=320, cx=320, cy=180
+    - Mount offset in body [fwd, right, up]: [0.25, 0.0, -0.05]
+    - Gimbal pitch is relative to horizontal plane (+up, -down);
+      gimbal yaw is relative to aircraft heading_deg (+clockwise/right).
+    """
+    h, w = depth.shape
+    vv, uu = np.mgrid[0:h:stride, 0:w:stride]
+    z = depth[0:h:stride, 0:w:stride]
+    mask = (z > 3.6) & (z < 48.0)
+    if not np.any(mask):
+        empty = np.empty(0, dtype=np.float32)
+        return empty, empty, empty
+
+    zc = z[mask].astype(np.float64)
+    xc = (uu[mask].astype(np.float64) - 320.0) / 320.0 * zc  # right in cam frame
+    yc = (vv[mask].astype(np.float64) - 180.0) / 320.0 * zc  # down in cam frame
+
+    # Rotate by gimbal pitch (+up around cam right axis)
+    th = np.deg2rad(cam_pitch_deg)
+    cos_p, sin_p = np.cos(th), np.sin(th)
+    fwd_ray = zc * cos_p + yc * sin_p
+    up_ray = zc * sin_p - yc * cos_p
+    right_ray = xc
+
+    # Rotate horizontal (fwd_ray, right_ray) by total azimuth = heading_deg + cam_yaw_deg
+    az = np.deg2rad(heading_deg + cam_yaw_deg)
+    cos_a, sin_a = np.cos(az), np.sin(az)
+    hdg_rad = np.deg2rad(heading_deg)
+
+    cam_n = north + 0.25 * np.cos(hdg_rad)
+    cam_e = east + 0.25 * np.sin(hdg_rad)
+    cam_u = agl_m - 0.05
+
+    pts_n = cam_n + fwd_ray * cos_a - right_ray * sin_a
+    pts_e = cam_e + fwd_ray * sin_a + right_ray * cos_a
+    pts_u = cam_u + up_ray
+    return pts_n, pts_e, pts_u
+
+
+def summarize_corridor_slices(
+    pts_n: np.ndarray,
+    pts_e: np.ndarray,
+    pts_u: np.ndarray,
+    n_min: float,
+    n_max: float,
+    n_step: float = 1.0,
+) -> list[str]:
+    """Summarize 3D obstacle occupancy across North slices and East/Up bins."""
+    lines = []
+    # Filter out floor (u < 0.35) and outer ceiling (> 8.3)
+    keep = (pts_u >= 0.35) & (pts_u <= 8.5) & (pts_e >= -9.5) & (pts_e <= 9.5)
+    pn, pe, pu = pts_n[keep], pts_e[keep], pts_u[keep]
+
+    e_bins = np.arange(-9.0, 9.01, 1.0)  # 18 bins of 1m width: [-9,-8], ..., [8,9]
+    header = "North_bin   | " + " ".join(f"{e+0.5:+4.1f}" for e in e_bins[:-1])
+    lines.append(header)
+    lines.append("-" * len(header))
+
+    for n0 in np.arange(n_min, n_max, n_step):
+        n1 = n0 + n_step
+        in_n = (pn >= n0) & (pn < n1)
+        if np.sum(in_n) < 5:
+            continue
+        cells = []
+        for i in range(len(e_bins) - 1):
+            in_e = in_n & (pe >= e_bins[i]) & (pe < e_bins[i + 1])
+            cnt = int(np.sum(in_e))
+            if cnt < 4:
+                cells.append("  . ")
+            else:
+                u_vals = pu[in_e]
+                u_lo = float(np.percentile(u_vals, 5))
+                u_hi = float(np.percentile(u_vals, 95))
+                if u_lo > 1.2:
+                    # Overhead beam! Obstacle starts at u_lo above ground!
+                    cells.append(f"B{u_lo:3.1f}")
+                elif u_hi < 4.0:
+                    # Low wall up to u_hi
+                    cells.append(f"L{u_hi:3.1f}")
+                else:
+                    # Full-height wall/pillar
+                    cells.append(" ###")
+        lines.append(f"[{n0:4.1f},{n1:4.1f}) | " + " ".join(cells))
+    return lines

@@ -1,0 +1,23 @@
+# A1 移动驳船着舰记录
+
+任务与标准见本仓库 #1，驾驶承诺见 #2。原始指令及环境返回按时间保存于 `flight/record.jsonl`。
+
+飞行中直接观测：目标从 (34.00, 0.00) 持续移动；依据连续目标位置估计北向速度约 0.50 m/s，横向先向西、后回摆。采用分段更新的动态航点接近，末段改用速度指令匹配漂移。巡航指令最高 4.0 m/s；接近阶段目标高度从 3.0 m 降至 2.3、1.5、1.1、1.0 m。一次 0.8 m 航点高度请求被接口拒绝，未推进时间，随后改为允许的 1.0 m。
+
+14.6 s 遥测：A1 北 41.68 m、东 -4.35 m；目标北 41.29 m、东 -4.242 m；距离约 0.4 m，高度 1.08 m，北向速度 0.59 m/s、东向 0.08 m/s。此时已位于 2.8 m 判定半径内并留有约 0.4 m 北向提前量，将及时执行 land。上述位置与速度为有噪机载读数，不代表环境真实轨迹。
+
+最终结果以以下环境返回为准；没有环境判决时不宣称成功。
+
+## 着舰指令的环境返回
+
+```json
+{"accepted": true, "events": [], "phase": "flying", "sim_time": 16.58}
+```
+
+## 指令后的环境状态与判决
+
+```json
+{"aircraft": [{"agl_m": 0.3, "aircraft": "A1", "airframe": "quadrotor", "angular_velocity_body": [0.43, -0.48, -0.02], "arrived": false, "battery_percent": 100.0, "camera_pitch_deg": -10.0, "camera_yaw_deg": 0.0, "clearance_down_m": null, "clearance_up_m": null, "command": {"action": "land", "since": 14.6, "status": "running"}, "contacts": [], "distance_to_goal": 0.9, "east": -4.33, "goal": [42.29, -3.627], "goal_ground_m": 0.0, "heading_deg": 354.9, "height": 0.4, "north": 41.81, "obstacles": [{"bearing_deg": 0.0, "distance": 1.1, "rises_to": 0.0}, {"bearing_deg": 30.0, "distance": 1.1, "rises_to": 0.0}, {"bearing_deg": 60.0, "distance": 1.1, "rises_to": 0.0}, {"bearing_deg": 90.0, "distance": 1.1, "rises_to": 0.0}, {"bearing_deg": 120.0, "distance": 1.1, "rises_to": 0.0}, {"bearing_deg": 150.0, "distance": 1.1, "rises_to": 0.0}, {"bearing_deg": 180.0, "distance": 1.1, "rises_to": 0.0}, {"bearing_deg": 210.0, "distance": 1.0, "rises_to": 0.0}, {"bearing_deg": 240.0, "distance": 1.0, "rises_to": 0.0}, {"bearing_deg": 270.0, "distance": 1.0, "rises_to": 0.0}, {"bearing_deg": 300.0, "distance": 1.0, "rises_to": 0.0}, {"bearing_deg": 330.0, "distance": 1.1, "rises_to": 0.0}], "pitch_deg": -0.2, "roll_deg": -1.4, "specific_force_body": [0.0, 0.2, 9.87], "state": "flying", "velocity_east": -0.03, "velocity_north": 0.01, "velocity_up": -0.2}], "phase": "flying", "sim_time": 16.6, "step": 829, "verdict": null}
+```
+
+事后依据环境记录：phase=flying，verdict=null，A1 arrived=False，state=flying。

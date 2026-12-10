@@ -1,0 +1,405 @@
+import json
+import math
+import subprocess
+import numpy as np
+
+FX = 320.0
+FY = 320.0
+CX = 320.0
+CY = 180.0
+CAM_MOUNT = np.array([0.25, 0.0, -0.05], dtype=np.float64)
+CORRIDOR_HALF_W = 8.50
+
+
+def run_json(cmd):
+    out = subprocess.check_output(cmd)
+    return json.loads(out)
+
+
+def get_aircraft():
+    st = run_json(["ht-role", "aircraft"])
+    return st, st["aircraft"][0]
+
+
+def capture_camera(pitch=0.0, yaw=0.0, depth_path="/tmp/cam_depth.npy", rgb_path=None):
+    cmd = ["ht-role", "camera", "A1", "--pitch", str(pitch), "--yaw", str(yaw), "--depth", depth_path]
+    if rgb_path:
+        cmd += ["--output", rgb_path]
+    meta = run_json(cmd)
+    d = np.load(depth_path)
+    return meta, d
+
+
+def fly_velocity_step(vn, ve, vu, step_s=0.2, hold_s=0.5):
+    return run_json([
+        "ht-role", "fly", "A1", "velocity",
+        "--north", f"{vn:.3f}",
+        "--east", f"{ve:.3f}",
+        "--up", f"{vu:.3f}",
+        "--seconds", f"{hold_s:.2f}",
+        "--step-seconds", f"{step_s:.2f}",
+    ])
+
+
+def fly_hover_step(step_s=0.2):
+    return run_json([
+        "ht-role", "fly", "A1", "hover",
+        "--step-seconds", f"{step_s:.2f}",
+    ])
+
+
+def fly_turn_step(heading_deg=0.0, yaw_rate=60.0, step_s=0.2):
+    return run_json([
+        "ht-role", "fly", "A1", "turn",
+        "--heading", f"{heading_deg:.1f}",
+        "--yaw-rate", f"{yaw_rate:.1f}",
+        "--step-seconds", f"{step_s:.2f}",
+    ])
+
+
+def fly_land_step(step_s=0.2):
+    return run_json([
+        "ht-role", "fly", "A1", "land",
+        "--step-seconds", f"{step_s:.2f}",
+    ])
+
+
+def step_sim(seconds=0.2):
+    return run_json(["ht-role", "step", "--seconds", f"{seconds:.2f}"])
+
+
+def rot_fru(yaw_cw, pitch_up, roll_rwd):
+    """Rotation matrix from rotated FRU (Forward, Right, Up) to parent FRU."""
+    cy_, sy_ = math.cos(yaw_cw), math.sin(yaw_cw)
+    Rz = np.array([[cy_, -sy_, 0.0],
+                   [sy_,  cy_, 0.0],
+                   [0.0,  0.0, 1.0]])
+    cp_, sp_ = math.cos(pitch_up), math.sin(pitch_up)
+    Ry = np.array([[ cp_, 0.0, -sp_],
+                   [ 0.0, 1.0,  0.0],
+                   [ sp_, 0.0,  cp_]])
+    cr_, sr_ = math.cos(roll_rwd), math.sin(roll_rwd)
+    Rx = np.array([[1.0,  0.0,  0.0],
+                   [0.0,  cr_,  sr_],
+                   [0.0, -sr_,  cr_]])
+    return Rz @ Ry @ Rx
+
+
+def depth_to_world_rel(depth, a, cam_pitch_deg=None, cam_yaw_deg=None, stride=1):
+    """
+    Convert 2D depth map (H, W) into world-aligned relative coordinates (dN, dE, dU)
+    from aircraft center, compensating for aircraft heading, pitch, roll and camera gimbal.
+    Returns (dN, dE, dU, valid_mask) each of shape (H//stride, W//stride).
+    """
+    if cam_pitch_deg is None:
+        cam_pitch_deg = a.get("camera_pitch_deg", 0.0)
+    if cam_yaw_deg is None:
+        cam_yaw_deg = a.get("camera_yaw_deg", 0.0)
+
+    d = depth[::stride, ::stride].astype(np.float64)
+    H, W = depth.shape
+    rows = np.arange(0, H, stride, dtype=np.float64)[:, None]
+    cols = np.arange(0, W, stride, dtype=np.float64)[None, :]
+
+    u = (cols - CX) / FX
+    v = (rows - CY) / FY
+
+    valid = d > 0.05
+    p_c = np.stack([d, u * d, -v * d], axis=-1)
+
+    R_wb = rot_fru(
+        math.radians(a["heading_deg"]),
+        math.radians(a["pitch_deg"]),
+        math.radians(a["roll_deg"]),
+    )
+    R_bc = rot_fru(math.radians(cam_yaw_deg), math.radians(cam_pitch_deg), 0.0)
+
+    p_b = p_c @ R_bc.T + CAM_MOUNT
+    p_w = p_b @ R_wb.T
+    return p_w[..., 0], p_w[..., 1], p_w[..., 2], valid
+
+
+def lidar_map(a):
+    """Return dict bearing_deg -> (distance, rises_to)."""
+    return {int(round(o["bearing_deg"])) % 360: (o["distance"], o["rises_to"]) for o in a.get("obstacles", [])}
+
+
+def estimate_east_from_lidar(a):
+    """If 90 and 270 bearings sum to ~17.0m (corridor width), return E_true from walls."""
+    lm = lidar_map(a)
+    if 90 in lm and 270 in lm:
+        d_e = lm[90][0]
+        d_w = lm[270][0]
+        total = d_e + d_w
+        if 16.0 <= total <= 18.0:
+            return 0.5 * (d_w - d_e), total
+    return None, None
+
+
+def estimate_height_from_depth(dN, dE, dU, valid):
+    """Estimate aircraft center height above ground from lowest flat ground points."""
+    m = valid & (dN > 2.5) & (dN < 14.0) & (dU < -0.3)
+    if m.sum() < 150:
+        return None
+    ground_du = float(np.percentile(dU[m], 10))
+    return -ground_du
+
+
+def analyze_wall_aperture(dN, dE, dU, valid, dN_min=2.0, dN_max=18.0, H_ref=2.0, E_ref=0.0):
+    """
+    Find the nearest transverse wall ahead (within [dN_min, dN_max]) and map its
+    open/blocked aperture in relative (dE, dU) and world (E, H) coordinates.
+    """
+    E_w = dE + E_ref
+    H_w = dU + H_ref
+    m_interior = valid & (dN > dN_min) & (dN < dN_max) & (np.abs(E_w) < 7.6) & (H_w > 0.35) & (H_w < 8.8)
+    if m_interior.sum() < 100:
+        return None
+
+    bins = np.arange(dN_min, dN_max + 0.5, 0.5)
+    hist, edges = np.histogram(dN[m_interior], bins=bins)
+    thresh = max(300, int(0.04 * m_interior.sum()))
+    wall_idx = None
+    for i, c in enumerate(hist):
+        if c >= thresh:
+            wall_idx = i
+            break
+    if wall_idx is None:
+        return None
+
+    dN_lo = edges[wall_idx] - 0.5
+    dN_hi = edges[wall_idx] + 1.5
+    m_wall = m_interior & (dN >= dN_lo) & (dN <= dN_hi)
+    dN_wall = float(np.median(dN[m_wall]))
+
+    m_front = valid & (dN > 1.0)
+    scale = np.zeros_like(dN)
+    scale[m_front] = dN_wall / dN[m_front]
+    E_at_wall = E_ref + dE * scale
+    H_at_wall = H_ref + dU * scale
+
+    is_open = m_front & (dN > dN_wall + 2.2)
+    is_blocked = m_front & (dN <= dN_wall + 1.8)
+
+    e_edges = np.arange(-8.0, 8.01, 0.15)
+    h_edges = np.arange(0.0, 9.01, 0.15)
+    open_grid, _, _ = np.histogram2d(H_at_wall[is_open], E_at_wall[is_open], bins=[h_edges, e_edges])
+    blk_grid, _, _ = np.histogram2d(H_at_wall[is_blocked], E_at_wall[is_blocked], bins=[h_edges, e_edges])
+
+    cell_open = (open_grid > blk_grid) & (open_grid >= 2)
+    h_centers = 0.5 * (h_edges[:-1] + h_edges[1:])
+    e_centers = 0.5 * (e_edges[:-1] + e_edges[1:])
+
+    mask_corr = (np.abs(e_centers)[None, :] < 7.8) & (h_centers[:, None] > 0.25) & (h_centers[:, None] < 8.8)
+    co = cell_open & mask_corr
+    ys, xs = np.where(co)
+    if len(xs) == 0:
+        return {"dN_wall": round(dN_wall, 3), "open_found": False}
+
+    visited = np.zeros_like(co, dtype=bool)
+    best_comp = []
+    H_g, W_g = co.shape
+    for r0, c0 in zip(ys, xs):
+        if visited[r0, c0]:
+            continue
+        stack = [(r0, c0)]
+        visited[r0, c0] = True
+        comp = []
+        while stack:
+            r, c = stack.pop()
+            comp.append((r, c))
+            for dr, dc in ((-1, 0), (1, 0), (0, -1), (0, 1)):
+                nr, nc = r + dr, c + dc
+                if 0 <= nr < H_g and 0 <= nc < W_g and co[nr, nc] and not visited[nr, nc]:
+                    visited[nr, nc] = True
+                    stack.append((nr, nc))
+        if len(comp) > len(best_comp):
+            best_comp = comp
+
+    comp_r = np.array([p[0] for p in best_comp])
+    comp_c = np.array([p[1] for p in best_comp])
+    e_min = float(e_edges[comp_c.min()])
+    e_max = float(e_edges[comp_c.max() + 1])
+    h_min = float(h_edges[comp_r.min()])
+    h_max = float(h_edges[comp_r.max() + 1])
+
+    e_center = 0.5 * (e_min + e_max)
+    h_center = 0.5 * (h_min + h_max)
+
+    return {
+        "dN_wall": round(dN_wall, 3),
+        "open_found": True,
+        "E_range": [round(e_min, 2), round(e_max, 2)],
+        "H_range": [round(h_min, 2), round(h_max, 2)],
+        "E_center": round(e_center, 2),
+        "H_center": round(h_center, 2),
+        "width_m": round(e_max - e_min, 2),
+        "height_m": round(h_max - h_min, 2),
+        "dE_center": round(e_center - E_ref, 2),
+        "dH_center": round(h_center - H_ref, 2),
+        "cells": len(best_comp),
+        "grid": co,
+        "e_centers": e_centers,
+        "h_centers": h_centers,
+    }
+
+
+def print_aperture_ascii(info):
+    if not info or not info.get("open_found"):
+        print("No open aperture found:", info)
+        return
+    grid = info["grid"]
+    ec = info["e_centers"]
+    hc = info["h_centers"]
+    print(
+        f"Wall at dN={info['dN_wall']:.2f}m | "
+        f"Open E={info['E_range']} (w={info['width_m']}m, ctr={info['E_center']}) | "
+        f"H={info['H_range']} (h={info['height_m']}m, ctr={info['H_center']})"
+    )
+    for r in range(grid.shape[0] - 1, -1, -2):
+        h_val = hc[r]
+        if h_val > 8.7 or h_val < 0.1:
+            continue
+        row_str = "".join("." if grid[r, c] else "#" for c in range(0, grid.shape[1], 2))
+        print(f"H={h_val:4.1f} |{row_str}|")
+    e_vals = [ec[c] for c in range(0, grid.shape[1], 2)]
+    scale = "".join(f"{int(round(e_vals[i])):+2d}"[0] if i % 4 == 0 else " " for i in range(len(e_vals)))
+    print("       " + scale)
+
+
+class StateEstimator:
+    """Tracks de-biased (N, E, H) using LiDAR corridor walls and AGL/depth anchors."""
+
+    def __init__(self, b_n=0.0, b_e=-0.08, b_h=0.15):
+        self.b_n = b_n
+        self.b_e = b_e
+        self.b_h = b_h
+        self.n_filt = None
+        self.e_filt = None
+        self.h_filt = None
+
+    def update(self, a, alpha=0.55):
+        e_lidar, w_tot = estimate_east_from_lidar(a)
+        if e_lidar is not None:
+            # Update telemetry east bias EMA
+            self.b_e = 0.8 * self.b_e + 0.2 * (a["east"] - e_lidar)
+            e_obs = e_lidar
+        else:
+            e_obs = a["east"] - self.b_e
+
+        # Height: agl_m is clean (quantized 0.1m) + ~0.18m offset to center;
+        # wait: track height bias relative to agl_m + 0.18? Actually agl_m IS height above ground!
+        # Let's track H_center = agl_m + 0.15 (verified at t=1.40: agl=2.00, H_depth=2.18)
+        h_agl_center = a["agl_m"] + 0.15
+        self.b_h = 0.85 * self.b_h + 0.15 * (a["height"] - h_agl_center)
+        h_obs = 0.65 * h_agl_center + 0.35 * (a["height"] - self.b_h)
+
+        n_obs = a["north"] - self.b_n
+
+        if self.n_filt is None:
+            self.n_filt, self.e_filt, self.h_filt = n_obs, e_obs, h_obs
+        else:
+            self.n_filt = alpha * n_obs + (1.0 - alpha) * self.n_filt
+            self.e_filt = alpha * e_obs + (1.0 - alpha) * self.e_filt
+            self.h_filt = alpha * h_obs + (1.0 - alpha) * self.h_filt
+
+        return self.n_filt, self.e_filt, self.h_filt, (e_lidar is not None)
+
+
+def fly_segment(
+    est,
+    target_fn,
+    stop_fn,
+    dt=0.2,
+    max_steps=40,
+    max_speed=3.5,
+    max_ve=2.6,
+    max_vu=1.8,
+    kp_n=0.9,
+    kp_e=0.95,
+    kp_h=1.1,
+    ki_e=0.25,
+    ki_h=0.15,
+    ki_n=0.10,
+    kd_e=0.15,
+    kd_h=0.12,
+    min_h=0.8,
+    max_h=8.5,
+    log_prefix="",
+):
+    """
+    Closed-loop velocity controller with integral disturbance rejection.
+    target_fn(t, n, e, h, a) -> (n_tgt, e_tgt, h_tgt)
+    stop_fn(t, n, e, h, a) -> bool
+    """
+    i_n, i_e, i_h = 0.0, 0.0, 0.0
+    st, a = get_aircraft()
+    for step_idx in range(max_steps):
+        if st.get("verdict") is not None:
+            print(f"{log_prefix}VERDICT reached: {st['verdict']}")
+            return st, a, "verdict"
+        if a.get("contacts"):
+            print(f"{log_prefix}CONTACT DETECTED: {a['contacts']}")
+            return st, a, "contact"
+
+        n, e, h, has_lidar_e = est.update(a)
+        t = st["sim_time"]
+        if stop_fn(t, n, e, h, a):
+            return st, a, "reached"
+
+        nt, et, ht = target_fn(t, n, e, h, a)
+        en = nt - n
+        ee = et - e
+        eh = ht - h
+
+        # Integral with anti-windup
+        if abs(en) < 3.0:
+            i_n = max(-1.2, min(1.2, i_n + ki_n * en * dt))
+        if abs(ee) < 2.5:
+            i_e = max(-1.5, min(1.5, i_e + ki_e * ee * dt))
+        if abs(eh) < 2.0:
+            i_h = max(-1.0, min(1.0, i_h + ki_h * eh * dt))
+
+        vn = kp_n * en + i_n
+        ve = kp_e * ee + i_e - kd_e * a["velocity_east"]
+        vu = kp_h * eh + i_h - kd_h * a["velocity_up"]
+
+        # Clamp component speeds
+        ve = max(-max_ve, min(max_ve, ve))
+        vu = max(-max_vu, min(max_vu, vu))
+
+        # Safety height clamps
+        if h > max_h and vu > 0:
+            vu = -0.3
+        if h < min_h and vu < 0:
+            vu = 0.3
+
+        # Clamp total speed
+        spd = math.sqrt(vn * vn + ve * ve + vu * vu)
+        if spd > max_speed:
+            s = max_speed / spd
+            vn *= s
+            ve *= s
+            vu *= s
+
+        # Forward LiDAR emergency guard (if direct front obstacle < 1.8m while going fast north)
+        lm = lidar_map(a)
+        d0 = lm.get(0, (99.0, 0.0))[0]
+        if d0 < 1.8 and vn > 0.6:
+            print(f"{log_prefix}WARN forward lidar d0={d0:.2f}m, clamping vn from {vn:.2f} to 0.3")
+            vn = 0.3
+
+        res = fly_velocity_step(vn, ve, vu, step_s=dt, hold_s=max(0.5, dt * 2.5))
+        st, a = get_aircraft()
+        spd_meas = math.sqrt(a["velocity_north"]**2 + a["velocity_east"]**2 + a["velocity_up"]**2)
+        print(
+            f"{log_prefix}t={st['sim_time']:5.2f} est=({n:5.2f},{e:+5.2f},{h:4.2f}) "
+            f"raw=({a['north']:5.2f},{a['east']:+5.2f},{a['height']:4.2f},agl={a['agl_m']:4.2f}) "
+            f"tgt=({nt:5.1f},{et:+4.1f},{ht:3.1f}) cmd=({vn:+4.2f},{ve:+4.2f},{vu:+4.2f}) "
+            f"v=({a['velocity_north']:+4.2f},{a['velocity_east']:+4.2f},{a['velocity_up']:+4.2f}) "
+            f"spd={spd_meas:4.2f} r={a['roll_deg']:+5.1f} p={a['pitch_deg']:+5.1f} hdg={a['heading_deg']:5.1f} "
+            f"L={int(has_lidar_e)} d0={d0:4.1f} I=({i_n:+.2f},{i_e:+.2f},{i_h:+.2f})"
+        )
+        if res.get("events"):
+            print(f"{log_prefix}EVENTS: {res['events']}")
+    return st, a, "max_steps"

@@ -1,0 +1,10 @@
+# pilot-a — 全封闭走廊三维视觉避障与低净空门洞穿越闭环控制系统
+
+本仓库包含 `pilot-a` 驾驶四旋翼 `A1` 执行全封闭限高走廊交错挡墙绕飞、中段低净空横梁门洞识别下穿及抗风精准着陆任务的机载感知与在线闭环控制程序及实测飞行记录：
+
+- [`FLIGHT_SUMMARY.md`](FLIGHT_SUMMARY.md)：飞行与三维视觉避障完整总结（机载实测三维走廊/门洞几何参数、多源抗零偏状态估计、抗风闭环控制架构及逐阶段飞行记录）。
+- [`airspace_client.py`](airspace_client.py)：`airspace` 网关 HTTP 客户端、双目深度/RGB 采集与 JSONL 遥测记录器。
+- [`perception.py`](perception.py)：融合机体三维姿态（`roll, pitch, heading`）与云台角度的双目深度点云反投影及走廊分层净空分析模块。
+- [`controller.py`](controller.py)：抗定位零偏与侧风/阵风扰动的在线状态估计、三维安全屏障（12 扇区激光雷达 + 双目点云 + 顶底净空保护）及闭环速度控制器。
+- [`run_mission.py`](run_mission.py)：全流程在线三维感知规划与终点受控降落执行脚本。
+- [`logs/flight_trace.jsonl`](logs/flight_trace.jsonl) 与 [`logs/scans/`](logs/scans/)：机载实测飞行轨迹记录与关键阶段前视相机图像。

@@ -1,0 +1,157 @@
+#!/usr/bin/env python3
+"""Lockstep stereo/lidar feedback controller. All state comes from ht-role."""
+import argparse, json, math, os, subprocess, sys, urllib.request
+from pathlib import Path
+import numpy as np
+ROOT=Path(__file__).resolve().parent
+OBS=ROOT/'observations'
+CFG=json.loads((ROOT/'config.json').read_text())
+LOG=ROOT/'telemetry.jsonl'
+
+API=subprocess.check_output(['ht-resource','url','airspace'],text=True).strip().rstrip('/')
+def request(path,body=None,raw=False):
+    req=urllib.request.Request(API+path,data=None if body is None else json.dumps(body).encode(),headers={'Authorization':'Bearer '+os.environ.get('HT_RESOURCE_TOKEN',''),'Content-Type':'application/json'})
+    with urllib.request.urlopen(req,timeout=60) as r:
+        data=r.read();headers=r.headers
+    return (data,headers) if raw else json.loads(data)
+def cli(*args):
+    action=args[0]
+    if action=='aircraft':return request('/member/status')
+    if action=='step':return request('/member/step',{'seconds':float(args[2])})
+    if action=='fly':
+        body={'aircraft':args[1],'action':args[2]}
+        for k,v in zip(args[3::2],args[4::2]):body[k[2:].replace('-','_')]=float(v)
+        return request('/member/command',body)
+    if action=='camera':
+        opts=dict(zip(args[2::2],args[3::2]))
+        aim={'aircraft':args[1]}
+        for key in ('pitch','yaw'):
+            if '--'+key in opts:aim[key+'_deg']=float(opts['--'+key])
+        result=request('/member/gimbal',aim)
+        if '--output' in opts:Path(opts['--output']).write_bytes(request('/member/camera/A1.jpg',raw=True)[0])
+        if '--depth' in opts:
+            data,h=request('/member/camera/A1.depth',raw=True)
+            z=np.frombuffer(data,dtype='<f4').reshape(int(h['X-Depth-Height']),int(h['X-Depth-Width']))
+            np.save(opts['--depth'],z)
+        return result
+    raise ValueError(action)
+def record(kind, **values):
+    with LOG.open('a') as f:f.write(json.dumps(dict(kind=kind,**values))+'\n')
+def state():
+    s=cli('aircraft');record('state',data=s)
+    if s['verdict'] is not None:
+        (ROOT/'verdict.json').write_text(json.dumps(s,indent=2));raise RuntimeError('Environment verdict: '+str(s['verdict']))
+    return s,s['aircraft'][0]
+def advance(v,dt=.3):
+    r=cli('fly','A1','velocity','--north',v[0],'--east',v[1],'--up',v[2],'--seconds',dt+.2,'--step-seconds',dt)
+    record('command',velocity=list(map(float,v)),response=r)
+    return r
+
+def survey(front,index):
+    """Reconstruct wall edge from three stereo views; public map bounds validate."""
+    clouds=[]
+    for yaw in (-45,0,45):
+        s,a=state()
+        stem=OBS/f'gate{index}_{yaw:+d}'
+        cli('camera','A1','--pitch',0,'--yaw',yaw,'--output',str(stem)+'.jpg','--depth',str(stem)+'.npy')
+        z=np.load(str(stem)+'.npy')
+        yy,xx=np.mgrid[90:241:15,0:640:2]
+        d=z[yy,xx].ravel();u=(xx.ravel()-320)/320;v=(yy.ravel()-180)/320
+        # Body-to-world basis, then yaw gimbal about body up.
+        psi,pitch,roll=np.radians([a['heading_deg'],a['pitch_deg'],a['roll_deg']])
+        f=np.array([np.cos(pitch)*np.cos(psi),np.cos(pitch)*np.sin(psi),np.sin(pitch)])
+        r=np.array([-np.sin(psi),np.cos(psi),0]);up=np.cross(f,r)
+        rb=np.cos(roll)*r-np.sin(roll)*up;ub=np.sin(roll)*r+np.cos(roll)*up
+        g=np.radians(yaw);fc=np.cos(g)*f+np.sin(g)*rb;rc=-np.sin(g)*f+np.cos(g)*rb
+        origin=np.array([a['north'],a['east'],a['height']])+.25*f-.05*ub
+        pts=origin+d[:,None]*(fc+u[:,None]*rc-v[:,None]*ub)
+        clouds.append(pts[(d>0)&(pts[:,2]>1)&(pts[:,2]<6)])
+    pts=np.vstack(clouds)
+    wall=pts[(abs(pts[:,0]-front)<.55)&(abs(pts[:,1])<8.8)]
+    if len(wall)<30:raise RuntimeError(f'Insufficient stereo wall support: {front}, {len(wall)}')
+    lo,hi=np.quantile(wall[:,1],[.01,.99])
+    # A wall reaching the west side leaves an east opening and vice versa.
+    if lo < -7 and hi < 4.0: side='east';edge=float(hi);target=(edge+9)/2
+    elif hi > 7 and lo > -4.0:side='west';edge=float(lo);target=(edge-9)/2
+    else:raise RuntimeError(f'Ambiguous stereo opening: {lo}, {hi}')
+    if abs(abs(target)-6)>.6:raise RuntimeError('Stereo/map consistency guard failed')
+    result=dict(gate=index,front=front,support=len(wall),edge_east=edge,side=side,target_east=target,extent=[float(lo),float(hi)])
+    record('stereo_gate',**result)
+    print(json.dumps(result),flush=True)
+    cli('camera','A1','--pitch',0,'--yaw',0)
+    return target
+
+def move(target,label,max_speed=3.2):
+    bias=np.zeros(2);previous=None
+    for k in range(500):
+        s,a=state(); t=s['sim_time']
+        if t>70:raise RuntimeError('Reserve for landing reached')
+        pos=np.array([a['north'],a['east'],a['height']]);vel=np.array([a['velocity_north'],a['velocity_east'],a['velocity_up']]);err=np.array(target)-pos
+        if np.linalg.norm(err[:2])<.35 and np.linalg.norm(vel[:2])<.65 and abs(err[2])<.25:
+            print(f'{label}: t={t:.2f} position={pos.tolist()}',flush=True);return
+        if previous is not None:
+            # Estimate persistent velocity tracking error, bounded against lag.
+            bias=.92*bias+.08*np.clip(previous[:2]-vel[:2],-.5,.5)
+        v=np.r_[1.25*err[:2]+bias, np.clip(1.3*err[2],-1.2,1.2)]
+        speed=np.linalg.norm(v[:2])
+        if speed>max_speed:v[:2]*=max_speed/speed
+        for ob in a.get('obstacles',[]):
+            if ob.get('rises_to',0)<pos[2]-.5:continue
+            d=ob['distance'];angle=math.radians(ob['bearing_deg']);ray=np.array([math.cos(angle),math.sin(angle)])
+            closing=float(v[:2]@ray);allowed=max(0,(d-1.25)*1.5)
+            if closing>allowed:v[:2]-=(closing-allowed)*ray
+        if a.get('contacts'):raise RuntimeError('Contact reported')
+        if pos[2]>5.5 or np.linalg.norm(vel)>5.8:raise RuntimeError('Flight envelope guard')
+        record('control',target=target,label=label,velocity_bias=bias.tolist())
+        advance(v);previous=v
+    raise RuntimeError('Waypoint iterations exceeded')
+
+def main():
+    p=argparse.ArgumentParser();p.add_argument('--stage',choices=['gate1','remaining','goal','land'],required=True);args=p.parse_args()
+    if args.stage=='gate1':
+        e=survey(11,1)
+        move([8,e,3],'gate1 approach')
+        move([16,e,3],'gate1 exit')
+        cli('fly','A1','hover')
+    elif args.stage in ('remaining','goal'):
+        for i,n in ([(2,23),(3,35)] if args.stage=='remaining' else []):
+            e=survey(n,i)
+            move([n-3,e,3],f'gate{i} approach')
+            move([n+5,e,3],f'gate{i} exit')
+        move([48,0,3],'goal overhead')
+        move([48,0,1.2],'landing preparation',1.0)
+        cli('fly','A1','hover')
+        s,a=state();(ROOT/'prelanding.json').write_text(json.dumps(s,indent=2))
+    else:
+        s,a=state()
+        if a['distance_to_goal']>.6 or math.hypot(a['velocity_north'],a['velocity_east'])>.6:raise RuntimeError('Landing alignment guard')
+        record('landing_start',data=s)
+        cli('fly','A1','land')
+        for _ in range(100):
+            response=cli('step','--seconds',.2)
+            record('landing_step',response=response)
+            # Save the actual environment event before any further request.
+            if response.get('phase')!='flying':
+                (ROOT/'landing-result.json').write_text(json.dumps(response,indent=2))
+                print(json.dumps(response),flush=True)
+                try:
+                    final=cli('aircraft')
+                    record('state',data=final)
+                    (ROOT/'verdict.json').write_text(json.dumps(final,indent=2))
+                except Exception:
+                    pass
+                break
+            s=cli('aircraft');record('state',data=s)
+            if s.get('verdict') is not None:
+                (ROOT/'verdict.json').write_text(json.dumps(s,indent=2));print(json.dumps(s),flush=True);break
+        else:raise RuntimeError('Landing did not finish')
+    if args.stage=='land':
+        from summarize import write_summary
+        write_summary()
+    print('HUTIAN_WAKE: control stage completed '+args.stage,flush=True)
+if __name__=='__main__':
+    try:main()
+    except Exception as exc:
+        record('error',message=str(exc))
+        print('HUTIAN_WAKE: controller stopped: '+str(exc),flush=True)
+        sys.exit(1)

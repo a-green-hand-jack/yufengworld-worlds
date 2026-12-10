@@ -1,0 +1,142 @@
+#!/usr/bin/env python3
+"""Closed-loop pursuit and dynamic-window landing on the oblique-heave barge.
+
+Talks directly to the airspace gateway in lockstep: every iteration reads the
+exact aircraft/barge state, estimates the barge's 2-D velocity online, predicts
+its position a short lead ahead, sends a world-frame velocity command, then
+advances one control horizon.
+"""
+import json, os, subprocess, urllib.request, math, sys, time
+
+DT = 0.05            # requested lockstep horizon (3 control steps @ 50 Hz)
+VMAX = 4.0           # horizontal ground-speed command ceiling (limit 5)
+ALT_TRANSIT = 5.0
+LOG = os.environ.get('FLIGHT_LOG', '/tmp/flight.jsonl')
+
+U = subprocess.check_output(['ht-resource', 'url', 'airspace']).decode().strip().rstrip('/')
+TOK = os.environ['HT_RESOURCE_TOKEN']
+op = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+def call(path, body=None):
+    req = urllib.request.Request(U + path,
+        data=None if body is None else json.dumps(body).encode(),
+        headers={'Authorization': 'Bearer ' + TOK, 'Content-Type': 'application/json'})
+    with op.open(req, timeout=60) as r:
+        return json.loads(r.read())
+
+def status():
+    return call('/member/status')
+
+def command(**kw):
+    return call('/member/command', kw)
+
+def clamp(x, lo, hi):
+    return lo if x < lo else hi if x > hi else x
+
+def regression(hist, t, window=0.7):
+    pts = [p for p in hist if p[0] >= t - window]
+    if len(pts) < 4:
+        return 0.0, 0.0
+    n = len(pts)
+    mt = sum(p[0] for p in pts) / n
+    mn = sum(p[1] for p in pts) / n
+    me = sum(p[2] for p in pts) / n
+    stt = sum((p[0] - mt) ** 2 for p in pts)
+    if stt <= 1e-9:
+        return 0.0, 0.0
+    vn = sum((p[0] - mt) * (p[1] - mn) for p in pts) / stt
+    ve = sum((p[0] - mt) * (p[2] - me) for p in pts) / stt
+    return vn, ve
+
+def main():
+    s = status()
+    a = s['aircraft'][0]
+    t0 = s['step'] * 0.02
+    print(f"START t={t0:.2f} state={a['state']} N={a['north']:.2f} E={a['east']:.2f} H={a['height']:.2f} "
+          f"goal=({a['goal'][0]:.2f},{a['goal'][1]:.2f}) gg={a['goal_ground_m']}", flush=True)
+    hist = []
+    logf = open(LOG, 'w')
+    landed = False
+    last_print = -1.0
+    vema = (0.0, 0.0)
+    for it in range(1200):
+        s = status()
+        if not s.get('aircraft'):
+            print('NO AIRCRAFT', s, flush=True); break
+        a = s['aircraft'][0]
+        step = s['step']
+        t = step * 0.02
+        gN, gE = a['goal']
+        gg = a.get('goal_ground_m') or 0.0
+        N, E, H = a['north'], a['east'], a['height']
+        vN, vE, vU = a['velocity_north'], a['velocity_east'], a['velocity_up']
+        hist.append((t, gN, gE))
+        vgn, vge = regression(hist, t, 0.7)
+        vema = (0.75 * vema[0] + 0.25 * vgn, 0.75 * vema[1] + 0.25 * vge)
+        lead = 0.30
+        pN = gN + vema[0] * lead
+        pE = gE + vema[1] * lead
+        dN, dE = pN - N, pE - E
+        d = math.hypot(dN, dE)
+        clearance = H - gg
+
+        # --- horizontal command -------------------------------------------------
+        if d > 6.0:
+            kp, sp = 1.1, VMAX
+        elif d > 2.0:
+            kp, sp = 1.0, 3.2
+        else:
+            kp, sp = 1.6, max(2.6, math.hypot(vema[0], vema[1]) + 0.8)
+        vNc = vema[0] + kp * dN
+        vEc = vema[1] + kp * dE
+        spd = math.hypot(vNc, vEc)
+        if spd > sp:
+            vNc *= sp / spd; vEc *= sp / spd
+
+        # --- vertical command --------------------------------------------------
+        if clearance > 9.0:
+            vUc = -1.0
+        elif d > 3.0:
+            vUc = clamp(0.8 * (ALT_TRANSIT - H), -1.0, 1.5)
+        elif d > 1.2:
+            vUc = clamp(0.8 * (2.0 - clearance), -0.6, 1.0)
+        elif d > 0.7 or clearance > 1.3:
+            vUc = clamp(0.8 * (0.6 - clearance), -0.55, 0.6)
+        else:
+            # final: gentle descent, keep matching the deck horizontally
+            vUc = -0.35 if clearance > 0.22 else -0.12
+        vUc = clamp(vUc, -1.2, 1.5)
+
+        command(aircraft='A1', action='velocity', north=round(vNc, 4), east=round(vEc, 4),
+                up=round(vUc, 4), seconds=0.5)
+        call('/member/step', {'seconds': DT})
+
+        rec = dict(t=t, step=step, N=N, E=E, H=H, vN=vN, vE=vE, vU=vU,
+                   gN=gN, gE=gE, gg=gg, vgn=vema[0], vge=vema[1],
+                   d=d, clearance=clearance, vNc=vNc, vEc=vEc, vUc=vUc,
+                   state=a['state'], battery=a['battery_percent'])
+        logf.write(json.dumps(rec) + '\n'); logf.flush()
+        if t - last_print >= 0.5:
+            last_print = t
+            print(f"t={t:5.2f} st={step:4d} d={d:5.2f} clr={clearance:5.2f} H={H:5.2f} "
+                  f"pos=({N:5.2f},{E:5.2f}) tgt=({gN:5.2f},{gE:5.2f}) vg=({vema[0]:5.2f},{vema[1]:5.2f}) "
+                  f"cmd=({vNc:5.2f},{vEc:5.2f},{vUc:5.2f}) v=({vN:5.2f},{vE:5.2f},{vU:5.2f}) "
+                  f"st={a['state']} ph={s['phase']}", flush=True)
+        if a['state'] == 'landed' or a.get('arrived'):
+            landed = True
+            print('LANDED', json.dumps(rec), flush=True)
+            break
+        if s.get('phase') not in ('flying', 'running', None):
+            print('PHASE', s.get('phase'), s.get('verdict'), flush=True)
+            break
+        if a['battery_percent'] < 20:
+            print('LOW BATTERY', flush=True); break
+    logf.close()
+    fs = status()
+    print('FINAL', json.dumps({'phase': fs.get('phase'), 'verdict': fs.get('verdict'),
+                               'sim_time': fs.get('sim_time'), 'step': fs.get('step'),
+                               'aircraft': fs.get('aircraft')}, ensure_ascii=False)[:2000], flush=True)
+    print('RESULT', 'LANDED' if landed else 'NOT_LANDED', flush=True)
+
+if __name__ == '__main__':
+    main()

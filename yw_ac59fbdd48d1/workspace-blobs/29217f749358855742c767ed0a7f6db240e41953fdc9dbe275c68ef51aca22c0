@@ -1,0 +1,50 @@
+"""Minimal client for the airspace member API (lockstep flight control)."""
+import json
+import os
+import urllib.request
+
+_URL = None
+
+
+def base():
+    global _URL
+    if _URL is None:
+        _URL = os.environ["HT_AIRSPACE_URL"].rstrip("/")
+    return _URL
+
+
+def _open(path, body=None, raw=False):
+    data = None if body is None else json.dumps(body).encode()
+    req = urllib.request.Request(base() + path, data=data,
+                                 headers={"Authorization": "Bearer " + os.environ["HT_RESOURCE_TOKEN"],
+                                          "Content-Type": "application/json"})
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    with opener.open(req, timeout=60) as r:
+        payload = r.read()
+        if raw:
+            return payload, dict(r.headers)
+    return json.loads(payload), None
+
+
+def status():
+    return _open("/member/status")[0]
+
+
+def brief():
+    return _open("/member/brief")[0]
+
+
+def cmd(**kw):
+    return _open("/member/command", kw)[0]
+
+
+def step(seconds):
+    return _open("/member/step", {"seconds": seconds})[0]
+
+
+def depth():
+    raw, hdr = _open("/member/camera/A1.depth", raw=True)
+    w = int(hdr["X-Depth-Width"])
+    h = int(hdr["X-Depth-Height"])
+    import numpy as np
+    return np.frombuffer(raw, dtype="<f4").reshape(h, w), float(hdr["X-Sim-Time"])

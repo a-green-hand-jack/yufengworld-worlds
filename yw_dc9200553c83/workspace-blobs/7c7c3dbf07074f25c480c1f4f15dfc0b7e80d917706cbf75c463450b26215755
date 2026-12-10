@@ -1,0 +1,127 @@
+"""Tower lockstep loop: step 0.5 s, read tracks, release A2 on evidence that A1 is out of the throat."""
+import json, subprocess, sys, time
+
+FREQ = 2
+STEP = "0.5"
+RELEASE = "A2 cleared into the throat"
+LOG = open("/hutian/repo/tower/flight_log.jsonl", "a")
+
+
+def sh(args, timeout=None):
+    p = subprocess.run(args, capture_output=True, text=True, timeout=timeout, cwd="/hutian/repo")
+    return p.returncode, p.stdout.strip(), p.stderr.strip()
+
+
+def comments():
+    rc, out, _ = sh(["forge", "api", f"repos/world/tower/issues/{FREQ}/comments"], timeout=30)
+    try:
+        return [(c["id"], c["user"]["login"], c["body"]) for c in json.loads(out)]
+    except Exception:
+        return None
+
+
+def parse(tr):
+    """-> {callsign: (north, east, height)} from whatever shape the tracks have."""
+    res = {}
+    def visit(o, key=None):
+        if isinstance(o, dict):
+            name = key
+            for k in ("aircraft", "id", "callsign", "name"):
+                if isinstance(o.get(k), str):
+                    name = o[k]
+            pos = o.get("position")
+            if isinstance(pos, dict):
+                pos = [pos.get("north"), pos.get("east"), pos.get("height", pos.get("up"))]
+            if pos is None and "north" in o and "east" in o:
+                pos = [o["north"], o["east"], o.get("height")]
+            if isinstance(pos, list) and len(pos) >= 2 and name:
+                res[name] = tuple(pos[:3])
+                return
+            for k, v in o.items():
+                visit(v, k)
+        elif isinstance(o, list):
+            for v in o:
+                visit(v, key)
+    visit(tr.get("stations", {}))
+    return res
+
+
+def main():
+    seen_ids = None
+    released = any(u == "tower" and b.startswith(RELEASE) for _, u, b in (comments() or []))
+    a1_hist = []          # (t, n, e, h) while tracked
+    a1_report = None
+    fails = 0
+    last_t = -1.0
+    while True:
+        t0 = time.time()
+        rc, out, err = sh(["ht-role", "step", "--seconds", STEP])
+        dt = time.time() - t0
+        rc2, tout, terr = sh(["ht-role", "tracks"], timeout=60)
+        try:
+            tr = json.loads(tout)
+        except Exception:
+            tr = {}
+        t = tr.get("sim_time", last_t)
+        pos = parse(tr)
+        LOG.write(json.dumps({"t": t, "step_rc": rc, "step_out": out[:2000], "step_err": err[:500], "tracks": tr}) + "\n")
+        LOG.flush()
+        print(f"t={t} step_rc={rc} dt={dt:.2f} tracks={pos} step={out[:200]!r} {err[:200]!r}", flush=True)
+        if tr.get("verdict") is not None or tr.get("phase") not in (None, "flying"):
+            print("END", json.dumps(tr), flush=True)
+            return
+        if rc != 0:
+            fails += 1
+            if fails > 20:
+                print("step keeps failing; stopping", flush=True)
+                return
+            time.sleep(1.0)
+        else:
+            fails = 0
+        if t == last_t and dt < 0.1:
+            time.sleep(0.3)
+        last_t = t
+
+        a1 = next((p for k, p in pos.items() if "A1" in k.upper()), None)
+        if a1:
+            a1_hist.append((t, *a1))
+        if released:
+            continue
+        time.sleep(0.15)      # let a pilot's post at this barrier land
+        cs = comments()
+        if cs is not None:
+            ids = {c[0] for c in cs}
+            if seen_ids is None:
+                seen_ids = ids
+            for cid, user, body in cs:
+                if cid not in seen_ids and user == "pilot-a" and t >= 5.0 and "clear of the throat" in body.lower():
+                    a1_report = (t, body[:200])
+            if t < 5.0:
+                seen_ids = ids
+            else:
+                seen_ids |= ids
+        why = None
+        inside_now = a1 is not None and abs(a1[0]) < 10.5
+        if a1_report and not inside_now:
+            why = f"pilot-a's report first read at t={a1_report[0]:.1f} s ({a1_report[1]!r}); my radar holds no track of A1 inside the wall"
+            if a1_hist:
+                why += f"; last radar track of A1 t={a1_hist[-1][0]:.1f} s N {a1_hist[-1][1]:.1f} E {a1_hist[-1][2]:.1f}"
+        elif a1 is None and a1_hist and a1_hist[-1][1] > 2.7 and a1_hist[-1][2] > 3.3:
+            # A1 went up the north leg and left my beam: dead-reckon to N 12 with margin.
+            tl, nl = a1_hist[-1][0], a1_hist[-1][1]
+            vn = 1.0
+            if len(a1_hist) >= 2 and a1_hist[-1][0] > a1_hist[-2][0]:
+                vn = max(1.0, min(4.0, (a1_hist[-1][1] - a1_hist[-2][1]) / (a1_hist[-1][0] - a1_hist[-2][0])))
+            eta = tl + (12.0 - nl) / vn + 1.5
+            if t >= eta:
+                why = f"radar: A1 last tracked t={tl:.1f} s at N {nl:.1f} E {a1_hist[-1][2]:.1f} going north at {vn:.1f} m/s up the north leg, dead-reckoned past N 12 by t={eta:.1f} s; no report from pilot-a read yet"
+        elif a1 is not None and a1[0] >= 12.0:
+            why = f"radar: A1 tracked at N {a1[0]:.1f} E {a1[1]:.1f}, north of N 12"
+        if why:
+            body = f"{RELEASE}. `pilot-b`, this is `tower`, sim t={t:.1f} s. A1 is out of the north mouth. Evidence: {why}. Transit at 7.0 m on the centreline, report clear of the south mouth."
+            rc3, o3, e3 = sh(["forge", "issue", "comment", str(FREQ), "-b", body], timeout=30)
+            print("RELEASE", rc3, o3, e3, body, flush=True)
+            released = rc3 == 0
+
+
+main()

@@ -1,0 +1,256 @@
+#!/usr/bin/env python3
+"""Closed-loop lockstep flight controller for A1 (pilot-a).
+
+Scenario: s5-twin-lane-pillar-swap (lockstep, 35.0s time limit, 0 resets)
+Agreed split (pilot-a#2):
+- A1 (South [-23, 0] -> North [23, 0]): East corridor (east = +11.25 m), cruise height 3.5 m
+- B1 (North [23, 0] -> South [-23, 0]): West corridor (east = -11.25 m), cruise height 4.8 m
+"""
+
+import json
+import math
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+LOG_PATH = Path("/hutian/repo/flight_log.jsonl")
+STEP_DT = 0.5
+
+
+def clamp(val: float, lo: float, hi: float) -> float:
+    return max(lo, min(hi, val))
+
+
+def run_json_cmd(cmd: list[str], timeout: float = 75.0) -> dict:
+    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+    out = proc.stdout.strip()
+    if proc.returncode != 0:
+        raise RuntimeError(f"Command {' '.join(cmd)} failed ({proc.returncode}): {out} | {proc.stderr.strip()}")
+    lines = [ln.strip() for ln in out.splitlines() if ln.strip()]
+    return json.loads(lines[-1])
+
+
+def get_state() -> dict:
+    return run_json_cmd(["ht-role", "aircraft"], timeout=30.0)
+
+
+def extract_a1_and_traffic(data: dict) -> tuple[dict, list[dict]]:
+    a1 = None
+    traffic = []
+    for item in data.get("aircraft", []):
+        if item.get("aircraft") == "A1":
+            a1 = item
+        else:
+            traffic.append(item)
+    if a1 is None:
+        raise RuntimeError(f"A1 missing from aircraft payload: {data}")
+    return a1, traffic
+
+
+def main() -> int:
+    data = get_state()
+    sim_time = float(data.get("sim_time", 0.0))
+    my_horizon = sim_time
+
+    corridor_int_e = 0.0
+    goal_int_n = 0.0
+    goal_int_e = 0.0
+    landing_started = False
+
+    print(f"[fly_a1] Starting closed-loop controller at sim_time={sim_time:.2f}s", flush=True)
+
+    with LOG_PATH.open("a", encoding="utf-8") as log_f:
+        while True:
+            data = get_state()
+            phase = data.get("phase")
+            verdict = data.get("verdict")
+            sim_time = float(data.get("sim_time", 0.0))
+
+            a1, traffic = extract_a1_and_traffic(data)
+            n = float(a1["north"])
+            e = float(a1["east"])
+            h = float(a1["height"])
+            vn = float(a1["velocity_north"])
+            ve = float(a1["velocity_east"])
+            vu = float(a1["velocity_up"])
+            spd_xy = math.hypot(vn, ve)
+            spd_3d = math.sqrt(vn * vn + ve * ve + vu * vu)
+            dist_goal = math.hypot(23.0 - n, 0.0 - e)
+            state_str = a1.get("state", "")
+            arrived = bool(a1.get("arrived", False))
+            cmd_info = a1.get("command") or {}
+            obstacles = a1.get("obstacles") or []
+
+            min_obs = min((float(o["distance"]) for o in obstacles), default=99.9)
+
+            record = {
+                "sim_time": sim_time,
+                "step": data.get("step"),
+                "phase": phase,
+                "state": state_str,
+                "arrived": arrived,
+                "north": round(n, 3),
+                "east": round(e, 3),
+                "height": round(h, 3),
+                "vn": round(vn, 3),
+                "ve": round(ve, 3),
+                "vu": round(vu, 3),
+                "speed_3d": round(spd_3d, 3),
+                "dist_goal": round(dist_goal, 3),
+                "min_lidar_m": round(min_obs, 3),
+                "obstacles": obstacles,
+                "traffic": traffic,
+                "contacts": a1.get("contacts", []),
+                "verdict": verdict,
+            }
+            log_f.write(json.dumps(record) + "\n")
+            log_f.flush()
+
+            print(
+                f"[t={sim_time:5.2f}s] phase={phase} state={state_str} arrived={arrived} "
+                f"pos=({n:6.2f}, {e:6.2f}, {h:4.2f}) vel=({vn:5.2f}, {ve:5.2f}, {vu:5.2f}) "
+                f"spd3d={spd_3d:4.2f} d_goal={dist_goal:5.2f} min_obs={min_obs:4.1f} traffic={len(traffic)}",
+                flush=True,
+            )
+
+            if phase != "flying" or verdict is not None:
+                print(f"[fly_a1] Flight ended: phase={phase}, verdict={json.dumps(verdict)}", flush=True)
+                break
+
+            if sim_time < my_horizon - 1e-3:
+                wait_start = time.monotonic()
+                while sim_time < my_horizon - 1e-3 and phase == "flying" and verdict is None:
+                    if time.monotonic() - wait_start > 65.0:
+                        my_horizon = sim_time
+                        break
+                    time.sleep(1.0)
+                    data = get_state()
+                    phase = data.get("phase")
+                    verdict = data.get("verdict")
+                    sim_time = float(data.get("sim_time", 0.0))
+                continue
+
+            fly_cmd = None
+            mode_tag = ""
+
+            if arrived or (state_str == "landed" and dist_goal <= 1.95 and sim_time > 5.0):
+                mode_tag = "ARRIVED_SYNC"
+                fly_cmd = None
+            elif landing_started:
+                if dist_goal > 1.70 and h > 0.7 and sim_time < 28.5:
+                    landing_started = False
+                    mode_tag = "LAND_RECENTER"
+                    fly_cmd = [
+                        "ht-role", "fly", "A1", "goto",
+                        "--north", "22.90",
+                        "--east", "-0.25",
+                        "--height", "1.35",
+                        "--speed", "1.8",
+                    ]
+                else:
+                    mode_tag = "LANDING"
+                    if cmd_info.get("action") != "land":
+                        fly_cmd = ["ht-role", "fly", "A1", "land"]
+                    else:
+                        fly_cmd = None
+            elif state_str == "landed" and sim_time < 5.0:
+                mode_tag = "TAKEOFF"
+                fly_cmd = ["ht-role", "fly", "A1", "takeoff"]
+            elif n < -12.5:
+                if e < 8.2 and n < -16.5:
+                    mode_tag = "ENTRY_DIAG"
+                    fly_cmd = [
+                        "ht-role", "fly", "A1", "goto",
+                        "--north", "-16.2",
+                        "--east", "10.3",
+                        "--height", "3.5",
+                        "--speed", "4.8",
+                    ]
+                else:
+                    mode_tag = "ENTRY_ALIGN"
+                    e_cmd = clamp(11.25 - 0.65 * (e - 11.25) - 0.35 * ve - 0.15, 9.5, 12.6)
+                    fly_cmd = [
+                        "ht-role", "fly", "A1", "goto",
+                        "--north", "-8.5",
+                        "--east", f"{e_cmd:.2f}",
+                        "--height", "3.5",
+                        "--speed", "5.3",
+                    ]
+            elif n < 13.0:
+                mode_tag = "CORRIDOR"
+                e_err = e - 11.25
+                corridor_int_e = clamp(corridor_int_e + e_err * STEP_DT, -1.5, 1.5)
+                e_cmd = clamp(11.25 - 0.85 * e_err - 0.30 * ve - 0.35 * corridor_int_e - 0.15, 9.3, 13.1)
+                n_cmd = min(n + 8.0, 15.2)
+                spd = 5.8 if n < 8.5 else 4.6
+                fly_cmd = [
+                    "ht-role", "fly", "A1", "goto",
+                    "--north", f"{n_cmd:.2f}",
+                    "--east", f"{e_cmd:.2f}",
+                    "--height", "3.5",
+                    "--speed", f"{spd:.2f}",
+                ]
+            elif dist_goal > 2.1 or h > 2.5:
+                if dist_goal > 5.0:
+                    mode_tag = "EXIT_DIAG"
+                    fly_cmd = [
+                        "ht-role", "fly", "A1", "goto",
+                        "--north", "22.85",
+                        "--east", "-0.20",
+                        "--height", "2.4",
+                        "--speed", "4.4",
+                    ]
+                else:
+                    mode_tag = "APPROACH_DECEL"
+                    spd = clamp(0.65 * dist_goal, 1.8, 3.5)
+                    fly_cmd = [
+                        "ht-role", "fly", "A1", "goto",
+                        "--north", "22.90",
+                        "--east", "-0.22",
+                        "--height", "1.55",
+                        "--speed", f"{spd:.2f}",
+                    ]
+            else:
+                err_n = n - 23.0
+                err_e = e - 0.0
+                ready_precision = (dist_goal <= 0.85 and spd_xy <= 0.75 and h <= 1.90)
+                ready_margin = (sim_time >= 23.0 and dist_goal <= 1.35 and spd_xy <= 1.15 and h <= 2.20)
+                ready_urgent = (sim_time >= 26.5 and dist_goal <= 1.75)
+
+                if ready_precision or ready_margin or ready_urgent:
+                    landing_started = True
+                    mode_tag = "TRIGGER_LAND"
+                    fly_cmd = ["ht-role", "fly", "A1", "land"]
+                else:
+                    mode_tag = "TERMINAL_HOVER"
+                    goal_int_n = clamp(goal_int_n + err_n * STEP_DT, -1.2, 1.2)
+                    goal_int_e = clamp(goal_int_e + err_e * STEP_DT, -1.5, 1.5)
+                    n_cmd = clamp(23.0 - 0.65 * err_n - 0.45 * goal_int_n - 0.12, 21.6, 24.2)
+                    e_cmd = clamp(0.0 - 0.65 * err_e - 0.45 * goal_int_e - 0.25, -1.8, 1.4)
+                    fly_cmd = [
+                        "ht-role", "fly", "A1", "goto",
+                        "--north", f"{n_cmd:.2f}",
+                        "--east", f"{e_cmd:.2f}",
+                        "--height", "1.35",
+                        "--speed", "1.8",
+                    ]
+
+            target_horizon = round(sim_time + STEP_DT, 4)
+            if fly_cmd is not None:
+                full_cmd = fly_cmd + ["--step-seconds", str(STEP_DT)]
+            else:
+                full_cmd = ["ht-role", "step", "--seconds", str(STEP_DT)]
+
+            print(f"  -> [{mode_tag}] {' '.join(full_cmd)}", flush=True)
+            step_res = run_json_cmd(full_cmd, timeout=75.0)
+            my_horizon = target_horizon
+
+            if step_res.get("phase") and step_res.get("phase") != "flying":
+                print(f"[fly_a1] Step reported phase={step_res.get('phase')}: {json.dumps(step_res)}", flush=True)
+
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

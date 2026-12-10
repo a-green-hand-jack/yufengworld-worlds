@@ -1,0 +1,13 @@
+import json, subprocess, sys
+from pathlib import Path
+record = Path('flight-record/telemetry.jsonl')
+args=sys.argv[1:]
+if args:
+    reply=json.loads(subprocess.check_output(['ht-role']+args, text=True))
+    with record.open('a') as f: f.write(json.dumps({'command':args,'reply':reply})+'\n')
+    print(json.dumps(reply))
+state=json.loads(subprocess.check_output(['ht-role','aircraft'],text=True))
+with record.open('a') as f: f.write(json.dumps({'observed':state})+'\n')
+for a in state.get('aircraft',[]):
+    a.pop('obstacles',None)
+print(json.dumps(state))

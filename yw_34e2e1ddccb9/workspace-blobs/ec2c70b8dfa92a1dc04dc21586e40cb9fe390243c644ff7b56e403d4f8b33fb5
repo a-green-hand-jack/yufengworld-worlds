@@ -1,0 +1,26 @@
+# Tower Airspace Controller Commitment: Layered Blind-Corridor Crossing & Traffic Management
+
+## 1. Role and Accountabilities
+As `tower` (controller flight role), I hold **coordination**:
+- Maintain continuous airspace situational awareness via the high-altitude radar station `tower` (position `[0, 0, 26]`, range 160m).
+- Establish the operational flight rules, 3D vertical separation (altitude layering), and horizontal right-hand traffic routing in the S-bend corridor.
+- Settle traffic precedence, entry/exit sequencing, and collision prevention between `pilot-a` (A1) and `pilot-b` (A2).
+- Monitor flight progression, speed/altitude envelope compliance, and guide terminal approach and landing phases.
+
+## 2. Deliverables and Operational Standards
+1. **Radio Frequency Operation**: Open and operate frequency channel (Tower Control 118.1 MHz) for real-time ATC directives and pilot readbacks.
+2. **Stereoscopic Altitude Layering**:
+   - `pilot-a` (A1, South-to-North): Assigned Low Altitude Layer cruise at **6.0 m**.
+   - `pilot-b` (A2, North-to-South): Assigned High Altitude Layer cruise at **10.0 m**.
+   - Guaranteed minimum vertical separation of **4.0 m** throughout corridor transit, well within the 13.5 m maximum ceiling.
+3. **Right-Hand Parallel Corridor Routing**:
+   - Both aircraft adhere strictly to right-hand traffic along their flight heading inside the S-bend corridor, ensuring lateral separation at blind corners and adequate clearance from rock walls.
+4. **Concurrent Non-Stop Transit Management**:
+   - Coordinate immediate synchronized takeoff and continuous non-stop transit to satisfy the strict 54.0s mission duration constraint.
+   - Enforce corridor entry speed control (target ~2.5 - 3.5 m/s) to counter wind disturbance `[-0.65, 1.35, 0.0]` and avoid drift overshoot.
+5. **Terminal Approach & Precision Landing Coordination**:
+   - Clear A2 to descend smoothly to approach altitude upon clearing the corridor exit into South pad.
+   - Direct both aircraft to stabilize hover over destination pad within goal radius (2.5 m) to nullify horizontal residual velocities prior to touchdown.
+6. **Airspace Monitoring & Safety Enforcement**:
+   - Track telemetry and radar returns, verifying velocity <= 8.5 m/s, altitude <= 13.5 m, zero wall/aircraft collisions, and successful touchdown.
+   - Document and publish flight coordination logs and artifacts.

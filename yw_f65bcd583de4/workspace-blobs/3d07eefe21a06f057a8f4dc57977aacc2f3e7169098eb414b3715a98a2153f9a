@@ -1,0 +1,229 @@
+#!/usr/bin/env python3
+"""
+Closed-loop tracking and landing controller for quadrotor A1 on a drifting barge.
+World: yufengworld (s3-gentle-drifting-barge)
+Clock: lockstep
+"""
+
+import json
+import math
+import sys
+import time
+from yufengworld import role_cli
+
+
+def get_status():
+    data, _ = role_cli._ask('/member/status')
+    return json.loads(data)
+
+
+def send_command(body):
+    data, _ = role_cli._ask('/member/command', body)
+    return json.loads(data)
+
+
+def step_sim(seconds=0.1):
+    data, _ = role_cli._ask('/member/step', {'seconds': seconds})
+    return json.loads(data)
+
+
+class BargeEstimator:
+    def __init__(self, init_pos, init_vel=(0.50, 0.0), alpha=0.5, beta=0.2):
+        self.p_N = float(init_pos[0])
+        self.p_E = float(init_pos[1])
+        self.v_N = float(init_vel[0])
+        self.v_E = float(init_vel[1])
+        self.alpha = alpha
+        self.beta = beta
+        self.last_time = None
+
+    def update(self, meas_pos, current_time):
+        if self.last_time is None:
+            self.last_time = current_time
+            self.p_N = float(meas_pos[0])
+            self.p_E = float(meas_pos[1])
+            return self.p_N, self.p_E, self.v_N, self.v_E
+
+        dt = max(1e-3, current_time - self.last_time)
+        self.last_time = current_time
+
+        # Predict
+        pred_p_N = self.p_N + self.v_N * dt
+        pred_p_E = self.p_E + self.v_E * dt
+
+        # Residual
+        res_N = float(meas_pos[0]) - pred_p_N
+        res_E = float(meas_pos[1]) - pred_p_E
+
+        # Update
+        self.p_N = pred_p_N + self.alpha * res_N
+        self.p_E = pred_p_E + self.alpha * res_E
+        self.v_N = self.v_N + (self.beta * res_N / dt)
+        self.v_E = self.v_E + (self.beta * res_E / dt)
+
+        return self.p_N, self.p_E, self.v_N, self.v_E
+
+
+def run_flight():
+    print("=== Starting Closed-Loop Intercept and Landing Controller ===")
+    status = get_status()
+    a1 = status['aircraft'][0]
+    sim_time = status['sim_time']
+    print(f"Initial state at t={sim_time:.2f}s: pos=({a1['north']:.2f}, {a1['east']:.2f}, {a1['height']:.2f}), goal={a1['goal']}")
+
+    estimator = BargeEstimator(init_pos=a1['goal'], init_vel=(0.50, 0.0))
+    flight_log = []
+
+    land_triggered = False
+    max_steps = 1000
+    step_idx = 0
+    DT = 0.1  # Control loop interval in simulation seconds
+
+    while step_idx < max_steps:
+        step_idx += 1
+        a1 = status['aircraft'][0]
+        sim_time = status['sim_time']
+        phase = status.get('phase', 'unknown')
+        verdict = status.get('verdict')
+
+        d_N = a1['north']
+        d_E = a1['east']
+        d_H = a1['height']
+        agl = a1.get('agl_m', d_H)
+        v_N = a1['velocity_north']
+        v_E = a1['velocity_east']
+        v_Up = a1['velocity_up']
+        drone_speed = math.sqrt(v_N**2 + v_E**2 + v_Up**2)
+        arrived = a1.get('arrived', False)
+
+        # Update target state estimate
+        raw_goal = a1['goal']
+        est_pN, est_pE, est_vN, est_vE = estimator.update(raw_goal, sim_time)
+
+        # Relative geometry
+        rel_N = est_pN - d_N
+        rel_E = est_pE - d_E
+        dist_xy = math.sqrt(rel_N**2 + rel_E**2)
+        rel_vN = v_N - est_vN
+        rel_vE = v_E - est_vE
+        rel_speed_xy = math.sqrt(rel_vN**2 + rel_vE**2)
+
+        record = {
+            'sim_time': sim_time,
+            'drone_pos': [d_N, d_E, d_H],
+            'drone_vel': [v_N, v_E, v_Up],
+            'drone_speed': drone_speed,
+            'barge_raw': raw_goal,
+            'barge_est': [est_pN, est_pE, est_vN, est_vE],
+            'dist_xy': dist_xy,
+            'arrived': arrived,
+            'state': a1['state'],
+            'phase': phase,
+            'verdict': verdict
+        }
+        flight_log.append(record)
+
+        if step_idx % 10 == 0 or land_triggered:
+            print(f"[t={sim_time:5.2f}s] Drone: ({d_N:5.2f}, {d_E:5.2f}, {d_H:5.2f}) | Spd: {drone_speed:4.2f} m/s | "
+                  f"Barge Est: ({est_pN:5.2f}, {est_pE:5.2f}) | Dist: {dist_xy:5.2f}m | State: {a1['state']} | Arrived: {arrived}")
+
+        # Termination checks
+        if phase == 'ended' or verdict is not None:
+            print(f"*** Flight ended with verdict: {verdict} at sim_time {sim_time:.2f}s ***")
+            break
+
+        if arrived:
+            print(f"*** Target arrived flag achieved at sim_time {sim_time:.2f}s! ***")
+            # Step a few more times to settle on deck
+            for _ in range(10):
+                step_res = step_sim(0.1)
+                st = get_status()
+                if st.get('verdict') is not None or st.get('phase') == 'ended':
+                    break
+            break
+
+        # Check if landing conditions are met
+        # Conditions:
+        # 1. Horizontal distance well within judgement radius (goal_radius_m is 2.8m, threshold < 0.9m)
+        # 2. Altitude lowered near deck (< 0.9m)
+        # 3. Relative horizontal speed moderate (< 1.2 m/s)
+        if not land_triggered:
+            if dist_xy < 0.85 and d_H < 0.90 and rel_speed_xy < 1.2:
+                print(f"\n>>> [LAND TRIGGERED at t={sim_time:.2f}s] dist_xy={dist_xy:.2f}m, height={d_H:.2f}m, rel_spd={rel_speed_xy:.2f}m/s <<<")
+                land_cmd = {
+                    'aircraft': 'A1',
+                    'action': 'land',
+                    'step_seconds': DT
+                }
+                res = send_command(land_cmd)
+                land_triggered = True
+                status = get_status()
+                continue
+
+        if land_triggered:
+            # Drone is descending in land mode, advance simulation until landed/arrived
+            res = step_sim(DT)
+            status = get_status()
+            continue
+
+        # Closed-loop Guidance Calculation
+        # Lead along barge drift direction (barge drifts North at ~0.5 m/s)
+        lead_N = 0.25
+
+        if dist_xy > 12.0:
+            # Long range intercept: maximum allowed cruise speed
+            tau = min(3.0, dist_xy / 3.8)
+            cmd_N = est_pN + est_vN * tau
+            cmd_E = est_pE + est_vE * tau
+            cmd_H = 3.5
+            cmd_spd = 3.8
+        elif dist_xy > 4.0:
+            # Mid range: smooth deceleration and altitude reduction
+            frac = (dist_xy - 4.0) / 8.0
+            cmd_N = est_pN + est_vN * 1.0
+            cmd_E = est_pE + est_vE * 1.0
+            cmd_H = 1.0 + 2.5 * frac   # 1.0m to 3.5m
+            cmd_spd = 1.8 + 2.0 * frac # 1.8 m/s to 3.8 m/s
+        elif dist_xy > 1.2:
+            # Close range: low altitude alignment
+            frac = (dist_xy - 1.2) / 2.8
+            cmd_N = est_pN + lead_N
+            cmd_E = est_pE
+            cmd_H = 0.65 + 0.35 * frac # 0.65m to 1.0m
+            cmd_spd = 1.0 + 0.8 * frac # 1.0 m/s to 1.8 m/s
+        else:
+            # Fine alignment directly above barge deck
+            cmd_N = est_pN + lead_N
+            cmd_E = est_pE
+            cmd_H = 0.60
+            cmd_spd = 0.8
+
+        goto_cmd = {
+            'aircraft': 'A1',
+            'action': 'goto',
+            'north': cmd_N,
+            'east': cmd_E,
+            'height': cmd_H,
+            'speed': cmd_spd,
+            'step_seconds': DT
+        }
+        res = send_command(goto_cmd)
+        status = get_status()
+
+    final_status = get_status()
+    a1_final = final_status['aircraft'][0]
+    print("\n=== Flight Execution Complete ===")
+    print(f"Final Sim Time: {final_status['sim_time']:.2f}s")
+    print(f"Final State: {a1_final['state']}, Arrived: {a1_final.get('arrived')}")
+    print(f"Final Position: ({a1_final['north']:.2f}, {a1_final['east']:.2f}, {a1_final['height']:.2f})")
+    print(f"Final Distance to Goal: {a1_final.get('distance_to_goal')}")
+    print(f"Phase: {final_status.get('phase')}, Verdict: {final_status.get('verdict')}")
+
+    # Save log
+    with open('/hutian/repo/flight_log.json', 'w') as f:
+        json.dump({'status': final_status, 'log': flight_log}, f, indent=2)
+    print("Flight log saved to /hutian/repo/flight_log.json")
+
+
+if __name__ == '__main__':
+    run_flight()

@@ -1,0 +1,247 @@
+import urllib.request
+import json
+import os
+import sys
+import time
+import numpy as np
+
+# API Setup
+BASE_URL = 'http://172.17.0.1:41145/r/airspace'
+TOKEN = os.environ.get('HT_RESOURCE_TOKEN', '')
+
+def ask(path, body=None):
+    data = None if body is None else json.dumps(body).encode()
+    req = urllib.request.Request(
+        f'{BASE_URL}{path}',
+        data=data,
+        headers={'Authorization': f'Bearer {TOKEN}', 'Content-Type': 'application/json'}
+    )
+    with urllib.request.urlopen(req) as resp:
+        return json.loads(resp.read())
+
+def S(u):
+    u = np.clip(u, 0.0, 1.0)
+    return 10.0 * u**3 - 15.0 * u**4 + 6.0 * u**5
+
+def dS(u):
+    if u <= 0.0 or u >= 1.0:
+        return 0.0
+    return 30.0 * u**2 - 60.0 * u**3 + 30.0 * u**4
+
+# Trajectory segments in (N_start, N_end, E_start, E_end)
+SEGMENTS = [
+    (2.8, 7.5, 0.1, 4.45),      # Transition to Gap 1
+    (7.5, 10.5, 4.45, 4.45),     # Straight through Gap 1 (baffle: 8.2..9.8)
+    (10.5, 16.5, 4.45, -3.65),   # Transition to Gap 2
+    (16.5, 19.5, -3.65, -3.65),  # Straight through Gap 2 (baffle: 17.2..18.8)
+    (19.5, 25.5, -3.65, 3.40),   # Transition to Gap 3
+    (25.5, 28.5, 3.40, 3.40),    # Straight through Gap 3 (baffle: 26.2..27.8)
+    (28.5, 34.5, 3.40, -4.50),   # Transition to Gap 4
+    (34.5, 37.5, -4.50, -4.50),  # Straight through Gap 4 (baffle: 35.2..36.8)
+    (37.5, 42.5, -4.50, 0.0),    # Transition to Goal
+    (42.5, 44.0, 0.0, 0.0)       # Straight to Goal (goal: 44.0, 0.0)
+]
+
+def get_target(n):
+    if n <= 2.8:
+        return 0.1, 0.0
+    for n0, n1, e0, e1 in SEGMENTS:
+        if n <= n1:
+            u = (n - n0) / (n1 - n0)
+            e = e0 + (e1 - e0) * S(u)
+            de_dn = (e1 - e0) * dS(u) / (n1 - n0)
+            return e, de_dn
+    return 0.0, 0.0
+
+def run_mission():
+    print("=== Starting Autonomous Flight Mission ===")
+    brief = ask('/member/brief')
+    print("Flight Rules:", brief.get('rules'))
+    print("Wind Vector:", brief.get('wind'))
+    
+    dt = 0.05
+    int_e = 0.0
+    kp_e, ki_e, kd_e = 2.0, 0.6, 0.4
+    kp_h, kd_h = 2.0, 0.4
+    
+    logs = []
+    t_start_wall = time.time()
+    
+    # Check initial status
+    s = ask('/member/status')
+    a = s['aircraft'][0]
+    print(f"Initial: t={s['sim_time']:.2f}s, pos=({a['north']:.2f}, {a['east']:.2f}, {a['height']:.2f}), state={a['state']}")
+    
+    mode = 'cruise'
+    stable_counter = 0
+    descent_h = 2.0
+    
+    while True:
+        s = ask('/member/status')
+        a = s['aircraft'][0]
+        pN, pE, pH = a['north'], a['east'], a['height']
+        vN, vE, vH = a['velocity_north'], a['velocity_east'], a['velocity_up']
+        sim_time = s['sim_time']
+        contacts = a.get('contacts', [])
+        arrived = a.get('arrived', False)
+        state = a.get('state', '')
+        
+        logs.append({
+            'time': sim_time,
+            'pos': [pN, pE, pH],
+            'vel': [vN, vE, vH],
+            'state': state,
+            'contacts': len(contacts),
+            'mode': mode
+        })
+        
+        if len(contacts) > 0:
+            print(f"WARNING: Contacts detected at t={sim_time:.2f}s! Contacts: {contacts}")
+            
+        if arrived or state == 'landed' and pN >= 42.0:
+            print(f"Touchdown confirmed at t={sim_time:.2f}s! Arrived={arrived}, State={state}")
+            break
+            
+        if sim_time >= 60.0:
+            print("Approaching time limit (60s), initiating landing immediately.")
+            mode = 'land'
+            
+        if mode == 'cruise':
+            if pN >= 43.6:
+                print(f"Reached goal threshold at t={sim_time:.2f}s (N={pN:.2f}, E={pE:.2f}). Entering terminal braking.")
+                mode = 'brake'
+            else:
+                tE, de_dn = get_target(pN)
+                v_cruise = 1.8
+                if pN > 41.5:
+                    v_cruise = max(0.4, 1.8 * (44.0 - pN) / 2.5)
+                    
+                v_limit = 2.8
+                vt_N = min(v_cruise, v_limit / np.sqrt(1.0 + de_dn**2))
+                vt_E = vt_N * de_dn
+                
+                err_E = tE - pE
+                int_e = np.clip(int_e + err_E * dt, -3.0, 3.0)
+                
+                cmd_E = vt_E + kp_e * err_E + ki_e * int_e - kd_e * (vE - vt_E)
+                cmd_N = vt_N - 0.3 * (vN - vt_N)
+                cmd_H = kp_h * (2.0 - pH) - kd_h * vH
+                
+                cmd_E = np.clip(cmd_E, -3.5, 3.5)
+                cmd_N = np.clip(cmd_N, 0.0, 3.0)
+                cmd_H = np.clip(cmd_H, -1.0, 1.0)
+                
+                ask('/member/command', {
+                    'aircraft': 'A1', 'action': 'velocity',
+                    'north': float(cmd_N), 'east': float(cmd_E), 'up': float(cmd_H),
+                    'seconds': 0.5, 'step_seconds': dt
+                })
+                
+                if len(logs) % 20 == 0:
+                    print(f"t={sim_time:5.2f}s | N={pN:5.2f} E={pE:5.2f} H={pH:4.2f} | target_E={tE:5.2f} err_E={err_E:5.2f} | vN={vN:4.2f} vE={vE:4.2f}")
+                    
+        elif mode == 'brake':
+            err_N = 44.0 - pN
+            err_E = 0.0 - pE
+            int_e = np.clip(int_e + err_E * dt, -3.0, 3.0)
+            
+            cmd_N = 1.5 * err_N - 1.0 * vN
+            cmd_E = 1.5 * err_E + 0.8 * int_e - 1.0 * vE
+            cmd_H = kp_h * (2.0 - pH) - kd_h * vH
+            
+            cmd_N = np.clip(cmd_N, -1.5, 1.5)
+            cmd_E = np.clip(cmd_E, -1.5, 1.5)
+            cmd_H = np.clip(cmd_H, -0.8, 0.8)
+            
+            ask('/member/command', {
+                'aircraft': 'A1', 'action': 'velocity',
+                'north': float(cmd_N), 'east': float(cmd_E), 'up': float(cmd_H),
+                'seconds': 0.5, 'step_seconds': dt
+            })
+            
+            h_err = np.hypot(err_N, err_E)
+            h_vel = np.hypot(vN, vE)
+            
+            if h_err < 0.25 and h_vel < 0.20:
+                stable_counter += 1
+                if stable_counter >= 15: # 0.75s of stable hover
+                    print(f"Position stabilized over goal at t={sim_time:.2f}s (err={h_err:.2f}m, vel={h_vel:.2f}m/s). Entering controlled descent.")
+                    mode = 'descend'
+            else:
+                stable_counter = max(0, stable_counter - 1)
+                
+            if len(logs) % 10 == 0:
+                print(f"t={sim_time:5.2f}s [BRAKE] | err_N={err_N:5.2f} err_E={err_E:5.2f} | vel_N={vN:4.2f} vel_E={vE:4.2f}")
+                
+        elif mode == 'descend':
+            err_N = 44.0 - pN
+            err_E = 0.0 - pE
+            int_e = np.clip(int_e + err_E * dt, -3.0, 3.0)
+            
+            descent_h = max(0.45, descent_h - 0.4 * dt)
+            
+            cmd_N = 1.5 * err_N - 1.0 * vN
+            cmd_E = 1.5 * err_E + 0.8 * int_e - 1.0 * vE
+            cmd_H = kp_h * (descent_h - pH) - kd_h * vH
+            
+            cmd_N = np.clip(cmd_N, -1.0, 1.0)
+            cmd_E = np.clip(cmd_E, -1.0, 1.0)
+            cmd_H = np.clip(cmd_H, -0.6, 0.2)
+            
+            ask('/member/command', {
+                'aircraft': 'A1', 'action': 'velocity',
+                'north': float(cmd_N), 'east': float(cmd_E), 'up': float(cmd_H),
+                'seconds': 0.5, 'step_seconds': dt
+            })
+            
+            if pH <= 0.50 and abs(vH) < 0.4:
+                print(f"Descent height reached at t={sim_time:.2f}s (H={pH:.2f}m). Commanding final land.")
+                mode = 'land'
+                
+            if len(logs) % 10 == 0:
+                print(f"t={sim_time:5.2f}s [DESCEND] | H={pH:4.2f} (target={descent_h:4.2f}) | err_N={err_N:5.2f} err_E={err_E:5.2f}")
+                
+        elif mode == 'land':
+            print("Sending land command...")
+            ask('/member/command', {'aircraft': 'A1', 'action': 'land'})
+            # Step in lockstep until touchdown
+            for _ in range(50):
+                step_res = ask('/member/step', {'seconds': 0.1})
+                st = ask('/member/status')
+                ac = st['aircraft'][0]
+                logs.append({
+                    'time': st['sim_time'],
+                    'pos': [ac['north'], ac['east'], ac['height']],
+                    'vel': [ac['velocity_north'], ac['velocity_east'], ac['velocity_up']],
+                    'state': ac['state'],
+                    'contacts': len(ac.get('contacts', [])),
+                    'mode': 'land'
+                })
+                print(f"Landing: t={st['sim_time']:.2f}s | H={ac['height']:.2f}m | state={ac['state']} | arrived={ac.get('arrived')}")
+                if ac.get('arrived') or ac['state'] == 'landed':
+                    print("Touchdown completed!")
+                    break
+            break
+
+    # Final verdict inspection
+    final_status = ask('/member/status')
+    final_aircraft = final_status['aircraft'][0]
+    verdict = final_status.get('verdict')
+    
+    print("\n=== Mission Execution Complete ===")
+    print(f"Final sim_time: {final_status['sim_time']:.2f}s")
+    print(f"Final aircraft state: {final_aircraft['state']}, arrived: {final_aircraft.get('arrived')}")
+    print(f"Final position: N={final_aircraft['north']:.3f}, E={final_aircraft['east']:.3f}, H={final_aircraft['height']:.3f}")
+    print(f"Distance to goal: {final_aircraft.get('distance_to_goal'):.3f}m")
+    print(f"Verdict: {verdict}")
+    
+    # Save log to JSON
+    with open('/hutian/repo/flight_telemetry.json', 'w') as f:
+        json.dump({
+            'final_status': final_status,
+            'logs': logs
+        }, f, indent=2)
+    print("Telemetry saved to /hutian/repo/flight_telemetry.json")
+
+if __name__ == '__main__':
+    run_mission()

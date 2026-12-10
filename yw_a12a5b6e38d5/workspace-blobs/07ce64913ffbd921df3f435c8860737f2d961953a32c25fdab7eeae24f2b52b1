@@ -1,0 +1,58 @@
+#!/usr/bin/env python3
+"""Capture A1 state + depth, project wall points to the world frame, accumulate a top-down grid and print it."""
+import json, subprocess, sys, os, math
+import numpy as np
+
+GRID = '/tmp/grid.npy'
+N0, E0, RES, SZ = -45.0, -30.0, 0.5, 200  # grid origin (north, east), cell size, cells per side
+
+def sh(*a):
+    return subprocess.run(a, capture_output=True, text=True).stdout
+
+def main():
+    show = [float(x) for x in sys.argv[1:5]] if len(sys.argv) >= 5 else None
+    a = json.loads(sh('ht-role', 'aircraft'))
+    t = a['sim_time']; a = a['aircraft'][0]
+    sh('ht-role', 'camera', 'A1', '--depth', '/tmp/d.npy')
+    d = np.load('/tmp/d.npy')
+    n, e, h, hd = a['north'], a['east'], a['height'], math.radians(a['heading_deg'])
+    cp, cy = math.radians(a['camera_pitch_deg']), math.radians(a['camera_yaw_deg'])
+    pr, rr = math.radians(a['pitch_deg']), math.radians(a['roll_deg'])
+    v, u = np.mgrid[0:360:2, 0:640:2]
+    Z = d[::2, ::2]
+    ok = (Z > 0.5) & (Z < 45)
+    x = (u - 320) / 320.0 * Z; y = (v - 180) / 320.0 * Z
+    # camera -> body (gimbal pitch up positive, yaw right positive)
+    f = Z * math.cos(cp) - y * math.sin(cp)
+    dn = Z * math.sin(cp) * -1 * -1 + y * math.cos(cp) if False else -Z * math.sin(cp) + y * math.cos(cp)
+    fb = f * math.cos(cy) - x * math.sin(cy)
+    rb = f * math.sin(cy) + x * math.cos(cy)
+    fb = fb + 0.25
+    pn = n + fb * math.cos(hd) - rb * math.sin(hd)
+    pe = e + fb * math.sin(hd) + rb * math.cos(hd)
+    ph = h - dn
+    ok &= (ph > 1.5) & (ph < 9.0)
+    g = np.load(GRID) if os.path.exists(GRID) else np.zeros((SZ, SZ), np.float32)
+    gi = ((pn[ok] - N0) / RES).astype(int); gj = ((pe[ok] - E0) / RES).astype(int)
+    m = (gi >= 0) & (gi < SZ) & (gj >= 0) & (gj < SZ)
+    # weight nearer points more: stereo noise grows with range
+    w = 1.0 / np.maximum(Z[ok][m], 3.0) ** 2
+    np.add.at(g, (gi[m], gj[m]), w * 100)
+    np.save(GRID, g)
+    print(json.dumps({'t': t, 'n': n, 'e': e, 'h': h, 'hdg': a['heading_deg'], 'vn': a['velocity_north'], 've': a['velocity_east'], 'vu': a['velocity_up'],
+                      'state': a['state'], 'cmd': (a['command'] or {}).get('action'), 'cst': (a['command'] or {}).get('status'), 'cam': [a['camera_pitch_deg'], a['camera_yaw_deg']],
+                      'contacts': a['contacts'], 'dgoal': a['distance_to_goal']}))
+    print('obs', ' '.join('%d:%.1f/%.0f' % (o['bearing_deg'], o['distance'], o['rises_to']) for o in a['obstacles']))
+    if show:
+        nlo, nhi, elo, ehi = show
+        i0, i1 = int((nlo - N0) / RES), int((nhi - N0) / RES); j0, j1 = int((elo - E0) / RES), int((ehi - E0) / RES)
+        # 1 m cells for display
+        sub = g[i0:i1, j0:j1]
+        sub = sub[:sub.shape[0] // 2 * 2, :sub.shape[1] // 2 * 2].reshape(sub.shape[0] // 2, 2, sub.shape[1] // 2, 2).sum(axis=(1, 3))
+        ai, aj = int((n - nlo)), int((e - elo))
+        print('east %g..%g ->' % (elo, ehi))
+        for r in range(sub.shape[0] - 1, -1, -1):
+            row = ''.join('A' if (r == ai and c == aj) else ('#' if sub[r, c] > 3 else ('+' if sub[r, c] > 0.8 else '.')) for c in range(sub.shape[1]))
+            print('%4d %s' % (nlo + r, row))
+
+main()

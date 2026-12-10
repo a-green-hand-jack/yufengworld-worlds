@@ -1,0 +1,25 @@
+import json,subprocess,math
+from pathlib import Path
+root=Path('/hutian/repo/flight')
+def cmd(*a):
+ r=subprocess.run(['ht-role',*map(str,a)],capture_output=True,text=True,timeout=240)
+ if r.returncode: raise RuntimeError(r.stderr+r.stdout)
+ return json.loads(r.stdout)
+def record(s):
+ with (root/'telemetry.jsonl').open('a') as f:f.write(json.dumps(s)+'\n')
+ a=s['aircraft'][0]
+ print(json.dumps({k:s.get(k) for k in ['sim_time','phase','verdict']}|{k:a.get(k) for k in ['north','east','height','velocity_north','velocity_east','velocity_up','state','arrived','distance_to_goal']}),flush=True)
+ return a
+s=cmd('aircraft');a=record(s)
+assert a['distance_to_goal']<.8 and math.hypot(a['velocity_north'],a['velocity_east'])<1.2,'Not stabilized over goal'
+cmd('fly','A1','land')
+for i in range(100):
+ step=cmd('step','--seconds',.5)
+ with (root/'landing-events.jsonl').open('a') as f:f.write(json.dumps(step)+'\n')
+ s=cmd('aircraft');a=record(s)
+ if a['arrived'] or s['phase']!='flying':
+  (root/'landing-result.json').write_text(json.dumps(s,indent=2)+'\n')
+  print('HUTIAN_WAKE: A1 landing result '+json.dumps(s),flush=True)
+  break
+ if s['sim_time']>70:raise RuntimeError('Landing time guard')
+else:raise RuntimeError('Landing not complete')

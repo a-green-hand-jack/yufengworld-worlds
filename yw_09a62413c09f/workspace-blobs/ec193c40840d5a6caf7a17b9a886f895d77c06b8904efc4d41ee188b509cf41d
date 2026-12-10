@@ -1,0 +1,334 @@
+import json
+import math
+import time
+import numpy as np
+from perception import get_aircraft, get_depth, fly_cmd, step_sim, lidar_sector_map
+
+DT = 0.5
+
+GOAL_N = -23.5
+GOAL_E = 0.0
+CRUISE_H = 8.5
+
+
+def clamp(v, lo, hi):
+    return max(lo, min(hi, v))
+
+
+def detect_gate2_center_offset(depth):
+    """When facing South (~180 deg) at N ~ -6, returns lateral offset (East positive)
+    to center of the open doorway ahead (Z > 5.5 m), or None if not clearly visible."""
+    if depth is None:
+        return None
+    band = depth[100:240, :]
+    col_med = np.median(band, axis=0)
+    open_cols = np.where(col_med > 5.5)[0]
+    if len(open_cols) < 40:
+        return None
+    splits = np.where(np.diff(open_cols) > 5)[0]
+    runs = np.split(open_cols, splits + 1)
+    best = max(runs, key=len)
+    if len(best) < 40:
+        return None
+    c_mid = 0.5 * (best[0] + best[-1])
+    wall_cols = col_med[(col_med > 1.0) & (col_med < 5.0)]
+    z_wall = float(np.median(wall_cols)) if len(wall_cols) > 20 else 3.2
+    d_east = (320.0 - c_mid) / 320.0 * z_wall
+    return d_east, int(best[0]), int(best[-1]), z_wall
+
+
+def fuse(est, meas, rep, bias, alpha=0.35, max_innov=2.5):
+    if abs(meas - est) <= max_innov:
+        bias = (1.0 - alpha) * bias + alpha * (rep - meas)
+        return meas, bias
+    return est, bias
+
+
+def main():
+    phase = 1
+    bias_n = 0.25
+    bias_e = -0.19
+    bias_h = 0.10
+
+    int_n = 0.0
+    int_e = -1.2  # pre-seeded against +2.55 m/s East crosswind
+    int_h = 0.0
+
+    last_t = -1.0
+    land_cmd_sent = False
+    south_wall_n = -31.0
+    gate2_e_target = -5.3
+    pad_cal_samples = 0
+
+    print("=== B1 Closed-Loop Autopilot Starting ===", flush=True)
+
+    for iter_idx in range(300):
+        st = get_aircraft()
+        verdict = st.get("verdict")
+        if verdict is not None:
+            print("FLIGHT VERDICT REACHED:", json.dumps(verdict), flush=True)
+            break
+
+        a = st["aircraft"][0]
+        t = float(st["sim_time"])
+        state_str = a.get("state", "")
+        arrived = bool(a.get("arrived", False))
+
+        rep_n, rep_e, rep_h = float(a["north"]), float(a["east"]), float(a["height"])
+        vn, ve, vu = float(a["velocity_north"]), float(a["velocity_east"]), float(a["velocity_up"])
+        hdg = float(a["heading_deg"])
+        agl = float(a["agl_m"])
+        batt = float(a["battery_percent"])
+        dist_goal = float(a["distance_to_goal"])
+        obs = lidar_sector_map(a.get("obstacles", []))
+        contacts = a.get("contacts", [])
+
+        if arrived:
+            print(
+                f"t={t:5.1f} B1 ARRIVED! state={state_str} rep=({rep_n:.2f},{rep_e:.2f},{rep_h:.2f}) "
+                f"agl={agl:.2f} dGoal={dist_goal:.2f}",
+                flush=True,
+            )
+            res = step_sim(DT)
+            if "error" in res:
+                print("Post-arrival step info:", res, flush=True)
+                time.sleep(1.0)
+            continue
+
+        advanced = (t > last_t + 1e-6)
+        if not advanced and last_t >= 0:
+            time.sleep(0.3)
+            step_sim(DT)
+            continue
+        last_t = t
+
+        # Ground-hit distance for lidar -25 deg beam: agl / tan(25 deg) ~= 2.14 * agl
+        lidar_valid_max = max(2.0, 2.0 * agl - 1.5)
+
+        def valid_obs(b):
+            d = obs.get(b, 99.0)
+            return d if d < min(lidar_valid_max, 17.5) else None
+
+        dN = valid_obs(0)
+        dE = valid_obs(90)
+        dS = valid_obs(180)
+        dW = valid_obs(270)
+
+        est_n = rep_n - bias_n
+        est_e = rep_e - bias_e
+        est_h = rep_h - bias_h
+
+        # --- LIVE BIAS-FREE WALL FUSION (with innovation guard) ---
+        if phase == 1:
+            if est_n > 12.5:
+                if dN is not None and dN < 16.5:
+                    est_n, bias_n = fuse(est_n, 31.0 - dN, rep_n, bias_n)
+                if dE is not None and dE < 12.0:
+                    est_e, bias_e = fuse(est_e, 14.0 - dE, rep_e, bias_e)
+            else:
+                if dE is not None and dE < 7.0:
+                    est_e, bias_e = fuse(est_e, 8.4 - dE, rep_e, bias_e)
+                if est_e > 3.5 and dS is not None and dS < 15.0 and est_n < 7.0:
+                    est_n, bias_n = fuse(est_n, -9.0 + dS, rep_n, bias_n)
+
+        elif phase == 2:
+            if est_e > -2.2 and dS is not None and dS < 7.5:
+                est_n, bias_n = fuse(est_n, -9.0 + dS, rep_n, bias_n)
+            if est_e > 2.5 and dE is not None and dE < 6.5:
+                est_e, bias_e = fuse(est_e, 8.4 - dE, rep_e, bias_e)
+            elif est_e < -0.5 and dW is not None and dW < 8.5:
+                est_e, bias_e = fuse(est_e, -8.4 + dW, rep_e, bias_e)
+
+        elif phase == 3:
+            if est_n < -12.8 and dW is not None and dW < 15.0:
+                est_e, bias_e = fuse(est_e, -14.0 + dW, rep_e, bias_e)
+
+        elif phase == 4:
+            if dE is not None and dW is not None and 25.0 < (dE + dW) < 31.0:
+                est_e, bias_e = fuse(est_e, 0.5 * (dW - dE), rep_e, bias_e, alpha=0.40)
+            elif dE is not None and dE < 15.0:
+                est_e, bias_e = fuse(est_e, 14.0 - dE, rep_e, bias_e, alpha=0.30)
+            elif dW is not None and dW < 15.0:
+                est_e, bias_e = fuse(est_e, -14.0 + dW, rep_e, bias_e, alpha=0.30)
+
+            if est_e > -2.0 and dN is not None and dS is not None and 13.0 < (dN + dS) < 26.0:
+                south_wall_n = -12.0 - (dN + dS)
+                est_n, bias_n = fuse(est_n, -12.0 - dN, rep_n, bias_n, alpha=0.40)
+                pad_cal_samples += 1
+            elif est_e > -2.0 and dN is not None and dN < 14.5:
+                est_n, bias_n = fuse(est_n, -12.0 - dN, rep_n, bias_n, alpha=0.30)
+                pad_cal_samples += 1
+            elif dS is not None and dS < 13.0:
+                est_n, bias_n = fuse(est_n, south_wall_n + dS, rep_n, bias_n, alpha=0.30)
+
+        elif phase == 5:
+            if agl > 4.2 and dS is not None and dS < 10.5:
+                est_n, bias_n = fuse(est_n, south_wall_n + dS, rep_n, bias_n, alpha=0.25)
+
+        # --- PHASE TRANSITIONS & TARGET WAYPOINTS ---
+        max_h_speed = 3.8
+        tgt_n, tgt_e, tgt_h = est_n, est_e, CRUISE_H
+        depth_note = ""
+
+        if phase == 1:
+            tgt_n = -6.0
+            tgt_e = 5.5
+            tgt_h = CRUISE_H
+            if est_n < 4.5 and dW is not None and dW < 2.4 and (dE is None or dE > 2.4):
+                tgt_e = est_e + clamp(0.5 * (2.5 - dW), 0.0, 1.0)
+            if est_n < -1.5:
+                max_h_speed = 3.0
+            if est_n <= -5.5:
+                phase = 2
+                print(f"--- PHASE 2 (SOUTH CROSSOVER) at t={t:.1f}, est=({est_n:.2f},{est_e:.2f}) ---", flush=True)
+
+        if phase == 2:
+            tgt_n = -6.0
+            tgt_e = gate2_e_target
+            tgt_h = CRUISE_H
+            max_h_speed = 3.4
+            # Keep clear of central splitter south face if it reaches below -3.5
+            if dN is not None and dN < 2.4 and (dS is None or dS > 2.4):
+                tgt_n = est_n - clamp(0.5 * (2.5 - dN), 0.0, 1.0)
+            if est_e < -2.5 and abs((hdg - 180 + 180) % 360 - 180) < 20:
+                depth = get_depth("/hutian/repo/work/depth_g2.npy")
+                g2 = detect_gate2_center_offset(depth)
+                if g2 is not None:
+                    d_east, c0, c1, zw = g2
+                    vis_e = clamp(est_e + d_east, -6.2, -4.6)
+                    gate2_e_target = 0.5 * gate2_e_target + 0.5 * vis_e
+                    tgt_e = gate2_e_target
+                    depth_note = f"G2vis(cols={c0}..{c1},zw={zw:.1f},e={vis_e:.2f})"
+            if est_e <= gate2_e_target + 0.65 and abs(est_n - (-6.0)) < 1.3:
+                a1_blocking = False
+                for c in contacts:
+                    cn = c.get("north", 99)
+                    ce = c.get("east", 99)
+                    if cn < -5.5 and math.hypot(cn - est_n, ce - est_e) < 6.5:
+                        a1_blocking = True
+                if not a1_blocking:
+                    phase = 3
+                    print(f"--- PHASE 3 (SOUTH CHOKE EXIT, gate2_e={gate2_e_target:.2f}) at t={t:.1f} ---", flush=True)
+                else:
+                    depth_note += " YIELD_A1"
+
+        if phase == 3:
+            tgt_n = -15.5
+            tgt_e = gate2_e_target
+            tgt_h = CRUISE_H
+            max_h_speed = 3.5
+            if -12.3 <= est_n <= -8.5 and dW is not None and dE is not None and (dW + dE) < 7.5:
+                lat_corr = clamp(0.5 * (dE - dW), -1.5, 1.5)
+                tgt_e = est_e + lat_corr
+                depth_note = f"G2lidar(dW={dW:.2f},dE={dE:.2f})"
+            if est_n <= -14.8:
+                phase = 4
+                print(f"--- PHASE 4 (SOUTH HALL PAD APPROACH) at t={t:.1f}, est=({est_n:.2f},{est_e:.2f}) ---", flush=True)
+
+        if phase == 4:
+            tgt_n = GOAL_N
+            tgt_e = GOAL_E
+            tgt_h = CRUISE_H
+            max_h_speed = 3.6
+            dist_pad = math.hypot(est_n - GOAL_N, est_e - GOAL_E)
+            if dist_pad < 0.70 and math.hypot(vn, ve) < 0.65 and (pad_cal_samples >= 2 or t > 28.0):
+                phase = 5
+                print(
+                    f"--- PHASE 5 (VERTICAL DESCENT) at t={t:.1f}, est=({est_n:.2f},{est_e:.2f}), "
+                    f"bias=({bias_n:+.2f},{bias_e:+.2f}), south_wall={south_wall_n:.2f}, cal={pad_cal_samples} ---",
+                    flush=True,
+                )
+
+        if phase == 5:
+            tgt_n = GOAL_N
+            tgt_e = GOAL_E
+            max_h_speed = 1.8
+            dist_pad = math.hypot(est_n - GOAL_N, est_e - GOAL_E)
+            tol = 0.75 if t < 55.0 else 1.2
+            if agl <= 0.60 and dist_pad < tol and math.hypot(vn, ve) < 0.55:
+                phase = 6
+                print(f"--- PHASE 6 (FINAL LAND) at t={t:.1f}, agl={agl:.2f}, est=({est_n:.2f},{est_e:.2f}) ---", flush=True)
+
+        if phase == 6:
+            if not land_cmd_sent:
+                fly_cmd(["land"])
+                land_cmd_sent = True
+            print(
+                f"t={t:4.1f} [P6 LAND] state={state_str} agl={agl:.2f} est=({est_n:6.2f},{est_e:5.2f}) "
+                f"v=({vn:+.2f},{ve:+.2f},{vu:+.2f}) dGoal={dist_goal:.2f} batt={batt:.0f}%",
+                flush=True,
+            )
+            res = step_sim(DT)
+            if "error" in res:
+                print("STEP ERROR:", res, flush=True)
+                time.sleep(0.5)
+            continue
+
+        # --- PID VELOCITY CONTROLLER WITH WIND INTEGRAL & OBSTACLE REPULSION ---
+        err_n = tgt_n - est_n
+        err_e = tgt_e - est_e
+        err_h = tgt_h - est_h
+
+        int_n = clamp(int_n + err_n * DT, -2.5, 2.5)
+        int_e = clamp(int_e + err_e * DT, -4.5, 4.5)
+        int_h = clamp(int_h + err_h * DT, -1.5, 1.5)
+
+        kp_n = 0.95 if phase < 5 else 1.20
+        kp_e = 1.05 if phase < 5 else 1.30
+        cmd_vn = kp_n * err_n + 0.18 * int_n
+        cmd_ve = kp_e * err_e + 0.35 * int_e - 0.35
+
+        if phase == 5:
+            if agl > 3.2:
+                cmd_vu = -1.6
+            elif agl > 1.4:
+                cmd_vu = -0.95
+            else:
+                cmd_vu = -0.50
+        else:
+            cmd_vu = clamp(0.95 * err_h + 0.22 * int_h, -1.5, 2.2)
+
+        # Lidar emergency wall repulsion (only when H >= 4.0 m)
+        rep_vn, rep_ve = 0.0, 0.0
+        if agl >= 4.0:
+            for b_deg, dist in obs.items():
+                if dist < 1.9 and dist < lidar_valid_max:
+                    rad = math.radians(b_deg)
+                    push = 1.8 * (1.9 - dist)
+                    rep_vn -= push * math.cos(rad)
+                    rep_ve -= push * math.sin(rad)
+        cmd_vn += rep_vn
+        cmd_ve += rep_ve
+
+        h_spd = math.hypot(cmd_vn, cmd_ve)
+        if h_spd > max_h_speed:
+            sc = max_h_speed / h_spd
+            cmd_vn *= sc
+            cmd_ve *= sc
+        if rep_h > 9.8:
+            cmd_vu = min(cmd_vu, -0.6)
+
+        print(
+            f"t={t:4.1f} [P{phase}] est=({est_n:6.2f},{est_e:5.2f},{est_h:4.2f}) agl={agl:4.1f} "
+            f"bias=({bias_n:+.2f},{bias_e:+.2f}) v=({vn:+.2f},{ve:+.2f},{vu:+.2f}) "
+            f"cmd=({cmd_vn:+.2f},{cmd_ve:+.2f},{cmd_vu:+.2f}) "
+            f"obs(N/E/S/W)=({obs.get(0,99):4.1f},{obs.get(90,99):4.1f},{obs.get(180,99):4.1f},{obs.get(270,99):4.1f}) "
+            f"c={len(contacts)} {depth_note}",
+            flush=True,
+        )
+
+        fly_cmd([
+            "velocity",
+            "--north", f"{cmd_vn:.3f}",
+            "--east", f"{cmd_ve:.3f}",
+            "--up", f"{cmd_vu:.3f}",
+            "--seconds", "1.5",
+        ])
+        res = step_sim(DT)
+        if "error" in res:
+            print("STEP ERROR:", res, flush=True)
+            time.sleep(0.5)
+
+
+if __name__ == "__main__":
+    main()

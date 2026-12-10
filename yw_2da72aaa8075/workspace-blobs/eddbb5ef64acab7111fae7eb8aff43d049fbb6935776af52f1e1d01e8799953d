@@ -1,0 +1,11 @@
+# A1 observed flight
+
+Own-flight commitment: pilot-a issue 2. Coordination: tower issue 2. Sensor limitation: tower issue 3.
+
+A1 departed concurrently with A2, at assigned height 7.5 m versus A2 at 4.5 m. A1 reached the east hold (0.1,9.0,7.5) at simulation time 8.62 s. Tower's 12.0 s radar observation confirmed A2 stationary at west bay (0,-17.1,4.5), and tower authorized priority crossing. A1 began crossing at 12.62 s, used N=0 transverse centerline, reduced west-turn speed to 3.5 m/s, and followed E=-9 northbound. At 21.12 s ownship was (14.6,-9.1,7.5), moving north at 3.1 m/s; this actual exit report supported tower's subsequent A2 release.
+
+A1 approached goal (24,0) at height 3 m, reduced terminal speed cap to 2 m/s, and held to settle attitude. At 26.62 s it was (24.0,0.1,3.0), velocity approximately (0,-0.1,0), roll 1.5 degrees and pitch -1.2 degrees. Land was commanded then.
+
+Environment arrival record: event id 9, simulation time 29.98 s, text "A1 has landed at its goal"; accompanying event id 8 says "A1 finished land". Own postlanding state at 31.7 s: landed=true/arrived=true, (24.1,0.3,0.3), zero velocity. The overall flight verdict was still null at that observation, because A2 was completing its portion.
+
+`a1-observations.jsonl` contains raw ownship snapshots from the entry onward, not continuous truth telemetry. Live lidar and later onboard radar were used alongside published obstacle geometry; camera RGB/depth requests twice failed HTTP503 RuntimeError KeyError A2. No depth image was acquired. The early contact reported at 7.8 s was from lidar, not radar. At 14.62 s contact-1 was explicitly reported by radar at (0,-17,4.5) with zero velocity. Ownship observations and tower reports are distinguished above; no overall success is claimed before the environment verdict.

@@ -1,0 +1,6 @@
+import numpy as np,json,sys
+s=json.load(open('latest.json'));a=s['aircraft'][0];d=np.load(f"records/{s['sim_time']:06.2f}.npy")
+yaw,pitch,roll=np.deg2rad([a['heading_deg'],a['pitch_deg'],a['roll_deg']]);cy,sy,cp,sp,cr,sr=np.cos(yaw),np.sin(yaw),np.cos(pitch),np.sin(pitch),np.cos(roll),np.sin(roll)
+f=np.array([cy*cp,sy*cp,sp]);r=np.array([-sy*cr+cy*sp*sr,cy*cr+sy*sp*sr,-cp*sr]);u=np.cross(f,r);pos=np.array([a['north'],a['east'],a['height']])+.25*f-.05*u
+for arg in sys.argv[1:]:
+ x,y=map(int,arg.split(','));z=np.median(d[max(y-1,0):y+2,max(x-1,0):x+2]);v=pos+z*(f+(x-320)/320*r+(180-y)/320*u);print(x,y,'depth',round(float(z),2),'world',v.round(2))

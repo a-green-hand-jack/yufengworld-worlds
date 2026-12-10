@@ -1,0 +1,109 @@
+#!/usr/bin/env python3
+"""Telemetry, lidar mapping, and safety helper for pilot-a (A1)."""
+import json
+import math
+import os
+import subprocess
+import sys
+
+MAP_FILE = "/tmp/a1_lidar_map.json"
+
+
+def get_aircraft():
+    out = subprocess.check_output(["ht-role", "aircraft"], text=True)
+    return json.loads(out)
+
+
+def load_map():
+    if os.path.exists(MAP_FILE):
+        with open(MAP_FILE) as f:
+            return json.load(f)
+    return {"samples": []}
+
+
+def save_map(m):
+    with open(MAP_FILE, "w") as f:
+        json.dump(m, f)
+
+
+def inspect(show_map=False):
+    data = get_aircraft()
+    sim_t = data.get("sim_time")
+    ac = data["aircraft"][0]
+    n, e, h = ac["north"], ac["east"], ac["height"]
+    vn, ve, vu = ac["velocity_north"], ac["velocity_east"], ac["velocity_up"]
+    spd = math.sqrt(vn * vn + ve * ve + vu * vu)
+    hspd = math.sqrt(vn * vn + ve * ve)
+
+    print(
+        f"t={sim_t:.2f}s | pos=({n:.2f}N, {e:.2f}E, H={h:.2f}m, agl={ac.get('agl_m')}) "
+        f"| vel=({vn:.2f}N, {ve:.2f}E, {vu:.2f}U) spd={spd:.2f} (horiz {hspd:.2f}) "
+        f"| hdg={ac['heading_deg']:.1f} | cmd={ac.get('command')} | state={ac['state']}"
+    )
+    if ac.get("contacts"):
+        print("CONTACTS:", json.dumps(ac["contacts"]))
+
+    pts = []
+    min_dist = 999.0
+    print("Lidar obstacles (bearing -> dist, rises_to -> hit N, E):")
+    for ob in ac.get("obstacles", []):
+        b = ob["bearing_deg"]
+        d = ob["distance"]
+        r = ob.get("rises_to")
+        rad = math.radians(b)
+        hn = n + d * math.cos(rad)
+        he = e + d * math.sin(rad)
+        min_dist = min(min_dist, d)
+        pts.append({"b": b, "d": d, "r": r, "n": round(hn, 2), "e": round(he, 2)})
+        print(f"  {b:5.1f} deg: d={d:5.1f}m (rises={r}) -> ({hn:6.2f}N, {he:6.2f}E)")
+    print(f"Min obstacle distance: {min_dist:.2f} m | dist_to_goal: {ac['distance_to_goal']:.2f} m")
+
+    # Record into cumulative map if airborne (h > 1.5)
+    m = load_map()
+    if h > 1.5:
+        if not m["samples"] or m["samples"][-1]["t"] != sim_t:
+            m["samples"].append({"t": sim_t, "pos": [round(n, 2), round(e, 2), round(h, 2)], "pts": pts})
+            save_map(m)
+
+    if show_map:
+        render_ascii_map(m, n, e)
+
+
+def render_ascii_map(m, cur_n, cur_e, n_min=-30, n_max=30, e_min=-26, e_max=26, step=2.0):
+    rows = int((n_max - n_min) / step) + 1
+    cols = int((e_max - e_min) / step) + 1
+    grid = [["." for _ in range(cols)] for _ in range(rows)]
+
+    def to_rc(nn, ee):
+        r = int(round((n_max - nn) / step))
+        c = int(round((ee - e_min) / step))
+        if 0 <= r < rows and 0 <= c < cols:
+            return r, c
+        return None
+
+    for s in m["samples"]:
+        rc = to_rc(s["pos"][0], s["pos"][1])
+        if rc:
+            grid[rc[0]][rc[1]] = "o"
+        for p in s["pts"]:
+            if p["d"] < 55.0:
+                rc = to_rc(p["n"], p["e"])
+                if rc:
+                    grid[rc[0]][rc[1]] = "#"
+
+    rc = to_rc(cur_n, cur_e)
+    if rc:
+        grid[rc[0]][rc[1]] = "A"
+
+    print(f"\nASCII Map (N: {n_max} down to {n_min}, E: {e_min} to {e_max}, cell={step}m):")
+    header = "     " + "".join(f"{int(e_min + c * step):>2}" if c % 2 == 0 else "  " for c in range(cols))
+    # simpler header
+    print("N\\E  " + "".join(f"{int(e_min + c*step):+3d}" if c % 3 == 0 else "   " for c in range(cols)))
+    for r in range(rows):
+        nn = n_max - r * step
+        line = "".join(grid[r])
+        print(f"{nn:+4.0f} {line}")
+
+
+if __name__ == "__main__":
+    inspect(show_map=("--map" in sys.argv))

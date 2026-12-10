@@ -1,0 +1,73 @@
+"""Closed-loop polyline follower: carrot feed-forward + P on position error + integral wind compensation."""
+import json, sys, numpy as np, api
+
+LOG = open('/hutian/repo/fly/flight_log.jsonl', 'a')
+STATE = {'I': np.zeros(2)}
+try:
+    STATE['I'] = np.array(json.load(open('/hutian/repo/fly/integral.json')))
+except Exception:
+    pass
+
+
+def follow(wps, speed, height=2.5, kp=1.1, ki=0.35, dt=0.1, tol=0.6, vmax=5.0, settle=False, tmax=40.0):
+    wps = np.array(wps, float)
+    seg = np.diff(wps, axis=0)
+    L = np.hypot(seg[:, 0], seg[:, 1])
+    cum = np.r_[0, np.cumsum(L)]
+    total = cum[-1]
+
+    def at(s):
+        i = min(np.searchsorted(cum, s, side='right') - 1, len(L) - 1)
+        return wps[i] + seg[i] * ((s - cum[i]) / L[i]), seg[i] / L[i]
+
+    s, a = api.status()
+    pos = np.array([a['north'], a['east']])
+    sc = 0.0
+    I = STATE['I']
+    t0 = s['sim_time']
+    while True:
+        # brake toward the end of the path so the carrot stops without overshoot
+        v = min(speed, max(0.6, 1.2 * (total - sc) + 0.3))
+        sc = min(sc + v * dt, total)
+        # do not let the carrot run more than 2.5 m ahead of the aircraft
+        c, that = at(sc)
+        if np.hypot(*(c - pos)) > 2.5:
+            sc = max(sc - v * dt, 0.0)
+            c, that = at(sc)
+        err = c - pos
+        if np.hypot(*err) < 2.0:
+            I = np.clip(I + ki * err * dt, -3.0, 3.0)
+        ff = that * v if sc < total else np.zeros(2)
+        vc = ff + kp * err + I
+        n = np.hypot(*vc)
+        if n > vmax:
+            vc *= vmax / n
+        up = float(np.clip(1.2 * (height - a['height']), -1.0, 1.0))
+        r = api.cmd('velocity', north=float(vc[0]), east=float(vc[1]), up=up, seconds=1.0, step_seconds=dt)
+        s, a = api.status()
+        pos = np.array([a['north'], a['east']])
+        dmin = min((o['distance'] for o in a['obstacles']), default=99)
+        rec = dict(t=s['sim_time'], n=a['north'], e=a['east'], h=a['height'], vn=a['velocity_north'], ve=a['velocity_east'],
+                   cmd=[round(float(x), 2) for x in vc], I=[round(float(x), 2) for x in I], dmin=dmin,
+                   roll=a['roll_deg'], pitch=a['pitch_deg'])
+        LOG.write(json.dumps(rec) + '\n')
+        if int(round(s['sim_time'] * 10)) % 5 == 0:
+            print(rec)
+        if s.get('verdict') or s['phase'] != 'flying' or a['state'] != 'flying':
+            print('STATE', s['phase'], a['state'], s.get('verdict'), r.get('events'))
+            break
+        spd = np.hypot(a['velocity_north'], a['velocity_east'])
+        if sc >= total and np.hypot(*(wps[-1] - pos)) < tol and (not settle or spd < 0.5):
+            break
+        if s['sim_time'] - t0 > tmax:
+            print('TIMEOUT leg')
+            break
+    STATE['I'] = I
+    json.dump([float(I[0]), float(I[1])], open('/hutian/repo/fly/integral.json', 'w'))
+    LOG.flush()
+    return s, a
+
+
+if __name__ == '__main__':
+    args = json.loads(sys.argv[1])
+    follow(**args)

@@ -1,0 +1,31 @@
+"""go.py SPEED N E H [N E H ...] [--land] [--look]: fly a path, 0.5 s steps, stop at the last point."""
+import sys, math
+from lib import *
+from look import look
+args = [a for a in sys.argv[1:] if not a.startswith('--')]
+speed = float(args[0])
+v = [float(a) for a in args[1:]]
+pts = [tuple(v[i:i + 3]) for i in range(0, len(v), 3)]
+print(path(pts, speed) if len(pts) > 1 else fly('goto', north=pts[0][0], east=pts[0][1], height=pts[0][2], speed=speed))
+last = pts[-1]
+while True:
+    step(0.5)
+    x = state()
+    s = {int(o['bearing_deg']): o['distance'] for o in x['obstacles']}
+    print(brief(x), 'sec', ' '.join(f'{k}:{d:.0f}' for k, d in s.items()), flush=True)
+    if x['verdict'] or x['phase'] != 'flying':
+        print('PHASE', x['phase'], x['verdict']); sys.exit()
+    d = math.hypot(x['north'] - last[0], x['east'] - last[1])
+    tol = 1.2 if '--land' in sys.argv else 0.8
+    if d < tol or (x['command'] or {}).get('status') != 'running':
+        break
+if '--land' in sys.argv:
+    print(fly('land'))
+    while True:
+        r = step(0.5)
+        x = state()
+        print(brief(x), 'arrived', x['arrived'], 'dgoal', x['distance_to_goal'], r.get('events'), flush=True)
+        if x['state'] == 'landed' or x['verdict'] or x['phase'] != 'flying' or x['sim_time'] > 61.5:
+            print('END', x['phase'], x['verdict']); break
+elif '--look' in sys.argv:
+    look('go')

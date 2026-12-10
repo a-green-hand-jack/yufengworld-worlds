@@ -1,0 +1,9 @@
+## Commitment: PX4 Enclosed Corridor Navigation, Obstacle Avoidance & Stable Landing
+
+### Scope & Deliverables
+1. Complete autonomous flight of UAV `A1` from start point [0, 0] to goal [48, 0].
+2. Successfully bypass central pillar 1 (north 10.6~13.4, east [-3, 3]), navigate through the narrow throat (north 22.8~25.2, east [-3, 3]), and bypass central pillar 2 (north 34.6~37.4, east [-3, 3]).
+3. Counteract continuous strong crosswind (east wind ~ -2.55 m/s) with robust closed-loop velocity/waypoint control and PX4 parameter tuning if needed.
+4. Keep flight within corridor limits (east [-9.2, 9.2], north [-6.0, 54.0]), height limit (< 11.0 m), and speed limit (< 7.0 m/s).
+5. Converge and land smoothly within the goal zone (goal radius <= 2.6 m, landing speed < 2.5 m/s) within 52.0 s.
+6. Record flight strategy, trajectory metrics, and environment verdict.

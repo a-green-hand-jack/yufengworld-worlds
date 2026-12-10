@@ -1,0 +1,144 @@
+#!/usr/bin/env python3
+"""Closed-loop lane following for A1 and H1 over `ht-role` (lockstep clock).
+
+Each tick: read state, command a world-frame velocity per aircraft, step the clock.
+Guidance state (segment index, landing flag) is kept in state.json so a run can resume.
+"""
+import argparse, json, math, os, subprocess, sys, time
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+STATE = os.path.join(HERE, "state.json")
+LOG = os.path.join(HERE, "log.jsonl")
+
+# (north, east) lane points: northbound keeps right of each street centre, 5 m layer
+ROUTES = {
+    "A1": [(0, -26), (8, -23), (69, -23), (69, -75), (131, -75), (131, -23), (192, -23), (200, -26)],
+    "H1": [(0, 26), (8, 29), (63, 29), (63, 81), (137, 81), (137, 29), (192, 29), (200, 26)],
+}
+LAYER = 5.0
+FINAL_H = 2.5      # after leaving the layer band on the last long leg
+DESCEND_NORTH = 150.0
+A_DEC = 2.0
+V_CORNER = 3.5
+K_CT = 0.8
+K_Z = 1.2
+TAU = 0.3
+
+
+def sh(*args):
+    r = subprocess.run(["ht-role", *args], capture_output=True, text=True)
+    if r.returncode != 0:
+        print("ERR", args, r.stdout[-300:], r.stderr[-300:], flush=True)
+    return r.stdout
+
+
+def aircraft():
+    d = json.loads(sh("aircraft"))
+    return d, {a["aircraft"]: a for a in d["aircraft"]}
+
+
+def corner_speed(route, i, vc):
+    """speed allowed at the end of segment i (ending at route[i+1])"""
+    if i + 2 >= len(route):
+        return 0.0
+    a, b, c = route[i], route[i + 1], route[i + 2]
+    h1 = math.atan2(b[1] - a[1], b[0] - a[0]); h2 = math.atan2(c[1] - b[1], c[0] - b[0])
+    turn = abs((h2 - h1 + math.pi) % (2 * math.pi) - math.pi)
+    return vc if turn < math.radians(30) else V_CORNER
+
+
+def guide(name, s, st, vc):
+    route = ROUTES[name]
+    n, e, h = s["north"], s["east"], s["height"]
+    vn, ve = s["velocity_north"], s["velocity_east"]
+    pn, pe = n + vn * TAU, e + ve * TAU
+    while True:
+        i = st["seg"]
+        a, b = route[i], route[i + 1]
+        L = math.hypot(b[0] - a[0], b[1] - a[1])
+        tn, te = (b[0] - a[0]) / L, (b[1] - a[1]) / L
+        along = (pn - a[0]) * tn + (pe - a[1]) * te
+        rem = L - along
+        v_al = vn * tn + ve * te
+        if i + 2 < len(route) and rem <= max(0.5, v_al * 0.25):
+            st["seg"] += 1
+            continue
+        break
+    ct_n = (pn - a[0]) - along * tn
+    ct_e = (pe - a[1]) - along * te
+    v_end = corner_speed(route, i, vc)
+    v = min(vc, math.sqrt(v_end ** 2 + 2 * A_DEC * max(rem - 0.5, 0.0)))
+    if v_end == 0.0:
+        v = min(v, 1.2 * max(rem, 0.0))
+    cn = max(-2.5, min(2.5, -K_CT * ct_n)); ce = max(-2.5, min(2.5, -K_CT * ct_e))
+    cmd_n, cmd_e = v * tn + cn, v * te + ce
+    sp = math.hypot(cmd_n, cmd_e)
+    if sp > vc + 0.8:
+        cmd_n *= (vc + 0.8) / sp; cmd_e *= (vc + 0.8) / sp
+    zt = FINAL_H if (n > DESCEND_NORTH and i >= len(route) - 3) else LAYER
+    up = max(-1.5, min(2.5, K_Z * (zt - h)))
+    goal = route[-1]
+    dgoal = math.hypot(n - goal[0], e - goal[1])
+    return cmd_n, cmd_e, up, dgoal
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--ticks", type=int, default=100000)
+    ap.add_argument("--dt", type=float, default=0.4)
+    ap.add_argument("--speed", type=float, default=7.5)
+    ap.add_argument("--until", type=float, default=1e9)
+    args = ap.parse_args()
+    state = json.load(open(STATE)) if os.path.exists(STATE) else {k: {"seg": 0, "mode": "ground"} for k in ROUTES}
+    for tick in range(args.ticks):
+        d, ac = aircraft()
+        if d.get("verdict") or d.get("phase") != "flying":
+            print("PHASE", d.get("phase"), "VERDICT", json.dumps(d.get("verdict")), flush=True)
+            break
+        line = {"t": d["sim_time"]}
+        done = True
+        for name in ROUTES:
+            s, st = ac[name], state[name]
+            row = {k: s[k] for k in ("north", "east", "height", "velocity_north", "velocity_east", "velocity_up", "battery_percent", "state")}
+            row["contacts"] = s.get("contacts")
+            if s.get("arrived"):
+                st["mode"] = "arrived"
+            if st["mode"] == "arrived":
+                pass
+            elif st["mode"] == "ground":
+                sh("fly", name, "takeoff"); st["mode"] = "fly"; done = False
+            elif st["mode"] == "land":
+                done = False
+            else:
+                done = False
+                cn, ce, up, dgoal = guide(name, s, st, args.speed)
+                sp = math.hypot(s["velocity_north"], s["velocity_east"])
+                if st["seg"] == len(ROUTES[name]) - 2 and dgoal < 0.8 and sp < 1.0:
+                    sh("fly", name, "land"); st["mode"] = "land"
+                else:
+                    sh("fly", name, "velocity", "--north", f"{cn:.2f}", "--east", f"{ce:.2f}", "--up", f"{up:.2f}", "--seconds", "1.2")
+                    row["cmd"] = [round(cn, 2), round(ce, 2), round(up, 2)]
+            row["seg"], row["mode"] = st["seg"], st["mode"]
+            line[name] = row
+            print(f"t={d['sim_time']:6.2f} {name} N={s['north']:7.2f} E={s['east']:7.2f} H={s['height']:5.2f} v=({s['velocity_north']:5.2f},{s['velocity_east']:5.2f},{s['velocity_up']:5.2f}) bat={s['battery_percent']} {s['state']} seg={st['seg']} {st['mode']} cmd={row.get('cmd')} contacts={len(s.get('contacts') or [])}", flush=True)
+        json.dump(state, open(STATE, "w"))
+        open(LOG, "a").write(json.dumps(line) + "\n")
+        if done:
+            print("ALL ARRIVED", flush=True); break
+        t0 = d["sim_time"]
+        for _ in range(200):
+            out = sh("step", "--seconds", str(args.dt))
+            try:
+                o = json.loads(out)
+            except Exception:
+                o = {}
+            if o.get("events") or o.get("phase") != "flying":
+                print("STEP", out.strip()[:800], flush=True)
+            if o.get("sim_time", t0) > t0 + 1e-6 or o.get("phase") != "flying":
+                break
+        if d["sim_time"] >= args.until:
+            break
+
+
+if __name__ == "__main__":
+    main()

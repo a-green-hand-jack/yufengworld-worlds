@@ -1,0 +1,332 @@
+#!/usr/bin/env python3
+"""Closed-loop lockstep flight controller for B1 (pilot-b).
+
+Plan A-First (agreed jointly between pilot-a and pilot-b):
+1. t=0.0s: Immediate concurrent takeoff of B1 from [19.0, 0.0].
+2. Move southeast to North-East Forward Holding Bay [10.5, 9.5, 4.2], vacating
+   [19.0, 0.0] and keeping >= 6.0m horizontal + 1.0m vertical separation from A1.
+3. Orient toward throat exit and monitor contacts & sim_time until A1 exits throat
+   well clear to northwest (north >= 11.5 and east <= 2.6, or backup sim_time >= 14.5s
+   with throat clear).
+4. Align west in North chamber to [8.8, 3.85, 3.4] until east in [3.1, 4.4] and |ve| < 1.8
+   (so westward overshoot never pushes near 0.8 blocker and never clips [6.0, 7.4]).
+5. Transit throat southward along wind-trimmed centerline east ~ 3.95m to [-8.8, 3.85, 3.2]
+   until north <= -7.8 (cannot clip [-6.0, -1.4]).
+6. Approach upwind pre-land point [-19.15, -0.35, 0.95] with integral wind trim, stabilize
+   within 0.45m of pre-land point at speed <= 0.55 m/s, then execute gentle land at [-19.0, 0.0].
+7. Continue stepping lockstep 0.5s until phase != 'flying' or verdict is recorded.
+"""
+
+import json
+import math
+import subprocess
+from pathlib import Path
+
+STEP_S = 0.5
+GOAL_N = -19.0
+GOAL_E = 0.0
+PRELAND_N = -19.15
+PRELAND_E = -0.35
+LOG_PATH = Path("/tmp/b1_flight_log.jsonl")
+
+
+def run_json(cmd):
+    res = subprocess.run(cmd, capture_output=True, text=True)
+    if res.returncode != 0:
+        print(f"[WARN] cmd failed ({res.returncode}): {' '.join(cmd)} | stderr={res.stderr.strip()} | stdout={res.stdout.strip()}", flush=True)
+    out = res.stdout.strip()
+    if out:
+        try:
+            return json.loads(out)
+        except Exception:
+            pass
+    return {"raw_stdout": out, "raw_stderr": res.stderr.strip(), "returncode": res.returncode}
+
+
+def get_status():
+    return run_json(["ht-role", "aircraft"])
+
+
+def fly_and_step(args, step_s=STEP_S):
+    cmd = ["ht-role", "fly", "B1"] + [str(a) for a in args] + ["--step-seconds", f"{step_s:.2f}"]
+    return run_json(cmd)
+
+
+def step_only(step_s=STEP_S):
+    return run_json(["ht-role", "step", "--seconds", f"{step_s:.2f}"])
+
+
+def parse_peer_position(b1, contact):
+    """Extract peer (north, east, height, dist) from a contact dict defensively."""
+    b_n = float(b1["north"])
+    b_e = float(b1["east"])
+    b_h = float(b1["height"])
+
+    c_n = contact.get("north")
+    c_e = contact.get("east")
+    c_h = contact.get("height", contact.get("altitude"))
+
+    dist = contact.get("distance", contact.get("range_m", contact.get("range")))
+    bearing = contact.get("bearing_deg", contact.get("bearing"))
+
+    if (c_n is None or c_e is None) and dist is not None and bearing is not None:
+        rad = math.radians(float(bearing))
+        c_n = b_n + float(dist) * math.cos(rad)
+        c_e = b_e + float(dist) * math.sin(rad)
+
+    if c_n is not None and c_e is not None:
+        c_n = float(c_n)
+        c_e = float(c_e)
+        horiz_d = math.hypot(c_n - b_n, c_e - b_e)
+        return c_n, c_e, (float(c_h) if c_h is not None else b_h), horiz_d
+    return None
+
+
+def clamp(val, lo, hi):
+    return max(lo, min(hi, val))
+
+
+def compute_Action(phase, state_vars, sim_time, b1):
+    """Pure controller step returning (new_phase, fly_args_or_None, debug_note)."""
+    n = float(b1["north"])
+    e = float(b1["east"])
+    h = float(b1["height"])
+    vn = float(b1.get("velocity_north", 0.0))
+    ve = float(b1.get("velocity_east", 0.0))
+    vu = float(b1.get("velocity_up", 0.0))
+    speed_horiz = math.hypot(vn, ve)
+    speed_3d = math.hypot(speed_horiz, vu)
+    ac_state = b1.get("state", "")
+    arrived = bool(b1.get("arrived", False))
+    contacts = b1.get("contacts") or []
+
+    peers = []
+    for c in contacts:
+        if isinstance(c, dict):
+            p = parse_peer_position(b1, c)
+            if p is not None:
+                peers.append((p, c))
+
+    if peers:
+        p_n, p_e, p_h, p_d = peers[0][0]
+        state_vars["last_peer"] = (sim_time, p_n, p_e, p_h, p_d)
+        if p_n >= 10.5:
+            state_vars["peer_seen_north_exit"] = True
+        if p_n >= 11.5 and p_e <= 2.6:
+            state_vars["peer_cleared_west"] = True
+
+    if arrived:
+        return "DONE", None, "arrived=True, stepping lockstep barrier"
+
+    # Global emergency collision avoidance if peer ever gets within 3.8m horizontally in North chamber
+    if peers and phase not in ("LAND", "DONE"):
+        p_n, p_e, p_h, p_d = peers[0][0]
+        if p_d < 3.8 and n > 6.5:
+            safe_e = clamp(max(e, p_e + 4.5), 5.0, 11.5)
+            safe_n = clamp(n, 8.8, 22.0)
+            return phase, ["goto", "--north", f"{safe_n:.2f}", "--east", f"{safe_e:.2f}", "--height", "4.50", "--speed", "3.5"], f"evasive hold peer_d={p_d:.2f}"
+
+    speed_cap_scale = 0.82 if speed_3d > 6.0 else 1.0
+
+    if phase == "TAKEOFF":
+        if h >= 1.5 and ac_state != "landed":
+            phase = "HOLD_BAY"
+        else:
+            if not state_vars.get("takeoff_sent") or ac_state == "landed":
+                state_vars["takeoff_sent"] = True
+                return "TAKEOFF", ["takeoff"], "sending takeoff"
+            return "TAKEOFF", None, f"climbing h={h:.2f}"
+
+    if phase == "HOLD_BAY":
+        throat_occupied = False
+        peer_clear_now = False
+        if peers:
+            p_n, p_e, p_h, p_d = peers[0][0]
+            if -8.0 <= p_n < 11.2 and -2.0 <= p_e <= 8.0:
+                throat_occupied = True
+            if p_n >= 11.5 and p_e <= 2.6:
+                peer_clear_now = True
+
+        can_enter = False
+        if not throat_occupied:
+            if peer_clear_now and sim_time >= 10.0:
+                can_enter = True
+            elif state_vars.get("peer_seen_north_exit") and sim_time >= 13.0:
+                can_enter = True
+            elif sim_time >= 14.5:
+                can_enter = True
+
+        if can_enter:
+            phase = "THROAT_ALIGN"
+        else:
+            dist_bay = math.hypot(n - 10.5, e - 9.5)
+            if dist_bay < 1.6 or state_vars.get("reached_bay"):
+                state_vars["reached_bay"] = True
+                tgt_n, tgt_e, tgt_h, spd = 10.2, 9.2, 4.2, 1.5
+            else:
+                tgt_n, tgt_e, tgt_h, spd = 10.5, 9.5, 4.2, 4.6 * speed_cap_scale
+            return "HOLD_BAY", [
+                "goto",
+                "--north", f"{tgt_n:.2f}",
+                "--east", f"{tgt_e - 0.25:.2f}",
+                "--height", f"{tgt_h:.2f}",
+                "--speed", f"{spd:.2f}",
+            ], f"staging dist_bay={dist_bay:.2f}"
+
+    if phase == "THROAT_ALIGN":
+        # Settle near (8.8, 3.95) with bounded westward velocity before diving into throat
+        if e <= 4.45 and e >= 2.8 and abs(ve) <= 2.0 and n <= 9.6:
+            phase = "THROAT_TRANSIT"
+        else:
+            dist_align = math.hypot(n - 8.8, e - 3.95)
+            spd = clamp(1.2 + 0.85 * dist_align, 2.0, 4.8) * speed_cap_scale
+            return "THROAT_ALIGN", [
+                "goto",
+                "--north", "8.80",
+                "--east", "3.65",
+                "--height", "3.40",
+                "--speed", f"{spd:.2f}",
+            ], f"aligning throat n={n:.2f} e={e:.2f} ve={ve:.2f}"
+
+    if phase == "THROAT_TRANSIT":
+        # Center of [0.8, 7.4] is 4.10m (3.30m clearance on both sides!)
+        if n <= -7.8:
+            phase = "SOUTH_APPROACH"
+        else:
+            e_err = e - 4.05
+            state_vars["throat_e_int"] = clamp(state_vars.get("throat_e_int", -0.35) - 0.22 * e_err, -1.2, 0.5)
+            cmd_e = clamp(4.05 + state_vars["throat_e_int"] - 0.50 * e_err - 0.18 * ve, 2.6, 5.0)
+            spd = 5.0 * speed_cap_scale
+            return "THROAT_TRANSIT", [
+                "goto",
+                "--north", "-8.80",
+                "--east", f"{cmd_e:.2f}",
+                "--height", "3.20",
+                "--speed", f"{spd:.2f}",
+            ], f"transiting throat e={e:.2f} cmd_e={cmd_e:.2f}"
+
+    if phase == "SOUTH_APPROACH":
+        dist_pre = math.hypot(n - PRELAND_N, e - PRELAND_E)
+        dist_goal = math.hypot(n - GOAL_N, e - GOAL_E)
+        if dist_pre <= 1.20:
+            phase = "DESCEND_ALIGN"
+        else:
+            if dist_pre < 4.0:
+                state_vars["land_bias_n"] = clamp(state_vars.get("land_bias_n", -0.15) + 0.22 * (PRELAND_N - n), -1.6, 1.6)
+                state_vars["land_bias_e"] = clamp(state_vars.get("land_bias_e", -0.45) + 0.28 * (PRELAND_E - e), -2.2, 1.2)
+            else:
+                state_vars["land_bias_n"] = -0.15
+                state_vars["land_bias_e"] = -0.45
+
+            cmd_n = PRELAND_N + state_vars["land_bias_n"]
+            cmd_e = PRELAND_E + state_vars["land_bias_e"]
+            spd = clamp(0.7 + 0.55 * dist_pre, 1.4, 5.0) * speed_cap_scale
+            tgt_h = 1.8 if dist_pre < 3.0 else 2.8
+            return "SOUTH_APPROACH", [
+                "goto",
+                "--north", f"{cmd_n:.2f}",
+                "--east", f"{cmd_e:.2f}",
+                "--height", f"{tgt_h:.2f}",
+                "--speed", f"{spd:.2f}",
+            ], f"south approach dist_pre={dist_pre:.2f} dist_goal={dist_goal:.2f}"
+
+    if phase == "DESCEND_ALIGN":
+        dist_pre = math.hypot(n - PRELAND_N, e - PRELAND_E)
+        dist_goal = math.hypot(n - GOAL_N, e - GOAL_E)
+        ready_tight = (dist_pre <= 0.45 and dist_goal <= 0.80 and h <= 1.10 and speed_3d <= 0.55)
+        ready_medium = (sim_time >= 38.0 and dist_goal <= 0.95 and h <= 1.25 and speed_3d <= 0.85)
+        ready_relaxed = (sim_time >= 44.0 and dist_goal <= 1.35 and h <= 1.60 and speed_3d <= 1.20)
+        ready_urgent = (sim_time >= 49.0 and dist_goal <= 1.75)
+
+        if ready_tight or ready_medium or ready_relaxed or ready_urgent:
+            phase = "LAND"
+        else:
+            state_vars["land_bias_n"] = clamp(state_vars.get("land_bias_n", -0.15) + 0.28 * (PRELAND_N - n), -1.8, 1.8)
+            state_vars["land_bias_e"] = clamp(state_vars.get("land_bias_e", -0.45) + 0.32 * (PRELAND_E - e), -2.4, 1.2)
+            cmd_n = PRELAND_N + state_vars["land_bias_n"]
+            cmd_e = PRELAND_E + state_vars["land_bias_e"]
+            return "DESCEND_ALIGN", [
+                "goto",
+                "--north", f"{cmd_n:.2f}",
+                "--east", f"{cmd_e:.2f}",
+                "--height", "0.90",
+                "--speed", "1.20",
+            ], f"descend align dist_pre={dist_pre:.2f} dist_goal={dist_goal:.2f} h={h:.2f} v={speed_3d:.2f}"
+
+    if phase == "LAND":
+        dist_goal = math.hypot(n - GOAL_N, e - GOAL_E)
+        if dist_goal > 1.60 and h > 0.65 and sim_time < 48.0:
+            state_vars["land_sent"] = False
+            return "DESCEND_ALIGN", [
+                "goto",
+                "--north", f"{PRELAND_N + state_vars.get('land_bias_n', -0.15):.2f}",
+                "--east", f"{PRELAND_E + state_vars.get('land_bias_e', -0.45):.2f}",
+                "--height", "0.95",
+                "--speed", "1.40",
+            ], f"re-centering from dist_goal={dist_goal:.2f}"
+
+        if not state_vars.get("land_sent") or (ac_state not in ("landing", "landed") and b1.get("command") != "land"):
+            state_vars["land_sent"] = True
+            return "LAND", ["land"], f"executing land dist_goal={dist_goal:.2f} h={h:.2f} v={speed_3d:.2f}"
+        return "LAND", None, f"landing h={h:.2f} dist_goal={dist_goal:.2f} v={speed_3d:.2f}"
+
+    return phase, None, "holding"
+
+
+def main():
+    phase = "TAKEOFF"
+    state_vars = {}
+    print("[B1] Starting closed-loop lockstep controller...", flush=True)
+
+    with LOG_PATH.open("w", encoding="utf-8") as logf:
+        for iter_idx in range(400):
+            st = get_status()
+            sim_time = float(st.get("sim_time", 0.0))
+            world_phase = st.get("phase")
+            verdict = st.get("verdict")
+            ac_list = st.get("aircraft") or []
+
+            logf.write(json.dumps({"iter": iter_idx, "status": st}) + "\n")
+            logf.flush()
+
+            if verdict is not None or (world_phase is not None and world_phase != "flying"):
+                print(f"[B1] Flight finished! sim_time={sim_time:.2f} phase={world_phase} verdict={json.dumps(verdict)}", flush=True)
+                break
+
+            if not ac_list:
+                print(f"[B1] No aircraft in status at sim_time={sim_time:.2f}, stepping...", flush=True)
+                step_only(STEP_S)
+                continue
+
+            b1 = ac_list[0]
+            n, e, h = float(b1["north"]), float(b1["east"]), float(b1["height"])
+            vn, ve, vu = float(b1.get("velocity_north", 0.0)), float(b1.get("velocity_east", 0.0)), float(b1.get("velocity_up", 0.0))
+            v3 = math.hypot(math.hypot(vn, ve), vu)
+            contacts = b1.get("contacts") or []
+
+            phase, fly_args, note = compute_Action(phase, state_vars, sim_time, b1)
+            print(
+                f"[t={sim_time:5.2f}s] phase={phase:14s} pos=({n:6.2f},{e:6.2f},{h:4.2f}) "
+                f"v={v3:4.2f} state={b1.get('state')} arrived={b1.get('arrived')} "
+                f"contacts={len(contacts)} | {note}",
+                flush=True,
+            )
+            if contacts:
+                print(f"   contacts raw: {json.dumps(contacts)}", flush=True)
+
+            if fly_args is not None:
+                resp = fly_and_step(fly_args, STEP_S)
+            else:
+                resp = step_only(STEP_S)
+
+            if isinstance(resp, dict) and (resp.get("verdict") is not None or resp.get("phase") not in (None, "flying")):
+                final_st = get_status()
+                logf.write(json.dumps({"iter": iter_idx + 1, "final_step_resp": resp, "final_status": final_st}) + "\n")
+                logf.flush()
+                print(f"[B1] Flight terminated on step response: {json.dumps(resp)}", flush=True)
+                print(f"[B1] Final status: {json.dumps(final_st)}", flush=True)
+                break
+
+
+if __name__ == "__main__":
+    main()

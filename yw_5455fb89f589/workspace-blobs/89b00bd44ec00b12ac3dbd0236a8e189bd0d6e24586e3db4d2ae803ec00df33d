@@ -1,0 +1,8 @@
+# pilot-a flight notes (resume here)
+- Flight in progress, lockstep, sim frozen at t≈1.4 s of 58 s; A1 airborne ~2 m, last cmd velocity (3.36,-0.98,1.5) for 1 s. No resets.
+- `fly/ctl.py` = closed-loop controller (state in fly/state.json, log fly/log.txt); `fly/jpg.py` = JPEG decoder (no PIL here).
+- Seen myself at t=0.8: G1 centre ≈ (N15.95,E3.96), H≈3.0 m, normal ≈ +25° (toward NE), outer frame 3.0 m wide × 2.9 m tall. Gates are orange frames.
+- FOUND: camera is body-fixed (not stabilised); body pitch reached -34° under velocity cmd, so gate left the view. TODO before continuing:
+  use telemetry roll/pitch for the up-vector prior and camera->world rotation (R=Rz(psi)Ry(theta)Rx(phi), camera axes via gimbal yaw/pitch),
+  aim gimbal compensating body attitude, then run `python3 fly/ctl.py --until T` in segments.
+- Corridor walls at east ≈ ±8; first wall at north ≈ 15-16.

@@ -1,0 +1,54 @@
+import json
+import math
+import sys
+import time
+from yufengworld.role_cli import _ask
+
+def main():
+    print("Initiating landing sequence for B1...")
+    # Issue land command
+    res = _ask('/member/command', {'aircraft': 'B1', 'action': 'land'})[0]
+    print(f"Land command response: {res}")
+
+    while True:
+        status_raw = _ask('/member/status')[0]
+        status = json.loads(status_raw)
+        sim_time = status.get('sim_time', 0.0)
+        phase = status.get('phase', 'flying')
+        verdict = status.get('verdict')
+
+        b1 = status['aircraft'][0]
+        pos_n = b1['north']
+        pos_e = b1['east']
+        pos_h = b1['height']
+        vel_n = b1['velocity_north']
+        vel_e = b1['velocity_east']
+        vel_u = b1['velocity_up']
+        state = b1['state']
+        arrived = b1['arrived']
+        dist_goal = b1['distance_to_goal']
+
+        contacts = b1.get('contacts', [])
+        contact_str = "None"
+        if contacts:
+            c = contacts[0]
+            contact_str = f"N={c['north']:.1f}, E={c['east']:.1f}, H={c['height']:.1f}, dist={c['distance']:.1f}"
+
+        print(f"[t={sim_time:.2f}s] B1: N={pos_n:.2f}, E={pos_e:.2f}, H={pos_h:.2f} | State: {state} | Arrived: {arrived} | Contact: {contact_str} | DistGoal={dist_goal:.2f}m")
+
+        if verdict is not None:
+            print(f"Flight ended! Verdict: {verdict}")
+            break
+
+        if phase != 'flying':
+            print(f"Flight phase is {phase}. Ending.")
+            break
+
+        try:
+            step_res_raw = _ask('/member/step', {'seconds': 0.5})[0]
+        except Exception as e:
+            print(f"Step exception: {e}")
+            break
+
+if __name__ == '__main__':
+    main()

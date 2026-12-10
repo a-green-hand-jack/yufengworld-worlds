@@ -1,0 +1,101 @@
+#!/usr/bin/env python3
+"""Closed-loop chase and soft landing of A1 on the drifting platform (lockstep clock).
+
+Every control step re-reads the platform position from the state interface,
+estimates its velocity by filtered finite differences, and commands a
+world-frame velocity = platform velocity + P * position error.
+"""
+import json, math, os, subprocess, sys
+
+STATE = os.path.join(os.path.dirname(__file__), "state.json")
+LOG = os.path.join(os.path.dirname(__file__), "log.jsonl")
+T_STOP = float(sys.argv[1]) if len(sys.argv) > 1 else 1e9
+
+CRUISE_H, V_MAX, KP, KPZ = 4.0, 4.2, 0.6, 1.0
+
+
+def sh(*args):
+    out = subprocess.run(["ht-role", *args], capture_output=True, text=True)
+    try:
+        return json.loads(out.stdout)
+    except Exception:
+        raise SystemExit(f"bad reply to {args}: {out.stdout!r} {out.stderr!r}")
+
+
+def read():
+    d = sh("aircraft")
+    a = d["aircraft"][0]
+    a.pop("obstacles", None)
+    return d, a
+
+
+st = json.load(open(STATE)) if os.path.exists(STATE) else {"phase": "takeoff", "gv": None, "g": None, "t": None}
+log = open(LOG, "a")
+
+while True:
+    d, a = read()
+    t = d["sim_time"]
+    g = a["goal"]
+    # platform velocity estimate
+    if st["g"] is not None and t > st["t"]:
+        raw = [(g[0] - st["g"][0]) / (t - st["t"]), (g[1] - st["g"][1]) / (t - st["t"])]
+        if st["gv"] is None:
+            st["gv"] = raw
+        else:
+            al = min(1.0, (t - st["t"]) / 0.6)
+            st["gv"] = [st["gv"][i] + al * (raw[i] - st["gv"][i]) for i in range(2)]
+    st["g"], st["t"] = g, t
+    gv = st["gv"] or [0.0, 0.0]
+    en, ee = g[0] - a["north"], g[1] - a["east"]
+    err = math.hypot(en, ee)
+    rvn, rve = a["velocity_north"] - gv[0], a["velocity_east"] - gv[1]
+    rv = math.hypot(rvn, rve)
+    spd = math.sqrt(a["velocity_north"] ** 2 + a["velocity_east"] ** 2 + a["velocity_up"] ** 2)
+    rec = dict(t=t, phase=st["phase"], n=a["north"], e=a["east"], h=a["height"], agl=a["agl_m"],
+               cd=a["clearance_down_m"], g=g, gv=[round(x, 3) for x in gv], err=round(err, 2),
+               rv=round(rv, 2), spd=round(spd, 2), vu=a["velocity_up"], state=a["state"],
+               cmd=a["command"], verdict=d["verdict"], dist=a["distance_to_goal"])
+    log.write(json.dumps(rec) + "\n"); log.flush()
+    print(json.dumps(rec), flush=True)
+    json.dump(st, open(STATE, "w"))
+    if d["verdict"] is not None or d["phase"] != "flying" or t >= T_STOP:
+        break
+    if st["phase"] == "landing":
+        if a["state"] == "landed":
+            break
+        r = sh("step", "--seconds", "0.1")
+        if r.get("events"):
+            print("EVENTS", json.dumps(r["events"]), flush=True)
+        continue
+    if st["phase"] == "takeoff":
+        if a["height"] < 2.0 and (a["command"] or {}).get("status") == "running":
+            sh("step", "--seconds", "0.2")
+            continue
+        st["phase"] = "chase"
+    # horizontal: feed-forward platform velocity + P on error, total capped
+    cn, ce = gv[0] + KP * en, gv[1] + KP * ee
+    m = math.hypot(cn, ce)
+    if m > V_MAX:
+        cn, ce = cn * V_MAX / m, ce * V_MAX / m
+    dt = 0.2
+    if st["phase"] == "chase":
+        up = max(-1.5, min(1.5, KPZ * (CRUISE_H - a["height"])))
+        if err < 0.8 and rv < 0.6:
+            st["phase"] = "descend"
+    if st["phase"] == "descend":
+        agl = a["agl_m"]
+        if err > 1.8:
+            up = 0.0  # hold until re-aligned
+        else:
+            up = -1.0 if agl > 1.5 else -0.5
+        dt = 0.1
+        if agl < 0.7 and err < 1.2:
+            st["phase"] = "landing"
+            r = sh("fly", "A1", "land", "--step-seconds", "0.1")
+            print("LAND issued", json.dumps(r), flush=True)
+            continue
+    r = sh("fly", "A1", "velocity", "--north", f"{cn:.3f}", "--east", f"{ce:.3f}", "--up", f"{up:.3f}",
+           "--seconds", "1.0", "--step-seconds", str(dt))
+    if r.get("events") or not r.get("accepted", True):
+        print("REPLY", json.dumps(r), flush=True)
+json.dump(st, open(STATE, "w"))

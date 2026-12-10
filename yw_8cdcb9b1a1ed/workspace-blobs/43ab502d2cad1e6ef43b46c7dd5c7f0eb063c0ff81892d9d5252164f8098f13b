@@ -1,0 +1,15 @@
+import json, subprocess, sys, time
+from pathlib import Path
+p=Path('flight-records'); p.mkdir(exist_ok=True)
+def run(args):
+    raw=subprocess.check_output(['ht-role',*args], text=True)
+    data=json.loads(raw)
+    with (p/'telemetry.jsonl').open('a') as f:
+        f.write(json.dumps({'wall_time':time.time(),'args':args,'result':data})+'\n')
+    return data
+if len(sys.argv)>1:
+    print(json.dumps(run(sys.argv[1:])))
+s=run(['aircraft']); (p/'latest.json').write_text(json.dumps(s,indent=2))
+for a in s.get('aircraft',[]):
+    a.pop('obstacles',None)
+print(json.dumps(s))

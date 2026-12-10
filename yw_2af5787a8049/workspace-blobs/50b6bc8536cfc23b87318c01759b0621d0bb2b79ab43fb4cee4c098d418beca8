@@ -1,0 +1,378 @@
+#!/usr/bin/env python3
+"""
+Closed-loop real-time corridor navigator & wind-compensated landing controller for A1.
+Uses live telemetry (lidar obstacles + stereo depth camera) to map upcoming baffles,
+compute maximum-clearance gap centerlines, and stream smooth lookahead waypoints
+without stopping, then converge & land accurately at the goal [66.0, 0.0].
+"""
+import json
+import math
+import subprocess
+import sys
+import time
+import numpy as np
+
+GOAL_N = 66.0
+GOAL_E = 0.0
+CRUISE_H = 4.0
+CRUISE_SPEED = 6.2
+GOAL_RADIUS = 2.6
+DEPTH_PATH = "/tmp/live_depth.npy"
+
+
+def run_json(cmd):
+    p = subprocess.run(cmd, capture_output=True, text=True, check=True)
+    return json.loads(p.stdout)
+
+
+def get_aircraft():
+    d = run_json(["ht-role", "aircraft"])
+    return d, d["aircraft"][0]
+
+
+def get_depth_world_points(a):
+    """Capture depth image aimed toward world North (0 deg) and project horizontal band into world (N, E)."""
+    hdg = a["heading_deg"]
+    # Camera yaw relative to aircraft body forward (+yaw = right/clockwise)
+    yaw_rel = ((0.0 - hdg + 180.0) % 360.0) - 180.0
+    yaw_rel = max(-85.0, min(85.0, yaw_rel))
+    cam_info = run_json([
+        "ht-role", "camera", "A1",
+        "--pitch", "0",
+        "--yaw", f"{yaw_rel:.1f}",
+        "--depth", DEPTH_PATH,
+    ])
+    actual_yaw = cam_info.get("camera_yaw_deg", yaw_rel)
+    cam_world_hdg_rad = math.radians(hdg + actual_yaw)
+
+    dm = np.load(DEPTH_PATH)  # (360, 640), fx=320, cx=320
+    # Use middle band (pitch=0 -> horizontal rays at aircraft height)
+    band = dm[155:205, :]
+    pts = []
+    # Sample 64 columns (every 10 px)
+    for c in range(0, 640, 10):
+        v = band[:, c:c + 10]
+        nz = v[(v > 0.3) & (v < 45.0)]
+        if len(nz) < 10:
+            continue
+        z = float(np.median(nz))
+        # Camera frame: forward = z, right = x
+        x = z * (c + 5.0 - 320.0) / 320.0
+        # World frame (North, East)
+        ch = math.cos(cam_world_hdg_rad)
+        sh = math.sin(cam_world_hdg_rad)
+        # Forward vector in (N, E) is (cos(hdg), sin(hdg))
+        # Right vector in (N, E) is (-sin(hdg), cos(hdg))
+        dn = z * ch - x * sh
+        de = z * sh + x * ch
+        pts.append((a["north"] + dn, a["east"] + de, z))
+    return pts, cam_world_hdg_rad
+
+
+def obs_dict(a):
+    return {int(round(o["bearing_deg"])) % 360: o["distance"] for o in a.get("obstacles", [])}
+
+
+def find_corridor_and_baffle(a, pts):
+    """
+    Estimate corridor walls (west_e, east_e) and next baffle ahead of a['north'] + 1.5m.
+    Returns (west_e, east_e, baffle_n, gap_center_e, gap_width).
+    """
+    n_cur = a["north"]
+    e_cur = a["east"]
+    od = obs_dict(a)
+
+    # Estimate side walls from lidar 90/270 when available (and depth points)
+    west_e = e_cur - od.get(270, 7.0) if 270 in od else -6.8
+    east_e = e_cur + od.get(90, 7.0) if 90 in od else 6.8
+
+    # Refine corridor bounds using depth points within 2..18m ahead
+    # Side walls are near min/max E of all depth points
+    if pts:
+        es = [p[1] for p in pts if p[0] > n_cur + 1.5]
+        if es:
+            # Clamp to plausible corridor width (~13.5m)
+            w_cand = np.percentile(es, 3)
+            e_cand = np.percentile(es, 97)
+            if e_cand - w_cand > 9.0:
+                west_e = min(west_e, w_cand)
+                east_e = max(east_e, e_cand)
+
+    # Clamp corridor walls to realistic corridor envelope around [-7.0, +7.0]
+    west_e = max(-8.0, min(-4.5, west_e))
+    east_e = min(8.0, max(4.5, east_e))
+
+    # Build a 1D clearance profile across E bins from west_e+1.0 to east_e-1.0
+    # For each E bin, compute the closest obstacle N ahead of n_cur + 1.5m
+    # A baffle wall appears as a dense horizontal band of points at nearly constant N
+    # across the interior of the corridor (not touching side walls).
+    ahead = [p for p in pts if (n_cur + 2.0 < p[0] < GOAL_N - 1.0) and (west_e + 0.8 < p[1] < east_e - 0.8)]
+    if not ahead:
+        return west_e, east_e, None, 0.0, east_e - west_e
+
+    # Find the nearest baffle wall N using 1m North histogram of interior points
+    ns = np.array([p[0] for p in ahead])
+    n_min = float(np.min(ns))
+    # Look for a cluster of interior points near the front-most obstacle
+    # Bin by 1.5m in North starting from floor(n_min)
+    baffle_n = None
+    for n0 in np.arange(math.floor(n_min), GOAL_N - 2.0, 0.5):
+        band_pts = [p for p in ahead if n0 <= p[0] <= n0 + 2.0]
+        if len(band_pts) >= 6:
+            es_band = [p[1] for p in band_pts]
+            span = max(es_band) - min(es_band)
+            if span >= 2.5:
+                baffle_n = float(np.median([p[0] for p in band_pts]))
+                break
+
+    if baffle_n is None:
+        return west_e, east_e, None, 0.0, east_e - west_e
+
+    # Determine which East intervals are blocked at baffle_n (within +/- 2.0m of baffle_n)
+    baffle_pts = [p for p in ahead if abs(p[0] - baffle_n) <= 2.2]
+    baffle_es = sorted(p[1] for p in baffle_pts)
+
+    # Also check open rays that pass BEYOND baffle_n + 2.5m!
+    pass_pts = [p for p in pts if p[0] > baffle_n + 2.5]
+    # Check candidate E grid across [west_e + 1.6, east_e - 1.6]
+    grid = np.linspace(west_e + 1.5, east_e - 1.5, 45)
+    # A grid point e is blocked if there is a baffle_pt within 1.2m of e
+    free_mask = []
+    for e in grid:
+        min_d = min((abs(e - be) for be in baffle_es), default=99.0)
+        free_mask.append(min_d > 1.2)
+
+    # Find longest contiguous free interval
+    best_seg = None
+    cur_start = None
+    for i, ok in enumerate(free_mask):
+        if ok and cur_start is None:
+            cur_start = i
+        elif not ok and cur_start is not None:
+            seg = (cur_start, i - 1)
+            if best_seg is None or (seg[1] - seg[0]) > (best_seg[1] - best_seg[0]):
+                best_seg = seg
+            cur_start = None
+    if cur_start is not None:
+        seg = (cur_start, len(free_mask) - 1)
+        if best_seg is None or (seg[1] - seg[0]) > (best_seg[1] - best_seg[0]):
+            best_seg = seg
+
+    if best_seg is not None:
+        e_lo = float(grid[best_seg[0]])
+        e_hi = float(grid[best_seg[1]])
+        # Prefer center of the free interval (slight bias away from outer wall if very wide)
+        gap_center = 0.5 * (e_lo + e_hi)
+        gap_width = (e_hi - e_lo) + 2.4
+    else:
+        # Fallback: pick whichever side (west or east) has fewer baffle points / larger open margin
+        left_margin = min(baffle_es) - west_e
+        right_margin = east_e - max(baffle_es)
+        if left_margin >= right_margin:
+            gap_center = 0.5 * (west_e + min(baffle_es))
+            gap_width = left_margin
+        else:
+            gap_center = 0.5 * (max(baffle_es) + east_e)
+            gap_width = right_margin
+
+    # Safety clamp: stay at least 2.2m inside outer walls
+    gap_center = max(west_e + 2.3, min(east_e - 2.3, gap_center))
+    return west_e, east_e, baffle_n, gap_center, gap_width
+
+
+def fly_goto(n, e, h, speed):
+    return run_json([
+        "ht-role", "fly", "A1", "goto",
+        "--north", f"{n:.2f}",
+        "--east", f"{e:.2f}",
+        "--height", f"{h:.2f}",
+        "--speed", f"{speed:.2f}",
+    ])
+
+
+def fly_path(points, speed):
+    cmd = ["ht-role", "fly", "A1", "path"]
+    for n, e, h in points:
+        cmd += ["--point", f"{n:.2f}", f"{e:.2f}", f"{h:.2f}"]
+    cmd += ["--speed", f"{speed:.2f}"]
+    return run_json(cmd)
+
+
+def fly_land():
+    return run_json(["ht-role", "fly", "A1", "land"])
+
+
+def main():
+    print("[auto_pilot] starting closed-loop corridor navigation", flush=True)
+    last_cmd_target = None
+    last_cmd_time = 0.0
+    landing_started = False
+    goal_approach = False
+    passed_baffles = []  # list of (baffle_n, gap_e)
+
+    while True:
+        try:
+            d, a = get_aircraft()
+        except Exception as exc:
+            print(f"[auto_pilot] aircraft read error: {exc}", flush=True)
+            time.sleep(0.2)
+            continue
+
+        t = d["sim_time"]
+        phase = d.get("phase")
+        verdict = d.get("verdict")
+        n, e, h = a["north"], a["east"], a["height"]
+        vn, ve, vu = a["velocity_north"], a["velocity_east"], a["velocity_up"]
+        spd = math.hypot(vn, ve)
+        od = obs_dict(a)
+
+        print(
+            f"[t={t:5.1f}] pos=({n:5.2f},{e:+5.2f},{h:4.2f}) vel=({vn:+4.2f},{ve:+4.2f},{vu:+4.2f}) "
+            f"spd={spd:4.2f} hdg={a['heading_deg']:5.1f} dGoal={a['distance_to_goal']:4.1f} "
+            f"obs0={od.get(0,-1):.1f} obs90={od.get(90,-1):.1f} obs270={od.get(270,-1):.1f} state={a['state']}",
+            flush=True,
+        )
+
+        if verdict is not None or phase != "flying" or a.get("arrived"):
+            print(f"[auto_pilot] DONE phase={phase} verdict={verdict} arrived={a.get('arrived')}", flush=True)
+            break
+
+        # Check if we are close to goal and have clear path to goal
+        if n >= 57.0 and not landing_started:
+            goal_approach = True
+
+        if goal_approach and not landing_started:
+            # Estimate true East centerline from 90/270 lidar if both walls visible (corridor is symmetric around E_true=0)
+            # Wait: also blend with reported GOAL_E=0.0 so we don't get fooled if a baffle is still near 90/270!
+            d90 = od.get(90, 6.8)
+            d270 = od.get(270, 6.8)
+            target_e = GOAL_E
+            if 5.0 <= d90 <= 8.5 and 5.0 <= d270 <= 8.5 and abs((d90 + d270) - 13.6) < 1.5:
+                # True east offset from corridor center: e_true = (d270 - d90) / 2
+                # To reach e_true = 0, we want delta_e = -e_true = (d90 - d270)/2
+                e_corridor_center_meas = e + 0.5 * (d90 - d270)
+                # Blend gently (50% corridor center, 50% reported 0.0) to mitigate EKF east bias
+                target_e = max(-1.5, min(1.5, 0.5 * e_corridor_center_meas + 0.5 * GOAL_E))
+                print(f"[goal_approach] d90={d90:.1f} d270={d270:.1f} -> center_meas={e_corridor_center_meas:+.2f} target_e={target_e:+.2f}", flush=True)
+
+            # Check if far wall ahead gives North check (don't overshoot end wall!)
+            d0 = od.get(0, 20.0)
+            target_n = GOAL_N
+            if d0 < 4.5 and n > 63.0:
+                target_n = min(GOAL_N, n + d0 - 2.5)
+
+            dist_horiz = math.hypot(target_n - n, target_e - e)
+            if dist_horiz > 1.0:
+                # Approach fast if far, slower if close; descend gradually to 2.0m when close
+                tgt_h = 2.0 if dist_horiz < 4.5 else 3.2
+                tgt_spd = 6.0 if dist_horiz > 5.0 else (2.5 if dist_horiz > 2.0 else 1.5)
+                if last_cmd_target is None or math.hypot(target_n - last_cmd_target[0], target_e - last_cmd_target[1]) > 0.35 or abs(tgt_h - last_cmd_target[2]) > 0.4 or (t - last_cmd_time > 2.0):
+                    fly_goto(target_n, target_e, tgt_h, tgt_spd)
+                    last_cmd_target = (target_n, target_e, tgt_h)
+                    last_cmd_time = t
+                    print(f"[goal_approach] goto ({target_n:.2f}, {target_e:+.2f}, {tgt_h:.2f}) spd={tgt_spd:.1f}", flush=True)
+            else:
+                # Horizontally converged within 1.0m! Check speed & height before landing
+                if h > 2.3 and spd < 1.2:
+                    if t - last_cmd_time > 1.2 or (last_cmd_target and last_cmd_target[2] > 2.0):
+                        fly_goto(target_n, target_e, 1.5, 1.5)
+                        last_cmd_target = (target_n, target_e, 1.5)
+                        last_cmd_time = t
+                        print(f"[goal_approach] descend to 1.5m at ({target_n:.2f}, {target_e:+.2f})", flush=True)
+                elif spd < 1.0 or t > 117.0:
+                    print(f"[LAND] initiating landing at ({n:.2f}, {e:+.2f}, {h:.2f}) dGoal={a['distance_to_goal']:.2f}", flush=True)
+                    fly_land()
+                    landing_started = True
+                    last_cmd_time = t
+            time.sleep(0.25)
+            continue
+
+        if landing_started:
+            # Monitor landing; if blown outside 1.8m while still high, correct!
+            if h > 1.2 and a["distance_to_goal"] > 1.8 and t < 119.0:
+                print(f"[LAND_CORRECT] drifted dGoal={a['distance_to_goal']:.2f} at h={h:.2f}, re-centering", flush=True)
+                fly_goto(GOAL_N, GOAL_E, max(1.2, h - 0.3), 2.0)
+                landing_started = False
+                last_cmd_target = (GOAL_N, GOAL_E, max(1.2, h - 0.3))
+                last_cmd_time = t
+            time.sleep(0.3)
+            continue
+
+        # Corridor navigation phase: scan ahead with stereo depth camera
+        try:
+            pts, _ = get_depth_world_points(a)
+        except Exception as exc:
+            print(f"[auto_pilot] camera error: {exc}", flush=True)
+            time.sleep(0.2)
+            continue
+
+        west_e, east_e, baffle_n, gap_e, gap_w = find_corridor_and_baffle(a, pts)
+        print(
+            f"  [scan] walls=[{west_e:+.1f},{east_e:+.1f}] baffle_n={baffle_n} gap_e={gap_e:+.2f} gap_w={gap_w:.1f}",
+            flush=True,
+        )
+
+        # Compute safe trajectory through the upcoming baffle (or straight to goal if none left)
+        if baffle_n is None or baffle_n > GOAL_N - 4.0:
+            # No more baffles ahead! Check straight-ahead lidar to be sure
+            d0 = od.get(0, 30.0)
+            if n > 50.0 and d0 > (GOAL_N - n - 2.0):
+                goal_approach = True
+                fly_goto(GOAL_N, GOAL_E, 3.0, CRUISE_SPEED)
+                last_cmd_target = (GOAL_N, GOAL_E, 3.0)
+                last_cmd_time = t
+                print(f"  [nav] CLEAR TO GOAL -> goto ({GOAL_N}, {GOAL_E}, 3.0)", flush=True)
+            else:
+                # Advance carefully along current E or center
+                step_n = min(GOAL_N, n + min(10.0, max(3.0, d0 - 3.0)))
+                fly_goto(step_n, max(west_e + 2.5, min(east_e - 2.5, e)), CRUISE_H, 4.5)
+                last_cmd_target = (step_n, e, CRUISE_H)
+                last_cmd_time = t
+        else:
+            # There is a baffle at baffle_n with gap centered at gap_e
+            dist_to_baffle = baffle_n - n
+            lat_err = abs(e - gap_e)
+
+            # Emergency anti-collision guard: if moving straight toward a close wall (< 3.8m) and not aligned with gap,
+            # move purely laterally first (keep N safe at baffle_n - 4.5m)!
+            if dist_to_baffle < 5.5 and lat_err > 1.8:
+                safe_n = min(n, baffle_n - 4.5)
+                safe_n = max(safe_n, n - 1.0)
+                tgt = (safe_n, gap_e, CRUISE_H)
+                fly_goto(tgt[0], tgt[1], tgt[2], CRUISE_SPEED)
+                last_cmd_target = tgt
+                last_cmd_time = t
+                print(f"  [nav] LATERAL SHIFT -> ({tgt[0]:.1f}, {tgt[1]:+.1f}) before baffle@{baffle_n:.1f}", flush=True)
+            else:
+                # Build 2-point smooth path:
+                # Point 1: align laterally at baffle_n - 4.2m (or current N + 2m if already closer)
+                # Point 2: punch cleanly past baffle at baffle_n + 5.5m along gap_e
+                pre_n = max(n + 1.5, baffle_n - 4.2)
+                post_n = min(GOAL_N - 2.0, baffle_n + 5.5)
+                if dist_to_baffle <= 4.5 or lat_err <= 1.2:
+                    # Already aligned or close: go straight through to post_n!
+                    pts_cmd = [(post_n, gap_e, CRUISE_H)]
+                else:
+                    pts_cmd = [(pre_n, gap_e, CRUISE_H), (post_n, gap_e, CRUISE_H)]
+
+                # Only re-issue if target changed meaningfully (> 0.9m) or stale (> 1.8s)
+                tgt_final = pts_cmd[-1]
+                need_send = (
+                    last_cmd_target is None
+                    or math.hypot(tgt_final[0] - last_cmd_target[0], tgt_final[1] - last_cmd_target[1]) > 1.0
+                    or (t - last_cmd_time) > 1.8
+                )
+                if need_send:
+                    if len(pts_cmd) == 1:
+                        fly_goto(pts_cmd[0][0], pts_cmd[0][1], pts_cmd[0][2], CRUISE_SPEED)
+                    else:
+                        fly_path(pts_cmd, CRUISE_SPEED)
+                    last_cmd_target = tgt_final
+                    last_cmd_time = t
+                    print(f"  [nav] PATH -> {[(round(x,1), round(y,1)) for x,y,_ in pts_cmd]} (baffle@{baffle_n:.1f})", flush=True)
+
+        time.sleep(0.15)
+
+
+if __name__ == "__main__":
+    main()

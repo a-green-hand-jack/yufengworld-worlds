@@ -1,0 +1,142 @@
+#!/usr/bin/env python3
+import json
+import math
+import subprocess
+from pathlib import Path
+
+LOG_PATH = Path("/hutian/repo/flight_log.jsonl")
+
+
+def run_json(cmd):
+    res = subprocess.run(cmd, capture_output=True, text=True, check=True)
+    return json.loads(res.stdout)
+
+
+def get_aircraft():
+    data = run_json(["ht-role", "aircraft"])
+    ac = data["aircraft"][0]
+    return data["sim_time"], data["step"], data["phase"], data.get("verdict"), ac
+
+
+def fly_velocity(vn, ve, vu, seconds, step_seconds):
+    cmd = [
+        "ht-role", "fly", "A1", "velocity",
+        "--north", f"{vn:.3f}",
+        "--east", f"{ve:.3f}",
+        "--up", f"{vu:.3f}",
+        "--seconds", f"{seconds:.2f}",
+        "--step-seconds", f"{step_seconds:.2f}",
+    ]
+    return run_json(cmd)
+
+
+def main():
+    dt_step = 0.25
+    target_z = 1.5
+    max_horiz_speed = 3.2
+    prev_goal = None
+    stable_count = 0
+
+    # Seed prev_goal from log
+    if LOG_PATH.exists():
+        lines = LOG_PATH.read_text(encoding="utf-8").splitlines()
+        if len(lines) >= 2:
+            r = json.loads(lines[-2])
+            prev_goal = (r["step"] * 0.02, r["goal"][0], r["goal"][1])
+
+    with LOG_PATH.open("a", encoding="utf-8") as logf:
+        for i in range(40):
+            sim_time, step, phase, verdict, ac = get_aircraft()
+            t_exact = step * 0.02
+            g_n, g_e = ac["goal"]
+            n, e, h = ac["north"], ac["east"], ac["height"]
+            vn_cur, ve_cur, vu_cur = ac["velocity_north"], ac["velocity_east"], ac["velocity_up"]
+            speed = math.sqrt(vn_cur**2 + ve_cur**2 + vu_cur**2)
+
+            if prev_goal is not None and t_exact - prev_goal[0] > 1e-4:
+                dt_g = t_exact - prev_goal[0]
+                vgn = (g_n - prev_goal[1]) / dt_g
+                vge = (g_e - prev_goal[2]) / dt_g
+            else:
+                vgn, vge = 0.5, 0.0
+            prev_goal = (t_exact, g_n, g_e)
+
+            en = g_n - n
+            ee = g_e - e
+            dist = math.hypot(en, ee)
+            rel_v = math.hypot(vn_cur - vgn, ve_cur - vge)
+
+            rec = {
+                "phase_name": "track_1.5m",
+                "sim_time": sim_time,
+                "step": step,
+                "north": n,
+                "east": e,
+                "height": h,
+                "agl_m": ac["agl_m"],
+                "clearance_down_m": ac["clearance_down_m"],
+                "goal": [g_n, g_e],
+                "goal_ground_m": ac["goal_ground_m"],
+                "vn": vn_cur,
+                "ve": ve_cur,
+                "vu": vu_cur,
+                "vgn": round(vgn, 3),
+                "vge": round(vge, 3),
+                "speed": round(speed, 3),
+                "dist": round(dist, 3),
+                "heading_deg": ac["heading_deg"],
+                "pitch_deg": ac["pitch_deg"],
+                "roll_deg": ac["roll_deg"],
+                "battery": ac["battery_percent"],
+            }
+            logf.write(json.dumps(rec) + "\n")
+            logf.flush()
+
+            print(
+                f"t={t_exact:5.2f} pos=({n:6.2f},{e:6.2f},{h:4.2f}) agl={ac['agl_m']} clr_dn={ac['clearance_down_m']} "
+                f"goal=({g_n:6.2f},{g_e:6.3f}) vg=({vgn:5.2f},{vge:5.2f}) "
+                f"err=({en:5.2f},{ee:5.2f}) dist={dist:4.2f} relv={rel_v:4.2f} spd={speed:4.2f}",
+                flush=True,
+            )
+
+            if phase != "flying" or verdict is not None:
+                print(f"Stopped: phase={phase}, verdict={verdict}")
+                break
+
+            if dist < 0.35 and abs(h - target_z) < 0.25 and rel_v < 0.35:
+                stable_count += 1
+            else:
+                stable_count = 0
+
+            if stable_count >= 2:
+                print(f"Stabilized directly over barge at height={h:.2f}m, agl={ac['agl_m']}m, dist={dist:.2f}m!")
+                break
+
+            # Well-damped PD + feedforward velocity controller
+            kp = 1.0
+            kd = 0.25
+            vn_cmd = vgn + kp * en - kd * (vn_cur - vgn)
+            ve_cmd = vge + kp * ee - kd * (ve_cur - vge)
+
+            h_spd = math.hypot(vn_cmd, ve_cmd)
+            if h_spd > max_horiz_speed:
+                scale = max_horiz_speed / h_spd
+                vn_cmd *= scale
+                ve_cmd *= scale
+
+            vu_cmd = max(-0.7, min(0.7, 0.9 * (target_z - h)))
+
+            tot_spd = math.sqrt(vn_cmd**2 + ve_cmd**2 + vu_cmd**2)
+            if tot_spd > 3.5:
+                s = 3.5 / tot_spd
+                vn_cmd *= s
+                ve_cmd *= s
+                vu_cmd *= s
+
+            res = fly_velocity(vn_cmd, ve_cmd, vu_cmd, seconds=1.5, step_seconds=dt_step)
+            if res.get("events"):
+                print("Events:", res["events"], flush=True)
+
+
+if __name__ == "__main__":
+    main()

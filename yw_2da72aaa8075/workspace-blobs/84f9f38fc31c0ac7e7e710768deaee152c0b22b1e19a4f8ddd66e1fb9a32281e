@@ -1,0 +1,7 @@
+# A2 onboard observations
+
+`a2-observations.jsonl` contains direct `ht-role aircraft` snapshots, beginning at simulation t=3.0. These are onboard observations, not an environment verdict or a complete physics trajectory.
+
+A2 assignment: 4.5 m altitude; concurrent departure from (24,0), north entrance E=-9, west bay (0,-17), hold pending tower release, south entrance E=9, landing goal (-24,0). Tower radio and clearances are in world/tower issue #2. Camera/depth request at approximately t=2 failed HTTP 503 `RuntimeError: KeyError: 'A1'`; no depth measurements are claimed. Tower issue #3 records that limitation.
+
+At t=11.94 the environment reported completion of A2's west-bay goto; onboard rounded state was (-0.0,-17.1,4.5), velocity (0,-0.2,0), with north/south lidar clearance 3.2 m. This is an intermediate flight record only; final outcome belongs to the environment.

@@ -1,0 +1,124 @@
+#!/usr/bin/env python3
+"""Online stereo/lidar occupancy planning and feedback flight. No prior wall map."""
+import argparse,json,subprocess,math,heapq,time
+from pathlib import Path
+import numpy as np
+P=argparse.ArgumentParser();P.add_argument('--until',type=float,default=68);a=P.parse_args()
+D=Path('flight');D.mkdir(exist_ok=True)
+def cli(*args):
+ p=subprocess.run(['ht-role',*map(str,args)],capture_output=True,text=True)
+ if p.returncode: raise RuntimeError(p.stdout+p.stderr)
+ return json.loads(p.stdout)
+def state():return cli('aircraft')
+res=.25;n0=-3;e0=-10;shape=(220,81)
+occ=np.zeros(shape,dtype=np.uint16)
+if (D/'occupancy.npy').exists():occ=np.load(D/'occupancy.npy')
+def ij(n,e):return np.rint([(n-n0)/res,(e-e0)/res]).astype(int)
+def xy(q):return np.array([q[0]*res+n0,q[1]*res+e0])
+def mark(points):
+ q=np.rint((points-np.array([n0,e0]))/res).astype(int)
+ ok=(q[:,0]>=0)&(q[:,0]<shape[0])&(q[:,1]>=0)&(q[:,1]<shape[1]);q=q[ok]
+ occ[q[:,0],q[:,1]]=np.minimum(60000,occ[q[:,0],q[:,1]]+1)
+def scan(s,yaw,idx):
+ f=D/'depth.npy';rgb=D/f'view_{idx:04d}_{yaw:+03d}.jpg'
+ args=['camera','A1','--yaw',yaw,'--pitch',0,'--depth',f]
+ if idx%5==0:args+=['--output',rgb]
+ cli(*args);z=np.load(f)
+ # Project a sparse full image into 3D and retain the flight-height slice.
+ # This excludes floor returns when pitch/roll moves the image horizon.
+ u,v=np.meshgrid(np.arange(4,636,4),np.arange(12,348,6))
+ dep=z[v,u].ravel();u=u.ravel();v=v.ravel()
+ ok=np.isfinite(dep)&(dep>.35)&(dep<40)
+ dep=dep[ok];u=u[ok];v=v[ok]
+ right=dep*(u-320)/320;up=-dep*(v-180)/320
+ ph=math.radians(s['pitch_deg']);ro=math.radians(s['roll_deg']);ya=math.radians(yaw);hd=math.radians(s['heading_deg'])
+ bf=dep*math.cos(ya)-right*math.sin(ya)+.25
+ br=dep*math.sin(ya)+right*math.cos(ya)
+ bu=up-.05
+ ber=br*math.cos(ro)+bu*math.sin(ro)
+ bur=-br*math.sin(ro)+bu*math.cos(ro)
+ bn=bf*math.cos(ph)-bur*math.sin(ph)
+ bh=bf*math.sin(ph)+bur*math.cos(ph)+s['height']
+ points=np.column_stack((s['north']+bn*math.cos(hd)-ber*math.sin(hd),s['east']+bn*math.sin(hd)+ber*math.cos(hd)))
+ keep=(bh>1.7)&(bh<3.5)
+ points=points[keep]
+ np.savez_compressed(D/f'cloud_{idx:04d}_{yaw:+03d}.npz',points=points,pose=np.array([s['north'],s['east'],s['height'],s['roll_deg'],s['pitch_deg'],s['heading_deg']]))
+ mark(points)
+ np.save(D/'occupancy.npy',occ)
+ return len(points)
+def blocked():
+ # Side limits were measured by the initial multi-direction stereo scan (about +/-9m).
+ b=np.zeros(shape,dtype=bool);b[:, :8]=True;b[:,73:]=True;b[:6,:]=True;b[213:,:]=True
+ # Occupied endpoints are expanded to cover hull, depth/position uncertainty and drift.
+ raw=occ>0;r=4
+ for di in range(-r,r+1):
+  for dj in range(-r,r+1):
+   if di*di+dj*dj>r*r:continue
+   i1=max(0,di);i2=min(shape[0],shape[0]+di);j1=max(0,dj);j2=min(shape[1],shape[1]+dj)
+   b[i1:i2,j1:j2]|=raw[i1-di:i2-di,j1-dj:j2-dj]
+ return b
+def plan(s):
+ b=blocked();start=tuple(ij(s['north'],s['east']));goal=tuple(ij(48,0))
+ if b[start]:
+  # Permit departure from a noisy endpoint envelope, but never command toward it.
+  b[max(0,start[0]-1):start[0]+2,max(0,start[1]-1):start[1]+2]=False
+ dist={start:0};prev={};hq=[(0,start)];found=None
+ while hq:
+  _,q=heapq.heappop(hq)
+  if q==goal:found=q;break
+  for dn,de in ((1,0),(-1,0),(0,1),(0,-1),(1,1),(1,-1),(-1,1),(-1,-1)):
+   w=(q[0]+dn,q[1]+de)
+   if not(0<=w[0]<shape[0] and 0<=w[1]<shape[1]) or b[w]:continue
+   if dn and de and (b[q[0]+dn,q[1]] or b[q[0],q[1]+de]):continue
+   nd=dist[q]+math.hypot(dn,de)
+   if nd<dist.get(w,1e10):dist[w]=nd;prev[w]=q;heapq.heappush(hq,(nd+math.hypot(w[0]-goal[0],w[1]-goal[1]),w))
+ if found is None:raise RuntimeError('No safe observed route; paused without advancing')
+ route=[found]
+ while route[-1]!=start:route.append(prev[route[-1]])
+ return np.array([xy(q) for q in route[::-1]]),b
+# Sensor and feedback loops advance only the explicit .20s horizon.
+S=state();s=S['aircraft'][0];lastt=S['sim_time'];I=np.zeros(2);idx=int(round(lastt*5));oldcmd=np.array([s['velocity_north'],s['velocity_east']])
+for yaw in [0,-60,60]:scan(s,yaw,idx)
+cli('camera','A1','--yaw',0,'--pitch',0)
+with (D/'telemetry.jsonl').open('a',buffering=1) as log:
+ while S['phase']=='flying' and S['sim_time']<a.until:
+  s=S['aircraft'][0];t=S['sim_time'];pos=np.array([s['north'],s['east']]);vel=np.array([s['velocity_north'],s['velocity_east']])
+  if idx%2==0:scan(s,0,idx)
+  if idx%12==0:
+   for yaw in [-60,60]:scan(s,yaw,idx)
+   cli('camera','A1','--yaw',0,'--pitch',0)
+  # Near-field lidar also updates collision geometry, and brakes on closing contacts.
+  for ob in s['obstacles']:
+   if ob.get('rises_to',0)<s['height']-.8:continue
+   d=ob['distance'];ang=math.radians(ob['bearing_deg']);mark([pos+d*np.array([math.cos(ang),math.sin(ang)])])
+  route,b=plan(s);np.save(D/'route.npy',route)
+  # Follow the first 1.3m of the grid path; corners reduce speed continuously.
+  target=route[-1];length=0
+  for k in range(1,len(route)):
+   length+=np.linalg.norm(route[k]-route[k-1]);target=route[k]
+   if length>=1.3:break
+  delta=target-pos;dist=np.linalg.norm(delta)
+  desired=delta/max(dist,.01)*min(1.9,1.4*dist)
+  # Lookahead cannot exceed a collision-free direct segment.
+  samples=pos+(target-pos)*np.linspace(0,1,25)[:,None];qq=np.rint((samples-[n0,e0])/res).astype(int)
+  if np.any(b[qq[:,0],qq[:,1]]):
+   target=route[min(3,len(route)-1)];delta=target-pos;dist=np.linalg.norm(delta);desired=delta/max(dist,.01)*min(1.1,1.8*dist)
+  # Smooth velocity estimate and integrate persistent crosswind tracking error.
+  if idx==int(round(lastt*5)):vf=vel.copy()
+  else:vf=.5*vf+.5*vel
+  I=np.clip(I+.07*(desired-vf)*.2,-.7,.7)
+  cmd=desired+.10*(desired-vf)+I
+  cmd=oldcmd+np.clip(cmd-oldcmd,-.20,.20);oldcmd=cmd.copy()
+  speed=np.linalg.norm(cmd)
+  if speed>2.6:cmd*=2.6/speed
+  up=float(np.clip(1.3*(2.7-s['height'])-.35*s['velocity_up'],-.65,.65))
+  rec={'t':t,'s':s,'target':target.tolist(),'desired':desired.tolist(),'cmd':cmd.tolist(),'wind_integral':I.tolist(),'path_length':len(route)}
+  log.write(json.dumps(rec)+'\n')
+  if idx%5==0:print(json.dumps({'t':t,'pos':pos.tolist(),'vel':vel.tolist(),'target':target.tolist(),'cmd':cmd.tolist(),'height':s['height']}),flush=True)
+  if np.linalg.norm(pos-[48,0])<.6 and np.linalg.norm(vel)<.45:
+   print('HUTIAN_WAKE: Landing approach reached',flush=True);break
+  cli('fly','A1','velocity','--north',float(cmd[0]),'--east',float(cmd[1]),'--up',up,'--seconds',1,'--step-seconds',.2)
+  S=state();idx+=1
+json.dump(S,(D/'last_state.json').open('w'),indent=2)
+np.save(D/'occupancy.npy',occ)
+print('HUTIAN_WAKE: Segment complete '+json.dumps(S),flush=True)

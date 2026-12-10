@@ -1,0 +1,23 @@
+## Commitment: pilot-a (A1) Flight Operations
+
+### Role and Scope
+As `pilot-a`, I am responsible for the safe and timely flight of quadrotor `A1` from the South landing zone `[North=-24.0, East=0.0]` across the double-fold blind corner corridor to the North landing pad `[North=24.0, East=0.0]`.
+
+### Operational Deliverables & Standards
+1. **Takeoff & Concurrent Enroute**:
+   - Take off promptly to comply with the concurrent approach requirement (no idle waiting on the pad).
+   - Maintain flight height below 11.5 m (nominal cruise at 4.0 m - 6.0 m) and 3D velocity below 8.5 m/s.
+2. **Corridor Navigation & ATC Coordination**:
+   - Follow air traffic control directives from `tower` via the communication channel / issues.
+   - Accurately track waypoints through the double-fold corridor:
+     - Entrance at South corridor: `[North=-11.0, East=-9.0]`
+     - Transition corridor: `[North=-3.4, East=-9.0]` to `[North=3.4, East=9.0]`
+     - Avoidance bay at `[North=0.0, East=18.0]` if instructed to hold/yield, or maintain clear center-line traversal.
+     - Exit North corridor: `[North=11.0, East=9.0]`
+     - Final approach to North pad: `[North=24.0, East=0.0]`
+   - Closed-loop disturbance compensation against continuous side wind `[-0.55, 1.35, 0.0]`.
+3. **Terminal Guidance & Landing**:
+   - Stable hover and velocity reduction near target pad `[North=24.0, East=0.0]`.
+   - Safe vertical touchdown within goal radius `2.5 m` well within the `66.0 s` total mission budget.
+4. **Lockstep Stepping**:
+   - Coordinate simulator time advance via `ht-role step` / `ht-role fly --step-seconds` in lockstep synchronization.

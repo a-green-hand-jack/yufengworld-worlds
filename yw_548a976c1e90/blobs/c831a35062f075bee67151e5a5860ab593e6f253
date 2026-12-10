@@ -1,0 +1,178 @@
+#!/usr/bin/env python3
+"""Phase 2: High-precision closed-loop low-altitude shadowing of the moving deck."""
+
+import argparse
+import json
+import math
+import subprocess
+from pathlib import Path
+
+
+LOG_PATH = Path("/hutian/repo/flight_log.jsonl")
+CONTROL_DT = 0.02
+
+
+def get_aircraft_state():
+    out = subprocess.check_output(["ht-role", "aircraft"], text=True)
+    return json.loads(out)
+
+
+def send_velocity_and_step(vn: float, ve: float, vu: float, cmd_s: float, step_s: float):
+    cmd = [
+        "ht-role", "fly", "A1", "velocity",
+        "--north", f"{vn:.3f}",
+        "--east", f"{ve:.3f}",
+        "--up", f"{vu:.3f}",
+        "--seconds", f"{cmd_s:.2f}",
+        "--step-seconds", f"{step_s:.3f}",
+    ]
+    out = subprocess.check_output(cmd, text=True)
+    return json.loads(out)
+
+
+def clamp(val: float, lo: float, hi: float) -> float:
+    return max(lo, min(hi, val))
+
+
+def target_height_profile(t: float) -> float:
+    """Smoothly descend from 2.5m (t<=14) -> 1.2m (t=20) -> 0.8m (t>=23.6)."""
+    if t <= 14.0:
+        return 2.5
+    elif t <= 20.0:
+        frac = (t - 14.0) / 6.0
+        return 2.5 - 1.3 * frac
+    elif t <= 23.6:
+        frac = (t - 20.0) / 3.6
+        return 1.2 - 0.4 * frac
+    else:
+        return 0.8
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--until-t", type=float, default=24.0)
+    parser.add_argument("--dt", type=float, default=0.20)
+    parser.add_argument("--max-speed", type=float, default=4.5)
+    parser.add_argument("--kp-h", type=float, default=1.5)
+    parser.add_argument("--ki-h", type=float, default=0.45)
+    parser.add_argument("--kp-z", type=float, default=1.4)
+    args = parser.parse_args()
+
+    state = get_aircraft_state()
+    a = state["aircraft"][0]
+    t = state["step"] * CONTROL_DT
+    gn, ge = a["goal"]
+
+    # Initialize deck velocity and acceleration from last 2 log entries
+    v_goal_n, v_goal_e = 0.74, 2.24
+    a_goal_n, a_goal_e = 0.25, 0.0
+    if LOG_PATH.exists():
+        lines = LOG_PATH.read_text().strip().splitlines()
+        if len(lines) >= 2:
+            r2 = json.loads(lines[-1])
+            r1 = json.loads(lines[-2])
+            dt12 = (r2["step"] - r1["step"]) * CONTROL_DT
+            if dt12 > 1e-3:
+                v_goal_n = (r2["goal"][0] - r1["goal"][0]) / dt12
+                v_goal_e = (r2["goal"][1] - r1["goal"][1]) / dt12
+            if len(lines) >= 3:
+                r0 = json.loads(lines[-3])
+                dt01 = (r1["step"] - r0["step"]) * CONTROL_DT
+                if dt01 > 1e-3 and dt12 > 1e-3:
+                    vn_prev = (r1["goal"][0] - r0["goal"][0]) / dt01
+                    ve_prev = (r1["goal"][1] - r0["goal"][1]) / dt01
+                    a_goal_n = (v_goal_n - vn_prev) / dt12
+                    a_goal_e = (v_goal_e - ve_prev) / dt12
+
+    int_n, int_e = 0.0, 0.0
+
+    with LOG_PATH.open("a") as logf:
+        while t < args.until_t - 1e-6:
+            a = state["aircraft"][0]
+            t = state["step"] * CONTROL_DT
+            if state["phase"] != "flying" or a["arrived"]:
+                print(f"Stopping: phase={state['phase']} arrived={a['arrived']} verdict={state['verdict']}")
+                break
+
+            step_s = min(args.dt, round((args.until_t - t) / CONTROL_DT) * CONTROL_DT)
+            if step_s < CONTROL_DT:
+                break
+
+            gn, ge = a["goal"]
+            pn, pe, pz = a["north"], a["east"], a["height"]
+
+            # Predict deck position half a step ahead for lead compensation
+            gn_lead = gn + v_goal_n * (0.5 * step_s) + 0.5 * a_goal_n * (0.5 * step_s) ** 2
+            ge_lead = ge + v_goal_e * (0.5 * step_s) + 0.5 * a_goal_e * (0.5 * step_s) ** 2
+            vn_ff = v_goal_n + a_goal_n * (0.5 * step_s)
+            ve_ff = v_goal_e + a_goal_e * (0.5 * step_s)
+
+            err_n = gn_lead - pn
+            err_e = ge_lead - pe
+            int_n = clamp(int_n + err_n * step_s, -1.5, 1.5)
+            int_e = clamp(int_e + err_e * step_s, -1.5, 1.5)
+
+            vn_des = vn_ff + args.kp_h * err_n + args.ki_h * int_n
+            ve_des = ve_ff + args.kp_h * err_e + args.ki_h * int_e
+
+            z_tgt = target_height_profile(t + step_s)
+            vu_des = clamp(args.kp_z * (z_tgt - pz), -0.6, 0.8)
+
+            spd_h = math.hypot(vn_des, ve_des)
+            if spd_h > args.max_speed:
+                scale = args.max_speed / spd_h
+                vn_des *= scale
+                ve_des *= scale
+
+            res = send_velocity_and_step(vn_des, ve_des, vu_des, cmd_s=1.0, step_s=step_s)
+            new_state = get_aircraft_state()
+            na = new_state["aircraft"][0]
+            nt = new_state["step"] * CONTROL_DT
+            dt_actual = nt - t
+            if dt_actual > 1e-3:
+                new_vn = (na["goal"][0] - gn) / dt_actual
+                new_ve = (na["goal"][1] - ge) / dt_actual
+                a_goal_n = clamp((new_vn - v_goal_n) / dt_actual, -2.0, 2.0)
+                a_goal_e = clamp((new_ve - v_goal_e) / dt_actual, -2.0, 2.0)
+                v_goal_n = new_vn
+                v_goal_e = new_ve
+
+            vg_spd = math.hypot(v_goal_n, v_goal_e)
+            rec = {
+                "t": round(nt, 3),
+                "sim_time": new_state["sim_time"],
+                "step": new_state["step"],
+                "pos": [na["north"], na["east"], na["height"]],
+                "agl_m": na["agl_m"],
+                "vel": [na["velocity_north"], na["velocity_east"], na["velocity_up"]],
+                "cmd_vel": [round(vn_des, 3), round(ve_des, 3), round(vu_des, 3)],
+                "goal": na["goal"],
+                "goal_ground_m": na["goal_ground_m"],
+                "v_goal": [round(v_goal_n, 4), round(v_goal_e, 4)],
+                "dist": round(math.hypot(na["goal"][0] - na["north"], na["goal"][1] - na["east"]), 3),
+                "speed_3d": round(math.sqrt(na["velocity_north"]**2 + na["velocity_east"]**2 + na["velocity_up"]**2), 3),
+                "roll": na["roll_deg"],
+                "pitch": na["pitch_deg"],
+                "battery": na["battery_percent"],
+                "state": na["state"],
+                "events": res.get("events", []),
+                "phase": new_state["phase"],
+                "verdict": new_state["verdict"],
+            }
+            logf.write(json.dumps(rec) + "\n")
+            logf.flush()
+            print(
+                f"t={nt:6.2f} pos=({na['north']:5.1f},{na['east']:5.1f},{na['height']:4.1f}) "
+                f"agl={na['agl_m']:4.1f} vel=({na['velocity_north']:5.2f},{na['velocity_east']:5.2f},{na['velocity_up']:5.2f}) "
+                f"goal=({na['goal'][0]:6.3f},{na['goal'][1]:6.3f}) "
+                f"vg_spd={vg_spd:4.2f} dist={rec['dist']:4.2f} r/p=({na['roll_deg']:5.1f},{na['pitch_deg']:5.1f})",
+                flush=True,
+            )
+            state = new_state
+            t = nt
+            if res.get("events"):
+                print("Events:", res["events"], flush=True)
+
+
+if __name__ == "__main__":
+    main()

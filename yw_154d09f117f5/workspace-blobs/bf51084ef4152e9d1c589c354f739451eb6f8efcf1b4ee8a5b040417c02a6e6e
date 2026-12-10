@@ -1,0 +1,30 @@
+import subprocess
+import json
+import time
+
+def run_cmd(cmd):
+    p = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    return p.stdout
+
+for i in range(50):
+    out = run_cmd(["ht-role", "aircraft"])
+    status = json.loads(out)
+    a1 = status["aircraft"][0]
+    sim_time = status.get("sim_time", 0.0)
+    verdict = status.get("verdict")
+    phase = status.get("phase")
+    print(f"[{sim_time:.1f}s] phase={phase}, verdict={verdict}, A1: pos=({a1['north']:.2f}, {a1['east']:.2f}, {a1['height']:.2f}), state={a1['state']}, arrived={a1['arrived']}")
+    
+    if verdict is not None:
+        print(f"VERDICT: {verdict}")
+        break
+        
+    step_out = run_cmd(["ht-role", "step", "--seconds", "0.5"])
+    try:
+        step_res = json.loads(step_out)
+        if step_res.get("verdict") is not None:
+            print(f"Step verdict: {step_res.get('verdict')}")
+            break
+    except Exception:
+        pass
+

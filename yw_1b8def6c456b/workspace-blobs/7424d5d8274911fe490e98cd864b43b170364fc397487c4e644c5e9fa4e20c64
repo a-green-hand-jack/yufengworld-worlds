@@ -1,0 +1,15 @@
+import json, math, subprocess, sys
+end = float(sys.argv[1])
+for _ in range(20):
+    reply = subprocess.check_output(['ht-role','step','--seconds','2'], text=True)
+    print(reply.strip(), flush=True)
+    raw = subprocess.check_output(['ht-role','aircraft'], text=True)
+    with open('flight-record/a2-states.jsonl','a') as log: log.write(raw)
+    state = json.loads(raw)
+    a = state['aircraft'][0]
+    speed = math.sqrt(sum(a[k]**2 for k in ['velocity_north','velocity_east','velocity_up']))
+    print(json.dumps({'time':state['sim_time'],'n':a['north'],'e':a['east'],'h':a['height'],'speed':speed,'phase':state['phase']}), flush=True)
+    if state['phase'] != 'flying' or abs(a['north'])>.7 or not 17<a['east']<19 or not 3.5<a['height']<4.5 or speed>.5:
+        print('HOLD INSPECTION REQUIRED', flush=True)
+        break
+    if state['sim_time']>=end: break

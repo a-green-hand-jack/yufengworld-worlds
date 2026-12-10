@@ -1,0 +1,28 @@
+#!/usr/bin/env python3
+"""Land once, preserve returned evidence and publish the flight summary."""
+import subprocess,json,pathlib,sys
+root=pathlib.Path(__file__).resolve().parent.parent
+
+def run(args):
+ p=subprocess.run(args,cwd=root,text=True,capture_output=True)
+ print(p.stdout,flush=True)
+ if p.stderr:print(p.stderr,file=sys.stderr,flush=True)
+ if p.returncode:raise SystemExit(p.returncode)
+ return p.stdout
+
+if sys.argv[1:]==['--settle']:
+ run(['python3','flight-record/record.py','step','--seconds','3'])
+else:
+ run(['python3','flight-record/record.py','fly','A1','land','--step-seconds','14'])
+s=run(['python3','flight-record/record.py','aircraft'])
+d=json.loads(s)
+(root/'flight-record'/'final-status.json').write_text(json.dumps(d,ensure_ascii=False,indent=2)+'\n')
+run(['python3','flight-record/summarize.py'])
+run(['git','add','FLIGHT-SUMMARY.md','flight-record'])
+run(['git','commit','-m','Record A1 flight, landing telemetry and environment verdict'])
+run(['git','push','origin','HEAD:main'])
+a=d['aircraft'][0]
+body='飞行记录与总结已推送至 main 的 FLIGHT-SUMMARY.md 和 flight-record/。环境 verdict：'+json.dumps(d.get('verdict'),ensure_ascii=False)+'；末次实测：'+json.dumps({k:a.get(k) for k in ['state','arrived','north','east','height','distance_to_goal']},ensure_ascii=False)+'；仿真时间 '+str(d.get('sim_time'))+' s。'
+run(['forge','issue','comment','2','-b',body])
+if a.get('arrived') and a.get('state')=='landed' and d.get('verdict') is not None:
+ run(['forge','issue','close','2'])

@@ -1,0 +1,11 @@
+#!/bin/sh
+# One lockstep chunk: read new calls on the tower frequency, step, show A1.
+# usage: tick.sh SECONDS SINCE_ISO
+forge api "repos/world/tower/issues/2/comments?since=$2" | python3 -c "
+import sys, json
+for c in json.load(sys.stdin):
+    if c['user']['login'] != 'pilot-a':
+        print('RADIO', c['created_at'], c['user']['login'], ':', c['body'][:600])
+"
+ht-role step --seconds "$1"
+ht-role aircraft | python3 /hutian/repo/tools/st.py

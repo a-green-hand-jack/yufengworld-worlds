@@ -1,0 +1,149 @@
+#!/usr/bin/env python3
+"""Closed-loop lockstep client and telemetry logger for A1 PX4 corridor flight."""
+
+from __future__ import annotations
+
+import json
+import math
+import os
+import subprocess
+import urllib.error
+import urllib.request
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+
+TELEMETRY_PATH = Path("/hutian/repo/telemetry.jsonl")
+
+
+def _airspace_url() -> str:
+    out = subprocess.check_output(["ht-resource", "url", "airspace"], text=True).strip()
+    return out.rstrip("/")
+
+
+class AirspaceClient:
+    def __init__(self, log_path: Path = TELEMETRY_PATH) -> None:
+        self.base_url = _airspace_url()
+        self.token = os.environ.get("HT_RESOURCE_TOKEN", "")
+        self.opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        self.log_path = log_path
+        self._brief_cache: dict[str, Any] | None = None
+
+    def _request_raw(self, path: str, body: dict[str, Any] | None = None) -> tuple[bytes, str, dict[str, str]]:
+        req = urllib.request.Request(
+            self.base_url + path,
+            data=None if body is None else json.dumps(body).encode("utf-8"),
+            headers={
+                "Authorization": f"Bearer {self.token}",
+                "Content-Type": "application/json",
+            },
+        )
+        try:
+            with self.opener.open(req, timeout=60.0) as resp:
+                headers = {k.lower(): v for k, v in resp.headers.items()}
+                return resp.read(), resp.headers.get_content_type(), headers
+        except urllib.error.HTTPError as err:
+            msg = err.read().decode("utf-8", "replace")
+            raise RuntimeError(f"Airspace HTTP {err.code} on {path}: {msg}") from None
+
+    def ask_json(self, path: str, body: dict[str, Any] | None = None) -> dict[str, Any]:
+        raw, _, _ = self._request_raw(path, body)
+        return json.loads(raw)
+
+    def brief(self) -> dict[str, Any]:
+        if self._brief_cache is None:
+            self._brief_cache = self.ask_json("/member/brief")
+        return self._brief_cache
+
+    def status(self, log: bool = True) -> dict[str, Any]:
+        st = self.ask_json("/member/status")
+        if log:
+            self.log_snapshot(st)
+        return st
+
+    def step(self, seconds: float, log: bool = True) -> dict[str, Any]:
+        res = self.ask_json("/member/step", {"seconds": float(seconds)})
+        st = self.ask_json("/member/status")
+        if log:
+            self.log_snapshot(st, event={"step_res": res})
+        return st
+
+    def command(self, aircraft: str, action: str, log: bool = True, **kwargs: Any) -> dict[str, Any]:
+        payload: dict[str, Any] = {"aircraft": aircraft, "action": action}
+        payload.update({k: v for k, v in kwargs.items() if v is not None})
+        cmd_res = self.ask_json("/member/command", payload)
+        st = self.ask_json("/member/status")
+        if log:
+            self.log_snapshot(st, event={"cmd": payload, "cmd_res": cmd_res})
+        return st
+
+    def set_params(self, aircraft: str, params: dict[str, float]) -> dict[str, Any]:
+        return self.ask_json("/member/params", {"aircraft": aircraft, "params": params})
+
+    def set_gimbal(self, aircraft: str, pitch_deg: float | None = None, yaw_deg: float | None = None) -> dict[str, Any]:
+        payload: dict[str, Any] = {"aircraft": aircraft}
+        if pitch_deg is not None:
+            payload["pitch_deg"] = float(pitch_deg)
+        if yaw_deg is not None:
+            payload["yaw_deg"] = float(yaw_deg)
+        return self.ask_json("/member/gimbal", payload)
+
+    def get_depth(self, aircraft: str = "A1") -> tuple[np.ndarray, float]:
+        raw, _, headers = self._request_raw(f"/member/camera/{aircraft}.depth")
+        w = int(headers.get("x-depth-width", "640"))
+        h = int(headers.get("x-depth-height", "360"))
+        sim_t = float(headers.get("x-sim-time", "0.0"))
+        arr = np.frombuffer(raw, dtype="<f4").reshape((h, w)).copy()
+        return arr, sim_t
+
+    def min_wall_clearance(self, north: float, east: float, height: float) -> tuple[float, str]:
+        brief = self.brief()
+        best_d = float("inf")
+        best_label = "none"
+        for idx, obs in enumerate(brief["obstacles"]):
+            n0, n1 = obs["north"]
+            e0, e1 = obs["east"]
+            b0, t1 = obs["bottom"], obs["top"]
+            dn = max(n0 - north, 0.0, north - n1)
+            de = max(e0 - east, 0.0, east - e1)
+            dz = max(b0 - height, 0.0, height - t1)
+            d = math.sqrt(dn * dn + de * de + dz * dz)
+            if d < best_d:
+                best_d = d
+                best_label = f"obs_{idx}[N:{n0}..{n1},E:{e0}..{e1}]"
+        return best_d, best_label
+
+    def log_snapshot(self, st: dict[str, Any], event: dict[str, Any] | None = None) -> None:
+        ac = st["aircraft"][0]
+        clr, clr_obs = self.min_wall_clearance(ac["north"], ac["east"], ac["height"])
+        spd = math.sqrt(
+            ac["velocity_north"] ** 2 + ac["velocity_east"] ** 2 + ac["velocity_up"] ** 2
+        )
+        rec = {
+            "sim_time": st["sim_time"],
+            "step": st["step"],
+            "phase": st["phase"],
+            "verdict": st["verdict"],
+            "state": ac["state"],
+            "north": round(ac["north"], 4),
+            "east": round(ac["east"], 4),
+            "height": round(ac["height"], 4),
+            "vn": round(ac["velocity_north"], 4),
+            "ve": round(ac["velocity_east"], 4),
+            "vu": round(ac["velocity_up"], 4),
+            "speed_3d": round(spd, 4),
+            "roll_deg": round(ac["roll_deg"], 3),
+            "pitch_deg": round(ac["pitch_deg"], 3),
+            "heading_deg": round(ac["heading_deg"], 3),
+            "wall_clearance_m": round(clr, 4),
+            "nearest_wall": clr_obs,
+            "dist_to_goal": round(ac["distance_to_goal"], 4),
+            "contacts": ac["contacts"],
+            "command": ac["command"],
+            "obstacles_sensor_count": len(ac.get("obstacles", [])),
+        }
+        if event is not None:
+            rec["event"] = event
+        with self.log_path.open("a", encoding="utf-8") as f:
+            f.write(json.dumps(rec, ensure_ascii=False) + "\n")

@@ -1,0 +1,17 @@
+import json, os, subprocess, urllib.request
+URL = os.environ.get("HT_AIR_URL") or subprocess.run(["ht-resource","url","airspace"],capture_output=True,text=True).stdout.strip()
+TOK = os.environ["HT_RESOURCE_TOKEN"]
+def req(path, body=None):
+    data = json.dumps(body).encode() if body is not None else None
+    r = urllib.request.Request(URL+path, data=data, method="POST" if data else "GET",
+        headers={"Authorization":"Bearer "+TOK, "Content-Type":"application/json"})
+    return json.load(urllib.request.urlopen(r, timeout=10))
+def st(): return req("/member/status")["aircraft"][0]
+a=st(); print("before", a["north"], a["east"], a["height"], req("/member/status")["sim_time"])
+print(req("/member/command", {"aircraft":"A1","action":"velocity","north":0.5,"east":-1.0,"up":0.0,"seconds":0.5}))
+print(req("/member/step", {"seconds":0.1}))
+a=st(); print("after 0.1", a["north"], a["east"], a["height"], req("/member/status")["sim_time"], a["velocity_north"], a["velocity_east"])
+print(req("/member/step", {"seconds":0.1}))
+a=st(); print("after 0.2", a["north"], a["east"], a["height"], req("/member/status")["sim_time"], a["velocity_north"], a["velocity_east"])
+print(req("/member/step", {"seconds":0.5}))
+a=st(); print("after 0.7", a["north"], a["east"], a["height"], req("/member/status")["sim_time"], a["velocity_north"], a["velocity_east"])

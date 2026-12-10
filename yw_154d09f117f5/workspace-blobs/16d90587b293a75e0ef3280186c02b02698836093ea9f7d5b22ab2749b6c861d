@@ -1,0 +1,40 @@
+import json
+
+obstacles = [
+    {"bottom": 0.0, "east": [-41.0, -15.0], "north": [-37.0, 37.0], "top": 12.0},
+    {"bottom": 0.0, "east": [15.0, 41.0], "north": [-37.0, 37.0], "top": 12.0},
+    {"bottom": 0.0, "east": [-41.0, 41.0], "north": [-37.0, -29.0], "top": 12.0},
+    {"bottom": 0.0, "east": [-41.0, 41.0], "north": [29.0, 37.0], "top": 12.0},
+    {"bottom": 0.0, "east": [-15.0, -1.4], "north": [-6.0, 6.0], "top": 12.0},
+    {"bottom": 0.0, "east": [7.4, 15.0], "north": [-6.0, 6.0], "top": 12.0},
+    {"bottom": 0.0, "east": [-1.4, 0.8], "north": [-2.2, 2.2], "top": 12.0}
+]
+
+def check_point(n, e, h, margin=0.6):
+    if h < 0 or h > 7.5 - margin:
+        return False, f"Height {h} out of bounds"
+    for i, obs in enumerate(obstacles):
+        n_min, n_max = obs["north"]
+        e_min, e_max = obs["east"]
+        h_min, h_max = obs["bottom"], obs["top"]
+        if (n_min - margin <= n <= n_max + margin and
+            e_min - margin <= e <= e_max + margin and
+            h_min - margin <= h <= h_max + margin):
+            return False, f"Collides with obs {i}: n=[{n_min},{n_max}], e=[{e_min},{e_max}]"
+    return True, "OK"
+
+# Test key points
+test_points = [
+    ("B1 Start", 19.0, 0.0, 3.5),
+    ("B1 Hold", 10.0, -3.0, 3.5),
+    ("B1 Alternate Hold", 10.0, -4.0, 3.5),
+    ("Throat Entrance North", 8.0, 4.1, 3.5),
+    ("Throat Center", 0.0, 4.1, 3.5),
+    ("Throat Exit South", -8.0, 4.1, 3.5),
+    ("B1 Goal Approach", -14.0, 0.0, 3.5),
+    ("B1 Goal", -19.0, 0.0, 3.5),
+]
+
+for name, n, e, h in test_points:
+    ok, msg = check_point(n, e, h)
+    print(f"{name} ({n}, {e}, {h}): {ok} - {msg}")

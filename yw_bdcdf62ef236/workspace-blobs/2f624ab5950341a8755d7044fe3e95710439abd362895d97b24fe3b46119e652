@@ -1,0 +1,80 @@
+"""Depth -> world point cloud in body/world axes, and a coarse top-down map."""
+import numpy as np
+import sim
+
+F = 320.0
+CX, CY = 320.0, 180.0
+MOUNT = np.array([0.25, 0.0, -0.05])  # forward, right, up (body)
+
+
+def cloud(depth, pose, pitch_deg, yaw_deg):
+    """Points in world (north, east, up) for a depth map taken at pose.
+
+    Camera: x right, y down, z forward (depth is Z along the optical axis).
+    """
+    h, w = depth.shape
+    u = np.arange(w)[None, :]
+    v = np.arange(h)[:, None]
+    X = (u - CX) / F
+    Y = (v - CY) / F
+    a = np.deg2rad(pitch_deg)
+    b = np.deg2rad(yaw_deg)
+    # camera axes in body frame for forward=(1,0,0) heading-free body
+    fwd = np.array([np.cos(a), 0.0, -np.sin(a)])
+    right = np.array([0.0, 1.0, 0.0])
+    down = np.array([-np.sin(a), 0.0, -np.cos(a)])
+    # gimbal yaw about body up
+    cb, sb = np.cos(b), np.sin(b)
+    Rz = np.array([[cb, -sb, 0.0], [sb, cb, 0.0], [0.0, 0.0, 1.0]])
+    fwd = Rz @ fwd
+    right = Rz @ right
+    down = Rz @ down
+    # body frame = forward, right, up ; world = north, east, up with heading
+    hd = np.deg2rad(pose['heading_deg'])
+    ch, sh = np.cos(hd), np.sin(hd)
+    fbody = np.array([ch, sh, 0.0])          # forward in world
+    rbody = np.array([sh, -ch, 0.0])         # right in world
+    ubody = np.array([0.0, 0.0, 1.0])
+    axes = np.stack([fbody, rbody, ubody], axis=1)  # columns: body->world
+    origin = np.array([pose['north'], pose['east'], pose['height']]) + axes @ MOUNT
+    fw = axes @ fwd
+    rt = axes @ right
+    dn = axes @ down
+    z = depth
+    P = origin[None, None, :] + z[..., None] * (fw[None, None, :]
+                                                + X[..., None] * rt[None, None, :]
+                                                + Y[..., None] * dn[None, None, :])
+    return P
+
+
+def topdown(P, valid, cell=0.5, north_range=None):
+    n = P[..., 0][valid]
+    e = P[..., 1][valid]
+    h = P[..., 2][valid]
+    if north_range is None:
+        north_range = (-2, 56)
+    i = np.floor((n - north_range[0]) / cell).astype(int)
+    j = np.floor((e + 12) / cell).astype(int)
+    hmap = {}
+    for a, b, c in zip(i, j, h):
+        k = (a, b)
+        lo, hi = hmap.get(k, (c, c))
+        lo = min(lo, c)
+        hi = max(hi, c)
+        hmap[k] = (lo, hi)
+    return hmap
+
+
+def show(hmap, cell=0.5, north0=-2, east0=-12, nr=120, nc=48):
+    rows = []
+    for a in range(nr):
+        line = ''
+        for b in range(nc):
+            v = hmap.get((a, b))
+            if v is None:
+                line += ' '
+            else:
+                hi = v[1]
+                line += '.' if hi < 0.4 else ('-' if hi < 1.0 else ('+' if hi < 2.5 else ('#' if hi < 6.0 else '@')))
+        rows.append('%6.1f %s' % (north0 + a * cell, line))
+    return '\n'.join(rows)

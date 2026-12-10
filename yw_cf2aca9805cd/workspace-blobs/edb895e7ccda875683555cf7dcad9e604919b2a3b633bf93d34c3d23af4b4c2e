@@ -1,0 +1,120 @@
+#!/usr/bin/env python3
+"""Closed-loop corridor run for A1 (lockstep clock).
+
+Reference point moves along a gate-centred polyline; the command is a
+world-frame velocity = feed-forward + P on position error + I (wind drift).
+Each loop: read state, command velocity, step the clock DT seconds.
+"""
+import json, math, os, subprocess, sys
+
+NAME = "A1"
+DT = 0.2
+H_CRUISE = 3.0
+V_REF = 2.5
+KP, KI, I_MAX = 1.2, 0.35, 3.0
+V_CMD_MAX = 4.5
+GOAL = (44.0, 0.0)
+# gate centres from `ht-role flight` obstacles; straight leg from 2.0 m before
+# each baffle face to 1.0 m after it
+WPS = [(0.0, 0.0),
+       (6.2, 4.45), (10.8, 4.45),
+       (15.2, -3.65), (19.8, -3.65),
+       (24.2, 3.4), (28.8, 3.4),
+       (33.2, -4.5), (37.8, -4.5),
+       GOAL]
+HERE = os.path.dirname(os.path.abspath(__file__))
+STATE = os.path.join(HERE, "ctl_state.json")
+LOG = os.path.join(HERE, "flight_log.csv")
+
+
+def sh(*args):
+    out = subprocess.run(["ht-role", *args], capture_output=True, text=True)
+    if out.returncode != 0:
+        raise RuntimeError(f"ht-role {args}: {out.stdout} {out.stderr}")
+    return json.loads(out.stdout)
+
+
+def observe():
+    a = sh("aircraft")
+    return a, a["aircraft"][0]
+
+
+seg_len = [math.dist(WPS[i], WPS[i + 1]) for i in range(len(WPS) - 1)]
+TOTAL = sum(seg_len)
+
+
+def ref_at(s):
+    s = min(max(s, 0.0), TOTAL)
+    for i, L in enumerate(seg_len):
+        if s <= L or i == len(seg_len) - 1:
+            t = min(s / L, 1.0)
+            p = (WPS[i][0] + t * (WPS[i + 1][0] - WPS[i][0]),
+                 WPS[i][1] + t * (WPS[i + 1][1] - WPS[i][1]))
+            d = ((WPS[i + 1][0] - WPS[i][0]) / L, (WPS[i + 1][1] - WPS[i][1]) / L)
+            return p, d
+        s -= L
+
+
+def main():
+    st = {"s": 0.0, "i_n": 0.0, "i_e": 0.0, "mode": "cruise", "settle": 0}
+    if os.path.exists(STATE):
+        st = json.load(open(STATE))
+    new_log = not os.path.exists(LOG)
+    log = open(LOG, "a")
+    if new_log:
+        log.write("t,mode,north,east,height,vn,ve,vu,ref_n,ref_e,cmd_n,cmd_e,cmd_u,"
+                  "roll,pitch,min_obstacle_m,battery\n")
+    while True:
+        world, a = observe()
+        if world.get("verdict") is not None or world.get("phase") != "flying":
+            print("END", json.dumps({k: world.get(k) for k in ("phase", "verdict", "sim_time")}))
+            print("LAST", json.dumps({k: a.get(k) for k in ("north", "east", "height", "state", "arrived", "distance_to_goal")}))
+            break
+        n, e, h = a["north"], a["east"], a["height"]
+        vn, ve, vu = a["velocity_north"], a["velocity_east"], a["velocity_up"]
+        (rn, re_), (dn, de) = ref_at(st["s"])
+        en, ee = rn - n, re_ - e
+        err = math.hypot(en, ee)
+        at_end = st["s"] >= TOTAL - 1e-6
+        # reference slows when the aircraft lags, and near the end of the path
+        v_ref = 0.0 if at_end else V_REF * max(0.0, 1.0 - err / 1.5)
+        v_ref = min(v_ref, max(0.6, 0.9 * (TOTAL - st["s"])))
+        st["i_n"] = max(-I_MAX, min(I_MAX, st["i_n"] + KI * en * DT))
+        st["i_e"] = max(-I_MAX, min(I_MAX, st["i_e"] + KI * ee * DT))
+        cn = v_ref * dn + KP * en + st["i_n"]
+        ce = v_ref * de + KP * ee + st["i_e"]
+        m = math.hypot(cn, ce)
+        if m > V_CMD_MAX:
+            cn, ce = cn * V_CMD_MAX / m, ce * V_CMD_MAX / m
+        if st["mode"] == "cruise":
+            cu = max(-1.0, min(1.5, 1.2 * (H_CRUISE - h)))
+            if at_end:
+                ok = err < 0.4 and math.hypot(vn, ve) < 0.3
+                st["settle"] = st["settle"] + 1 if ok else 0
+                if st["settle"] >= 3:
+                    st["mode"] = "descend"
+        if st["mode"] == "descend":
+            cu = -1.0 if h > 1.2 else -0.5
+            if h < 0.6 or a.get("state") == "landed":
+                st["mode"] = "land"
+        mino = min([o["distance"] for o in a.get("obstacles", [])] or [float("nan")])
+        log.write(f"{world['sim_time']:.2f},{st['mode']},{n:.2f},{e:.2f},{h:.2f},{vn:.2f},{ve:.2f},{vu:.2f},"
+                  f"{rn:.2f},{re_:.2f},{cn:.2f},{ce:.2f},{cu:.2f},{a['roll_deg']:.1f},{a['pitch_deg']:.1f},"
+                  f"{mino:.2f},{a['battery_percent']:.1f}\n")
+        log.flush()
+        if st["mode"] == "land":
+            r = sh("fly", NAME, "land", "--step-seconds", "0.5")
+        else:
+            r = sh("fly", NAME, "velocity", "--north", f"{cn:.3f}", "--east", f"{ce:.3f}",
+                   "--up", f"{cu:.3f}", "--seconds", "1.0", "--step-seconds", str(DT))
+            st["s"] = min(TOTAL, st["s"] + v_ref * DT)
+        json.dump(st, open(STATE, "w"))
+        if r.get("events"):
+            print("EVENT", world["sim_time"], json.dumps(r["events"]))
+        if len(sys.argv) > 1 and world["sim_time"] >= float(sys.argv[1]):
+            print("PAUSE", world["sim_time"], n, e, h, st)
+            break
+
+
+if __name__ == "__main__":
+    main()

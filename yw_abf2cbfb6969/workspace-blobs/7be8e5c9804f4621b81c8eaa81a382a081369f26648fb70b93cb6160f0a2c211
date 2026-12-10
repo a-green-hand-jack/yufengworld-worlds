@@ -1,0 +1,57 @@
+import numpy as np
+
+
+def find_gate(d, cam_pitch_deg, dmin=1.5, dmax=30.0, stride=2, verbose=False):
+    """Locate the nearest facing wall and the opening in it.
+    Returns dict with D (forward distance of wall plane from camera), and the opening's
+    right/up bounds relative to the camera, or None."""
+    H, W = d.shape
+    v, u = np.mgrid[0:H:stride, 0:W:stride]
+    z = d[::stride, ::stride].astype(float)
+    p = np.radians(cam_pitch_deg)
+    xr = (u - 320.0) / 320.0
+    yd = (v - 180.0) / 320.0
+    fdir = np.cos(p) + yd * np.sin(p)
+    udir = np.sin(p) - yd * np.cos(p)
+    fwd = z * fdir
+    up = z * udir
+    right = z * xr
+    ok = z > 0.3
+    # nearest facing wall: histogram of fwd over pixels, peak
+    hist, edges = np.histogram(fwd[ok & (fwd > dmin) & (fwd < dmax)], bins=np.arange(dmin, dmax + 0.25, 0.25))
+    if hist.sum() == 0:
+        return None
+    thr = max(0.04 * ok.sum(), 150)
+    idx = np.where(hist > thr)[0]
+    if len(idx) == 0:
+        return None
+    i0 = idx[0]
+    # refine using median of the points in the peak bins
+    sel = ok & (fwd > edges[i0] - 0.25) & (fwd < edges[i0] + 0.75)
+    D = float(np.median(fwd[sel]))
+    # rays projected to the plane
+    t = D / np.maximum(fdir, 1e-3)
+    pr = t * xr
+    pu = t * udir
+    wall = ok & (np.abs(fwd - D) < 0.6)
+    opening = ok & (fwd > D + 1.2)
+    # restrict to the area spanned by the wall (inside corridor, above ground)
+    if wall.sum() < 50:
+        return None
+    rlo, rhi = np.percentile(pr[wall], [1, 99])
+    ulo, uhi = np.percentile(pu[wall], [1, 99])
+    res = {'D': D, 'wall_r': (float(rlo), float(rhi)), 'wall_u': (float(ulo), float(uhi)), 'n_open': 0}
+    cand = opening & (pr > rlo) & (pr < rhi) & (pu > ulo - 0.5) & (pu < uhi + 0.5)
+    # exclude ground seen beyond the wall plane below camera?  ground pixels in front of wall have fwd<D
+    res['n_open'] = int(cand.sum())
+    if cand.sum() < 15:
+        return res
+    r = pr[cand]; uu = pu[cand]
+    rmed = np.median(r)
+    keep = np.abs(r - rmed) < 2.5
+    r = r[keep]; uu = uu[keep]
+    res['r'] = (float(np.percentile(r, 3)), float(np.percentile(r, 97)))
+    res['u'] = (float(np.percentile(uu, 3)), float(np.percentile(uu, 97)))
+    res['rc'] = 0.5 * (res['r'][0] + res['r'][1])
+    res['uc'] = 0.5 * (res['u'][0] + res['u'][1])
+    return res

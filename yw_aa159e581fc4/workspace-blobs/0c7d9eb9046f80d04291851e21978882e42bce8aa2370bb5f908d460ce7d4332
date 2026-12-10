@@ -1,0 +1,8 @@
+exec(compile(open('/hutian/repo/fly_route_pi.py').read(),'/hutian/repo/fly_route_pi.py','exec'))
+request=urllib.request.Request(base+'/member/command',data=json.dumps({'aircraft':'A2','action':'land'}).encode(),headers={'Authorization':'Bearer '+os.environ['HT_RESOURCE_TOKEN'],'Content-Type':'application/json'})
+with opener.open(request,timeout=600) as answer:print(answer.read().decode(),flush=True)
+while True:
+    call(['step','--seconds','0.2'])
+    d,s=read()
+    if s.get('arrived') or s.get('state') in ('landed','crashed'):break
+print('HUTIAN_WAKE: A2 landing state '+json.dumps(s),flush=True)

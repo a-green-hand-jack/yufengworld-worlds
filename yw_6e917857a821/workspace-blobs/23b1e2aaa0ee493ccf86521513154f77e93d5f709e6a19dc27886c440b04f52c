@@ -1,0 +1,53 @@
+import json, subprocess, sys, numpy as np
+from pathlib import Path
+DT=.1
+
+def cli(args):
+    r=subprocess.run(['ht-role']+args,capture_output=True,text=True,check=True)
+    return json.loads(r.stdout)
+
+def clamp(v,m):
+    return v*min(1.,m/max(float(np.linalg.norm(v)),1e-9))
+
+statepath=Path('controller-state.json')
+s=json.loads(statepath.read_text()) if statepath.exists() else {'hist':[], 'integral':[0.,0.], 'lastcmd':[0.,0.,1.], 'mode':'approach'}
+for k in range(int(sys.argv[1]) if len(sys.argv)>1 else 20):
+    raw=cli(['aircraft']); a=raw['aircraft'][0]; t=raw['sim_time']
+    if raw['phase']!='flying':
+        print(json.dumps(raw),flush=True); break
+    p=np.array([a['north'],a['east'],a['agl_m']]); v=np.array([a['velocity_north'],a['velocity_east'],a['velocity_up']]); g=np.array(a['goal'])
+    if 'p' in s:
+        pf=np.array(s['p'])+np.array(s['v'])*DT
+        pf+=.25*(p-pf)
+        vf=.65*np.array(s['v'])+.35*v
+    else: pf=p; vf=v
+    # AGL is separately reported, not the biased barometric height.
+    pf[2]=.65*pf[2]+.35*p[2]
+    s['hist']=[row for row in s['hist'] if row[0]<t-1e-6]; s['hist'].append([t,*g]); s['hist']=s['hist'][-9:]
+    hist=np.array(s['hist']); times=hist[:,0]-t
+    if len(hist)>3:
+        coef=np.polynomial.polynomial.polyfit(times,hist[:,1:],2)
+        gv=coef[1]; ga=2*coef[2]
+    elif len(hist)>1:
+        gv=(hist[-1,1:]-hist[-2,1:])/(times[-1]-times[-2]); ga=np.zeros(2)
+    else: gv=np.zeros(2); ga=np.zeros(2)
+    err=g-pf[:2]; dist=float(np.linalg.norm(err))
+    integ=np.array(s['integral'])
+    if dist<6: integ=clamp(integ+err*DT*.12,.7)
+    pred=gv*.35+ga*.5*.35**2
+    cmdxy=gv+ga*.30+.85*(err+pred)+integ-.4*(vf[:2]-gv)
+    # Faster catch-up, bounded command and slew rate keep the 3D airspeed margin.
+    cmdxy=clamp(cmdxy,5.8)
+    cmdxy=np.array(s['lastcmd'][:2])+clamp(cmdxy-np.array(s['lastcmd'][:2]),.35)
+    height=float(s.get('target_height',2.8))
+    up=float(np.clip((height-pf[2])*1.2,-.65,1.5))
+    cmd=clamp(np.r_[cmdxy,up],6.0)
+    rec={'t':t,'raw':raw,'filtered_p':pf.tolist(),'filtered_v':vf.tolist(),'goal_v':gv.tolist(),'goal_a':ga.tolist(),'error':err.tolist(),'cmd':cmd.tolist(),'mode':s['mode']}
+    with open('flight.jsonl','a') as f: f.write(json.dumps(rec)+'\n'); f.flush()
+    s.update(p=pf.tolist(),v=vf.tolist(),integral=integ.tolist(),lastcmd=cmd.tolist())
+    statepath.write_text(json.dumps(s))
+    result=cli(['fly','A1','velocity','--north',f'{cmd[0]:.6f}','--east',f'{cmd[1]:.6f}','--up',f'{cmd[2]:.6f}','--seconds','.5','--step-seconds',str(DT)])
+    if k%10==0 or result.get('phase')!='flying':
+        print(json.dumps({key:rec[key] for key in ['t','filtered_p','filtered_v','goal_v','goal_a','error','cmd']}),flush=True)
+    if result.get('phase')!='flying':
+        print(json.dumps(result),flush=True); break

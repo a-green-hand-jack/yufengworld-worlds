@@ -1,0 +1,65 @@
+import json, time, sys
+from yufengworld.role_cli import _ask
+
+def get_b1(status):
+    for ac in status.get('aircraft', []):
+        if ac.get('aircraft') == 'B1':
+            return ac
+    return None
+
+def issue_command(body):
+    return json.loads(_ask('/member/command', body)[0])
+
+def main():
+    print("Starting automated stepping loop...")
+    landed_command_sent = False
+    
+    while True:
+        status = json.loads(_ask('/member/status')[0])
+        sim_time = status.get('sim_time', 0.0)
+        phase = status.get('phase')
+        verdict = status.get('verdict')
+        b1 = get_b1(status)
+        
+        if not b1:
+            print("B1 not found in status!")
+            break
+            
+        n = b1.get('north', 0.0)
+        e = b1.get('east', 0.0)
+        h = b1.get('height', 0.0)
+        d_goal = b1.get('distance_to_goal', 999.0)
+        arrived = b1.get('arrived', False)
+        contacts = b1.get('contacts', [])
+        
+        print(f"t={sim_time:.2f}s | B1: N={n:+.2f}, E={e:+.2f}, H={h:.2f}m | dist_to_goal={d_goal:.2f}m | arrived={arrived} | contacts={contacts}")
+        
+        if arrived:
+            print(f"SUCCESS: B1 arrived! sim_time={sim_time:.2f}s, verdict={verdict}")
+            break
+            
+        if verdict is not None:
+            print(f"Verdict recorded: {verdict}")
+            break
+            
+        if phase != 'flying':
+            print(f"Phase is {phase}, ending loop.")
+            break
+            
+        # Check if B1 is within landing range of goal [-25.0, 4.0]
+        if not landed_command_sent and d_goal < 3.0 and h < 4.0:
+            print("B1 is over the goal pad! Issuing LAND command...")
+            cmd_res = issue_command({'aircraft': 'B1', 'action': 'land'})
+            print("Land command response:", cmd_res)
+            landed_command_sent = True
+            
+        # Step simulation
+        try:
+            step_res = json.loads(_ask('/member/step', {'seconds': 2.0})[0])
+            # print("Step res:", step_res)
+        except Exception as ex:
+            print("Step exception:", ex)
+            time.sleep(1)
+
+if __name__ == '__main__':
+    main()

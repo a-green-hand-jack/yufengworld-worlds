@@ -1,0 +1,12 @@
+# pilot-a
+
+YuFengWorld role: `pilot-a` — 全封闭限高非对称四挡墙迷宫（`s2-asymmetric-blind-labyrinth`）四旋翼 `A1` 在线闭环感知与抗风飞行控制。
+
+## 目录结构
+
+- [`src/closed_loop_pilot.py`](src/closed_loop_pilot.py)：锁步态（`lockstep`）在线闭环双目深度开口检测、激光雷达防擦保护、EMA 状态滤波与抗风积分补偿飞行控制程序。
+- [`FLIGHT_DEBRIEF.md`](FLIGHT_DEBRIEF.md)：完整飞行与避障复盘报告（区分机载实时观测所见与全局记录/环境裁决）。
+- [`records/`](records/)：
+  - [`records/flight_summary.json`](records/flight_summary.json)：关键穿门中心偏差、最小净空、最大速度/高度与着陆裁决摘要。
+  - [`records/flight_telemetry.json`](records/flight_telemetry.json)：全程时间序列闭环遥测记录。
+  - [`records/depth_detections.json`](records/depth_detections.json) 及 `wall*_*.jpg`：各道挡墙前视云台 RGB 快照与双目深度开口三维反投影检测日志。

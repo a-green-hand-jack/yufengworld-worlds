@@ -1,0 +1,42 @@
+# TWR ATC plan — s6 double-blind throat (standard / lockstep)
+
+Role: `tower` (coordination only; does not fly).
+Radar: station `tower` at (0, 0, 24), range 160 m, 360°.
+Scene rules: height <= 11.0 m, speed <= 7.5 m/s, 65.0 s total, no reset.
+
+## Sequencing decision
+
+- **A1 (`pilot-a`) is TW-1, first to cross the throat.**
+- **A2 (`pilot-b`) is TW-2, hold forward at a layered height, then cross after A1 is fully clear.**
+
+Only one aircraft inside the Z-throat at any time. Opposing simultaneous entry is forbidden.
+
+## Gates (simulation time, T = 0 at flight start)
+
+| Gate | Time | Requirement |
+|---|---|---|
+| G0 | T+0..8 | Both aircraft airborne, A1 tracks to its throat entrance; A2 climbs to 9.0 m and moves to the forward hold on its own side (>= 12 m clear of the mouth, off the pad centreline). |
+| G1 | by T+15 | A1 enters the throat at 4.0 m, centreline, speed <= 4.5 m/s. |
+| G2 | by T+35 | A1 fully out the far mouth and >= 12 m past it, clear of the channel. |
+| G3 | after G2 | TWR clears A2: descend to 4.0 m, enter, cross centreline, speed <= 4.5 m/s. |
+| G4 | by T+58 | A2 fully out the far mouth. |
+| G5 | by T+63 | Both landed inside their target areas (2 s margin before 65 s). |
+
+## Altitude and separation
+
+- Crosser inside throat: 3.5–4.5 m.
+- Holder: 8.5–9.5 m, at the forward hold, never inside the throat, never over the pad while the crosser is moving.
+- Vertical separation while both are airborne on the same side: >= 4 m.
+- Minimum horizontal separation outside the throat: >= 8 m.
+
+## Radio protocol
+
+Every call names caller and addressee. Keep calls short; state position, height, intent.
+Pilots report: `TAKEOFF <pos> <h>`, `ENTER <h>`, `MID`, `CLEAR <pos> <h>`, `LANDED`.
+TWR issues: `TW-1 CLEARED`, `TW-2 HOLD <height> <place>`, `TW-2 CLEARED`, `ABORT/HOLD`.
+
+## Contingency
+
+- If A1 is not clear of the far mouth by T+38, A2 stays out; A1 lands normally, A2 crosses immediately after, at maximum safe speed.
+- If A2's hold drifts toward the mouth, TWR orders it back to the forward hold; it must never be inside the channel while A1 is in it.
+- No aircraft waits on its pad: A2 must be airborne and forward-held by T+12 at the latest.

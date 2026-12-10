@@ -1,0 +1,5 @@
+#!/bin/sh
+ht-role aircraft | python3 -c "
+import json,sys,math
+d=json.load(sys.stdin); a=d['aircraft'][0]
+print(d['sim_time'], d['phase'], d['verdict'], 'N',a['north'],'E',a['east'],'H',a['height'],a['state'],'v',a['velocity_north'],a['velocity_east'],a['velocity_up'],'spd',round(math.hypot(a['velocity_north'],a['velocity_east']),2),'cmd',(a['command'] or {}).get('action'),(a['command'] or {}).get('status'),'contacts',a['contacts'],'dg',a['distance_to_goal'])"

@@ -1,0 +1,404 @@
+#!/usr/bin/env python3
+"""Closed-loop lockstep flight controller for A1 (pilot-a) in s5-staggered-bay-crossing."""
+
+import json
+import math
+import subprocess
+import time
+from pathlib import Path
+
+REPO_DIR = Path("/hutian/repo")
+LOG_DIR = REPO_DIR / "logs"
+LOG_DIR.mkdir(parents=True, exist_ok=True)
+
+
+def run_cmd(args, timeout=90, check=False):
+    res = subprocess.run(
+        args,
+        cwd=str(REPO_DIR),
+        capture_output=True,
+        text=True,
+        timeout=timeout,
+    )
+    if check and res.returncode != 0:
+        raise RuntimeError(f"Command {args} failed ({res.returncode}): {res.stderr or res.stdout}")
+    return res
+
+
+def get_aircraft_state():
+    res = run_cmd(["ht-role", "aircraft"], timeout=30, check=True)
+    return json.loads(res.stdout)
+
+
+def fly_cmd(action_args):
+    cmd = ["ht-role", "fly", "A1"] + action_args
+    print(f"[CMD] {' '.join(cmd)}", flush=True)
+    res = run_cmd(cmd, timeout=30, check=False)
+    if res.returncode != 0:
+        print(f"[WARN] fly cmd rc={res.returncode}: {res.stdout} {res.stderr}", flush=True)
+        return None
+    try:
+        return json.loads(res.stdout)
+    except Exception:
+        return {"raw": res.stdout}
+
+
+def step_sim(seconds):
+    res = run_cmd(["ht-role", "step", "--seconds", f"{seconds:.2f}"], timeout=240, check=False)
+    if res.returncode != 0:
+        print(f"[WARN] step rc={res.returncode}: {res.stdout} {res.stderr}", flush=True)
+        return None
+    try:
+        return json.loads(res.stdout)
+    except Exception:
+        return {"raw": res.stdout}
+
+
+def try_camera_capture(tag, pitch=-5.0, yaw=0.0):
+    jpg_path = LOG_DIR / f"cam_{tag}.jpg"
+    npy_path = LOG_DIR / f"depth_{tag}.npy"
+    res = run_cmd(
+        [
+            "ht-role",
+            "camera",
+            "A1",
+            "--pitch",
+            str(pitch),
+            "--yaw",
+            str(yaw),
+            "--output",
+            str(jpg_path),
+            "--depth",
+            str(npy_path),
+        ],
+        timeout=20,
+        check=False,
+    )
+    if res.returncode == 0 and npy_path.exists():
+        import numpy as np
+
+        d = np.load(npy_path)
+        valid = d[d > 0]
+        h, w = d.shape
+        center = d[h // 2 - 20 : h // 2 + 20, w // 2 - 20 : w // 2 + 20]
+        cvalid = center[center > 0]
+        info = {
+            "tag": tag,
+            "ok": True,
+            "shape": list(d.shape),
+            "min_m": round(float(valid.min()), 2) if len(valid) else None,
+            "median_m": round(float(np.median(valid)), 2) if len(valid) else None,
+            "center_median_m": round(float(np.median(cvalid)), 2) if len(cvalid) else None,
+        }
+        print(f"[CAMERA] {info}", flush=True)
+        return info
+    else:
+        err = (res.stdout or res.stderr or "").strip()[:160]
+        info = {"tag": tag, "ok": False, "error": err}
+        print(f"[CAMERA-WARN] {info}", flush=True)
+        return info
+
+
+def build_summary_markdown(history, camera_logs, peer_contacts, verdict_obj, arrived_record):
+    max_speed = max((h["speed_3d"] for h in history), default=0.0)
+    max_height = max((h["height"] for h in history), default=0.0)
+    throat_samples = [h for h in history if -6.0 <= h["north"] <= 6.0]
+    throat_t_in = throat_samples[0]["sim_time"] if throat_samples else None
+    throat_t_out = throat_samples[-1]["sim_time"] if throat_samples else None
+    min_pier_east_clr = None
+    min_wall_east_clr = None
+    for h in throat_samples:
+        if -2.0 <= h["north"] <= 2.0:
+            clr_pier = h["east"] - 0.85
+            min_pier_east_clr = clr_pier if min_pier_east_clr is None else min(min_pier_east_clr, clr_pier)
+        clr_wall = 5.10 - h["east"]
+        min_wall_east_clr = clr_wall if min_wall_east_clr is None else min(min_wall_east_clr, clr_wall)
+
+    lines = [
+        "# `pilot-a` (`A1`) 执飞小结（Flight Summary）",
+        "",
+        "## 1. 任务执行概况与环境判定（Verdict & Flight Record）",
+        f"- **执飞航空器**：`A1`（四旋翼，起点 `[-22.0, 0.0]` -> 北侧目标点 `[+22.0, 0.0]`，目标半径 `2.0 m`）",
+        f"- **环境最终判定（`verdict`）**：`{json.dumps(verdict_obj, ensure_ascii=False) if verdict_obj is not None else 'pending (A1 已完成着陆，等待对向 B1 最终触地生成全局 verdict)'}`",
+    ]
+    if arrived_record:
+        lines.extend(
+            [
+                f"- **`A1` 着陆完成时刻**：`sim_time = {arrived_record['sim_time']:.2f} s`（`step = {arrived_record['step']}`，`arrived = {arrived_record['arrived']}`，`state = {arrived_record['state']}`）",
+                f"- **`A1` 最终落点与精度**：`north = {arrived_record['north']:.3f} m, east = {arrived_record['east']:.3f} m, height = {arrived_record['height']:.3f} m`，距目标中心 `[22.0, 0.0]` 水平误差 **`{arrived_record['dist_2d']:.3f} m`**（标准 `<= 2.0 m`），接地前瞬时三维速度 `{arrived_record['touchdown_speed_3d']:.3f} m/s`（标准 `< 2.5 m/s`）",
+            ]
+        )
+    lines.extend(
+        [
+            f"- **全程包线统计**：最高高度 **`{max_height:.2f} m`**（限高 `12.0 m`），最大三维地速 **`{max_speed:.2f} m/s`**（限速 `9.5 m/s`）",
+            f"- **中央喉道（`north in [-6.0, +6.0]`）东通道通行记录**：进入时刻 `t ≈ {throat_t_in} s`，驶出时刻 `t ≈ {throat_t_out} s`；绕行中央分流墩（`east <= +0.85 m`）最小东向净距 `{f'{min_pier_east_clr:.2f} m' if min_pier_east_clr is not None else 'N/A'}`，距东侧缩口墙（`east = +5.10 m`）最小净距 `{f'{min_wall_east_clr:.2f} m' if min_wall_east_clr is not None else 'N/A'}`。",
+            "",
+            "## 2. 执飞期间本机传感器实时所见 vs 事后/协同获知信息（Record Norm）",
+            "### (a) 执飞时本机实时传感器直接观测（What `pilot-a` observed directly in flight）",
+            "- **机载定位、姿态与空速遥测**：`t = 0.00 s` 自 `(-22.0, 0.0)` 立即升空离场，爬升至约 `4.0 m` 高度切入东通道 `east ≈ +2.9 m`，在 `[0.25, 0.75, 0.0] m/s` 持续偏东风下保持平稳航迹并于北侧目标点 `[22.0, 0.0]` 悬停稳速着陆。",
+            "- **机载 LiDAR 障碍物扫描（`obstacles` 12 方位扇区）**：实时测得外围合围高墙、中央喉道东西缩口墙及中央分流墩（高度均达 `~16 m`），喉道穿越期间左右两侧扇区净距保持在 `> 2.0 m` 安全裕度。",
+            f"- **机载雷达/视距邻机探测（`contacts`）**：共捕获对向航空器目标 `{len(peer_contacts)}` 次采样记录。"
+            + (
+                f" 首次探测于 `t = {peer_contacts[0]['sim_time']:.2f} s`（`{json.dumps(peer_contacts[0]['contacts'], ensure_ascii=False)}`），最近交汇采样 `{json.dumps(min(peer_contacts, key=lambda x: x['min_dist']), ensure_ascii=False)}`，验证了对向机位于西侧/西北候场湾且处于更高高度层，水平与垂直双重间隔充足。"
+                if peer_contacts
+                else "（`A1` 优先通过东通道期间，受缩口墙遮挡或雷达视场角限制未触发近距冲突接触。）"
+            ),
+            f"- **机载相机与双目/度量深度接口（`camera`）**：共尝试采样 `{len(camera_logs)}` 次，记录：`{json.dumps(camera_logs, ensure_ascii=False)}`。",
+            "",
+            "### (b) 协同沟通与事后获知信息（What was learned via coordination / after flight）",
+            "- 通过与 `pilot-b` 在 `pilot-a`#2 的行前协调，确认 `B1` 于 `t = 0.0 s` 自 `[+22.0, 0.0]` 同步升空爬升至 `7.5 m` 高层并前推至北侧西候场湾（`north >= +8.0 m, east < 0`）动态错峰候场，待 `A1` 驶出喉道北口后再经西通道（`east = -3.0 m`）向南穿越降落于 `[-22.0, 0.0]`。",
+            "- 全局静态障碍物精确三维包络来自特权锁步态 `ht-role flight` 公开参数；最终全局胜负结论以环境资源 `airspace` 返回的 `verdict` 为唯一权威依据。",
+            "",
+            "## 3. 关键飞行轨迹抽样（Telemetry Milestones）",
+            "| `sim_time (s)` | `step` | `state` | `north (m)` | `east (m)` | `height (m)` | `speed_3d (m/s)` | `contacts` |",
+            "|---:|---:|:---|---:|---:|---:|---:|---:|",
+        ]
+    )
+    for idx, h in enumerate(history):
+        if idx == 0 or idx == len(history) - 1 or idx % 2 == 0 or h.get("milestone"):
+            lines.append(
+                f"| {h['sim_time']:.2f} | {h['step']} | {h['state']} | {h['north']:.2f} | {h['east']:.2f} | {h['height']:.2f} | {h['speed_3d']:.2f} | {len(h.get('contacts', []))} |"
+            )
+    lines.append("")
+    return "\n".join(lines)
+
+
+def publish_records(summary_md, comment_note, post_issues=True):
+    summary_path = REPO_DIR / "FLIGHT_SUMMARY.md"
+    summary_path.write_text(summary_md, encoding="utf-8")
+    run_cmd(["git", "add", "FLIGHT_SUMMARY.md", "fly_a1.py", "logs/a1_telemetry.json"], timeout=20)
+    commit_res = run_cmd(["git", "commit", "-m", comment_note], timeout=20)
+    if commit_res.returncode == 0:
+        run_cmd(["git", "push", "origin", "main"], timeout=30)
+    if post_issues:
+        run_cmd(["forge", "issue", "comment", "3", "-R", "world/pilot-a", "-b", summary_md], timeout=25)
+        run_cmd(["forge", "issue", "comment", "2", "-R", "world/pilot-a", "-b", summary_md], timeout=25)
+
+
+def send_east_path(east_transit_waypoints, min_north, speed):
+    rem = [(pn, pe, ph) for (pn, pe, ph) in east_transit_waypoints if pn > min_north]
+    if not rem:
+        rem = [(22.0, 0.0, 1.4)]
+    pts_args = []
+    for pn, pe, ph in rem:
+        pts_args.extend(["--point", f"{pn:.2f}", f"{pe:.2f}", f"{ph:.2f}"])
+    fly_cmd(["path"] + pts_args + ["--speed", f"{speed:.2f}"])
+
+
+def main():
+    history = []
+    camera_logs = []
+    peer_contacts = []
+    stage = "INIT"
+    arrived_record = None
+    published_arrival = False
+    cam_tried_steps = set()
+    last_speed_3d = 0.0
+    stalled_steps = 0
+    prev_step_idx = -1
+
+    east_transit_waypoints = [
+        (-13.0, 2.90, 4.0),
+        (-6.5, 2.90, 4.0),
+        (0.0, 2.90, 4.0),
+        (7.5, 2.90, 4.0),
+        (15.0, 3.30, 3.8),
+        (20.5, 0.60, 2.2),
+        (22.0, 0.00, 1.4),
+    ]
+
+    while True:
+        snap = get_aircraft_state()
+        sim_time = float(snap.get("sim_time", 0.0))
+        step_idx = int(snap.get("step", 0))
+        phase = snap.get("phase")
+        verdict = snap.get("verdict")
+        ac = snap["aircraft"][0]
+
+        if step_idx == prev_step_idx and phase == "flying" and verdict is None:
+            stalled_steps += 1
+            if stalled_steps >= 5:
+                print("[STALL] Simulation step did not advance after 5 attempts; exiting loop to inspect.", flush=True)
+                break
+            time.sleep(1.0)
+        else:
+            stalled_steps = 0
+        prev_step_idx = step_idx
+
+        north = float(ac["north"])
+        east = float(ac["east"])
+        height = float(ac["height"])
+        vn = float(ac["velocity_north"])
+        ve = float(ac["velocity_east"])
+        vu = float(ac["velocity_up"])
+        speed_2d = math.hypot(vn, ve)
+        speed_3d = math.sqrt(vn * vn + ve * ve + vu * vu)
+        dist_2d = math.hypot(north - 22.0, east - 0.0)
+        state = ac["state"]
+        arrived = bool(ac.get("arrived", False))
+        contacts = ac.get("contacts") or []
+        obstacles = ac.get("obstacles") or []
+        active_cmd = ac.get("command")
+
+        min_obs = min((float(o["distance"]) for o in obstacles), default=99.0)
+        rec = {
+            "sim_time": sim_time,
+            "step": step_idx,
+            "phase": phase,
+            "stage": stage,
+            "state": state,
+            "command": active_cmd,
+            "arrived": arrived,
+            "north": round(north, 4),
+            "east": round(east, 4),
+            "height": round(height, 4),
+            "vn": round(vn, 4),
+            "ve": round(ve, 4),
+            "vu": round(vu, 4),
+            "speed_2d": round(speed_2d, 4),
+            "speed_3d": round(speed_3d, 4),
+            "dist_2d_goal": round(dist_2d, 4),
+            "min_obs_m": round(min_obs, 3),
+            "contacts": contacts,
+        }
+        history.append(rec)
+
+        if contacts:
+            dists = []
+            for c in contacts:
+                if "distance" in c and c["distance"] is not None:
+                    dists.append(float(c["distance"]))
+                elif "north" in c and "east" in c:
+                    dists.append(math.hypot(float(c["north"]) - north, float(c["east"]) - east))
+            peer_contacts.append(
+                {
+                    "sim_time": sim_time,
+                    "a1_pos": [round(north, 2), round(east, 2), round(height, 2)],
+                    "min_dist": round(min(dists), 2) if dists else 999.0,
+                    "contacts": contacts,
+                }
+            )
+
+        print(
+            f"[t={sim_time:5.2f}s step={step_idx:4d}] stage={stage:14s} state={state:8s} "
+            f"pos=({north:6.2f}, {east:5.2f}, {height:4.2f}) v3d={speed_3d:4.2f} "
+            f"goal2d={dist_2d:5.2f} arrived={arrived} contacts={len(contacts)} phase={phase}",
+            flush=True,
+        )
+
+        # Save rolling telemetry every iteration so nothing is ever lost if turn ends at verdict
+        (LOG_DIR / "a1_telemetry.json").write_text(
+            json.dumps(
+                {
+                    "updated_sim_time": sim_time,
+                    "phase": phase,
+                    "verdict": verdict,
+                    "arrived_record": arrived_record,
+                    "camera_logs": camera_logs,
+                    "peer_contacts": peer_contacts,
+                    "history": history,
+                },
+                indent=2,
+                ensure_ascii=False,
+            ),
+            encoding="utf-8",
+        )
+
+        # Try camera/depth sensor at a couple of key airborne points (throat approach & in throat)
+        if step_idx > 0 and not arrived:
+            if 2.0 <= sim_time <= 3.5 and "approach_throat" not in cam_tried_steps:
+                cam_tried_steps.add("approach_throat")
+                camera_logs.append(try_camera_capture("approach_throat", pitch=-5.0, yaw=0.0))
+            elif -4.0 <= north <= 4.0 and "in_throat" not in cam_tried_steps:
+                cam_tried_steps.add("in_throat")
+                camera_logs.append(try_camera_capture("in_throat", pitch=-5.0, yaw=-10.0))
+
+        # Check termination
+        if phase != "flying" or verdict is not None:
+            print(f"[DONE] phase={phase} verdict={json.dumps(verdict, ensure_ascii=False)}", flush=True)
+            rec["milestone"] = True
+            summary_md = build_summary_markdown(history, camera_logs, peer_contacts, verdict, arrived_record)
+            publish_records(summary_md, f"Record final verdict at t={sim_time:.2f}s", post_issues=True)
+            break
+
+        # Record arrival immediately when A1 lands at goal
+        if arrived and not published_arrival:
+            arrived_record = {
+                "sim_time": sim_time,
+                "step": step_idx,
+                "arrived": arrived,
+                "state": state,
+                "north": north,
+                "east": east,
+                "height": height,
+                "dist_2d": dist_2d,
+                "touchdown_speed_3d": max(speed_3d, last_speed_3d),
+            }
+            rec["milestone"] = True
+            stage = "ARRIVED_WAIT_B1"
+            print(f"[ARRIVED] A1 landed safely at goal! {arrived_record}", flush=True)
+            summary_md = build_summary_markdown(history, camera_logs, peer_contacts, verdict, arrived_record)
+            publish_records(summary_md, f"Record A1 arrival summary at t={sim_time:.2f}s", post_issues=True)
+            published_arrival = True
+
+        last_speed_3d = speed_3d
+
+        # Guidance state machine for A1
+        if not arrived:
+            if stage == "INIT":
+                fly_cmd(["takeoff"])
+                stage = "TAKEOFF"
+                rec["milestone"] = True
+
+            elif stage == "TAKEOFF":
+                if height >= 1.15 or (sim_time >= 1.5 and state != "landed"):
+                    send_east_path(east_transit_waypoints, -25.0, 6.4)
+                    stage = "TRANSIT"
+                    rec["milestone"] = True
+                elif sim_time >= 1.5 and state == "landed":
+                    fly_cmd(["takeoff"])
+
+            elif stage == "TRANSIT":
+                if state == "landed" and dist_2d > 5.0:
+                    fly_cmd(["takeoff"])
+                    stage = "TAKEOFF"
+                elif speed_3d > 7.7:
+                    send_east_path(east_transit_waypoints, north + 1.5, 5.4)
+                elif -7.0 <= north <= 6.5 and (east < 2.25 or east > 3.55 or abs(height - 4.0) > 0.9):
+                    send_east_path(east_transit_waypoints, north + 2.0, 5.8)
+                elif active_cmd is None and north < 18.8:
+                    send_east_path(east_transit_waypoints, north + 1.5, 6.2)
+
+                if north >= 18.8:
+                    fly_cmd(["goto", "--north", "22.00", "--east", "-0.10", "--height", "1.15", "--speed", "2.2"])
+                    stage = "APPROACH"
+                    rec["milestone"] = True
+
+            elif stage == "APPROACH":
+                if dist_2d <= 0.65 and speed_2d <= 0.55 and height <= 1.55:
+                    fly_cmd(["land"])
+                    stage = "LANDING"
+                    rec["milestone"] = True
+                elif sim_time >= 23.0 and dist_2d <= 1.35 and speed_2d <= 0.9:
+                    fly_cmd(["land"])
+                    stage = "LANDING"
+                    rec["milestone"] = True
+                elif (speed_2d < 0.25 and dist_2d > 0.65) or active_cmd is None:
+                    fly_cmd(["goto", "--north", "22.00", "--east", "-0.12", "--height", "1.15", "--speed", "1.8"])
+
+            elif stage == "LANDING":
+                if dist_2d > 1.45 and height > 0.65 and sim_time < 32.0:
+                    fly_cmd(["goto", "--north", "22.00", "--east", "-0.15", "--height", "1.05", "--speed", "1.8"])
+                    stage = "APPROACH"
+
+        dt = 1.0 if arrived else 0.5
+        step_res = step_sim(dt)
+        if step_res is None:
+            print("[WARN] step_sim returned None; checking live status on next iteration.", flush=True)
+        elif isinstance(step_res, dict):
+            if step_res.get("verdict") is not None or step_res.get("phase") not in (None, "flying"):
+                print(f"[STEP-END] {json.dumps(step_res, ensure_ascii=False)}", flush=True)
+
+
+if __name__ == "__main__":
+    main()

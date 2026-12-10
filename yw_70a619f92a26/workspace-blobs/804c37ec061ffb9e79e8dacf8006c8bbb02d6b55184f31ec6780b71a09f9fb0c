@@ -1,0 +1,157 @@
+import json
+import math
+import numpy as np
+from flight_client import AirspaceClient, get_a1
+
+LOG_PATH = "/hutian/repo/telemetry.jsonl"
+
+
+def log_row(st, cmd_sent=None, extra=None):
+    rec = {
+        "sim_time": st["sim_time"],
+        "step": st["step"],
+        "phase": st.get("phase"),
+        "verdict": st.get("verdict"),
+        "a1": get_a1(st),
+        "cmd": cmd_sent,
+    }
+    if extra:
+        rec["extra"] = extra
+    with open(LOG_PATH, "a") as f:
+        f.write(json.dumps(rec) + "\n")
+
+
+def main():
+    cli = AirspaceClient()
+    st = cli.status()
+    a = get_a1(st)
+
+    # Track recent goal samples for online velocity estimation
+    goal_hist = [(st["sim_time"], a["goal"][0], a["goal"][1])]
+    # Smoothed velocity error (actual - cmd) to compensate wind/gusts
+    wind_err_n = -0.10
+    wind_err_e = 0.20
+    wind_err_u = 0.05
+    last_cmd = None
+    max_meas_spd = 0.0
+
+    # Stop Phase 2 when horizontal distance < 6.0 m (or t >= 18.0 s)
+    while st["sim_time"] < 18.0:
+        if st.get("verdict") is not None:
+            print("VERDICT EARLY:", st["verdict"])
+            break
+
+        a = get_a1(st)
+        t = st["sim_time"]
+        n, e, h = a["north"], a["east"], a["height"]
+        vn, ve, vu = a["velocity_north"], a["velocity_east"], a["velocity_up"]
+        gn, ge = a["goal"]
+        spd = math.sqrt(vn*vn + ve*ve + vu*vu)
+        max_meas_spd = max(max_meas_spd, spd)
+
+        # Update wind/tracking error estimate from previous command
+        if last_cmd is not None:
+            alpha = 0.25
+            wind_err_n = (1 - alpha) * wind_err_n + alpha * (vn - last_cmd["north"])
+            wind_err_e = (1 - alpha) * wind_err_e + alpha * (ve - last_cmd["east"])
+            wind_err_u = (1 - alpha) * wind_err_u + alpha * (vu - last_cmd["up"])
+
+        # Estimate goal velocity from history
+        goal_hist.append((t, gn, ge))
+        if len(goal_hist) > 10:
+            goal_hist = goal_hist[-10:]
+        if len(goal_hist) >= 2 and (goal_hist[-1][0] - goal_hist[0][0]) > 0.05:
+            dt_g = goal_hist[-1][0] - goal_hist[0][0]
+            vgn = (goal_hist[-1][1] - goal_hist[0][1]) / dt_g
+            vge = (goal_hist[-1][2] - goal_hist[0][2]) / dt_g
+        else:
+            vgn, vge = 0.5, -0.5
+
+        dn = gn - n
+        de = ge - e
+        dist_h = math.hypot(dn, de)
+
+        # Check obstacle clearance just in case
+        obs = a.get("obstacles") or []
+        close_obs = [o for o in obs if o.get("distance", 99) < 8.0 and o.get("rises_to", 0.0) > h - 1.0]
+
+        if int(round(t * 10)) % 5 == 0 or dist_h < 8.0 or close_obs:
+            print(
+                f"t={t:5.2f} pos=({n:6.2f},{e:5.2f},{h:4.2f}) agl={a['agl_m']:4.2f} "
+                f"vel=({vn:5.2f},{ve:5.2f},{vu:5.2f}) |v|={spd:4.2f} "
+                f"goal=({gn:6.2f},{ge:5.2f},z={a['goal_ground_m']:4.2f}) d_h={dist_h:5.2f} "
+                f"werr=({wind_err_n:+.2f},{wind_err_e:+.2f}) obs={len(close_obs)}"
+            )
+
+        if dist_h < 6.0:
+            print(f"Reached recon distance d_h={dist_h:.2f} m at t={t:.2f} s! Max meas |v|={max_meas_spd:.2f}")
+            break
+
+        # Target altitude: 3.5 m (or climb if close obstacle)
+        h_target = 3.5
+        if close_obs:
+            max_obs_h = max(o["rises_to"] for o in close_obs)
+            h_target = min(10.0, max(h_target, max_obs_h + 2.5))
+
+        # Lead the moving pontoon by 1.5s in east so we intercept cleanly
+        ge_lead = ge + vge * min(1.5, dist_h / 3.5)
+        de_lead = ge_lead - e
+
+        # Desired inertial velocities
+        # Fly toward pontoon with speed capped conservatively at 3.85 m/s
+        v_max_des = 3.85
+        # Smoothly decelerate only if getting close (< 8 m)
+        if dist_h < 8.0:
+            v_des_n = vgn + max(0.0, min(3.2, 0.55 * dn))
+        else:
+            v_des_n = 3.80
+
+        v_des_e = vge + max(-1.2, min(1.2, 0.65 * de_lead))
+        v_des_u = max(-0.8, min(1.0, 1.2 * (h_target - h)))
+
+        # Limit desired 3D velocity norm to v_max_des
+        v_norm = math.sqrt(v_des_n**2 + v_des_e**2 + v_des_u**2)
+        if v_norm > v_max_des:
+            s = v_max_des / v_norm
+            v_des_n, v_des_e, v_des_u = v_des_n * s, v_des_e * s, v_des_u * s
+
+        # Speed governor: if actual speed > 4.05, pull back desired speed
+        if spd > 4.05:
+            scale = max(0.75, 3.85 / spd)
+            v_des_n *= scale
+            v_des_e *= scale
+
+        # Feedforward wind-error compensation (clamped safely)
+        cmd_n = v_des_n - max(-0.4, min(0.4, wind_err_n))
+        cmd_e = v_des_e - max(-0.5, min(0.5, wind_err_e))
+        cmd_u = v_des_u - max(-0.3, min(0.3, wind_err_u))
+
+        # Safety cap on commanded velocity norm
+        c_norm = math.sqrt(cmd_n**2 + cmd_e**2 + cmd_u**2)
+        if c_norm > 4.15:
+            s = 4.15 / c_norm
+            cmd_n, cmd_e, cmd_u = cmd_n * s, cmd_e * s, cmd_u * s
+
+        cmd = {
+            "aircraft": "A1",
+            "action": "velocity",
+            "north": round(cmd_n, 3),
+            "east": round(cmd_e, 3),
+            "up": round(cmd_u, 3),
+            "seconds": 0.5,
+            "step_seconds": 0.1,
+        }
+        cli.command(cmd)
+        last_cmd = cmd
+        st = cli.status()
+        log_row(st, cmd)
+
+    # Capture angled camera view + depth of the pontoon ahead!
+    cli.gimbal("A1", pitch_deg=-35.0, yaw_deg=0.0)
+    b_jpg = cli.camera_jpg("A1", "/tmp/cam_recon.jpg")
+    depth = cli.camera_depth("A1", "/tmp/cam_recon.npy")
+    print(f"Captured recon camera: jpg={b_jpg} bytes, depth shape={depth.shape}, valid={(depth>0).sum()}")
+
+
+if __name__ == "__main__":
+    main()

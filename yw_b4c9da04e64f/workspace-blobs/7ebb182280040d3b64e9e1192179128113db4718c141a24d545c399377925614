@@ -1,0 +1,83 @@
+import numpy as np, json, subprocess, math, sys
+sys.path.insert(0,'work')
+from an2 import points, fit_ground
+
+def sh(*a):
+    return subprocess.run(['ht-role',*a],capture_output=True,text=True)
+def ac():
+    return json.loads(sh('aircraft').stdout)
+def capture(pitch=-25,yaw=0):
+    sh('camera','A1','--pitch',str(pitch),'--yaw',str(yaw),'--depth','work/live.npy')
+    return np.load('work/live.npy')
+
+ALT=2.5
+
+def seg_clear(x,y,x1,y1):
+    # min distance from points (x,y) to segment (0,0)-(x1,y1), for points with 0<x... use all
+    dx,dy=x1,y1; L2=dx*dx+dy*dy
+    t=np.clip((x*dx+y*dy)/L2,0,1)
+    px,py=t*dx,t*dy
+    return np.hypot(x-px,y-py)
+
+def plan(ox,oy,L=5.0):
+    best=None
+    for yc in np.arange(-4.0,4.01,0.4):
+        if abs(yc)>0.85*L: continue
+        m=(ox>0.9)&(ox<L+0.5)
+        if m.sum():
+            dd=seg_clear(ox[m],oy[m],L,yc)
+            clear=float(dd.min())
+        else:
+            clear=99.0
+        # require clearance
+        score=clear - 0.35*abs(yc)
+        if best is None or score>best[0]:
+            best=(score,yc,clear)
+    if best is None: return 0.0,0.0
+    return best[1],best[2]
+
+def run(cycles,vmax=1.5,dt=0.5,pitch=-25):
+    prev=0.0
+    for k in range(cycles):
+        a=ac(); x=a['aircraft'][0]
+        if a.get('verdict'): print('VERDICT',a['verdict']); return
+        d=capture(pitch,0)
+        xb,yb,zb=points(d,pitch)
+        gg,bb,sd,n=fit_ground(xb,yb,zb)
+        hgt=zb-(gg*xb+bb)
+        sel=(hgt>0.3)&(hgt<6)&(xb>0.7)&(xb<10)&(np.abs(yb)<10)
+        ox,oy=xb[sel],yb[sel]
+        yc,clear=plan(ox,oy)
+        # front distance in a corridor of +-1.0m
+        mf=(np.abs(oy)<1.0)&(ox>0.7)
+        front=float(ox[mf].min()) if mf.sum() else 10.0
+        dist=math.hypot(x['goal'][0]-x['north'],x['goal'][1]-x['east'])
+        vf=vmax
+        if clear<1.2: vf=min(vf,0.6)
+        elif clear<1.8: vf=min(vf,1.0)
+        if front<3.0: vf=min(vf,max(0.15,0.7*(front-0.8)))
+        if abs(yc-prev)>1.5: vf=min(vf,0.8)
+        if dist<8: vf=min(vf,0.9+0.12*dist)
+        vf=max(0.1,min(vmax,vf))
+        vr=float(np.clip(1.0*yc,-1.3,1.3))
+        h=x['height'] if x['height'] is not None else x['agl_m']
+        vz=float(np.clip(1.2*(ALT-h),-0.7,0.7))
+        prev=yc
+        r=sh('fly','A1','stick','--forward',f'{vf:.2f}','--right',f'{vr:.2f}','--up',f'{vz:.2f}',
+             '--yaw-rate','0','--seconds',str(dt),'--step-seconds',str(dt))
+        try: e=json.loads(r.stdout)
+        except Exception: print('ERR',r.stdout[:300],r.stderr[:300]); return
+        a2=ac(); y=a2['aircraft'][0]
+        print(f"k{k} sim{a2['sim_time']:.1f} N{y['north']:.2f} E{y['east']:.2f} h{y['height']:.2f} hdg{y['heading_deg']:.0f} "
+              f"yc{yc:.2f} clr{clear:.2f} front{front:.1f} vf{vf:.2f} vr{vr:.2f} d{dist:.1f} {y['state']} c{len(y.get('contacts',[]))}",flush=True)
+        for ev in e.get('events',[]):
+            print('  EVT',ev)
+        if dist<3.0:
+            print('REACHED'); sh('fly','A1','land','--step-seconds','5')
+            a3=ac(); z=a3['aircraft'][0]
+            print('landed?',z['state'],round(z['north'],2),round(z['east'],2),round(z['distance_to_goal'],2),a3.get('verdict'))
+            return
+        if y['state'] in ('landed','crashed'): return
+
+if __name__=='__main__':
+    run(int(sys.argv[1]) if len(sys.argv)>1 else 5, float(sys.argv[2]) if len(sys.argv)>2 else 1.5)

@@ -1,0 +1,68 @@
+import json, subprocess, sys, math, pathlib, os, urllib.request
+ROOT=pathlib.Path('/hutian/repo')
+
+BASE=subprocess.check_output(['ht-resource','url','airspace'],text=True).strip()
+OPENER=urllib.request.build_opener(urllib.request.ProxyHandler({}))
+def request(path, body=None):
+    data=None if body is None else json.dumps(body).encode()
+    req=urllib.request.Request(BASE+path,data=data,headers={'Authorization':'Bearer '+os.environ['HT_RESOURCE_TOKEN'],'Content-Type':'application/json'})
+    for attempt in range(3):
+        try:
+            with OPENER.open(req,timeout=40) as r: return json.load(r)
+        except (TimeoutError, OSError) as exc:
+            print('HUTIAN_WAKE: HTTP failure '+path+' '+str(exc),flush=True)
+            if attempt==2: raise
+def call(*args):
+    if args[0]=='aircraft': return request('/member/status')
+    if args[0]=='step': return request('/member/step',{'seconds':float(args[2])})
+    if args[0]=='fly':
+        body={'aircraft':args[1],'action':args[2]}
+        for i in range(3,len(args),2): body[str(args[i]).lstrip('-').replace('-','_')]=float(args[i+1])
+        return request('/member/command',body)
+    raise ValueError(args)
+
+def clip(x,l,h): return max(l,min(h,x))
+stop=float(sys.argv[1]) if len(sys.argv)>1 else 34
+ie=0.0; ih=0.0; last_t=None; landing=False; last_print=-10; camera_tried=False
+with open(ROOT/'flight-a1.jsonl','a',buffering=1) as log:
+    for k in range(1000):
+        s=call('aircraft'); a=s['aircraft'][0]; t=s['sim_time']
+        log.write(json.dumps({'type':'observation',**s})+'\n')
+        if s.get('verdict') or s['phase']!='flying' or a['arrived']:
+            print('HUTIAN_WAKE: A1 terminal observation '+json.dumps(s),flush=True); break
+        if t>=stop:
+            print('HUTIAN_WAKE: A1 checkpoint '+json.dumps(s),flush=True); break
+        n,e,h=a['north'],a['east'],a['height']
+        vn,ve,vu=a['velocity_north'],a['velocity_east'],a['velocity_up']
+        dt=0 if last_t is None else max(0,min(.2,t-last_t)); last_t=t
+        descending=n>19.5
+        et=0.0 if n>15 else 1.15
+        ht=.55 if descending else 3.0
+        ie=clip(ie+(et-e)*dt,-1.5,1.5)
+        ih=clip(ih+(ht-h)*dt,-.8,.8)
+        v_e=clip(1.3*(et-e)-.20*ve+.25*ie,-1.4,1.4)
+        v_n=clip(1.0*(23-n)-.18*vn,-1.5,3.5 if h>1 else 2.0)
+        v_u=clip(1.5*(ht-h)-.15*vu+.12*ih,-1.2,2.0)
+        if abs(e)>2.15:
+            v_e=clip(-1.8*e,-2.0,2.0)
+            print('HUTIAN_WAKE: lateral safety correction '+json.dumps(a),flush=True)
+        for c in a.get('contacts',[]):
+            if c['distance']<4.0:
+                print('HUTIAN_WAKE: close contact '+json.dumps(c),flush=True)
+        if t<.3:
+            r={'initial_takeoff':True}
+        elif not landing and n>22.5 and abs(e)<.5 and h<.85 and abs(vn)<.6 and abs(ve)<.5:
+            r=call('fly','A1','land'); landing=True
+        elif not landing:
+            r=call('fly','A1','velocity','--north',v_n,'--east',v_e,'--up',v_u,'--seconds',.5)
+        else: r={'landing':True}
+        log.write(json.dumps({'type':'control','sim_time':t,'velocity':[v_n,v_e,v_u],'target':[23,et,ht],'response':r})+'\n')
+        if t-last_print>=1:
+            print(json.dumps({'t':t,'n':n,'e':e,'h':h,'v':[vn,ve,vu],'landing':landing}),flush=True); last_print=t
+        if t>=1 and not camera_tried:
+            camera_tried=True
+            p=subprocess.run(['ht-role','camera','A1','--pitch','0','--yaw','90','--depth',str(ROOT/'flight-depth.npy')],capture_output=True,text=True)
+            log.write(json.dumps({'type':'depth_attempt','sim_time':t,'exit':p.returncode,'result':p.stdout})+'\n')
+        step=call('step','--seconds',.1)
+        log.write(json.dumps({'type':'step','result':step})+'\n')
+    else: print('HUTIAN_WAKE: controller iteration bound',flush=True)

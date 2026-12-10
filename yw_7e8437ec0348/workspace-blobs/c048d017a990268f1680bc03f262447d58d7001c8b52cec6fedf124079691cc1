@@ -1,0 +1,177 @@
+#!/usr/bin/env python3
+"""Phase 1: Immediate climb and high-speed pursuit of the oblique-heave barge."""
+import json
+import math
+import os
+import subprocess
+import sys
+import urllib.request
+
+AIRSPACE_URL = "http://172.17.0.1:45053/r/airspace"
+TOKEN = os.environ["HT_RESOURCE_TOKEN"]
+LOG_PATH = "/hutian/repo/flight_log.jsonl"
+
+
+def get_status():
+    req = urllib.request.Request(
+        AIRSPACE_URL + "/member/status",
+        headers={"Authorization": "Bearer " + TOKEN},
+    )
+    with urllib.request.urlopen(req, timeout=15) as resp:
+        return json.loads(resp.read().decode())
+
+
+def fly_velocity(vn, ve, vu, seconds=2.0, step_seconds=0.2):
+    cmd = [
+        "ht-role", "fly", "A1", "velocity",
+        "--north", f"{vn:.3f}",
+        "--east", f"{ve:.3f}",
+        "--up", f"{vu:.3f}",
+        "--seconds", f"{seconds:.2f}",
+        "--step-seconds", f"{step_seconds:.2f}",
+    ]
+    out = subprocess.check_output(cmd, text=True)
+    return json.loads(out)
+
+
+def main():
+    st = get_status()
+    a = st["aircraft"][0]
+    with open(LOG_PATH, "a") as f:
+        f.write(json.dumps({"phase_tag": "p1_init", "status": st}) + "\n")
+
+    # Track goal history for online barge velocity estimation
+    goal_hist = [(st["sim_time"], a["goal"][0], a["goal"][1])]
+    # Filtered position/velocity
+    fn, fe, fh = a["north"], a["east"], a["height"]
+    fvn, fve, fvu = a["velocity_north"], a["velocity_east"], a["velocity_up"]
+    # Gentle integral velocity error compensation (for wind + drag bias)
+    int_vn, int_ve = 0.0, 0.0
+    prev_cmd_vn, prev_cmd_ve = 0.0, 0.0
+
+    z_target = 4.5
+    dt = 0.2
+    max_3d_cmd = 4.35  # safe margin below 5.0 m/s limit
+
+    print(f"Start Phase 1: t={st['sim_time']:.2f} pos=({a['north']:.2f},{a['east']:.2f},{a['height']:.2f}) goal={a['goal']} dist={a['distance_to_goal']:.2f}")
+
+    while True:
+        t = st["sim_time"]
+        a = st["aircraft"][0]
+        if st.get("phase") != "flying" or st.get("verdict") is not None:
+            print("STOP: phase/verdict changed:", st.get("phase"), st.get("verdict"))
+            break
+        if a.get("contacts"):
+            print("STOP: contacts detected:", a["contacts"])
+            break
+
+        gn, ge = a["goal"]
+        dist = math.hypot(gn - a["north"], ge - a["east"])
+
+        # Stop Phase 1 when we get within 10 m of the barge or reach t >= 13.0 s
+        if dist < 10.0 or t >= 13.0:
+            print(f"Phase 1 complete at t={t:.2f}s: pos=({a['north']:.2f},{a['east']:.2f},{a['height']:.2f}) goal=({gn:.3f},{ge:.3f}) dist={dist:.2f}m")
+            break
+
+        # Check obstacles ahead above water
+        for obs in a.get("obstacles", []):
+            if obs["rises_to"] > 0.5 and obs["distance"] < 10.0:
+                print(f"WARNING obstacle: {obs}")
+                if obs["distance"] < 5.0 and obs["rises_to"] > a["height"] - 1.0:
+                    print("STOP: close obstacle!")
+                    sys.exit(0)
+
+        # Estimate barge velocity from recent 1.0s window if available
+        bvn, bve = 0.9, 0.3  # initial guess NE drift
+        if len(goal_hist) >= 3:
+            # Find sample ~0.6-1.0s ago
+            t0, gn0, ge0 = goal_hist[max(0, len(goal_hist) - 5)]
+            if t - t0 >= 0.35:
+                bvn = (gn - gn0) / (t - t0)
+                bve = (ge - ge0) / (t - t0)
+
+        # Predict barge position ~2.0s ahead for smooth intercept
+        lead_t = min(2.5, dist / 4.0)
+        targ_n = gn + bvn * lead_t
+        targ_e = ge + bve * lead_t
+        dn = targ_n - fn
+        de = targ_e - fe
+        d_targ = math.hypot(dn, de) + 1e-6
+
+        # Vertical speed control toward z_target
+        zh_err = z_target - fh
+        if fh < 1.2:
+            vu_des = 2.4
+            vh_max = 2.6
+        else:
+            vu_des = max(-1.2, min(1.8, 0.8 * zh_err))
+            # Check current observed 3D speed to ensure we never threaten 5.0 m/s
+            v_meas_3d = math.sqrt(fvn**2 + fve**2 + fvu**2)
+            cap = max_3d_cmd
+            if v_meas_3d > 4.55:
+                cap = max(3.6, max_3d_cmd - 0.5 * (v_meas_3d - 4.55))
+            vh_max = math.sqrt(max(0.5, cap**2 - vu_des**2))
+
+        vn_des = vh_max * (dn / d_targ)
+        ve_des = vh_max * (de / d_targ)
+
+        # Gentle integral feedback on velocity tracking error (only after airborne > 1.2m)
+        if fh >= 1.2 and t >= 0.8:
+            int_vn = max(-0.8, min(0.8, int_vn + 0.12 * (prev_cmd_vn - fvn) * dt))
+            int_ve = max(-0.8, min(0.8, int_ve + 0.12 * (prev_cmd_ve - fve) * dt))
+
+        vn_cmd = vn_des + int_vn
+        ve_cmd = ve_des + int_ve
+        vu_cmd = vu_des
+
+        # Safety clamp total commanded 3D velocity (allowing tiny compensation margin if needed,
+        # wait: keep commanded 3D speed <= 4.55 so wind + command never exceeds 5.0)
+        cmd_norm = math.sqrt(vn_cmd**2 + ve_cmd**2 + vu_cmd**2)
+        if cmd_norm > 4.55:
+            scale = 4.55 / cmd_norm
+            vn_cmd *= scale
+            ve_cmd *= scale
+            vu_cmd *= scale
+
+        prev_cmd_vn, prev_cmd_ve = vn_des, ve_des
+
+        res = fly_velocity(vn_cmd, ve_cmd, vu_cmd, seconds=2.0, step_seconds=dt)
+        st = get_status()
+        a = st["aircraft"][0]
+        t_new = st["sim_time"]
+
+        # Update exponential filters
+        alpha_p = 0.6
+        alpha_v = 0.5
+        fn = alpha_p * a["north"] + (1 - alpha_p) * (fn + fvn * dt)
+        fe = alpha_p * a["east"] + (1 - alpha_p) * (fe + fve * dt)
+        fh = alpha_p * a["height"] + (1 - alpha_p) * (fh + fvu * dt)
+        fvn = alpha_v * a["velocity_north"] + (1 - alpha_v) * fvn
+        fve = alpha_v * a["velocity_east"] + (1 - alpha_v) * fve
+        fvu = alpha_v * a["velocity_up"] + (1 - alpha_v) * fvu
+        goal_hist.append((t_new, a["goal"][0], a["goal"][1]))
+
+        with open(LOG_PATH, "a") as f:
+            f.write(json.dumps({
+                "phase_tag": "p1",
+                "cmd": [round(vn_cmd, 3), round(ve_cmd, 3), round(vu_cmd, 3)],
+                "fly_res": res,
+                "status": st,
+            }) + "\n")
+
+        if int(round(t_new * 10)) % 10 == 0 or res.get("events"):
+            spd = math.sqrt(a["velocity_north"]**2 + a["velocity_east"]**2 + a["velocity_up"]**2)
+            print(
+                f"t={t_new:5.2f} pos=({a['north']:6.2f},{a['east']:5.2f},{a['height']:4.2f}) "
+                f"vel=({a['velocity_north']:5.2f},{a['velocity_east']:5.2f},{a['velocity_up']:5.2f}) |v|={spd:4.2f} "
+                f"cmd=({vn_cmd:4.2f},{ve_cmd:4.2f},{vu_cmd:4.2f}) "
+                f"goal=({a['goal'][0]:6.3f},{a['goal'][1]:5.3f}) dist={a['distance_to_goal']:5.2f} "
+                f"ev={res.get('events')}"
+            )
+        if res.get("events"):
+            print("STOP: event received:", res["events"])
+            break
+
+
+if __name__ == "__main__":
+    main()

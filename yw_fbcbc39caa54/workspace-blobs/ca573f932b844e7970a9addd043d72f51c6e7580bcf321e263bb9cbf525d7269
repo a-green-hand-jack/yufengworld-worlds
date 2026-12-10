@@ -1,0 +1,104 @@
+"""Closed-loop chase / shadow / land controller for A1 on the moving, swaying deck.
+
+Runs in segments (--until T) so the flight can be supervised under the lockstep clock;
+the deck history is reloaded from log.jsonl at each start.
+"""
+import argparse, json, math, os, sys
+import numpy as np
+import air
+
+p = argparse.ArgumentParser()
+p.add_argument('--until', type=float, default=1e9)
+p.add_argument('--land', action='store_true', help='allow the land command')
+p.add_argument('--low', type=float, default=0.7, help='shadowing height above the deck, m')
+p.add_argument('--deadline', type=float, default=55.0, help='after this time land without waiting for a sway window')
+args = p.parse_args()
+
+DT = 0.1
+VMAX = 6.0          # horizontal command cap (rule: 8 m/s)
+KP, KI = 1.3, 0.3
+LEAD = 0.5          # s of deck motion to lead in the final phase
+CRUISE_H = 3.0
+
+hist = []           # (t, deck_n, deck_e)
+if os.path.exists(air.LOG):
+    for line in open(air.LOG):
+        d = json.loads(line)
+        if 'goal' in d and d.get('goal'):
+            hist.append((d['t'], d['goal'][0], d['goal'][1]))
+
+
+def deck_velocity():
+    """North: regression over 4 s (0.1 m quantised); east: regression over 0.5 s."""
+    if len(hist) < 3:
+        return 0.0, 0.0
+    h = np.array(hist)
+    t = h[-1, 0]
+    wn = h[h[:, 0] > t - 4.0]
+    we = h[h[:, 0] > t - 0.45]
+    vn = np.polyfit(wn[:, 0], wn[:, 1], 1)[0] if len(wn) >= 3 else 0.0
+    ve = np.polyfit(we[:, 0], we[:, 2], 1)[0] if len(we) >= 3 else 0.0
+    return float(vn), float(ve)
+
+
+integ = np.zeros(2)
+landing = False
+land_t = None
+a = air.status()
+while True:
+    t = a['t']
+    if not hist or t > hist[-1][0]:
+        hist.append((t, a['goal'][0], a['goal'][1]))
+    vn, ve = deck_velocity()
+    pos = np.array([a['north'], a['east']])
+    deck = np.array(a['goal'])
+    dv = np.array([vn, ve])
+    err_true = deck - pos
+    dist = float(np.linalg.norm(err_true))
+    air.log(a, deck_v=[round(vn, 3), round(ve, 3)], landing=landing)
+    if a.get('verdict') or a['state'] == 'landed' and landing or a.get('phase') != 'flying':
+        print('END', json.dumps({k: a.get(k) for k in ('t', 'state', 'arrived', 'phase', 'verdict', 'distance_to_goal')}))
+        break
+    if t >= args.until - 1e-6:
+        break
+
+    if landing:
+        # abort the descent if the deck is leaving the radius while still airborne
+        if a['agl_m'] > 0.5 and dist > 1.7:
+            landing = False
+            print(f'{t:.2f} ABORT land dist={dist:.2f}')
+        else:
+            air.step(0.05)
+            a = air.status()
+            print(f"{t:.2f} LANDING pos=({a['north']},{a['east']}) agl={a['agl_m']} v=({a['velocity_north']},{a['velocity_east']},{a['velocity_up']}) deck={a['goal']} dist={a['distance_to_goal']} state={a['state']}")
+            continue
+
+    close = dist < 1.5
+    target = deck + (dv * LEAD if close else 0.0)
+    err = target - pos
+    d = float(np.linalg.norm(err))
+    if d < 2.0:
+        integ = np.clip(integ + KI * err * DT, -1.0, 1.0)
+    spd = min(KP * d, math.sqrt(2 * 2.0 * d), VMAX)
+    v = (err / d * spd if d > 1e-6 else np.zeros(2)) + dv + integ
+    n = float(np.linalg.norm(v))
+    if n > VMAX:
+        v *= VMAX / n
+    h_t = args.low if dist < 1.0 else (1.5 if dist < 3.0 else CRUISE_H)
+    up = float(np.clip(1.2 * (h_t - a['agl_m']), -1.0, 1.5))
+
+    rel = np.array([a['velocity_north'], a['velocity_east']]) - dv
+    window = abs(ve) < 0.35
+    ready = (a['agl_m'] <= args.low + 0.25 and d < 0.45 and float(np.linalg.norm(rel)) < 0.5
+             and abs(a['velocity_up']) < 0.4)
+    if args.land and ready and ((window and t > 8.0) or t > args.deadline):
+        air.command('land')
+        landing = True
+        land_t = t
+        print(f'{t:.2f} LAND issued: err_true={err_true.round(2).tolist()} deck_v=({vn:.2f},{ve:.2f}) agl={a["agl_m"]}')
+        continue
+    air.command('velocity', north=round(float(v[0]), 3), east=round(float(v[1]), 3), up=round(up, 3), seconds=0.6)
+    air.step(DT)
+    a = air.status()
+    if int(round(t / DT)) % 5 == 0:
+        print(f"{t:.1f} pos=({a['north']},{a['east']}) agl={a['agl_m']} h={a['height']} v=({a['velocity_north']},{a['velocity_east']},{a['velocity_up']}) deck={a['goal']} dv=({vn:.2f},{ve:.2f}) dist={dist:.2f} cmd=({v[0]:.2f},{v[1]:.2f},{up:.2f}) win={window} ready={ready}")

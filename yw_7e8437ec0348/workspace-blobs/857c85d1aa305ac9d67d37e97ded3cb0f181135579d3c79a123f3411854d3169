@@ -1,0 +1,133 @@
+#!/usr/bin/env python3
+"""Phase 3A: Precision tracked descent from 1.8m AGL to 0.55m AGL into the t=25.8s calm window."""
+import json
+import math
+import os
+import subprocess
+import urllib.request
+
+AIRSPACE_URL = "http://172.17.0.1:45053/r/airspace"
+TOKEN = os.environ["HT_RESOURCE_TOKEN"]
+LOG_PATH = "/hutian/repo/flight_log.jsonl"
+
+OMEGA = 2.0 * math.pi / 18.0
+GN_C0, GN_VD, GN_AMP = 44.0, 0.55, 1.2
+GE_C0, GE_VD, GE_AMP = -0.10, 0.22, 2.6
+
+
+def barge_vel(t):
+    vn = GN_VD + GN_AMP * OMEGA * math.cos(OMEGA * t)
+    ve = GE_VD - GE_AMP * OMEGA * math.sin(OMEGA * t)
+    return vn, ve
+
+
+def get_status():
+    req = urllib.request.Request(
+        AIRSPACE_URL + "/member/status",
+        headers={"Authorization": "Bearer " + TOKEN},
+    )
+    with urllib.request.urlopen(req, timeout=15) as resp:
+        return json.loads(resp.read().decode())
+
+
+def fly_velocity(vn, ve, vu, seconds=1.5, step_seconds=0.1):
+    cmd = [
+        "ht-role", "fly", "A1", "velocity",
+        "--north", f"{vn:.3f}",
+        "--east", f"{ve:.3f}",
+        "--up", f"{vu:.3f}",
+        "--seconds", f"{seconds:.2f}",
+        "--step-seconds", f"{step_seconds:.2f}",
+    ]
+    out = subprocess.check_output(cmd, text=True)
+    return json.loads(out)
+
+
+def main():
+    st = get_status()
+    a = st["aircraft"][0]
+    t_start = st["sim_time"]
+    t_end = 25.8
+    agl_start = a["agl_m"]
+    agl_end = 0.55
+    dt = 0.1
+
+    fn, fe, fagl = a["north"], a["east"], a["agl_m"]
+    fvn, fve, fvu = a["velocity_north"], a["velocity_east"], a["velocity_up"]
+    # Carry over converged integral wind compensation from Phase 2
+    int_n, int_e, int_u = -0.06, -0.09, 0.0
+
+    print(f"Start Phase 3A: t={t_start:.2f} pos=({fn:.2f},{fe:.2f},{a['height']:.2f}) agl={fagl:.2f} goal={a['goal']}")
+
+    while True:
+        t = st["sim_time"]
+        a = st["aircraft"][0]
+        if st.get("phase") != "flying" or st.get("verdict") is not None or a.get("arrived"):
+            print("STOP: phase/verdict/arrived:", st.get("phase"), st.get("verdict"), a.get("arrived"))
+            break
+        if a.get("contacts"):
+            print("STOP: contacts detected:", a["contacts"])
+            break
+        if t >= t_end - 1e-6 or a["agl_m"] <= 0.48:
+            print(f"Phase 3A complete at t={t:.2f}s: pos=({a['north']:.2f},{a['east']:.2f},{a['height']:.2f}) agl={a['agl_m']:.2f} goal={a['goal']}")
+            break
+
+        gn_live, ge_live = a["goal"]
+        bvn_mid, bve_mid = barge_vel(t + 0.5 * dt)
+
+        # Slight lead (+0.10 N, +0.05 E) for the t=26..27s slow drift direction
+        targ_n = gn_live + 0.10
+        targ_e = ge_live + 0.05
+        err_n = targ_n - fn
+        err_e = targ_e - fe
+
+        int_n = max(-1.0, min(1.0, int_n + 0.25 * err_n * dt))
+        int_e = max(-1.0, min(1.0, int_e + 0.25 * err_e * dt))
+
+        vn_cmd = bvn_mid + 0.90 * err_n + int_n
+        ve_cmd = bve_mid + 0.90 * err_e + int_e
+
+        # Smooth descent reference profile
+        frac = min(1.0, max(0.0, (t + 0.5 * dt - t_start) / (t_end - t_start)))
+        agl_ref = agl_start + (agl_end - agl_start) * frac
+        v_desc_ff = (agl_end - agl_start) / (t_end - t_start)  # ~ -0.625 m/s
+        agl_err = agl_ref - fagl
+        int_u = max(-0.5, min(0.5, int_u + 0.4 * agl_err * dt))
+        vu_cmd = max(-0.95, min(0.5, v_desc_ff + 1.0 * agl_err + int_u))
+
+        res = fly_velocity(vn_cmd, ve_cmd, vu_cmd, seconds=1.5, step_seconds=dt)
+        st = get_status()
+        a = st["aircraft"][0]
+        t_new = st["sim_time"]
+
+        alpha_p, alpha_v = 0.45, 0.55
+        fn = alpha_p * a["north"] + (1 - alpha_p) * (fn + fvn * dt)
+        fe = alpha_p * a["east"] + (1 - alpha_p) * (fe + fve * dt)
+        fagl = alpha_p * a["agl_m"] + (1 - alpha_p) * (fagl + fvu * dt)
+        fvn = alpha_v * a["velocity_north"] + (1 - alpha_v) * fvn
+        fve = alpha_v * a["velocity_east"] + (1 - alpha_v) * fve
+        fvu = alpha_v * a["velocity_up"] + (1 - alpha_v) * fvu
+
+        with open(LOG_PATH, "a") as f:
+            f.write(json.dumps({
+                "phase_tag": "p3a",
+                "cmd": [round(vn_cmd, 3), round(ve_cmd, 3), round(vu_cmd, 3)],
+                "int": [round(int_n, 3), round(int_e, 3), round(int_u, 3)],
+                "fly_res": res,
+                "status": st,
+            }) + "\n")
+
+        raw_d = math.hypot(a["goal"][0] - a["north"], a["goal"][1] - a["east"])
+        print(
+            f"t={t_new:5.2f} pos=({a['north']:6.2f},{a['east']:5.2f},{a['height']:4.2f}) agl={a['agl_m']:4.2f} "
+            f"err=({a['goal'][0]-a['north']:+.2f},{a['goal'][1]-a['east']:+.2f}) d={raw_d:4.2f} "
+            f"vel=({a['velocity_north']:+.2f},{a['velocity_east']:+.2f},{a['velocity_up']:+.2f}) "
+            f"cmd=({vn_cmd:+.2f},{ve_cmd:+.2f},{vu_cmd:+.2f}) ev={res.get('events')}"
+        )
+        if res.get("events"):
+            print("STOP: event:", res["events"])
+            break
+
+
+if __name__ == "__main__":
+    main()

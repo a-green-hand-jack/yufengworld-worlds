@@ -1,0 +1,75 @@
+#!/usr/bin/env python3
+"""Online local-sensor flight. No scene map or privileged state."""
+import subprocess,json,numpy as np,math,pathlib,time,argparse
+ROOT=pathlib.Path(__file__).parent
+LOG=ROOT/'flight.jsonl'
+def cli(*args):
+ p=subprocess.run(['ht-role',*map(str,args)],capture_output=True,text=True,check=True)
+ return json.loads(p.stdout)
+def log(kind,data):
+ with LOG.open('a') as f:f.write(json.dumps({'kind':kind,'data':data},ensure_ascii=False)+'\n')
+def state():
+ s=cli('aircraft');log('telemetry',s);return s
+
+def scan(yaws=(-45,0,45),save=True):
+ s=state();a=s['aircraft'][0];pts=[]
+ for yaw in yaws:
+  stem=f"scan_{s['step']}_{yaw}"
+  cli('camera','A1','--pitch',0,'--yaw',yaw,'--depth',ROOT/(stem+'.npy'),'--output',ROOT/(stem+'.jpg'))
+  d=np.load(ROOT/(stem+'.npy'))
+  vv,uu=np.mgrid[95:211:4,0:640:2];z=d[vv,uu];ok=(z>0.5)&(z<49)
+  # Optical forward/right/up transformed through aircraft pitch and roll, then yaw.
+  f=z[ok];r=(uu[ok]-320)/320*f;up=-(vv[ok]-180)/320*f
+  rr=math.radians(a['roll_deg']);pp=math.radians(a['pitch_deg'])
+  # gimbal yaw is around aircraft up; conservative wall fits tolerate telemetry noise.
+  gy=math.radians(yaw);yy=math.radians(a['heading_deg'])
+  f0=f*np.cos(gy)-r*np.sin(gy)+.25;r0=f*np.sin(gy)+r*np.cos(gy);u0=up-.05
+  r1=r0*np.cos(rr)+u0*np.sin(rr);u1=-r0*np.sin(rr)+u0*np.cos(rr)
+  ff=f0*np.cos(pp)-u1*np.sin(pp)
+  nn=a['north']+ff*np.cos(yy)-r1*np.sin(yy)
+  ee=a['east']+ff*np.sin(yy)+r1*np.cos(yy)
+  pts.append(np.c_[nn,ee])
+ p=np.concatenate(pts);np.save(ROOT/'points.npy',p)
+ # Dominant axis-aligned surface planes, extracted only from sensed points.
+ def peaks(x):
+  counts,edges=np.histogram(x,bins=np.arange(-25,91,.25));out=[]
+  for i in np.argsort(counts)[::-1]:
+   c=(edges[i]+edges[i+1])/2
+   if counts[i]<80:break
+   if all(abs(c-v[0])>1 for v in out):out.append((round(c,2),int(counts[i])))
+   if len(out)==8:break
+  return out
+ out={'time':s['sim_time'],'position':[a['north'],a['east'],a['height']],'north_planes':peaks(p[:,0]),'east_planes':peaks(p[:,1])}
+ for n,_ in out['north_planes'][:5]:
+  q=p[np.abs(p[:,0]-n)<.55];hist,ed=np.histogram(q[:,1],bins=np.arange(-15,16,.5));out[f'wall_{n}']=[round(float((ed[i]+ed[i+1])/2),2) for i in np.where(hist>12)[0]]
+ log('scan',out);print(json.dumps(out),flush=True);return out
+
+
+def move(n,e,h=3.3,speed=3.5,maxt=15):
+ target=np.array([n,e,h],float);s=state();start=s['sim_time'];filt=None;trim=np.zeros(3);lastcmd=None
+ while s['phase']=='flying' and s['sim_time']-start<maxt:
+  a=s['aircraft'][0];pos=np.array([a['north'],a['east'],a['height']]);v=np.array([a['velocity_north'],a['velocity_east'],a['velocity_up']])
+  filt=pos if filt is None else .65*pos+.35*(filt+.2*v)
+  err=target-filt;dist=np.linalg.norm(err[:2]);vel=np.linalg.norm(v[:2])
+  if dist<.35 and abs(err[2])<.3 and vel<.55:break
+  if lastcmd is not None:trim=np.clip(.95*trim+.05*(lastcmd-v),-.65,.65)
+  desired=np.r_[err[:2]*1.5,np.clip(err[2]*1.5,-1.3,1.3)]
+  limit=min(speed,math.sqrt(max(.05,3.0*dist)))
+  if np.linalg.norm(desired[:2])>limit:desired[:2]*=limit/np.linalg.norm(desired[:2])
+  cmd=desired+trim*.45
+  if np.linalg.norm(cmd[:2])>speed:cmd[:2]*=speed/np.linalg.norm(cmd[:2])
+  cmd[2]=np.clip(cmd[2],-1.5,1.5)
+  # Near field interlock: abort target approach if a low clearance lies along motion.
+  # The controller logs all returns so path planning can assess wall/sidewall clearance.
+  log('control',{'t':s['sim_time'],'target':target.tolist(),'filtered':filt.tolist(),'velocity':cmd.tolist(),'trim':trim.tolist()})
+  r=cli('fly','A1','velocity','--north',cmd[0],'--east',cmd[1],'--up',cmd[2],'--seconds',1,'--step-seconds',.2)
+  lastcmd=cmd;s=state()
+  if s['sim_time']>=85:break
+ a=s['aircraft'][0]
+ print(json.dumps({'move_end':s['sim_time'],'phase':s['phase'],'position':[a['north'],a['east'],a['height']],'heading':a['heading_deg'],'velocity':[a['velocity_north'],a['velocity_east'],a['velocity_up']],'obstacles':a['obstacles'],'verdict':s.get('verdict')}),flush=True)
+ return s
+
+if __name__=='__main__':
+ p=argparse.ArgumentParser();p.add_argument('action',choices=['scan','move']);p.add_argument('values',nargs='*',type=float);args=p.parse_args()
+ if args.action=='scan':scan()
+ else:move(*args.values)

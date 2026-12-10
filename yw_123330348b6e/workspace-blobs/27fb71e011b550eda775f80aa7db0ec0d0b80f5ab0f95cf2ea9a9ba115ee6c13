@@ -1,0 +1,10 @@
+import api, time, json, numpy as np
+t=time.time(); s=api.status(); print('status dt', time.time()-t); print(json.dumps(s)[:3000])
+t=time.time(); d,st=api.depth(); print('depth dt', time.time()-t, d.shape, st)
+np.save('/hutian/repo/fly/d0.npy', d)
+print(np.round(d[::40, ::40],1))
+ps=[]
+for i in range(25):
+    s=api.status(); a=s['aircraft'][0]; ps.append((s['sim_time'],a['north'],a['east'],a['height'],a['velocity_north'],a['velocity_east'],a['heading_deg'])); time.sleep(0.1)
+print(np.round(np.array(ps),2))
+print(s['verdict'], s['phase'])

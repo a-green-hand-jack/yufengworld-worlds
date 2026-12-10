@@ -1,0 +1,492 @@
+#!/opt/hutian/venv/bin/python
+"""Closed-loop anti-wind lockstep flight controller for B1 (pilot-b).
+
+Route (Right-Hand Traffic + Altitude Stratification at H=6.5m):
+  Start (23.5, 0.0) -> Climb (23.5, 1.0, 4.5)
+  -> North Choke Align (15.5, +5.6, 6.5)
+  -> North Choke Exit / NE Chamber (5.6, +5.6, 6.5)
+  -> NW Chamber (5.6, -5.6, 6.5)
+  -> West Corridor & South Choke Exit (-15.5, -5.6, 6.5) [with dynamic yield check]
+  -> South Goal Overhead (-23.5, 0.0, 2.0)
+  -> Precision Anti-Wind Descent (-23.5, -0.06, 0.50) -> Soft Land
+  -> Post-landing lockstep barrier support until phase != 'flying' / verdict != None.
+"""
+
+import argparse
+import contextlib
+import io
+import json
+import math
+import subprocess
+import time
+from pathlib import Path
+
+import hutian.definition as hd
+hd._found = hd.checked(next(e.load() for e in hd.installed() if e.name == "yufeng"))
+import hutian.repo_graph.worker_cli as wc
+
+LOG_DIR = Path("/hutian/repo/logs")
+LOG_DIR.mkdir(parents=True, exist_ok=True)
+TELEMETRY_PATH = LOG_DIR / "b1_telemetry.jsonl"
+STATE_PATH = LOG_DIR / "b1_ctrl_state.json"
+
+OBSTACLES = [
+    {"north": [-39.0, 39.0], "east": [-42.0, -14.0]},
+    {"north": [-39.0, 39.0], "east": [14.0, 42.0]},
+    {"north": [-39.0, -31.0], "east": [-14.0, 14.0]},
+    {"north": [31.0, 39.0], "east": [-14.0, 14.0]},
+    {"north": [-12.0, 9.0], "east": [-14.0, -8.4]},
+    {"north": [-9.0, 12.0], "east": [8.4, 14.0]},
+    {"north": [-12.0, -9.0], "east": [-2.8, 14.0]},
+    {"north": [9.0, 12.0], "east": [-14.0, 2.8]},
+    {"north": [-2.2, 2.2], "east": [-2.8, 2.8]},
+]
+
+
+def clamp(x: float, lo: float, hi: float) -> float:
+    return max(lo, min(hi, x))
+
+
+def call_ht(args: list[str]) -> dict:
+    buf = io.StringIO()
+    with contextlib.redirect_stdout(buf):
+        wc._main(args)
+    txt = buf.getvalue().strip()
+    return json.loads(txt) if txt else {}
+
+
+def nearest_wall_clearance(n: float, e: float) -> tuple[float, float, float]:
+    """Return (min_dist, push_away_n, push_away_e) relative to all scene walls."""
+    min_d = 999.0
+    push_n, push_e = 0.0, 0.0
+    for obs in OBSTACLES:
+        cn = clamp(n, obs["north"][0], obs["north"][1])
+        ce = clamp(e, obs["east"][0], obs["east"][1])
+        dn = n - cn
+        de = e - ce
+        d = math.hypot(dn, de)
+        if d < min_d:
+            min_d = d
+        if 1e-4 < d < 2.15:
+            gain = 1.15 * (2.15 - d)
+            push_n += gain * (dn / d)
+            push_e += gain * (de / d)
+    return min_d, push_n, push_e
+
+
+def lidar_wall_repulsion(height: float, obstacles: list[dict]) -> tuple[float, float, dict]:
+    """Extract real wall distances from onboard LiDAR sectors and add gentle centering."""
+    rep_n, rep_e = 0.0, 0.0
+    wall_sectors = {}
+    for s in obstacles or []:
+        if s.get("rises_to", 0.0) > height + 0.8:
+            b_deg = float(s["bearing_deg"])
+            dist = float(s["distance"])
+            wall_sectors[str(int(round(b_deg)))] = round(dist, 2)
+            if 0.05 < dist < 1.95:
+                b_rad = math.radians(b_deg)
+                gain = 0.75 * (1.95 - dist)
+                rep_n -= gain * math.cos(b_rad)
+                rep_e -= gain * math.sin(b_rad)
+    return rep_n, rep_e, wall_sectors
+
+
+def load_state() -> dict:
+    default = {
+        "stage": 0,
+        "bias_n": 0.0,
+        "bias_e": 0.25,
+        "bias_u": 0.0,
+        "v_exp_n": 0.0,
+        "v_exp_e": 0.0,
+        "v_exp_u": 1.8,
+        "last_cmd": [0.0, 0.0, 2.5],
+        "last_sim_time": -1.0,
+        "last_stepped_from": -1.0,
+        "last_stepped_from_step": -1,
+        "cam_shots": [],
+        "min_wall_dist": 999.0,
+        "max_speed_3d": 0.0,
+        "min_peer_3d": 999.0,
+        "min_peer_horiz": 999.0,
+        "yield_ticks": 0,
+    }
+    if STATE_PATH.exists():
+        loaded = json.loads(STATE_PATH.read_text())
+        default.update(loaded)
+    return default
+
+
+def save_state(st: dict) -> None:
+    STATE_PATH.write_text(json.dumps(st, indent=2))
+
+
+def try_capture_camera(st: dict, sim_time: float, tag: str, pitch: float, yaw: float) -> None:
+    if tag in st["cam_shots"]:
+        return
+    st["cam_shots"].append(tag)
+    jpg_path = str(LOG_DIR / f"cam_{tag}.jpg")
+    npy_path = str(LOG_DIR / f"depth_{tag}.npy")
+    try:
+        subprocess.run(
+            [
+                "ht-role", "camera", "B1",
+                "--pitch", str(pitch),
+                "--yaw", str(yaw),
+                "--output", jpg_path,
+                "--depth", npy_path,
+            ],
+            capture_output=True,
+            text=True,
+            timeout=2.5,
+            check=True,
+        )
+        print(f"[CAM] Captured {tag} at sim_time={sim_time:.2f}s -> {jpg_path}, {npy_path}", flush=True)
+    except Exception as exc:
+        err_msg = getattr(exc, "stderr", "") or getattr(exc, "stdout", "") or str(exc)
+        print(f"[CAM] Skipped {tag} at sim_time={sim_time:.2f}s ({err_msg.strip()[:120]})", flush=True)
+
+
+def segment_velocity(
+    n: float, e: float,
+    p_prev: tuple[float, float],
+    p_targ: tuple[float, float],
+    v_cruise: float,
+    k_ct: float = 1.35,
+    a_brake: float = 1.25,
+) -> tuple[float, float, float, float]:
+    dn_seg = p_targ[0] - p_prev[0]
+    de_seg = p_targ[1] - p_prev[1]
+    seg_len = math.hypot(dn_seg, de_seg)
+    if seg_len < 1e-6:
+        en = p_targ[0] - n
+        ee = p_targ[1] - e
+        d_rem = math.hypot(en, ee)
+        vn = clamp(1.2 * en, -v_cruise, v_cruise)
+        ve = clamp(1.2 * ee, -v_cruise, v_cruise)
+        return vn, ve, d_rem, 0.0
+
+    ut_n = dn_seg / seg_len
+    ut_e = de_seg / seg_len
+    un_n = -ut_e
+    un_e = ut_n
+
+    to_targ_n = p_targ[0] - n
+    to_targ_e = p_targ[1] - e
+
+    d_along = to_targ_n * ut_n + to_targ_e * ut_e
+    e_ct = to_targ_n * un_n + to_targ_e * un_e
+
+    if d_along >= 0.0:
+        v_along = min(
+            v_cruise,
+            math.sqrt(2.0 * a_brake * d_along),
+            1.15 * d_along,
+        )
+    else:
+        v_along = clamp(1.15 * d_along, -1.5, 0.0)
+
+    v_ct = clamp(k_ct * e_ct, -1.8, 1.8)
+    vn_des = v_along * ut_n + v_ct * un_n
+    ve_des = v_along * ut_e + v_ct * un_e
+    return vn_des, ve_des, math.hypot(to_targ_n, to_targ_e), e_ct
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--max-wall-seconds", type=float, default=420.0)
+    ap.add_argument("--step-dt", type=float, default=0.2)
+    args = ap.parse_args()
+
+    t_wall_start = time.time()
+    st = load_state()
+
+    while time.time() - t_wall_start < args.max_wall_seconds:
+        ac_resp = call_ht(["aircraft"])
+        phase = ac_resp.get("phase")
+        ctrl_step = int(ac_resp.get("step", 0))
+        sim_time = round(ctrl_step * 0.02, 3) if ctrl_step > 0 else float(ac_resp.get("sim_time", 0.0))
+        verdict = ac_resp.get("verdict")
+
+        if phase != "flying" or verdict is not None:
+            print(f"[DONE] phase={phase} sim_time={sim_time:.2f} verdict={json.dumps(verdict)}", flush=True)
+            save_state(st)
+            return
+
+        b1 = ac_resp["aircraft"][0]
+        n = float(b1["north"])
+        e = float(b1["east"])
+        h = float(b1["height"])
+        agl = float(b1.get("agl_m") if b1.get("agl_m") is not None else h)
+        vn = float(b1["velocity_north"])
+        ve = float(b1["velocity_east"])
+        vu = float(b1["velocity_up"])
+        speed_horiz = math.hypot(vn, ve)
+        speed_3d = math.sqrt(vn * vn + ve * ve + vu * vu)
+        state_str = b1["state"]
+        arrived = bool(b1["arrived"])
+        contacts = b1.get("contacts") or []
+        obstacles = b1.get("obstacles") or []
+
+        # Guard against open-loop step horizon accumulation if pilot-a hasn't stepped yet
+        if ctrl_step == st["last_stepped_from_step"] and st["last_stepped_from_step"] >= 0:
+            rem = args.max_wall_seconds - (time.time() - t_wall_start)
+            if rem <= 1.0:
+                break
+            wait_s = max(1, min(30, int(rem)))
+            print(f"[WAIT] Waiting up to {wait_s}s via ht-resource wait at step={ctrl_step} (t={sim_time:.2f}s)...", flush=True)
+            save_state(st)
+            subprocess.run(["ht-resource", "wait", "--timeout", str(wait_s)], capture_output=True, text=True)
+            continue
+
+        # Update disturbance observer when sim_time advanced
+        dt_actual = sim_time - st["last_sim_time"] if st["last_sim_time"] >= 0.0 else 0.0
+        if 0.01 <= dt_actual <= 1.0 and st["stage"] < 7:
+            tau = 0.35
+            alpha_exp = dt_actual / (tau + dt_actual)
+            cmd_prev = st["last_cmd"]
+            st["v_exp_n"] += alpha_exp * (cmd_prev[0] - st["v_exp_n"])
+            st["v_exp_e"] += alpha_exp * (cmd_prev[1] - st["v_exp_e"])
+            st["v_exp_u"] += alpha_exp * (cmd_prev[2] - st["v_exp_u"])
+
+            slip_n = vn - st["v_exp_n"]
+            slip_e = ve - st["v_exp_e"]
+            slip_u = vu - st["v_exp_u"]
+
+            st["bias_n"] = clamp(0.75 * st["bias_n"] + 0.25 * slip_n, -1.4, 1.4)
+            st["bias_e"] = clamp(0.75 * st["bias_e"] + 0.25 * slip_e, -1.6, 1.6)
+            st["bias_u"] = clamp(0.80 * st["bias_u"] + 0.20 * slip_u, -0.6, 0.6)
+
+        st["last_sim_time"] = sim_time
+
+        wall_d, push_n, push_e = nearest_wall_clearance(n, e)
+        l_rep_n, l_rep_e, lidar_walls = lidar_wall_repulsion(h, obstacles)
+        if h > 1.2:
+            st["min_wall_dist"] = min(st["min_wall_dist"], wall_d)
+        st["max_speed_3d"] = max(st["max_speed_3d"], speed_3d)
+
+        # Track peer aircraft contacts
+        peer_yield = False
+        peer_summary = []
+        for c in contacts:
+            cn = c.get("north")
+            ce = c.get("east")
+            ch = c.get("height")
+            cdist = c.get("distance")
+            if cn is not None and ce is not None:
+                dh = abs(h - ch) if ch is not None else 3.0
+                d_h = math.hypot(n - cn, e - ce)
+                d_3d = math.hypot(d_h, dh)
+                st["min_peer_horiz"] = min(st["min_peer_horiz"], d_h)
+                st["min_peer_3d"] = min(st["min_peer_3d"], d_3d)
+                peer_summary.append({
+                    "id": c.get("aircraft") or c.get("id") or "peer",
+                    "north": round(cn, 2),
+                    "east": round(ce, 2),
+                    "height": round(ch, 2) if ch is not None else None,
+                    "d_horiz": round(d_h, 2),
+                    "d_3d": round(d_3d, 2),
+                })
+                if st["stage"] == 4 and -3.5 <= n <= 2.5 and sim_time < 42.0:
+                    if cn < -3.5 and ce < -1.5:
+                        peer_yield = True
+            elif cdist is not None:
+                st["min_peer_3d"] = min(st["min_peer_3d"], float(cdist))
+                peer_summary.append({
+                    "id": c.get("aircraft") or c.get("id") or "peer",
+                    "distance": round(float(cdist), 2),
+                    "bearing_deg": c.get("bearing_deg"),
+                    "height": c.get("height"),
+                })
+
+        if st["stage"] == 4 and 1.5 <= n <= 5.2:
+            try_capture_camera(st, sim_time, "west_corridor", -12.0, 0.0)
+
+        # If B1 has already arrived & landed, keep advancing lockstep horizon for pilot-a
+        if arrived and state_str == "landed":
+            st["stage"] = 8
+            st["last_stepped_from"] = sim_time
+            st["last_stepped_from_step"] = ctrl_step
+            save_state(st)
+            step_resp = call_ht(["step", "--seconds", "0.4"])
+            rec = {
+                "sim_time": round(sim_time, 3),
+                "step": ctrl_step,
+                "stage": 8,
+                "north": round(n, 3),
+                "east": round(e, 3),
+                "height": round(h, 3),
+                "state": state_str,
+                "arrived": arrived,
+                "distance_to_goal": b1.get("distance_to_goal"),
+                "contacts": peer_summary,
+            }
+            with TELEMETRY_PATH.open("a") as f:
+                f.write(json.dumps(rec) + "\n")
+            print(f"[POST-LAND] t={sim_time:.2f}s arrived=True stepping 0.4s for peer (phase={step_resp.get('phase')})", flush=True)
+            if step_resp.get("phase") != "flying":
+                ac_end = call_ht(["aircraft"])
+                print(f"[VERDICT] {json.dumps(ac_end.get('verdict'))}", flush=True)
+                save_state(st)
+                return
+            continue
+
+        # Stage transitions
+        prev_stage = st["stage"]
+        if st["stage"] == 0:
+            if h >= 4.2:
+                st["stage"] = 1
+        elif st["stage"] == 1:
+            if abs(n - 15.5) < 0.50 and abs(e - 5.6) < 0.32 and h >= 5.9 and speed_horiz < 1.1:
+                st["stage"] = 2
+        elif st["stage"] == 2:
+            if n <= 5.95 and abs(n - 5.6) < 0.42 and abs(e - 5.6) < 0.38 and speed_horiz < 0.85:
+                st["stage"] = 3
+        elif st["stage"] == 3:
+            if e <= -5.22 and abs(e - (-5.6)) < 0.42 and abs(n - 5.6) < 0.42 and speed_horiz < 0.85:
+                st["stage"] = 4
+        elif st["stage"] == 4:
+            if n <= -15.10 and abs(n - (-15.5)) < 0.55 and abs(e - (-5.6)) < 0.45 and speed_horiz < 1.1:
+                st["stage"] = 5
+        elif st["stage"] == 5:
+            d_goal = math.hypot(n - (-23.5), e - 0.0)
+            if d_goal < 0.42 and h <= 2.35 and speed_horiz < 0.55:
+                st["stage"] = 6
+        elif st["stage"] == 6:
+            d_goal = math.hypot(n - (-23.5), e - 0.0)
+            if (h <= 0.52 or agl <= 0.52) and d_goal < 0.50 and abs(vu) < 0.85:
+                st["stage"] = 7
+
+        if st["stage"] != prev_stage:
+            print(
+                f"[STAGE {prev_stage} -> {st['stage']}] t={sim_time:.2f}s pos=({n:.2f}, {e:.2f}, {h:.2f}) "
+                f"vel=({vn:.2f}, {ve:.2f}, {vu:.2f}) bias=({st['bias_n']:.2f}, {st['bias_e']:.2f})",
+                flush=True,
+            )
+
+        # Compute control action for current stage
+        e_ct = 0.0
+        if st["stage"] == 7:
+            st["last_stepped_from"] = sim_time
+            st["last_stepped_from_step"] = ctrl_step
+            save_state(st)
+            call_ht(["fly", "B1", "land", "--step-seconds", str(args.step_dt)])
+            cmd_record = {"action": "land"}
+        else:
+            if st["stage"] == 0:
+                vn_des, ve_des, _, e_ct = segment_velocity(n, e, (23.5, 0.0), (22.5, 1.2), 1.8)
+                h_targ = 5.2
+                vu_des = clamp(1.5 * (h_targ - h), -1.0, 2.6)
+            elif st["stage"] == 1:
+                vn_des, ve_des, _, e_ct = segment_velocity(n, e, (22.5, 1.2), (15.5, 5.6), 3.8)
+                h_targ = 6.5
+                vu_des = clamp(1.4 * (h_targ - h), -1.2, 2.2)
+            elif st["stage"] == 2:
+                vn_des, ve_des, _, e_ct = segment_velocity(n, e, (15.5, 5.6), (5.6, 5.6), 3.8, k_ct=1.45)
+                h_targ = 6.5
+                vu_des = clamp(1.4 * (h_targ - h), -1.2, 1.5)
+            elif st["stage"] == 3:
+                vn_des, ve_des, _, e_ct = segment_velocity(n, e, (5.6, 5.6), (5.6, -5.6), 3.6, k_ct=1.45)
+                h_targ = 6.5
+                vu_des = clamp(1.4 * (h_targ - h), -1.2, 1.5)
+            elif st["stage"] == 4:
+                if peer_yield:
+                    st["yield_ticks"] += 1
+                    vn_des, ve_des, _, e_ct = segment_velocity(n, e, (5.6, -5.6), (-1.8, -5.6), 2.5, k_ct=1.45)
+                else:
+                    vn_des, ve_des, _, e_ct = segment_velocity(n, e, (5.6, -5.6), (-15.5, -5.6), 4.0, k_ct=1.45)
+                h_targ = 6.5
+                vu_des = clamp(1.4 * (h_targ - h), -1.2, 1.5)
+            elif st["stage"] == 5:
+                d_goal_2d = math.hypot(n - (-23.5), e - 0.0)
+                vn_des, ve_des, _, e_ct = segment_velocity(n, e, (-15.5, -5.6), (-23.5, 0.0), 3.6, k_ct=1.35)
+                h_targ = 1.9 + 4.6 * clamp(d_goal_2d / 9.76, 0.0, 1.0)
+                vu_des = clamp(1.3 * (h_targ - h), -1.35, 1.2)
+            else:
+                en = -23.5 - n
+                ee = -0.06 - e
+                vn_des = clamp(1.4 * en, -1.2, 1.2)
+                ve_des = clamp(1.4 * ee, -1.2, 1.2)
+                vu_des = -0.62 if h > 1.1 else -0.40
+
+            if st["stage"] in (1, 2, 3, 4, 5):
+                vn_des += push_n + 0.35 * l_rep_n
+                ve_des += push_e + 0.35 * l_rep_e
+
+            des_norm = math.sqrt(vn_des ** 2 + ve_des ** 2 + vu_des ** 2)
+            if des_norm > 4.8:
+                scale = 4.8 / des_norm
+                vn_des *= scale
+                ve_des *= scale
+                vu_des *= scale
+
+            vn_cmd = vn_des - st["bias_n"]
+            ve_cmd = ve_des - st["bias_e"]
+            vu_cmd = vu_des - st["bias_u"]
+
+            cmd_norm = math.sqrt(vn_cmd ** 2 + ve_cmd ** 2 + vu_cmd ** 2)
+            if cmd_norm > 5.8:
+                scale = 5.8 / cmd_norm
+                vn_cmd *= scale
+                ve_cmd *= scale
+                vu_cmd *= scale
+
+            st["last_cmd"] = [round(vn_cmd, 3), round(ve_cmd, 3), round(vu_cmd, 3)]
+            st["last_stepped_from"] = sim_time
+            st["last_stepped_from_step"] = ctrl_step
+            save_state(st)
+
+            call_ht([
+                "fly", "B1", "velocity",
+                "--north", f"{vn_cmd:.3f}",
+                "--east", f"{ve_cmd:.3f}",
+                "--up", f"{vu_cmd:.3f}",
+                "--seconds", "1.0",
+                "--step-seconds", f"{args.step_dt:.2f}",
+            ])
+            cmd_record = {
+                "vn_cmd": round(vn_cmd, 3),
+                "ve_cmd": round(ve_cmd, 3),
+                "vu_cmd": round(vu_cmd, 3),
+                "e_ct": round(e_ct, 3),
+            }
+
+        rec = {
+            "sim_time": round(sim_time, 3),
+            "step": ctrl_step,
+            "stage": st["stage"],
+            "north": round(n, 3),
+            "east": round(e, 3),
+            "height": round(h, 3),
+            "agl_m": round(agl, 3),
+            "vn": round(vn, 3),
+            "ve": round(ve, 3),
+            "vu": round(vu, 3),
+            "speed_3d": round(speed_3d, 3),
+            "roll_deg": b1.get("roll_deg"),
+            "pitch_deg": b1.get("pitch_deg"),
+            "battery": b1.get("battery_percent"),
+            "wall_dist": round(wall_d, 3),
+            "lidar_walls": lidar_walls,
+            "bias": [round(st["bias_n"], 3), round(st["bias_e"], 3), round(st["bias_u"], 3)],
+            "cmd": cmd_record,
+            "contacts": peer_summary,
+            "yield": peer_yield,
+        }
+        with TELEMETRY_PATH.open("a") as f:
+            f.write(json.dumps(rec) + "\n")
+
+        if ctrl_step % 50 == 0 or peer_summary:
+            p_str = f" peer={peer_summary}" if peer_summary else ""
+            print(
+                f"[t={sim_time:5.2f}s S{st['stage']}] pos=({n:6.2f},{e:6.2f},{h:4.2f}) "
+                f"vel=({vn:5.2f},{ve:5.2f},{vu:5.2f}) wall={wall_d:4.2f}m "
+                f"biasE={st['bias_e']:+.2f}{p_str}",
+                flush=True,
+            )
+
+    save_state(st)
+
+
+if __name__ == "__main__":
+    main()

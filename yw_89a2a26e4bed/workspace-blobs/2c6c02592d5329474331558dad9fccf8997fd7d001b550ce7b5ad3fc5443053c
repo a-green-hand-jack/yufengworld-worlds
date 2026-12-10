@@ -1,0 +1,56 @@
+"""Lockstep online control using own noisy telemetry and stereo depth only."""
+import json, subprocess, sys, time, math
+from pathlib import Path
+import numpy as np
+ROOT=Path(__file__).resolve().parent
+LOG=ROOT/'record.jsonl'
+def call(*args):
+ p=subprocess.run(['ht-role',*map(str,args)],capture_output=True,text=True)
+ if p.returncode: raise RuntimeError(p.stderr+p.stdout)
+ r=json.loads(p.stdout)
+ with LOG.open('a') as f:f.write(json.dumps({'command':args,'result':r})+'\n')
+ return r
+def state():
+ r=call('aircraft')
+ if r['phase']!='flying': print(json.dumps(r));sys.exit(0)
+ return r,r['aircraft'][0]
+def scan(tag):
+ r,a=state(); pts=[]
+ for yaw in [-60,0,60]:
+  fn=ROOT/f'{tag}_{yaw}.npy'
+  call('camera','A1','--pitch',0,'--yaw',yaw,'--depth',fn,'--output',ROOT/f'{tag}_{yaw}.jpg')
+  d=np.load(fn); row=np.median(d[165:195],axis=0)
+  h=math.radians(a['heading_deg']+yaw)
+  z=row; x=(np.arange(640)-320)/320*z
+  n=a['north']+.25*math.cos(math.radians(a['heading_deg']))+z*math.cos(h)-x*math.sin(h)
+  e=a['east']+.25*math.sin(math.radians(a['heading_deg']))+z*math.sin(h)+x*math.cos(h)
+  pts.extend(np.stack([n,e],axis=1)[(z>0)&(z<49)].tolist())
+ np.save(ROOT/f'{tag}_points.npy',pts)
+ # Summarize forward returns in east bands, filtering wall behind us.
+ p=np.array(pts)
+ print('STATE',json.dumps(a))
+ for e in np.arange(-10,11,1):
+  q=p[(abs(p[:,1]-e)<.4)&(p[:,0]>a['north']+.6)]
+  if len(q):print('E',e,'N percentiles',np.round(np.percentile(q[:,0],[10,50,90]),2).tolist())
+ return r,a
+
+def move(n,e,speed=4.0,height=3.0,tol=.45):
+ filt=None; previous=None
+ for k in range(100):
+  r,a=state(); pos=np.array([a['north'],a['east'],a['height']]);vel=np.array([a['velocity_north'],a['velocity_east'],a['velocity_up']])
+  # Low-pass innovation against propagated position rejects telemetry jitter.
+  filt=pos if filt is None else .68*pos+.32*(filt+previous*.3)
+  err=np.array([n,e,height])-filt;dist=np.linalg.norm(err[:2])
+  if dist<tol and np.linalg.norm(vel[:2])<.85:
+   print('REACHED',r['sim_time'],np.round(filt,2).tolist());return
+  target=err*1.5;target[2]=np.clip(target[2],-1.2,1.2)
+  mag=np.linalg.norm(target[:2]);target[:2]*=min(1,speed/max(mag,1e-6))
+  # Residual velocity damping counteracts wind and overshoot near turns.
+  if dist<2:target[:2]-=.25*vel[:2]
+  previous=vel
+  call('fly','A1','velocity','--north',target[0],'--east',target[1],'--up',target[2],'--seconds',.3,'--step-seconds',.3)
+  if k%5==0:print('TRACK',r['sim_time'],np.round(pos,2).tolist(),'error',round(dist,2),flush=True)
+ raise RuntimeError('No convergence')
+if __name__=='__main__':
+ if sys.argv[1]=='scan':scan(sys.argv[2])
+ elif sys.argv[1]=='move':move(*map(float,sys.argv[2:]))

@@ -1,0 +1,7 @@
+import json,subprocess,sys
+x=json.loads(subprocess.check_output(['ht-role','aircraft'],text=True))
+with open('/hutian/repo/flight-records/a1-states.jsonl','a') as f:f.write(json.dumps(x)+'\n')
+a=x['aircraft'][0]
+print(json.dumps({k:x.get(k) for k in ('sim_time','step','phase','verdict')}))
+print(json.dumps({k:v for k,v in a.items() if k!='obstacles'}))
+print('lidar',json.dumps(a.get('obstacles')))

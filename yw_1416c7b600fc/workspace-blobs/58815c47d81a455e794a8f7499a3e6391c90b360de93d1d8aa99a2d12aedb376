@@ -1,0 +1,39 @@
+import numpy as np
+
+class DeckEstimator:
+    def __init__(self, window_size=20):
+        self.window_size = window_size
+        self.times = []
+        self.norths = []
+        self.easts = []
+
+    def update(self, t, north, east):
+        self.times.append(t)
+        self.norths.append(north)
+        self.easts.append(east)
+        if len(self.times) > self.window_size:
+            self.times.pop(0)
+            self.norths.pop(0)
+            self.easts.pop(0)
+
+    def estimate(self, current_t):
+        if len(self.times) < 3:
+            return self.norths[-1], 0.5, self.easts[-1], 0.0, 0.0
+        
+        ts = np.array(self.times) - current_t
+        ns = np.array(self.norths)
+        es = np.array(self.easts)
+        
+        # Linear fit for North: N(tau) = n0 + v_N * tau (where tau = t - current_t)
+        p_n = np.polyfit(ts, ns, 1)
+        v_N = p_n[0]
+        n0 = p_n[1]
+        
+        # Quadratic fit for East: E(tau) = e0 + v_E * tau + 0.5 * a_E * tau^2
+        p_e = np.polyfit(ts, es, 2)
+        a_E = 2.0 * p_e[0]
+        v_E = p_e[1]
+        e0 = p_e[2]
+        
+        return n0, v_N, e0, v_E, a_E
+

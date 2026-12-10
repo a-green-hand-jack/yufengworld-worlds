@@ -1,0 +1,23 @@
+import json, numpy as np
+def load():
+    T=[];N=[];E=[]
+    for l in open('/hutian/repo/flight/log.jsonl'):
+        d=json.loads(l)
+        if 'goal' in d and d.get('goal'):
+            T.append(d['t']);N.append(d['goal'][0]);E.append(d['goal'][1])
+    return np.array(T),np.array(N),np.array(E)
+def fit(T,N,E):
+    vn,n0=np.polyfit(T,N,1)
+    best=None
+    for w in np.linspace(0.1,3.0,581):
+        M=np.c_[np.ones_like(T),np.cos(w*T),np.sin(w*T)]
+        p,res,_,_=np.linalg.lstsq(M,E,rcond=None)
+        r=np.sqrt(np.mean((M@p-E)**2))
+        if best is None or r<best[0]: best=(r,w,p)
+    return n0,vn,best
+def pred(f,t):
+    n0,vn,(r,w,p)=f
+    return n0+vn*t, p[0]+p[1]*np.cos(w*t)+p[2]*np.sin(w*t), vn, w*(-p[1]*np.sin(w*t)+p[2]*np.cos(w*t))
+if __name__=='__main__':
+    T,N,E=load(); f=fit(T,N,E); print(f)
+    print(T[-1],pred(f,T[-1]),N[-1],E[-1])

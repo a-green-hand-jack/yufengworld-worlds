@@ -1,0 +1,75 @@
+#!/usr/bin/env python3
+"""Phase 3: Precision soft touchdown during the deck speed-closing window."""
+
+import json
+import math
+import subprocess
+from pathlib import Path
+
+
+LOG_PATH = Path("/hutian/repo/flight_log.jsonl")
+CONTROL_DT = 0.02
+
+
+def get_aircraft_state():
+    out = subprocess.check_output(["ht-role", "aircraft"], text=True)
+    return json.loads(out)
+
+
+def main():
+    # Issue land command and step 0.20s at a time
+    res = json.loads(
+        subprocess.check_output(
+            ["ht-role", "fly", "A1", "land", "--step-seconds", "0.20"],
+            text=True,
+        )
+    )
+    print("Initial land response:", json.dumps(res), flush=True)
+
+    for i in range(25):
+        st = get_aircraft_state()
+        a = st["aircraft"][0]
+        t = st["step"] * CONTROL_DT
+        dist = math.hypot(a["goal"][0] - a["north"], a["goal"][1] - a["east"])
+        spd = math.sqrt(a["velocity_north"]**2 + a["velocity_east"]**2 + a["velocity_up"]**2)
+        rec = {
+            "t": round(t, 3),
+            "sim_time": st["sim_time"],
+            "step": st["step"],
+            "pos": [a["north"], a["east"], a["height"]],
+            "agl_m": a["agl_m"],
+            "vel": [a["velocity_north"], a["velocity_east"], a["velocity_up"]],
+            "goal": a["goal"],
+            "dist": round(dist, 3),
+            "speed_3d": round(spd, 3),
+            "roll": a["roll_deg"],
+            "pitch": a["pitch_deg"],
+            "battery": a["battery_percent"],
+            "state": a["state"],
+            "arrived": a["arrived"],
+            "command": a["command"],
+            "phase": st["phase"],
+            "verdict": st["verdict"],
+        }
+        with LOG_PATH.open("a") as f:
+            f.write(json.dumps(rec) + "\n")
+        print(
+            f"t={t:6.2f} pos=({a['north']:5.1f},{a['east']:5.1f},{a['height']:4.1f}) "
+            f"agl={a['agl_m']:4.1f} vel=({a['velocity_north']:5.2f},{a['velocity_east']:5.2f},{a['velocity_up']:5.2f}) "
+            f"goal=({a['goal'][0]:6.3f},{a['goal'][1]:6.3f}) dist={dist:4.2f} spd={spd:4.2f} "
+            f"state={a['state']} arrived={a['arrived']} phase={st['phase']} verdict={st['verdict']}",
+            flush=True,
+        )
+        if st["phase"] != "flying" or a["arrived"] or a["state"] == "landed":
+            print("Landing sequence completed!", flush=True)
+            break
+
+        step_res = json.loads(
+            subprocess.check_output(["ht-role", "step", "--seconds", "0.20"], text=True)
+        )
+        if step_res.get("events"):
+            print("Step events:", json.dumps(step_res), flush=True)
+
+
+if __name__ == "__main__":
+    main()

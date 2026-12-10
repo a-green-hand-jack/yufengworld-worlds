@@ -1,0 +1,40 @@
+import json, math, subprocess, time
+from collections import deque
+import numpy as np
+
+def call(*args):
+    return json.loads(subprocess.check_output(['ht-role',*args],timeout=2))
+
+history=deque(maxlen=24)
+with open('flight.jsonl','a', buffering=1) as log:
+    while True:
+        data=call('aircraft'); a=data['aircraft'][0]; t=data['sim_time']
+        log.write(json.dumps(data)+'\n')
+        if data['phase']!='flying': break
+        history.append((t,*a['goal']))
+        h=np.array(history); tau=h[:,0]-t
+        p=np.array(a['goal']); v=np.zeros(2); acc=0.
+        if len(h)>=4 and np.ptp(tau)>.7:
+            v[0]=np.polyfit(tau,h[:,1],1)[0]
+            if np.ptp(tau)>2:
+                fits=[]
+                for w in np.linspace(.35,2.4,70):
+                    m=np.array([np.ones_like(tau),np.sin(w*tau),np.cos(w*tau)]).T
+                    b=np.linalg.lstsq(m,h[:,2],rcond=None)[0]
+                    fits.append((np.mean((m@b-h[:,2])**2)+.00000001*np.sum(b[1:]**2),w,b))
+                _,w,b=min(fits,key=lambda x:x[0]); v[1]=b[1]*w; acc=-b[2]*w*w
+            else:
+                v[1]=np.polyfit(tau,h[:,2],1)[0]
+        x=np.array([a['north'],a['east']]); vel=np.array([a['velocity_north'],a['velocity_east']]); z=a['agl_m']; err=p-x
+        v[1]=np.clip(v[1],-5,5); acc=np.clip(acc,-8,8)
+        close=np.linalg.norm(err)<3.5
+        dest=.57 if close else 2.0
+        lead=.40 if t<87 else .25
+        goal=p+v*lead+np.array([0,.5*acc*lead**2]); future=v+np.array([0,acc*lead]);
+        log.write(json.dumps({'t':t,'error':err.tolist(),'deck_velocity':v.tolist(),'acc_e':acc,'touch_prediction':goal.tolist()})+'\n')
+        if z<.91 and np.linalg.norm(p-x)<1.8 and np.linalg.norm(goal-x+(future-vel)*.24)<1.55 and np.linalg.norm(vel)<1.95 and (abs(future[1])<1.65 or t>91):
+            reply=call('fly','A1','land'); log.write(json.dumps({'land':reply,'t':t})+'\n'); break
+        cmd=v+.24*np.array([0,acc])+1.15*err
+        cmd*=min(1,6.65/max(.01,np.linalg.norm(cmd)))
+        up=np.clip(1.35*(dest-z),-.9,.8)
+        call('fly','A1','velocity','--north',str(cmd[0]),'--east',str(cmd[1]),'--up',str(up),'--seconds','1.2')

@@ -1,0 +1,50 @@
+#!/usr/bin/env python3
+"""Summarize measured telemetry, keeping plan and observations separate."""
+import json, math
+from pathlib import Path
+R=Path(__file__).resolve().parent
+rows=[json.loads(l) for l in (R/'telemetry.jsonl').read_text().splitlines()]
+cfg=json.loads((R/'flight_config.json').read_text())
+states=[r for r in rows if r['kind']=='state']
+air=[(r,r['aircraft'][0]) for r in states]
+minimum=float('inf'); max_speed=0.; max_height=0.; contacts=[]
+for r,a in air:
+    max_height=max(max_height,a['height'])
+    max_speed=max(max_speed,math.sqrt(sum(a[k]**2 for k in ['velocity_north','velocity_east','velocity_up'])))
+    contacts.extend(a['contacts'])
+    for o in cfg['obstacles']:
+        if not o['bottom']<=a['height']<=o['top']: continue
+        dn=max(o['north'][0]-a['north'],0,a['north']-o['north'][1])
+        de=max(o['east'][0]-a['east'],0,a['east']-o['east'][1])
+        minimum=min(minimum,math.hypot(dn,de))
+gate_bands=[(10.,12.,5.8,11.),(22.,24.,-6.7,-1.6),(32.5,34.5,1.8,6.9),(45.,47.,-11.,-5.8)]
+crossings=[]
+for i,(n0,n1,e0,e1) in enumerate(gate_bands,1):
+    samples=[(r,a) for r,a in air if n0<=a['north']<=n1]
+    crossings.append({'gate':i,'sample_count':len(samples),
+        'first_time_s':samples[0][0]['sim_time'] if samples else None,
+        'last_time_s':samples[-1][0]['sim_time'] if samples else None,
+        'min_lateral_center_clearance_m':min(min(a['east']-e0,e1-a['east']) for _,a in samples) if samples else None})
+last=states[-1]; a=last['aircraft'][0]
+summary={'initialization_errors':[r['message'] for r in rows if r['kind']=='error'],'transport_recoveries':sum(r['kind']=='transport_timeout' for r in rows),'gate_crossings':crossings,'samples':len(states),'sim_time_s':last['sim_time'],'minimum_sampled_horizontal_center_clearance_m':minimum,'maximum_reported_speed_m_s':max_speed,'maximum_reported_height_m':max_height,'contacts':contacts,'waypoints':[r for r in rows if r['kind']=='waypoint'],'final_record':last,'goal_error_m':math.hypot(a['north']-56,a['east']+1.5)}
+(R/'summary.json').write_text(json.dumps(summary,indent=2))
+lines=['# A1 飞行与避障复盘','',
+'## 执行条件','',
+'本次实际为 privileged、lockstep 飞行：公开精确障碍坐标，机载定位和双目深度无附加随机噪声。固定风 north=-1.1、east=-2.7 m/s；阵风幅度为零。未声称验证原始盲盒、随机噪声或强阵风能力。无重置。','',
+'## 飞行方法与现场观测','',
+'初始化曾因计算容器 CLI 未绑定运行域退出，随后改用授权 HTTP 接口；起飞命令在实测约 2.1 m 已报告完成，因此改用后续高度反馈升至 3 m。另一次速度指令因 0.4 s 小于接口最短 0.5 s 被拒，未推进仿真；改为 0.6 s 指令、0.2 s 更新。初始化中断均无碰撞、未重置，保留原始错误记录。',
+'使用本地在线程序 controller.py，经与 ht-role 相同的授权 /member HTTP 接口每 0.2 s 读取位置、速度、机载近距障碍回波及 contacts，再提交下一段速度指令。位置比例反馈限速，速度采用指数滤波，另有有界速度偏差积分补偿固定风。保持约 3 m 高度，穿墙前到通道中心并减速，完全越墙后横移。地图扩张 0.65 m 的短时预测作为额外保护。','',
+'四道通道中心依次为 east=8.4、-4.15、4.35、-8.4 m。起点、起飞后及各路径点保存 RGB 与公制 Z 深度；深度有效率及中心深度写入 telemetry.jsonl。深度用于通道现场核查，精确地图用于规划和预测防撞；机载返回未见其他飞行器。','',
+'初始化和运输错误均在日志中保留；请求超时后以实际位置恢复到尚未完成的路径点，未盲目重放飞行路线。','',
+'## 记录后的统计','',
+*[f'- 挡墙 {g["gate"]}：{g["first_time_s"]}–{g["last_time_s"]} s，墙厚范围内 {g["sample_count"]} 个状态样本，最小侧向中心净空 {g["min_lateral_center_clearance_m"]} m。' for g in crossings],
+f'- 状态样本数：{len(states)}；最后记录仿真时刻：{last["sim_time"]:.2f} s。',
+f'- 最高报告高度：{max_height:.2f} m（限制 9.5 m）。',
+f'- 最大报告三维速度：{max_speed:.2f} m/s（限制 7 m/s）。',
+f'- 状态样本中心到墙的最小水平距离：{minimum:.2f} m；这是中心点距离，未扣机体半径，且不是连续时间极值。',
+f'- contacts 总记录数：{len(contacts)}；已完成路径点：{len(summary["waypoints"])} / 9。',
+f'- 最后位置 north={a["north"]:.2f}, east={a["east"]:.2f}, height={a["height"]:.2f} m，距目标 {summary["goal_error_m"]:.2f} m。',
+f'- 最后环境状态：phase={last["phase"]}, state={a["state"]}, arrived={a["arrived"]}, verdict={last.get("verdict")}。','',
+'证据：flight_config.json 为本次约束与公开地图；telemetry.jsonl 为现场状态、传感与控制记录；summary.json 为事后计算；observations/ 为相机 RGB 与公制深度。最终成败只以 airspace 返回的 verdict 为准。']
+(R/'复盘.md').write_text('\n'.join(lines)+'\n')
+print(json.dumps({k:v for k,v in summary.items() if k not in ['final_record','waypoints']},ensure_ascii=False))

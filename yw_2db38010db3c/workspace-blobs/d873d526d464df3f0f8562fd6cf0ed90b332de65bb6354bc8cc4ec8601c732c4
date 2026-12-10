@@ -1,0 +1,30 @@
+# B1 flight observations
+
+Objective: pilot-b#1. B1 control owned by pilot-b; pilot-a owns A1 and traffic sequencing, agreed in pilot-b#2 and pilot-a#3. A1 first; B1 concurrently airborne and advances into northern offset bay.
+
+Limits: 39.5 s, height <=12 m, speed <=7.5 m/s, no resets.
+
+Observed telemetry (noisy):
+- t0: start N21.93 E0.04 H0.30; A1 contact N-22 E0 H0.3. takeoff requested with height7.
+- t1.42: takeoff completion but actual H2.08; goto used for actual cruise altitude.
+- t3.42: N15.34 E2.87 H6.45, north speed-4.58 east1.90. Approaching N10 E5 H7.
+- t5.42: N9.82 E5.08 H7.00, near stopped; nearest south wall2.8m, east wall8.9m. Remain in bay for A1 clearance.
+
+Sensor issue: RGB+depth and depth-only camera requests returned HTTP503 RuntimeError KeyError A1 on B1; pilot-a reports reciprocal KeyError B1. Lidar/radar used. Pilot-a supplied south-face centerline clearance evidence: at N-11.73 E0.03 H5.98, straight north17.8m vs +/-30degree wall6.3m, indicating center opening. This geometry was communicated, not directly observed by B1.
+
+- t7.52: bay N9.91 E5.04 H6.95; direct A1 contact N-0.8 E0.2 H5.9, distance11.8m.
+- t9.52: bay N9.96 E5.02 H6.99; direct A1 contact N8.8 E0 H6.0, distance5.2m; B1 stable, roll/pitch0.1degree.
+
+Final record and verdict: pending environment.
+
+- t10.52: A1 explicitly released B1 (pilot-a#3); B1 own contact N13.3 E0.2 H6.0, distance6.0m; B1N9.89E5.04H6.98. Started centerline shift N10E0H7 speed3.
+- t12.52: B1N9.96E0.62H6.96, A1contactN20.6H2.1, distance11.7m. Changed to N1E0H6 speed4 to follow A1-proven height.
+- t14.52: B1N4.04E-0.03H6.04, south3.92m/s; directly observed east/west walls4m and south ray36.2m. Continued N-12E0H6 speed5.
+- t16.52: B1N-5.58E-0.11H5.99, south5.08m/s; east/west walls4m, south26.6m.
+- t18.52: B1N-12.02E0H5.99, speed0.59m/s, exited throat; commanded goalN-22E0H2 speed4.
+- Communicated environment record from pilot-a: A1 finished land and arrived at goal at t16.32; global verdict still pending B1.
+- t20.52: B1N-18.09E0.03H2.16, target distance3.9m, south4.19m/s; existing goto braking toward goal, submitted1.5s horizon.
+
+## Brief flying review before final landing
+
+Both aircraft launched concurrently. B1 advanced immediately to an airborne lateral bay rather than waiting on its start pad. A1 was assigned first passage; B1 held offset E5, with directly sampled aircraft range5.2m at t9.52 and6.0m at release t10.52. B1 entered the centerline only after A1 cleared north, followed the proven H6 corridor, and exited south at t18.52. Directly sampled throat side distances were approximately4m. Camera failures prevented stereo-depth inspection despite repeated attempts; lidar/radar and communicated observations supported the route. Listed samples cannot establish global minima or maximums; the environment's actual trajectory and verdict are authoritative.

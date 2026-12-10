@@ -1,0 +1,30 @@
+import json, subprocess, time, math
+def sh(*a): return subprocess.run(a, capture_output=True, text=True).stdout
+def get():
+    a = json.loads(sh('ht-role','aircraft')); return a['sim_time'], a['aircraft'][0]
+hist=[]; vg=[0.0,0.0]; landed_sent=False
+while True:
+    t,x = get()
+    if x['state']=='landed' and t>12: print('landed', x['distance_to_goal']); break
+    g=x['goal']; hist.append((t,g[0],g[1]))
+    hist=[h for h in hist if t-h[0]<4]
+    if len(hist)>3:
+        h0=hist[0]; dt=t-h0[0]
+        if dt>1: vg=[(g[0]-h0[1])/dt,(g[1]-h0[2])/dt]
+    # lead by 0.6s
+    en=g[0]+vg[0]*0.6-x['north']; ee=g[1]+vg[1]*0.6-x['east']
+    d=math.hypot(g[0]-x['north'],g[1]-x['east'])
+    kp=0.9
+    vn=vg[0]+kp*en; ve=vg[1]+kp*ee
+    sp=math.hypot(vn,ve)
+    if sp>7: vn,ve=vn*7/sp,ve*7/sp
+    h=x['height']
+    if d>8: up=(5-h)*0.8
+    elif d>1.2: up=(3-h)*0.6 if d>2.5 else 0.0
+    else: up=-0.9 if h>0.7 else -0.5
+    up=max(-1.5,min(2,up))
+    print(f"{t:.1f} d={d:.1f} h={h:.1f} vg=({vg[0]:.2f},{vg[1]:.2f}) cmd=({vn:.1f},{ve:.1f},{up:.1f})",flush=True)
+    if d<1.2 and h<0.7 and not landed_sent:
+        sh('ht-role','fly','A1','land'); landed_sent=True; continue
+    if not landed_sent:
+        sh('ht-role','fly','A1','velocity','--north',f'{vn:.2f}','--east',f'{ve:.2f}','--up',f'{up:.2f}','--seconds','0.6')

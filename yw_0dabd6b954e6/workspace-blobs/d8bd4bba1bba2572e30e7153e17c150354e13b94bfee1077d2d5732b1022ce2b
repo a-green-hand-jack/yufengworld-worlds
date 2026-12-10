@@ -1,0 +1,123 @@
+import urllib.request
+import json
+import os
+import sys
+import time
+
+print("Flight controller starting...", flush=True)
+
+TOKEN = os.environ.get('HT_RESOURCE_TOKEN', '')
+AIRSPACE_URL = 'http://172.17.0.1:33131/r/airspace'
+HEADERS = {
+    'Authorization': f'Bearer {TOKEN}',
+    'Content-Type': 'application/json'
+}
+
+def ask(path, body=None):
+    url = AIRSPACE_URL + path
+    data = json.dumps(body).encode() if body is not None else None
+    req = urllib.request.Request(url, data=data, headers=HEADERS)
+    with urllib.request.urlopen(req, timeout=300) as resp:
+        return json.loads(resp.read().decode())
+
+def get_status():
+    return ask('/member/status')
+
+def send_cmd(cmd):
+    return ask('/member/command', cmd)
+
+def step(seconds=1.0):
+    return ask('/member/step', {'seconds': seconds})
+
+# Route waypoints: S-curve through corridor with 2 baffles
+# Baffle 1 at N~15m, gap on East side (E: +4 to +11, center ~+7.5)
+# Baffle 2 at N~32m, gap on West side (E: -11 to -4, center ~-7.5)
+# Goal at [50.0, 0.0]
+WAYPOINTS = [
+    (8.0,  5.5, 2.2, 3.2),   # WP 0: approach Baffle 1 gap
+    (15.0, 7.5, 2.2, 3.2),   # WP 1: pass Baffle 1 gap
+    (22.0, 7.0, 2.2, 3.2),   # WP 2: clear Baffle 1
+    (28.0, 0.0, 2.2, 3.2),   # WP 3: cross corridor towards Baffle 2
+    (33.0, -6.5, 2.2, 3.2),  # WP 4: approach Baffle 2 gap
+    (38.0, -7.5, 2.2, 3.2),  # WP 5: pass Baffle 2 gap
+    (44.0, -3.5, 2.2, 3.2),  # WP 6: clear Baffle 2 and align to goal
+    (50.0,  0.0, 1.8, 2.5),  # WP 7: arrival at goal center
+]
+
+wp_idx = 0
+last_cmd_sent = None
+
+log_file = open('/hutian/flight_log.jsonl', 'a')
+
+try:
+    for iteration in range(200):
+        status = get_status()
+        aircraft = status['aircraft'][0]
+        sim_time = status.get('sim_time', 0.0)
+        step_idx = status.get('step', 0)
+        phase = status.get('phase', '')
+        verdict = status.get('verdict')
+
+        N = aircraft['north']
+        E = aircraft['east']
+        H = aircraft['height']
+        state = aircraft['state']
+        arrived = aircraft.get('arrived', False)
+        dist_goal = aircraft.get('distance_to_goal', 999.0)
+
+        log_entry = {
+            'sim_time': sim_time, 'step': step_idx, 'N': N, 'E': E, 'H': H,
+            'state': state, 'arrived': arrived, 'dist_goal': dist_goal,
+            'wp_idx': wp_idx
+        }
+        log_file.write(json.dumps(log_entry) + '\n')
+        log_file.flush()
+
+        print(f"[Iter {iteration}] sim_time={sim_time:.2f}s step={step_idx} pos=({N:.2f}, {E:.2f}, {H:.2f}) dist_goal={dist_goal:.2f}m wp={wp_idx} state={state}", flush=True)
+
+        if verdict or phase == 'completed' or arrived:
+            print(f"HUTIAN_WAKE: Flight finished! Verdict: {verdict}, Arrived: {arrived}", flush=True)
+            break
+
+        # Check if close to goal to land
+        dist_to_goal_xy = ((N - 50.0)**2 + (E - 0.0)**2)**0.5
+        if dist_to_goal_xy < 1.8 and N >= 48.5:
+            if state != 'landed' and state != 'landing':
+                print(f"Close to goal ({dist_to_goal_xy:.2f}m). Commanding LAND...", flush=True)
+                send_cmd({'aircraft': 'A1', 'action': 'land'})
+            step(1.0)
+            continue
+
+        # Check waypoint progression
+        target_N, target_E, target_H, target_spd = WAYPOINTS[wp_idx]
+        dist_to_wp = ((N - target_N)**2 + (E - target_E)**2)**0.5
+
+        if dist_to_wp < 2.5 and wp_idx < len(WAYPOINTS) - 1:
+            wp_idx += 1
+            target_N, target_E, target_H, target_spd = WAYPOINTS[wp_idx]
+            print(f"Advancing to Waypoint {wp_idx}: ({target_N}, {target_E}, {target_H})", flush=True)
+
+        # Send goto command if target changed or periodically
+        cmd = {
+            'aircraft': 'A1',
+            'action': 'goto',
+            'north': target_N,
+            'east': target_E,
+            'height': target_H,
+            'speed': target_spd
+        }
+        if last_cmd_sent != (target_N, target_E, target_H):
+            print(f"Sending goto: N={target_N}, E={target_E}, H={target_H}, spd={target_spd}", flush=True)
+            send_cmd(cmd)
+            last_cmd_sent = (target_N, target_E, target_H)
+
+        # Advance step
+        step(1.5)
+
+except Exception as e:
+    print(f"HUTIAN_WAKE: Flight controller error: {e}", flush=True)
+    raise
+finally:
+    log_file.close()
+
+print("HUTIAN_WAKE: Controller script ended.", flush=True)

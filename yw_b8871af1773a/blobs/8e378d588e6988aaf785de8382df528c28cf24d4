@@ -1,0 +1,5 @@
+# A1 online closed-loop flight
+
+`navigate.py` reads only A1 telemetry, lidar obstacle sectors, RGB images and stereo metric depth through `ht-role`. There are no embedded obstacle coordinates. Each iteration saves three camera views, fuses horizontal stereo rays into a 0.5 m occupancy grid, inflates measured surfaces by 2 m, searches toward the supplied goal, and commands at most a 4 m segment whose entire line is observed free. It re-observes and replans after 1 s of lockstep simulation. The horizontal speed request is 3 m/s and target altitude 5 m (flight limits: 9 m/s and 14 m). Unknown cells have increased planning cost and cannot be traversed by the next command. Contact, insufficient known free space, or time reserve exhaustion stop automatic progression for inspection.
+
+`flight.jsonl` records all sensor metadata, telemetry, commands and step responses. `scan_*.jpg` and `scan_*.npy` are the corresponding RGB/depth evidence; `mapping.npz` is derived entirely from these online observations. The final verdict belongs to the environment and must be cited separately from pilot observations.

@@ -1,0 +1,44 @@
+import sys, json, math
+import numpy as np
+import hl
+
+def cloud(depth_file, a, cam_yaw, cam_pitch=0.0, stride=4):
+    d = np.load(depth_file)
+    h, w = d.shape
+    v, u = np.mgrid[0:h:stride, 0:w:stride]
+    z = d[::stride, ::stride]
+    ok = z > 0.3
+    x = (u - 320.0) / 320.0 * z; y = (v - 180.0) / 320.0 * z
+    # camera (right, down, fwd) -> gimbal -> body (fwd, right, down)
+    cy, sy = math.cos(math.radians(cam_yaw)), math.sin(math.radians(cam_yaw))
+    cp, sp = math.cos(math.radians(cam_pitch)), math.sin(math.radians(cam_pitch))
+    # pitch up by cam_pitch about the camera's right axis
+    f1 = z * cp + y * sp; d1 = -z * sp + y * cp; r1 = x
+    fb = f1 * cy - r1 * sy + 0.25; rb = f1 * sy + r1 * cy; db = d1 + 0.05
+    ps, th, ph = (math.radians(a[k]) for k in ('heading_deg', 'pitch_deg', 'roll_deg'))
+    Rz = np.array([[math.cos(ps), -math.sin(ps), 0], [math.sin(ps), math.cos(ps), 0], [0, 0, 1]])
+    Ry = np.array([[math.cos(th), 0, math.sin(th)], [0, 1, 0], [-math.sin(th), 0, math.cos(th)]])
+    Rx = np.array([[1, 0, 0], [0, math.cos(ph), -math.sin(ph)], [0, math.sin(ph), math.cos(ph)]])
+    R = Rz @ Ry @ Rx
+    B = np.stack([fb[ok], rb[ok], db[ok]])
+    W = R @ B
+    return np.stack([W[0] + a['north'], W[1] + a['east'], a['height'] - W[2]], 1)
+
+def grid(P, n0=-8, n1=50, e0=-12, e1=12, res=1.0, hmin=1.5, hmax=6.0, thr=6):
+    P = P[(P[:, 2] > hmin) & (P[:, 2] < hmax)]
+    ni = np.floor((P[:, 0] - n0) / res).astype(int); ei = np.floor((P[:, 1] - e0) / res).astype(int)
+    N = int((n1 - n0) / res); E = int((e1 - e0) / res)
+    ok = (ni >= 0) & (ni < N) & (ei >= 0) & (ei < E)
+    G = np.zeros((N, E), int); np.add.at(G, (ni[ok], ei[ok]), 1)
+    print('      e:' + ''.join(f'{int(e0 + j * res) % 100:>2d}'[-1] if True else '' for j in range(E)))
+    for i in range(N - 1, -1, -1):
+        print(f'n={n0 + i * res:5.1f} ' + ''.join('#' if G[i, j] >= thr else ('.' if G[i, j] > 0 else ' ') for j in range(E)))
+    return G
+
+if __name__ == '__main__':
+    a = hl.state()
+    print(hl.brief(a), a['roll_deg'], a['pitch_deg'])
+    Ps = [cloud(f, a, float(y)) for f, y in zip(sys.argv[1::2], sys.argv[2::2])]
+    P = np.concatenate(Ps); np.save('/tmp/s/cloud_%0.1f.npy' % a['sim_time'], P)
+    print('ground check: height pct', np.percentile(P[:, 2], [1, 5, 50, 95]))
+    grid(P)

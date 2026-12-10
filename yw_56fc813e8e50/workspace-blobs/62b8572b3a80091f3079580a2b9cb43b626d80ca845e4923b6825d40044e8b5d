@@ -1,0 +1,129 @@
+"""Reactive corridor guidance for A1: sector free-space selection + wall repulsion + goal capture and landing."""
+import json, math, os, sys, time, urllib.request
+
+URL = sys.argv[1].rstrip('/')
+TOKEN = os.environ['HT_RESOURCE_TOKEN']
+OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+GOAL = (44.0, 0.0)
+CRUISE_H = 5.0
+LOG = open(os.path.join(os.path.dirname(os.path.abspath(__file__)), 'flight_log.jsonl'), 'a')
+
+
+def ask(path, body=None):
+    req = urllib.request.Request(URL + path, data=None if body is None else json.dumps(body).encode(),
+                                 headers={'Authorization': 'Bearer ' + TOKEN, 'Content-Type': 'application/json'})
+    with OPENER.open(req, timeout=10) as ans:
+        return json.loads(ans.read())
+
+
+def cmd(action, **kw):
+    body = {'aircraft': 'A1', 'action': action}
+    body.update(kw)
+    try:
+        return ask('/member/command', body)
+    except Exception as exc:  # keep the loop alive
+        print('cmd error', exc, flush=True)
+        return None
+
+
+def angdiff(a, b):
+    return (a - b + 180.0) % 360.0 - 180.0
+
+
+prev_dir = None
+vn_f = ve_f = 0.0
+phase = 'climb'
+last_print = -1.0
+while True:
+    try:
+        st = ask('/member/status')
+    except Exception as exc:
+        print('status error', exc, flush=True)
+        time.sleep(0.1)
+        continue
+    a = st['aircraft'][0]
+    t = st['sim_time']
+    n, e, h = a['north'], a['east'], a['height']
+    if st.get('verdict') or st.get('phase') != 'flying':
+        print('END', t, st.get('phase'), json.dumps(st.get('verdict')), flush=True)
+        LOG.write(json.dumps({'t': t, 'end': st.get('verdict'), 'phase': st.get('phase'), 'a': a}) + '\n')
+        break
+    d = {}
+    for o in a['obstacles']:
+        b = round(o['bearing_deg'] / 30.0) % 12
+        blocking = o['rises_to'] > h - 0.5
+        d[b] = o['distance'] if blocking else 12.0
+    dist = [min(d.get(k, 12.0), 12.0) for k in range(12)]
+    dn, de = GOAL[0] - n, GOAL[1] - e
+    gd = math.hypot(dn, de)
+    gb = math.degrees(math.atan2(de, dn)) % 360.0
+    up = max(-1.0, min(1.8, 1.2 * (CRUISE_H - h)))
+    vn = ve = 0.0
+    chosen = None
+    f_ch = None
+    if phase == 'climb' and h > 3.2:
+        phase = 'cruise'
+    if phase == 'cruise':
+        if gd < 4.5:
+            phase = 'capture'
+    if phase == 'cruise':
+        best = None
+        for k in range(12):
+            f = min(dist[k], 2.0 * dist[(k - 1) % 12], 2.0 * dist[(k + 1) % 12])
+            if f < 3.0:
+                continue
+            cost = abs(angdiff(k * 30.0, gb)) - 3.0 * min(f, 10.0) - (25.0 if k == prev_dir else 0.0)
+            if best is None or cost < best[0]:
+                best = (cost, k, f)
+        if best is not None:
+            _, chosen, f_ch = best
+            prev_dir = chosen
+            sp = max(0.5, min(2.6, 0.5 * (f_ch - 1.5)))
+            th = math.radians(chosen * 30.0)
+            # steer inside the sector toward the goal bearing when it lies within it
+            off = angdiff(gb, chosen * 30.0)
+            if abs(off) < 15.0:
+                th = math.radians(gb)
+            vn, ve = sp * math.cos(th), sp * math.sin(th)
+    elif phase in ('capture', 'descend'):
+        sp = min(1.8, 0.7 * gd)
+        if gd > 1e-3:
+            vn, ve = sp * dn / gd, sp * de / gd
+        spd = math.hypot(a['velocity_north'], a['velocity_east'])
+        if phase == 'capture' and gd < 0.7 and spd < 0.7:
+            phase = 'descend'
+        if phase == 'descend':
+            up = -1.0 if h > 1.5 else -0.5
+            if gd > 1.6:
+                up = 0.0
+            if h < 0.7:
+                print('LAND cmd', t, n, e, h, cmd('land'), flush=True)
+                phase = 'landing'
+    # repulsion from close walls
+    rn = re_ = 0.0
+    lim = 2.2 if phase == 'cruise' else 1.6
+    for k in range(12):
+        if dist[k] < lim:
+            g = 1.3 * (lim - dist[k])
+            rn -= g * math.cos(math.radians(k * 30.0))
+            re_ -= g * math.sin(math.radians(k * 30.0))
+    vn += rn
+    ve += re_
+    s = math.hypot(vn, ve)
+    if s > 3.0:
+        vn, ve = vn * 3.0 / s, ve * 3.0 / s
+    vn_f += 0.5 * (vn - vn_f)
+    ve_f += 0.5 * (ve - ve_f)
+    if phase != 'landing':
+        cmd('velocity', north=round(vn_f, 2), east=round(ve_f, 2), up=round(up, 2), seconds=1.0)
+    elif a['state'] == 'landed' or a.get('arrived'):
+        print('LANDED', t, n, e, a.get('arrived'), flush=True)
+    rec = {'t': t, 'ph': phase, 'n': n, 'e': e, 'h': h, 'vn': a['velocity_north'], 've': a['velocity_east'],
+           'cmd': [round(vn_f, 2), round(ve_f, 2), round(up, 2)], 'dir': chosen, 'f': f_ch,
+           'dist': dist, 'gd': round(gd, 2), 'state': a['state'], 'arrived': a.get('arrived')}
+    LOG.write(json.dumps(rec) + '\n')
+    LOG.flush()
+    if t - last_print >= 1.0:
+        last_print = t
+        print(f"t={t:.1f} {phase} n={n:.1f} e={e:.1f} h={h:.1f} dir={chosen} f={f_ch} cmd=({vn_f:.1f},{ve_f:.1f},{up:.1f}) gd={gd:.1f} min={min(dist):.1f} d={[round(x,1) for x in dist]}", flush=True)
+    time.sleep(0.05)

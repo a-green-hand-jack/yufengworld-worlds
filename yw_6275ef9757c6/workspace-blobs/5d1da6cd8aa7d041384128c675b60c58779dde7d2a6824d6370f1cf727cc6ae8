@@ -1,0 +1,66 @@
+from flight_control import *
+log=open('flight.jsonl','a',buffering=1)
+last_target=None; passed=[]; gate=None; start=time.monotonic()
+def rotation(a):
+ y,p,r=np.deg2rad([a['heading_deg'],a['pitch_deg'],a['roll_deg']]); cy,sy,cp,sp,cr,sr=np.cos(y),np.sin(y),np.cos(p),np.sin(p),np.cos(r),np.sin(r)
+ return np.array([[cy,-sy,0],[sy,cy,0],[0,0,1]])@np.array([[cp,0,-sp],[0,1,0],[sp,0,cp]])@np.array([[1,0,0],[0,cr,sr],[0,-sr,cr]])
+def perceive(a):
+ raw,headers=api('/member/camera/A1.depth',raw=True)
+ d=np.frombuffer(raw,dtype='<f4').reshape(360,640)[::3,::3]
+ v,u=np.mgrid[0:360:3,0:640:3]; rays=np.stack([np.ones_like(u),(u-320)/320,-(v-180)/320],-1)@rotation(a).T
+ origin=np.array([a['north'],a['east'],a['height']])+rotation(a)@np.array([.25,0,-.05])
+ pts=origin+rays*d[...,None]
+ valid=(d>0)&(pts[...,2]>.5)&(pts[...,2]<8)&(np.abs(pts[...,1])<6.5)&(pts[...,0]>a['north']+1.7)&(pts[...,0]<a['north']+22)
+ ns=pts[...,0][valid]; hist,edges=np.histogram(ns,bins=np.arange(a['north']+1.5,a['north']+22,.2))
+ inds=np.where(hist>max(25,hist.max()*.25))[0]
+ if not len(inds): return None
+ # First substantial transverse surface. Refine its north coordinate.
+ i=inds[0]; plane=float(np.median(ns[(ns>edges[i]-.15)&(ns<edges[i+1]+.2)]))
+ t=(plane-origin[0])/np.maximum(rays[...,0],.01); hit=origin+rays*t[...,None]
+ free=(d>t+1.1)&(d>0)&(rays[...,0]>.25)&(hit[...,2]>.8)&(hit[...,2]<7.5)&(np.abs(hit[...,1])<5.8)
+ # A valid aperture must retain a 0.65 m margin in all directions.
+ eh=hit[...,1:][free]
+ if len(eh)<8:return None
+ best=None
+ for e in np.arange(-5,5.01,.2):
+  for h in np.arange(1.4,6.6,.2):
+   dist=np.max(np.abs(eh-[e,h]),axis=1)
+   near=eh[dist<.7]
+   if len(near)<6:continue
+   # All four quadrants should contain free measurements; avoid skinny free slivers.
+   q=[np.sum((near[:,0]-e)*se>.18)*0 for se in []]
+   coverage=min(np.sum((near[:,0]-e)*se>.3) for se in [-1,1])+min(np.sum((near[:,1]-h)*sh>.3) for sh in [-1,1])
+   if coverage<4:continue
+   score=len(eh[dist<1.05])+coverage*.4-.3*abs(e-a['east'])
+   if best is None or score>best[0]:best=(score,e,h)
+ if best is None:return None
+ return [plane,float(best[1]),float(best[2])]
+try:
+ while time.monotonic()-start<80:
+  tick=time.monotonic(); s=api('/member/status'); a=s['aircraft'][0]; log.write(json.dumps(s)+'\n')
+  if s.get('verdict') or s.get('phase') in ['ended','episode_ended']:
+   print('VERDICT',json.dumps(s),flush=True);break
+  n=a['north']
+  if gate is not None and n>gate[0]+1.2:
+   passed.append(gate); print('CROSSED_OBSERVED_PLANE',gate,flush=True);gate=None
+  if len(passed)<3:
+   detected=perceive(a)
+   if detected is not None and (gate is None or abs(detected[0]-gate[0])<1):
+    gate=detected if gate is None else [gate[j]*.65+detected[j]*.35 for j in range(3)]
+   if gate is not None:
+    target=[gate[0]+2,gate[1],gate[2]]
+    if abs(a['east']-gate[1])>1 or abs(a['height']-gate[2])>1:
+     target[0]=min(target[0],gate[0]-2.4)
+    cmd('goto',north=target[0],east=target[1],height=target[2],speed=5)
+   else:
+    cmd('goto',north=n+.6,east=a['east'],height=max(2.8,a['height']),speed=2)
+  else:
+   dist=math.hypot(54-n,a['east'])
+   if dist<.65 and math.hypot(a['velocity_north'],a['velocity_east'])<.65:
+    cmd('land')
+   else: cmd('goto',north=54,east=0,height=1.3 if dist<5 else 3,speed=min(5,max(1,dist)))
+  print(json.dumps(dict(t=s['sim_time'],n=n,e=a['east'],h=a['height'],gate=gate,passed=len(passed))),flush=True)
+  time.sleep(max(0,.15-(time.monotonic()-tick)))
+except Exception as e:
+ print('ERROR',repr(e),flush=True)
+ raise

@@ -1,0 +1,32 @@
+"""Execute final landing, preserve actual environment verdict, publish record."""
+import json,pathlib,subprocess
+p=pathlib.Path(__file__).resolve().parent
+
+def command(args):
+    r=subprocess.run(args,capture_output=True,text=True,check=True)
+    return r.stdout
+
+response=json.loads(command(['ht-role','fly','A1','land','--step-seconds','4']))
+(p/'landing_response.json').write_text(json.dumps(response,ensure_ascii=False,indent=2))
+final=json.loads(command(['ht-role','aircraft']))
+(p/'final.json').write_text(json.dumps(final,ensure_ascii=False,indent=2))
+for _ in range(8):
+    if final.get('verdict') is not None or final['aircraft'][0]['arrived']: break
+    response=json.loads(command(['ht-role','step','--seconds','1']))
+    with (p/'landing_steps.jsonl').open('a') as f: f.write(json.dumps(response,ensure_ascii=False)+'\n')
+    final=json.loads(command(['ht-role','aircraft']))
+    (p/'final.json').write_text(json.dumps(final,ensure_ascii=False,indent=2))
+text=json.dumps({'verdict':final.get('verdict'),'phase':final.get('phase'),'sim_time':final.get('sim_time'),'aircraft':final['aircraft']},ensure_ascii=False,indent=2)
+print(text,flush=True)
+summary=(p/'SUMMARY.md').read_text()
+start=summary.index('环境最终 verdict：');end=summary.index('\n\n原始证据',start)
+summary=summary[:start]+'环境最终记录（着陆后读取）：\n\n```json\n'+text+'\n```'+summary[end:]
+(p/'SUMMARY.md').write_text(summary)
+command(['python3',str(p/'report.py')])
+command(['git','add','flight'])
+command(['git','commit','-m','Record environment landing verdict and final flight summary'])
+print(command(['git','push','origin','HEAD:main']),flush=True)
+body='A1 着陆操作后的环境实际记录：\n\n```json\n'+text+'\n```\n\n记录、控制程序与总结已推送到 flight/。'
+command(['forge','issue','comment','2','-b',body])
+if final['aircraft'][0].get('arrived') and final.get('verdict'):
+    command(['forge','issue','close','2'])

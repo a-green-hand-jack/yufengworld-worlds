@@ -1,0 +1,132 @@
+#!/usr/bin/env python3
+"""Closed-loop flight of A1 (THROUGH aircraft, 8 m layer) under tower's plan (tower#2)."""
+import json, math, subprocess, sys, time
+
+AC = "A1"
+H = 8.0
+DT = 0.5
+LOG = open("/hutian/repo/flight/a1_log.jsonl", "a")
+HOLD = (-3.0, -7.25)
+GOAL = (26.0, 0.0)
+
+
+def sh(*args, timeout=300):
+    r = subprocess.run(list(args), capture_output=True, text=True, timeout=timeout)
+    if r.returncode != 0:
+        print("ERR", args, r.stdout[-300:], r.stderr[-300:], flush=True)
+        return None
+    try:
+        return json.loads(r.stdout)
+    except Exception:
+        return r.stdout
+
+
+def state():
+    d = sh("ht-role", "aircraft")
+    a = d["aircraft"][0]
+    a["t"] = d["sim_time"]
+    a["verdict"] = d.get("verdict")
+    a["phase"] = d.get("phase")
+    v = math.sqrt(a["velocity_north"] ** 2 + a["velocity_east"] ** 2 + a["velocity_up"] ** 2)
+    a["v"] = v
+    rec = {k: a[k] for k in ("t", "north", "east", "height", "v", "state", "command", "contacts", "arrived")}
+    rec["obs_min"] = min((o["distance"] for o in a["obstacles"]), default=None)
+    LOG.write(json.dumps(rec) + "\n"); LOG.flush()
+    print("t=%.1f N=%.2f E=%.2f H=%.2f v=%.2f %s cmd=%s contacts=%s obs=%s" % (
+        a["t"], a["north"], a["east"], a["height"], v, a["state"],
+        (a["command"] or {}).get("action"), json.dumps(a["contacts"]), rec["obs_min"]), flush=True)
+    return a
+
+
+def step(s=DT):
+    r = sh("ht-role", "step", "--seconds", str(s))
+    if r and r.get("events"):
+        print("EVENTS", json.dumps(r["events"])[:500], flush=True)
+    return r
+
+
+def goto(n, e, h=H, speed=5.0):
+    r = sh("ht-role", "fly", AC, "goto", "--north", str(n), "--east", str(e), "--height", str(h),
+           "--speed", str(speed), "--step-seconds", str(DT))
+    print("GOTO", n, e, h, speed, json.dumps(r)[:300], flush=True)
+    return r
+
+
+def dist(a, p):
+    return math.hypot(a["north"] - p[0], a["east"] - p[1])
+
+
+def follow(wps, final_tol=0.8):
+    """wps: list of (n, e, speed, switch_radius). Last one is held until settled."""
+    a = None
+    for i, (n, e, sp, rad) in enumerate(wps):
+        last = i == len(wps) - 1
+        goto(n, e, H, sp)
+        while True:
+            a = state()
+            if a["verdict"] or a["state"] not in ("flying",):
+                print("STOP: state", a["state"], a["verdict"], flush=True)
+                return a
+            d = dist(a, (n, e))
+            if last:
+                if d < final_tol and a["v"] < 0.8:
+                    break
+            elif d < rad:
+                break
+            step()
+    return a
+
+
+def g_cleared(tag):
+    r = sh("forge", "api", "repos/world/tower/issues/2/comments", timeout=60)
+    if not isinstance(r, list):
+        return False
+    for c in r:
+        if c.get("user", {}).get("login") == "tower" and any(
+                l.strip().strip("`*").startswith(tag) for l in c.get("body", "").splitlines()[:3]):
+            return True
+    return False
+
+
+def say(text):
+    subprocess.run(["forge", "issue", "comment", "2", "-R", "world/tower", "-b", text],
+                   capture_output=True, text=True, timeout=60)
+
+
+def phase1():
+    a = follow([(-14.0, -7.25, 5.0, 2.5), (HOLD[0], HOLD[1], 4.0, 0)])
+    if a["state"] != "flying":
+        return 1
+    say("TOWER，A1 (pilot-a)：已到 HOLD (E %.2f, N %.2f, H %.1f m)，t=%.1f s，悬停等待 `G1 CLEARED THROUGH A1`。" % (
+        a["east"], a["north"], a["height"], a["t"]))
+    while True:
+        a = state()
+        if g_cleared("G1 CLEARED THROUGH"):
+            print("G1 HEARD at t=%.1f" % a["t"], flush=True)
+            return 0
+        if a["t"] >= 32.0:
+            print("G1 FALLBACK at t=%.1f" % a["t"], flush=True)
+            return 0
+        step()
+
+
+def phase2():
+    a = follow([(0.0, -4.5, 4.0, 1.5), (0.0, 7.25, 4.5, 1.5), (14.0, 7.25, 4.5, 2.5),
+                (GOAL[0], GOAL[1], 4.5, 0)], final_tol=0.5)
+    return 0 if a["state"] == "flying" else 1
+
+
+def phase3():
+    r = sh("ht-role", "fly", AC, "land", "--step-seconds", str(DT))
+    print("LAND", json.dumps(r)[:300], flush=True)
+    for _ in range(80):
+        a = state()
+        if a["verdict"] or a["state"] != "flying" or a["arrived"]:
+            print("END state", a["state"], "arrived", a["arrived"], "verdict", a["verdict"], flush=True)
+            return 0
+        step()
+    return 1
+
+
+if __name__ == "__main__":
+    sys.exit({"1": phase1, "2": phase2, "3": phase3}[sys.argv[1]]())

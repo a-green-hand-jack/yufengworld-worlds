@@ -1,0 +1,37 @@
+import os
+import sys
+import time
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import numpy as np
+import client as C
+
+os.makedirs("recon", exist_ok=True)
+
+print("t0", C.me()["_sim_time"], C.me()["state"])
+r = C.fly("A1", "takeoff", step_seconds=0.2, height=2.5)
+print("takeoff:", r)
+for _ in range(6):
+    s = C.me()
+    print(f"t={s['_sim_time']:.2f} n={s['north']:.2f} e={s['east']:.2f} h={s['height']:.2f} agl={s['agl_m']:.2f} state={s['state']} cmd={s['command']}")
+    if s["agl_m"] > 2.3:
+        break
+    C.step(0.4)
+    print("  ->", C.me()["_sim_time"], C.me()["height"])
+
+s = C.me()
+print("hovering at", s["height"], "agl", s["agl_m"], "clearance_up", s["clearance_up_m"], "clearance_down", s["clearance_down_m"])
+print("obstacles:", s["obstacles"])
+
+for pitch in (5, -10, -30, -55, -85):
+    C.gimbal("A1", pitch=pitch, yaw=0)
+    d = C.depth("A1")
+    np.save(f"recon/depth_nadir_p{pitch}.npy", d)
+    valid = d[d > 0]
+    print(f"pitch {pitch}: shape={d.shape} valid={valid.size} min={valid.min():.2f} p10={np.percentile(valid,10):.2f} med={np.median(valid):.2f} p90={np.percentile(valid,90):.2f} max={valid.max():.2f}")
+    # column profile: near depth per 32-px column band of the middle row band
+    band = d[d.shape[0]//3: 2*d.shape[0]//3, :]
+    cols = [np.median(band[:, i:i+32]) for i in range(0, 640, 32)]
+    print("   colmed:", " ".join(f"{c:.1f}" for c in cols))
+
+print("final t", C.me()["_sim_time"])

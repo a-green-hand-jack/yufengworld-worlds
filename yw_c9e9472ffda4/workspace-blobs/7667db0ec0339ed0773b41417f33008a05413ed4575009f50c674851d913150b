@@ -1,0 +1,6 @@
+#!/bin/sh
+# Print a compact one-line state of A1 and append the full record to the flight log.
+ht-role aircraft | tee -a /hutian/repo/flight_log.jsonl | python3 -c "
+import json,sys; d=json.load(sys.stdin); a=d['aircraft'][0]
+print(d['sim_time'],d['verdict'],{k:a[k] for k in ('state','north','east','height','velocity_north','velocity_east','velocity_up','heading_deg','roll_deg','pitch_deg','command','distance_to_goal','arrived')})
+print('obst',[(o['bearing_deg'],o['distance']) for o in a['obstacles']])"

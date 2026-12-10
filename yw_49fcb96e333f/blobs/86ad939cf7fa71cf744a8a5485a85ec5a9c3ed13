@@ -1,0 +1,65 @@
+"""Lockstep route guidance; the onboard controller runs at 100 Hz."""
+import json, math, pathlib, subprocess, sys, os, urllib.request
+
+ROOT = pathlib.Path('/hutian/repo')
+LOG = ROOT / 'flight_records' / 'control.jsonl'
+BASE = subprocess.check_output(['ht-resource','url','airspace'], text=True).strip()
+HTTP = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+def call(args):
+    body = None
+    if args[0] == 'aircraft':
+        endpoint = '/member/status'
+    elif args[0] == 'step':
+        endpoint = '/member/step'
+        body = {'seconds':float(args[2])}
+    elif args[0] == 'fly':
+        endpoint = '/member/command'
+        body = {'aircraft':args[1], 'action':args[2]}
+        for i in range(3,len(args),2):
+            body[args[i][2:].replace('-','_')] = float(args[i+1])
+    else:
+        raise ValueError(args)
+    request = urllib.request.Request(BASE+endpoint, data=None if body is None else json.dumps(body).encode(), headers={'Authorization':'Bearer '+os.environ['HT_RESOURCE_TOKEN'], 'Content-Type':'application/json'})
+    with HTTP.open(request, timeout=60) as response:
+        result = json.load(response)
+    with LOG.open('a') as f:
+        f.write(json.dumps({'request': args, 'response': result}) + '\n')
+    if result.get('verdict') or result.get('phase') not in (None, 'flying'):
+        print(json.dumps(result), flush=True)
+        raise SystemExit(0)
+    return result
+
+def observe():
+    result = call(['aircraft'])
+    a = result['aircraft'][0]
+    if a.get('contacts') or a['height'] > 8 or math.sqrt(sum(a[k]**2 for k in ['velocity_north','velocity_east','velocity_up'])) > 6:
+        raise RuntimeError('Unexpected flight envelope; lockstep halted: ' + json.dumps(result))
+    return result, a
+
+config = json.loads((ROOT/'flight_records/configuration.json').read_text())
+route = []
+for g in config['gates']:
+    h = math.radians(g['heading_deg'])
+    n,e,z = g['position']
+    for label, d in [('entry',-3),('exit',3)]:
+        route.append({'name':g['name']+'_'+label, 'p':[n+d*math.cos(h),e+d*math.sin(h),z], 'speed':2.5 if d<0 else 2.0})
+route.append({'name':'landing_approach','p':[73,0,1.2],'speed':2.5})
+(ROOT/'flight_records/route.json').write_text(json.dumps(route,indent=2)+'\n')
+start, stop = int(sys.argv[1]), int(sys.argv[2])
+for target in route[start:stop]:
+    p = target['p']
+    call(['fly','A1','goto','--north',str(p[0]),'--east',str(p[1]),'--height',str(p[2]),'--speed',str(target['speed'])])
+    for i in range(100):
+        call(['step','--seconds','0.25'])
+        state,a = observe()
+        distance = math.sqrt(sum((a[k]-v)**2 for k,v in zip(['north','east','height'],p)))
+        if i%8==0 or distance<0.4:
+            print(json.dumps({'target':target['name'],'time':state['sim_time'],'position':[a[k] for k in ['north','east','height']],'velocity':[a[k] for k in ['velocity_north','velocity_east','velocity_up']],'heading':a['heading_deg'],'distance':round(distance,3)}),flush=True)
+        if distance<0.4:
+            break
+        if state['sim_time'] > 95:
+            raise RuntimeError('Time reserve reached; lockstep halted')
+    else:
+        raise RuntimeError('Waypoint not reached; lockstep halted')
+print('Route section complete; lockstep halted.',flush=True)

@@ -1,0 +1,470 @@
+#!/usr/bin/env python3
+"""Closed-loop online deck motion estimator, tracker, and turnaround-window lander for A1 (pilot-a)."""
+
+import argparse
+import json
+import math
+import os
+import subprocess
+import urllib.request
+from pathlib import Path
+import numpy as np
+
+
+CONTROL_DT = 0.02
+
+
+class AirspaceClient:
+    def __init__(self):
+        self.base = subprocess.check_output(
+            ["ht-resource", "url", "airspace"], text=True
+        ).strip()
+        self.token = os.environ["HT_RESOURCE_TOKEN"]
+
+    def _req(self, method: str, path: str, body=None):
+        data = json.dumps(body).encode() if body is not None else None
+        headers = {"Authorization": f"Bearer {self.token}"}
+        if data is not None:
+            headers["Content-Type"] = "application/json"
+        req = urllib.request.Request(
+            self.base + path, data=data, headers=headers, method=method
+        )
+        with urllib.request.urlopen(req, timeout=15) as r:
+            return json.loads(r.read().decode())
+
+    def status(self):
+        return self._req("GET", "/member/status")
+
+    def step(self, seconds: float):
+        return self._req("POST", "/member/step", {"seconds": float(seconds)})
+
+    def velocity(self, aircraft: str, north: float, east: float, up: float, seconds: float = 0.6):
+        return self._req(
+            "POST",
+            "/member/command",
+            {
+                "aircraft": aircraft,
+                "action": "velocity",
+                "north": float(north),
+                "east": float(east),
+                "up": float(up),
+                "seconds": float(seconds),
+            },
+        )
+
+    def land(self, aircraft: str):
+        return self._req(
+            "POST",
+            "/member/command",
+            {"aircraft": aircraft, "action": "land"},
+        )
+
+    def hover(self, aircraft: str):
+        return self._req(
+            "POST",
+            "/member/command",
+            {"aircraft": aircraft, "action": "hover"},
+        )
+
+
+class DeckEstimator:
+    """Online estimator for deck position, velocity, and sinusoidal lateral motion."""
+
+    def __init__(self):
+        self.ts = []
+        self.gn = []
+        self.ge = []
+        self.sin_params = None  # (c, A, w, phi, rmse)
+        self.north_params = None  # (n0, vn, rmse)
+
+    def add(self, t: float, north: float, east: float):
+        if self.ts and abs(t - self.ts[-1]) < 1e-6:
+            return
+        self.ts.append(t)
+        self.gn.append(north)
+        self.ge.append(east)
+
+    def load_from_log(self, log_path: str):
+        p = Path(log_path)
+        if not p.exists():
+            return
+        for line in p.read_text().splitlines():
+            if not line.strip():
+                continue
+            r = json.loads(line)
+            if "goal" in r and "t" in r:
+                self.add(float(r["t"]), float(r["goal"][0]), float(r["goal"][1]))
+
+    def local_velocity(self, window_s: float = 1.2):
+        """Estimate instantaneous (vn, ve) from recent samples using local polynomial fit."""
+        if len(self.ts) < 2:
+            return 0.0, 0.0
+        t_now = self.ts[-1]
+        idx = [i for i, t in enumerate(self.ts) if t_now - t <= window_s]
+        if len(idx) < 2:
+            idx = [len(self.ts) - 2, len(self.ts) - 1]
+        t_arr = np.array([self.ts[i] - t_now for i in idx], dtype=float)
+        n_arr = np.array([self.gn[i] for i in idx], dtype=float)
+        e_arr = np.array([self.ge[i] for i in idx], dtype=float)
+
+        deg_n = 1 if len(idx) < 5 else 2
+        pn = np.polyfit(t_arr, n_arr, deg_n)
+        vn = float(pn[-2])
+
+        deg_e = 1 if len(idx) < 5 else 2
+        pe = np.polyfit(t_arr, e_arr, deg_e)
+        ve = float(pe[-2])
+        return vn, ve
+
+    def fit_global(self):
+        """Fit linear north drift + sinusoidal east oscillation online."""
+        if len(self.ts) < 12:
+            return None
+        t = np.array(self.ts, dtype=float)
+        n = np.array(self.gn, dtype=float)
+        e = np.array(self.ge, dtype=float)
+
+        A_n = np.column_stack([np.ones_like(t), t])
+        coef_n, _, _, _ = np.linalg.lstsq(A_n, n, rcond=None)
+        pred_n = A_n @ coef_n
+        rmse_n = float(np.sqrt(np.mean((n - pred_n) ** 2)))
+        self.north_params = (float(coef_n[0]), float(coef_n[1]), rmse_n)
+
+        best = None
+        for w in np.linspace(0.05, 1.5, 300):
+            X = np.column_stack([np.ones_like(t), np.cos(w * t), np.sin(w * t)])
+            c_vec, _, _, _ = np.linalg.lstsq(X, e, rcond=None)
+            err = e - X @ c_vec
+            sse = float(np.dot(err, err))
+            if best is None or sse < best[0]:
+                best = (sse, w, c_vec)
+
+        w0 = best[1]
+        for w in np.linspace(max(0.02, w0 - 0.02), w0 + 0.02, 400):
+            X = np.column_stack([np.ones_like(t), np.cos(w * t), np.sin(w * t)])
+            c_vec, _, _, _ = np.linalg.lstsq(X, e, rcond=None)
+            err = e - X @ c_vec
+            sse = float(np.dot(err, err))
+            if sse < best[0]:
+                best = (sse, w, c_vec)
+
+        sse, w, (c0, a_cos, b_sin) = best
+        amp = float(math.hypot(a_cos, b_sin))
+        phi = float(math.atan2(-b_sin, a_cos))
+        rmse_e = float(math.sqrt(sse / len(t)))
+        self.sin_params = (float(c0), amp, float(w), phi, rmse_e)
+        return self.north_params, self.sin_params
+
+    def predict(self, t: float):
+        """Predict (gn, ge, v_gn, v_ge) at arbitrary time t."""
+        if self.north_params is not None and self.sin_params is not None:
+            n0, vn, _ = self.north_params
+            c0, amp, w, phi, _ = self.sin_params
+            gn = n0 + vn * t
+            ge = c0 + amp * math.cos(w * t + phi)
+            ve = -amp * w * math.sin(w * t + phi)
+            return gn, ge, vn, ve
+        vn, ve = self.local_velocity()
+        dt = t - self.ts[-1]
+        return self.gn[-1] + vn * dt, self.ge[-1] + ve * dt, vn, ve
+
+    def next_turnaround(self, t_now: float):
+        """Return next time t >= t_now where lateral deck speed v_e == 0."""
+        if self.sin_params is None:
+            return None
+        _, _, w, phi, _ = self.sin_params
+        # w*t + phi = k * pi
+        k = math.ceil((w * t_now + phi) / math.pi - 1e-6)
+        return (k * math.pi - phi) / w
+
+
+def clamp(v: float, lo: float, hi: float) -> float:
+    return max(lo, min(hi, v))
+
+
+def run_approach(
+    target_alt_cruise: float = 4.5,
+    target_alt_track: float = 3.0,
+    max_t: float = 24.0,
+    dt: float = 0.20,
+    log_path: str = "/tmp/flight_log.jsonl",
+):
+    client = AirspaceClient()
+    est = DeckEstimator()
+    est.load_from_log(log_path)
+
+    f_n = f_e = f_h = None
+    int_n = 0.0
+    int_e = 0.0
+    track_time = 0.0
+
+    log_f = open(log_path, "a")
+    try:
+        while True:
+            st = client.status()
+            t = round(st["step"] * CONTROL_DT, 4)
+            a = st["aircraft"][0]
+            gn, ge = a["goal"]
+            est.add(t, gn, ge)
+
+            raw_n, raw_e, raw_h = a["north"], a["east"], a["height"]
+            vn_m, ve_m, vu_m = a["velocity_north"], a["velocity_east"], a["velocity_up"]
+            if f_n is None:
+                f_n, f_e, f_h = raw_n, raw_e, raw_h
+            else:
+                alpha = 0.55
+                f_n = (f_n + vn_m * dt) + alpha * (raw_n - (f_n + vn_m * dt))
+                f_e = (f_e + ve_m * dt) + alpha * (raw_e - (f_e + ve_m * dt))
+                f_h = (f_h + vu_m * dt) + alpha * (raw_h - (f_h + vu_m * dt))
+
+            v_gn, v_ge = est.local_velocity(window_s=1.2)
+            if len(est.ts) >= 20:
+                est.fit_global()
+                if est.sin_params and est.sin_params[4] < 0.05:
+                    _, _, v_gn, v_ge = est.predict(t + 0.5 * dt)
+
+            err_n = gn - f_n
+            err_e = ge - f_e
+            dist_h = math.hypot(err_n, err_e)
+
+            obs_high = max(
+                (o["rises_to"] for o in a.get("obstacles", []) if o["distance"] < 12.0),
+                default=0.0,
+            )
+            if dist_h < 3.0:
+                z_ref = target_alt_track
+                track_time += dt
+            else:
+                z_ref = target_alt_cruise
+            z_ref = max(z_ref, obs_high + 2.0)
+
+            if dist_h < 4.5:
+                int_n = clamp(int_n + err_n * dt, -2.0, 2.0)
+                int_e = clamp(int_e + err_e * dt, -2.0, 2.0)
+            else:
+                int_n *= 0.9
+                int_e *= 0.9
+
+            kp = 1.15 if dist_h < 4.0 else 0.95
+            ki = 0.35
+            cmd_vn = v_gn + kp * err_n + ki * int_n
+            cmd_ve = v_ge + kp * err_e + ki * int_e
+
+            horiz_speed = math.hypot(cmd_vn, cmd_ve)
+            max_horiz = 5.8
+            if horiz_speed > max_horiz:
+                scale = max_horiz / horiz_speed
+                cmd_vn *= scale
+                cmd_ve *= scale
+
+            cmd_vu = clamp(1.1 * (z_ref - f_h), -1.2, 1.5)
+
+            rec = {
+                "stage": "approach",
+                "t": t,
+                "step": st["step"],
+                "pos": [raw_n, raw_e, raw_h],
+                "pos_filt": [round(f_n, 3), round(f_e, 3), round(f_h, 3)],
+                "vel": [vn_m, ve_m, vu_m],
+                "agl_m": a["agl_m"],
+                "clearance_down_m": a["clearance_down_m"],
+                "goal": [gn, ge],
+                "goal_ground_m": a["goal_ground_m"],
+                "v_goal_est": [round(v_gn, 3), round(v_ge, 3)],
+                "err": [round(err_n, 3), round(err_e, 3), round(dist_h, 3)],
+                "cmd": [round(cmd_vn, 3), round(cmd_ve, 3), round(cmd_vu, 3)],
+                "obs_high": obs_high,
+                "battery": a["battery_percent"],
+                "contacts": a["contacts"],
+            }
+            log_f.write(json.dumps(rec) + "\n")
+            log_f.flush()
+
+            if st["phase"] != "flying" or st.get("verdict") is not None:
+                print("STOPPED: phase=", st["phase"], "verdict=", st.get("verdict"))
+                break
+            if t >= max_t or (track_time >= 8.0 and dist_h < 1.5):
+                print(f"Stage 1 pause reached at t={t:.2f}s, dist_h={dist_h:.2f}m")
+                break
+
+            client.velocity("A1", cmd_vn, cmd_ve, cmd_vu, seconds=0.8)
+            client.step(dt)
+    finally:
+        log_f.close()
+
+
+def run_descend(
+    target_alt: float = 0.85,
+    lead_north_m: float = 0.25,
+    dt: float = 0.10,
+    log_path: str = "/tmp/flight_log.jsonl",
+):
+    """Descend gently to low hover above deck and align with next turnaround window."""
+    client = AirspaceClient()
+    est = DeckEstimator()
+    est.add(0.0, 26.0, 3.0)
+    est.add(0.5, 26.25, 2.957)
+    est.add(1.0, 26.50, 2.830)
+    est.load_from_log(log_path)
+    est.fit_global()
+
+    st = client.status()
+    t0 = round(st["step"] * CONTROL_DT, 4)
+    t_turn = est.next_turnaround(t0 + 2.0)
+    # Pause ~0.55 s before turnaround peak so final land spans the exact turnaround extremum
+    t_stop = t_turn - 0.55
+    print(f"Descend start t={t0:.2f}s -> next turnaround t_turn={t_turn:.2f}s -> stop at t_stop={t_stop:.2f}s")
+
+    f_n = f_e = f_h = None
+    int_n = 0.0
+    int_e = 0.0
+    int_h = 0.0
+    log_f = open(log_path, "a")
+
+    try:
+        while True:
+            st = client.status()
+            t = round(st["step"] * CONTROL_DT, 4)
+            a = st["aircraft"][0]
+            gn, ge = a["goal"]
+            est.add(t, gn, ge)
+            if len(est.ts) % 5 == 0:
+                est.fit_global()
+
+            raw_n, raw_e, raw_h = a["north"], a["east"], a["height"]
+            vn_m, ve_m, vu_m = a["velocity_north"], a["velocity_east"], a["velocity_up"]
+            if f_n is None:
+                f_n, f_e, f_h = raw_n, raw_e, raw_h
+            else:
+                alpha = 0.45
+                f_n = (f_n + vn_m * dt) + alpha * (raw_n - (f_n + vn_m * dt))
+                f_e = (f_e + ve_m * dt) + alpha * (raw_e - (f_e + ve_m * dt))
+                f_h = (f_h + vu_m * dt) + alpha * (raw_h - (f_h + vu_m * dt))
+
+            _, _, v_gn, v_ge = est.predict(t + 0.5 * dt)
+
+            # Smooth ramp for altitude and slight forward lead as we near t_stop
+            rem = max(0.0, t_stop - t)
+            frac = clamp(1.0 - rem / max(0.5, t_stop - t0), 0.0, 1.0)
+            z_ref = target_alt + (1.0 - frac) * max(0.0, 2.85 - target_alt)
+            # Ramp in small north lead during final 1.2s so horizontal braking during land lands centered
+            lead_n = lead_north_m * clamp(1.0 - rem / 1.2, 0.0, 1.0)
+
+            err_n = (gn + lead_n) - f_n
+            err_e = ge - f_e
+            err_h = z_ref - f_h
+            dist_true = math.hypot(gn - f_n, ge - f_e)
+
+            int_n = clamp(int_n + err_n * dt, -1.5, 1.5)
+            int_e = clamp(int_e + err_e * dt, -1.5, 1.5)
+            int_h = clamp(int_h + err_h * dt, -0.5, 0.5)
+
+            cmd_vn = clamp(v_gn + 1.35 * err_n + 0.45 * int_n, -4.0, 4.0)
+            cmd_ve = clamp(v_ge + 1.35 * err_e + 0.45 * int_e, -4.0, 4.0)
+            cmd_vu = clamp(1.25 * err_h + 0.30 * int_h, -0.95, 0.80)
+
+            speed_3d = math.hypot(math.hypot(vn_m, ve_m), vu_m)
+            rec = {
+                "stage": "descend",
+                "t": t,
+                "step": st["step"],
+                "pos": [raw_n, raw_e, raw_h],
+                "pos_filt": [round(f_n, 3), round(f_e, 3), round(f_h, 3)],
+                "vel": [vn_m, ve_m, vu_m],
+                "speed_3d": round(speed_3d, 3),
+                "agl_m": a["agl_m"],
+                "clearance_down_m": a["clearance_down_m"],
+                "goal": [gn, ge],
+                "v_goal_est": [round(v_gn, 3), round(v_ge, 3)],
+                "z_ref": round(z_ref, 3),
+                "dist_to_deck": round(dist_true, 3),
+                "cmd": [round(cmd_vn, 3), round(cmd_ve, 3), round(cmd_vu, 3)],
+                "contacts": a["contacts"],
+            }
+            log_f.write(json.dumps(rec) + "\n")
+            log_f.flush()
+
+            print(
+                f"t={t:5.2f} pos=({raw_n:6.2f},{raw_e:5.2f},{raw_h:4.2f}) agl={a['agl_m']:4.2f} "
+                f"goal=({gn:6.2f},{ge:5.2f}) vg=({v_gn:4.2f},{v_ge:5.2f}) "
+                f"d={dist_true:4.2f} v=({vn_m:5.2f},{ve_m:5.2f},{vu_m:5.2f}) |v|={speed_3d:4.2f}"
+            )
+
+            if st["phase"] != "flying" or st.get("verdict") is not None or a["contacts"]:
+                print("STOPPED EARLY:", st["phase"], st.get("verdict"), a["contacts"])
+                break
+
+            if t >= t_stop - 1e-4:
+                print(f"Ready for turnaround landing at t={t:.2f}s (turnaround at {t_turn:.2f}s)!")
+                break
+
+            client.velocity("A1", cmd_vn, cmd_ve, cmd_vu, seconds=0.5)
+            res = client.step(dt)
+            if res.get("events"):
+                print("EVENTS:", res["events"])
+    finally:
+        log_f.close()
+
+
+def run_land(dt: float = 0.20, log_path: str = "/tmp/flight_log.jsonl"):
+    """Issue land command and step cleanly until touchdown/verdict."""
+    client = AirspaceClient()
+    log_f = open(log_path, "a")
+    try:
+        resp = client.land("A1")
+        print("LAND COMMAND SENT:", resp)
+        for _ in range(40):
+            res = client.step(dt)
+            st = client.status()
+            t = round(st["step"] * CONTROL_DT, 4)
+            a = st["aircraft"][0]
+            vn_m, ve_m, vu_m = a["velocity_north"], a["velocity_east"], a["velocity_up"]
+            speed_3d = math.hypot(math.hypot(vn_m, ve_m), vu_m)
+            gn, ge = a["goal"]
+            dist_h = math.hypot(gn - a["north"], ge - a["east"])
+            rec = {
+                "stage": "land",
+                "t": t,
+                "step": st["step"],
+                "pos": [a["north"], a["east"], a["height"]],
+                "vel": [vn_m, ve_m, vu_m],
+                "speed_3d": round(speed_3d, 3),
+                "agl_m": a["agl_m"],
+                "goal": [gn, ge],
+                "dist_h": round(dist_h, 3),
+                "state": a["state"],
+                "arrived": a["arrived"],
+                "phase": st["phase"],
+                "verdict": st.get("verdict"),
+                "events": res.get("events", []),
+            }
+            log_f.write(json.dumps(rec) + "\n")
+            log_f.flush()
+            print(
+                f"t={t:5.2f} state={a['state']} pos=({a['north']:6.2f},{a['east']:5.2f},{a['height']:4.2f}) "
+                f"goal=({gn:6.2f},{ge:5.2f}) d={dist_h:4.2f} v=({vn_m:5.2f},{ve_m:5.2f},{vu_m:5.2f}) |v|={speed_3d:4.2f} "
+                f"arrived={a['arrived']} phase={st['phase']}"
+            )
+            if res.get("events"):
+                print("EVENTS:", res["events"])
+            if st["phase"] != "flying" or st.get("verdict") is not None or a["arrived"]:
+                print("FINAL VERDICT:", st.get("verdict"))
+                break
+    finally:
+        log_f.close()
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--mode", choices=["approach", "descend", "land"], required=True)
+    parser.add_argument("--max-t", type=float, default=24.0)
+    parser.add_argument("--dt", type=float, default=0.10)
+    parser.add_argument("--target-alt", type=float, default=0.85)
+    parser.add_argument("--lead-north", type=float, default=0.25)
+    args = parser.parse_args()
+    if args.mode == "approach":
+        run_approach(max_t=args.max_t, dt=args.dt)
+    elif args.mode == "descend":
+        run_descend(target_alt=args.target_alt, lead_north_m=args.lead_north, dt=args.dt)
+    elif args.mode == "land":
+        run_land(dt=args.dt)

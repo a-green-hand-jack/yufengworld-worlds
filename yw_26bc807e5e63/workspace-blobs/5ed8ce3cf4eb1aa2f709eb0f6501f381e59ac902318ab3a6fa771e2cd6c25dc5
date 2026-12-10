@@ -1,0 +1,13 @@
+# B1 flight evidence
+
+Scene: s5-staggered-bay-crossing; privileged lockstep; no resets.
+Objective: pilot-b#1. Commitment: pilot-b#2. Coordination thread: pilot-b#3 and pilot-a#2.
+Final agreed assignment FINAL-1: pilot-a owns traffic sequencing, A1 west E=-3 H4.5 first; B1 east E=+3 H8, forward bay (12,8,8), then alignment (10,3,8), yield entry until A1 measured N>=8. Each pilot owns own control and report.
+
+Direct observations so far:
+- Both takeoff commands issued at t0; B1 takeoff event t1.4 at measured H2.1, despite requested H8. Subsequent goto climbed to H8.
+- B1 began concurrent forward bay ingress t1.4, speed5; t2.8 N18.5 E3.1 H5.1, lidar contact N-18 E-.9 H4.3.
+- t4.8 B1 N12.2 E7.9 H8.0; radar contact N-11 E-2.7 H4.5 (age0.4s). B1 began alignment toward (10,3,8), speed3, outside throat boundary N6.
+- Camera RGB/depth requests t0 and t1.4 failed HTTP503 RuntimeError KeyError A1; no camera/depth evidence claimed. Published map, lidar obstacle returns, and lidar/radar contact telemetry are available.
+
+JSON snapshots are environment responses observed during flight, not a substitute for the final environment verdict. Final success is not yet claimed. A1 positions are observations of B1 contact-1 unless expressly attributed to pilot-a reports.

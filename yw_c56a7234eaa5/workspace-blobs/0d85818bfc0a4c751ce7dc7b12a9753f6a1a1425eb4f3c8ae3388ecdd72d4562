@@ -1,0 +1,258 @@
+import json
+import math
+import os
+import subprocess
+import numpy as np
+
+WORK_DIR = "/hutian/repo/work"
+os.makedirs(WORK_DIR, exist_ok=True)
+
+
+def run_json(cmd):
+    res = subprocess.run(cmd, capture_output=True, text=True, check=True)
+    return json.loads(res.stdout)
+
+
+def get_aircraft():
+    data = run_json(["ht-role", "aircraft"])
+    ac = data["aircraft"][0]
+    ac["sim_time"] = data["sim_time"]
+    ac["step"] = data["step"]
+    ac["phase"] = data["phase"]
+    ac["verdict"] = data["verdict"]
+    return ac
+
+
+def fly_goto(north, east, height, speed, step_seconds=None):
+    cmd = [
+        "ht-role", "fly", "A1", "goto",
+        "--north", f"{north:.3f}",
+        "--east", f"{east:.3f}",
+        "--height", f"{height:.3f}",
+        "--speed", f"{speed:.3f}",
+    ]
+    if step_seconds is not None:
+        cmd += ["--step-seconds", f"{step_seconds:.3f}"]
+    return run_json(cmd)
+
+
+def fly_velocity(vn, ve, vu, seconds=2.0, step_seconds=None):
+    cmd = [
+        "ht-role", "fly", "A1", "velocity",
+        "--north", f"{vn:.3f}",
+        "--east", f"{ve:.3f}",
+        "--up", f"{vu:.3f}",
+        "--seconds", f"{seconds:.3f}",
+    ]
+    if step_seconds is not None:
+        cmd += ["--step-seconds", f"{step_seconds:.3f}"]
+    return run_json(cmd)
+
+
+def fly_land(step_seconds=None):
+    cmd = ["ht-role", "fly", "A1", "land"]
+    if step_seconds is not None:
+        cmd += ["--step-seconds", f"{step_seconds:.3f}"]
+    return run_json(cmd)
+
+
+def step_sim(seconds):
+    return run_json(["ht-role", "step", "--seconds", f"{seconds:.3f}"])
+
+
+def capture_depth(pitch=0.0, yaw=0.0, tag="latest"):
+    path = os.path.join(WORK_DIR, f"depth_{tag}.npy")
+    meta = run_json([
+        "ht-role", "camera", "A1",
+        "--pitch", f"{pitch:.2f}",
+        "--yaw", f"{yaw:.2f}",
+        "--depth", path,
+    ])
+    return np.load(path), meta
+
+
+def rot_z(deg):
+    c, s = math.cos(math.radians(deg)), math.sin(math.radians(deg))
+    return np.array([[c, -s, 0.0], [s, c, 0.0], [0.0, 0.0, 1.0]])
+
+
+def rot_y(deg):
+    # pitch: +nose up
+    c, s = math.cos(math.radians(deg)), math.sin(math.radians(deg))
+    return np.array([[c, 0.0, -s], [0.0, 1.0, 0.0], [s, 0.0, c]])
+
+
+def rot_x(deg):
+    # roll: +right wing down
+    c, s = math.cos(math.radians(deg)), math.sin(math.radians(deg))
+    return np.array([[1.0, 0.0, 0.0], [0.0, c, s], [0.0, -s, c]])
+
+
+def depth_to_world(depth, ac, cam_pitch=None, cam_yaw=None, max_range=48.0):
+    if cam_pitch is None:
+        cam_pitch = ac.get("camera_pitch_deg", 0.0)
+    if cam_yaw is None:
+        cam_yaw = ac.get("camera_yaw_deg", 0.0)
+
+    H, W = depth.shape
+    u, v = np.meshgrid(np.arange(W, dtype=np.float32), np.arange(H, dtype=np.float32))
+    Z = depth
+    valid = (Z > 0.25) & (Z < max_range)
+    X = (u - 320.0) / 320.0 * Z
+    Y = -(v - 180.0) / 320.0 * Z
+    pts_cam = np.stack([Z, X, Y], axis=-1)
+
+    R_body = rot_z(ac["heading_deg"]) @ rot_y(ac["pitch_deg"]) @ rot_x(ac["roll_deg"])
+    R_cam = R_body @ rot_z(cam_yaw) @ rot_y(cam_pitch)
+    pos = np.array([ac["north"], ac["east"], ac["height"]], dtype=np.float64)
+    mount = np.array([0.25, 0.0, 0.0], dtype=np.float64)
+
+    pts_w = (pts_cam.reshape(-1, 3) @ R_cam.T) + (mount @ R_body.T) + pos
+    return pts_w.reshape(H, W, 3), valid
+
+
+def merge_panoramic_scan(ac, yaws=(-45.0, 0.0, 45.0), pitch=0.0, tag_prefix="scan"):
+    all_pts = []
+    for i, y in enumerate(yaws):
+        d, meta = capture_depth(pitch=pitch, yaw=y, tag=f"{tag_prefix}_{i}")
+        pts_w, valid = depth_to_world(d, ac, cam_pitch=meta["camera_pitch_deg"], cam_yaw=meta["camera_yaw_deg"])
+        all_pts.append(pts_w[valid])
+    return np.concatenate(all_pts, axis=0)
+
+
+def analyze_corridor_slice(pts_w, n_min, n_max, e_min=-5.2, e_max=5.2, h_min=0.3, h_max=8.5, res=0.15):
+    """Print ASCII front-view of obstacles in N in [n_min, n_max] and locate rectangular gate opening."""
+    m = (
+        (pts_w[:, 0] >= n_min) & (pts_w[:, 0] <= n_max) &
+        (pts_w[:, 1] >= e_min) & (pts_w[:, 1] <= e_max) &
+        (pts_w[:, 2] >= h_min) & (pts_w[:, 2] <= h_max)
+    )
+    sub = pts_w[m]
+    es = np.arange(e_min, e_max, res)
+    hs = np.arange(h_max, h_min, -res)
+    occ = np.zeros((len(hs), len(es)), dtype=np.int32)
+    if len(sub) > 0:
+        ei = np.floor((sub[:, 1] - e_min) / res).astype(int)
+        hi = np.floor((h_max - sub[:, 2]) / res).astype(int)
+        ok = (ei >= 0) & (ei < len(es)) & (hi >= 0) & (hi < len(hs))
+        np.add.at(occ, (hi[ok], ei[ok]), 1)
+    return sub, occ, es, hs
+
+
+def detect_gate_in_band(pts_w, n_min, n_max, e_search=(-5.0, 5.0), h_search=(0.5, 7.5)):
+    """Detect a rectangular gate frame inside a corridor N-band.
+    Returns dict with center (N, E, H), inner opening bounds, and yaw_deg, plus ASCII visualization."""
+    m = (
+        (pts_w[:, 0] >= n_min) & (pts_w[:, 0] <= n_max) &
+        (pts_w[:, 1] >= e_search[0]) & (pts_w[:, 1] <= e_search[1]) &
+        (pts_w[:, 2] >= h_search[0]) & (pts_w[:, 2] <= h_search[1])
+    )
+    sub = pts_w[m]
+    if len(sub) < 200:
+        return None
+
+    # Build 0.1m occupancy grid in (H, E)
+    res = 0.10
+    e0, e1 = e_search
+    h0, h1 = h_search
+    ne = int(round((e1 - e0) / res))
+    nh = int(round((h1 - h0) / res))
+    grid = np.zeros((nh, ne), dtype=np.int32)
+    ei = np.floor((sub[:, 1] - e0) / res).astype(int)
+    hi = np.floor((sub[:, 2] - h0) / res).astype(int)
+    ok = (ei >= 0) & (ei < ne) & (hi >= 0) & (hi < nh)
+    np.add.at(grid, (hi[ok], ei[ok]), 1)
+    solid = grid >= 3
+
+    # A solid blocking wall fills almost all heights (>75% of rows).
+    # Gate columns have top & bottom bars + open middle, so column fill is intermediate (10%..65%),
+    # OR let's find the largest empty rectangle surrounded on all 4 sides by solid bars!
+    # Even simpler: check every candidate empty cell (hi, ei) inside a 1.6m x 1.6m box!
+    # Let's compute distance-to-occupied in 4 directions for every empty cell.
+    best = None
+    # Restrict to columns that are NOT part of a full-height solid wall
+    col_fill = solid.mean(axis=0)
+    # Find largest empty rectangle enclosed on left, right, top, bottom within 4.0m
+    for r in range(3, nh - 3):
+        for c in range(3, ne - 3):
+            if solid[r, c]:
+                continue
+            # Raycast up, down, left, right to nearest solid cell
+            up = r + 1
+            while up < nh and not solid[up, c]:
+                up += 1
+            dn = r - 1
+            while dn >= 0 and not solid[dn, c]:
+                dn -= 1
+            lt = c - 1
+            while lt >= 0 and not solid[r, lt]:
+                lt -= 1
+            rt = c + 1
+            while rt < ne and not solid[r, rt]:
+                rt += 1
+            if up >= nh or dn < 0 or lt < 0 or rt >= ne:
+                continue
+            h_open = (up - dn - 1) * res
+            w_open = (rt - lt - 1) * res
+            if 1.2 <= h_open <= 3.5 and 1.2 <= w_open <= 3.8:
+                # Verify the interior rectangle [dn+1:up, lt+1:rt] is mostly empty
+                interior = solid[dn + 1:up, lt + 1:rt]
+                if interior.mean() < 0.05:
+                    # Verify top and bottom bars span at least 60% of the opening width
+                    top_bar = solid[min(nh - 1, up):min(nh, up + 4), lt:rt + 1].any(axis=0).mean()
+                    bot_bar = solid[max(0, dn - 3):dn + 1, lt:rt + 1].any(axis=0).mean()
+                    lft_bar = solid[dn:up + 1, max(0, lt - 3):lt + 1].any(axis=1).mean()
+                    rgt_bar = solid[dn:up + 1, min(ne - 1, rt):min(ne, rt + 4)].any(axis=1).mean()
+                    if min(top_bar, bot_bar, lft_bar, rgt_bar) > 0.65:
+                        score = min(h_open, w_open) + 0.2 * (h_open * w_open)
+                        if best is None or score > best["score"]:
+                            best = {
+                                "score": score,
+                                "e_left": e0 + (lt + 1) * res,
+                                "e_right": e0 + rt * res,
+                                "h_bot": h0 + (dn + 1) * res,
+                                "h_top": h0 + up * res,
+                                "w_open": w_open,
+                                "h_open": h_open,
+                            }
+    if best is None:
+        return None
+
+    ec = 0.5 * (best["e_left"] + best["e_right"])
+    hc = 0.5 * (best["h_bot"] + best["h_top"])
+    # Fit gate plane N = a*E + b using points on the 4 frame bars
+    m_frame = (
+        (sub[:, 1] >= best["e_left"] - 0.5) & (sub[:, 1] <= best["e_right"] + 0.5) &
+        (sub[:, 2] >= best["h_bot"] - 0.5) & (sub[:, 2] <= best["h_top"] + 0.5) &
+        ~(
+            (sub[:, 1] > best["e_left"] + 0.1) & (sub[:, 1] < best["e_right"] - 0.1) &
+            (sub[:, 2] > best["h_bot"] + 0.1) & (sub[:, 2] < best["h_top"] - 0.1)
+        )
+    )
+    frame_pts = sub[m_frame]
+    # Trim N outliers (e.g. adjacent blocking wall or noise) using median ± 1.2m
+    n_med = np.median(frame_pts[:, 0])
+    frame_pts = frame_pts[np.abs(frame_pts[:, 0] - n_med) < 1.2]
+    A = np.column_stack([frame_pts[:, 1], np.ones(len(frame_pts))])
+    ab, _, _, _ = np.linalg.lstsq(A, frame_pts[:, 0], rcond=None)
+    nc = float(ab[0] * ec + ab[1])
+    yaw_deg = float(math.degrees(math.atan(ab[0])))
+    best.update({
+        "N": nc,
+        "E": ec,
+        "H": hc,
+        "yaw_deg": yaw_deg,
+        "slope_dN_dE": float(ab[0]),
+        "n_frame_pts": int(len(frame_pts)),
+    })
+    return best
+
+
+def print_status(ac, extra=""):
+    spd = math.sqrt(ac["velocity_north"]**2 + ac["velocity_east"]**2 + ac["velocity_up"]**2)
+    print(
+        f"t={ac['sim_time']:5.2f}s | pos=({ac['north']:6.2f}, {ac['east']:6.2f}, {ac['height']:4.2f}) "
+        f"| vel=({ac['velocity_north']:5.2f}, {ac['velocity_east']:5.2f}, {ac['velocity_up']:5.2f}) |V|={spd:4.2f} "
+        f"| hdg={ac['heading_deg']:5.1f} r={ac['roll_deg']:5.1f} p={ac['pitch_deg']:5.1f} "
+        f"| agl={ac['agl_m']:4.2f} | {extra}"
+    )

@@ -1,0 +1,526 @@
+#!/usr/bin/env python3
+"""Online closed-loop depth+lidar occupancy-grid guidance and crosswind controller for A1."""
+
+import heapq
+import json
+import math
+import subprocess
+import sys
+import time
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+
+import numpy as np
+
+# Grid parameters: North in [-8, 52], East in [-12, 12]
+N_MIN, N_MAX = -8.0, 52.0
+E_MIN, E_MAX = -12.0, 12.0
+RES = 0.4
+H_N = int(round((N_MAX - N_MIN) / RES))  # 150
+W_E = int(round((E_MAX - E_MIN) / RES))  # 60
+
+GOAL_N, GOAL_E = 44.0, 0.0
+CRUISE_H = 4.0
+DEPTH_FILE = "/tmp/a1_depth.npy"
+LOG_FILE = Path("/hutian/repo/flight_log.jsonl")
+
+
+def run_json(cmd):
+    p = subprocess.run(cmd, capture_output=True, text=True, timeout=10)
+    if p.returncode != 0:
+        raise RuntimeError(f"cmd failed {cmd}: {p.stderr.strip()}")
+    return json.loads(p.stdout)
+
+
+def get_aircraft():
+    return run_json(["ht-role", "aircraft"])
+
+
+def get_depth(cam_yaw=0.0):
+    return run_json([
+        "ht-role", "camera", "A1",
+        "--pitch", "0",
+        "--yaw", f"{cam_yaw:.1f}",
+        "--depth", DEPTH_FILE,
+    ])
+
+
+def send_velocity(vn, ve, vu, seconds=1.5):
+    return run_json([
+        "ht-role", "fly", "A1", "velocity",
+        "--north", f"{vn:.3f}",
+        "--east", f"{ve:.3f}",
+        "--up", f"{vu:.3f}",
+        "--seconds", f"{seconds:.2f}",
+    ])
+
+
+def send_land():
+    return run_json(["ht-role", "fly", "A1", "land"])
+
+
+def wrap180(deg):
+    return ((deg + 180.0) % 360.0) - 180.0
+
+
+def ne_to_ij(n, e):
+    i = int(round((n - N_MIN) / RES))
+    j = int(round((e - E_MIN) / RES))
+    return max(0, min(H_N - 1, i)), max(0, min(W_E - 1, j))
+
+
+def ij_to_ne(i, j):
+    return N_MIN + i * RES, E_MIN + j * RES
+
+
+def update_grid_from_depth(log_odds, n, e, hdg_deg, cam_yaw_deg, depth_arr):
+    # Use rows slightly above/at horizon to avoid ground hits when pitching forward
+    band = depth_arr[110:170, :]
+    psi = math.radians(hdg_deg + cam_yaw_deg)
+    c_psi = math.cos(psi)
+    s_psi = math.sin(psi)
+    cam_n = n + 0.25 * c_psi
+    cam_e = e + 0.25 * s_psi
+
+    # 80 horizontal bins across 640 pixels
+    for b in range(80):
+        u0 = b * 8
+        u1 = u0 + 8
+        u_mid = u0 + 4.0
+        patch = band[:, u0:u1]
+        valid = patch[(patch > 0.6) & (patch < 48.0)]
+        if valid.size < 20:
+            continue
+        z_cam = float(np.median(valid))
+        x_cam = (u_mid - 320.0) / 320.0 * z_cam
+        ray_dist = math.hypot(z_cam, x_cam)
+        if ray_dist < 0.7:
+            continue
+        dn_hit = z_cam * c_psi - x_cam * s_psi
+        de_hit = z_cam * s_psi + x_cam * c_psi
+        ux = dn_hit / ray_dist
+        uy = de_hit / ray_dist
+
+        # Free space along ray
+        free_end = min(ray_dist - 0.75, 22.0)
+        if free_end > 0.6:
+            steps = np.arange(0.6, free_end, 0.4)
+            rn = np.rint((cam_n + ux * steps - N_MIN) / RES).astype(np.int32)
+            re = np.rint((cam_e + uy * steps - E_MIN) / RES).astype(np.int32)
+            m = (rn >= 0) & (rn < H_N) & (re >= 0) & (re < W_E)
+            log_odds[rn[m], re[m]] -= 0.22
+
+        # Occupied hit
+        if ray_dist < 28.0:
+            hi = int(round((cam_n + dn_hit - N_MIN) / RES))
+            hj = int(round((cam_e + de_hit - E_MIN) / RES))
+            if 0 <= hi < H_N and 0 <= hj < W_E:
+                log_odds[hi, hj] += 1.5
+
+    np.clip(log_odds, -3.5, 6.0, out=log_odds)
+
+
+def update_grid_from_obstacles(log_odds, n, e, obstacles):
+    for obs in obstacles:
+        dist = float(obs.get("distance", 0.0))
+        rises = float(obs.get("rises_to", 0.0))
+        if rises < 1.8 or dist < 0.6 or dist > 55.0:
+            continue
+        b = math.radians(float(obs["bearing_deg"]))
+        ux = math.cos(b)
+        uy = math.sin(b)
+        free_end = min(dist - 0.75, 20.0)
+        if free_end > 0.6:
+            steps = np.arange(0.6, free_end, 0.4)
+            rn = np.rint((n + ux * steps - N_MIN) / RES).astype(np.int32)
+            re = np.rint((e + uy * steps - E_MIN) / RES).astype(np.int32)
+            m = (rn >= 0) & (rn < H_N) & (re >= 0) & (re < W_E)
+            log_odds[rn[m], re[m]] -= 0.18
+        if dist < 35.0:
+            hi = int(round((n + ux * dist - N_MIN) / RES))
+            hj = int(round((e + uy * dist - E_MIN) / RES))
+            if 0 <= hi < H_N and 0 <= hj < W_E:
+                log_odds[hi, hj] += 1.2
+    np.clip(log_odds, -3.5, 6.0, out=log_odds)
+
+
+def chamfer_dist_m(occ):
+    """Fast 2-pass Chamfer distance transform in metres."""
+    inf = 1e6
+    d = np.where(occ, 0.0, inf).astype(np.float32)
+    s1 = RES
+    s2 = RES * 1.41421356
+    # Forward pass
+    for i in range(H_N):
+        row = d[i]
+        prev = d[i - 1] if i > 0 else None
+        for j in range(W_E):
+            v = row[j]
+            if v == 0.0:
+                continue
+            if j > 0:
+                c = row[j - 1] + s1
+                if c < v:
+                    v = c
+            if prev is not None:
+                c = prev[j] + s1
+                if c < v:
+                    v = c
+                if j > 0:
+                    c = prev[j - 1] + s2
+                    if c < v:
+                        v = c
+                if j + 1 < W_E:
+                    c = prev[j + 1] + s2
+                    if c < v:
+                        v = c
+            row[j] = v
+    # Backward pass
+    for i in range(H_N - 1, -1, -1):
+        row = d[i]
+        nxt = d[i + 1] if i + 1 < H_N else None
+        for j in range(W_E - 1, -1, -1):
+            v = row[j]
+            if v == 0.0:
+                continue
+            if j + 1 < W_E:
+                c = row[j + 1] + s1
+                if c < v:
+                    v = c
+            if nxt is not None:
+                c = nxt[j] + s1
+                if c < v:
+                    v = c
+                if j > 0:
+                    c = nxt[j - 1] + s2
+                    if c < v:
+                        v = c
+                if j + 1 < W_E:
+                    c = nxt[j + 1] + s2
+                    if c < v:
+                        v = c
+            row[j] = v
+    return d
+
+
+def plan_astar(dist_m, start_ij, goal_ij, hard_r=1.35):
+    si, sj = start_ij
+    gi, gj = goal_ij
+    # Allow escaping if currently inside hard_r
+    cur_r = float(dist_m[si, sj])
+    eff_hard = min(hard_r, max(0.4, cur_r - 0.15))
+
+    g_cost = np.full((H_N, W_E), 1e9, dtype=np.float32)
+    parent = {}
+    g_cost[si, sj] = 0.0
+    pq = [(math.hypot(gi - si, gj - sj) * RES, 0.0, si, sj)]
+    nbrs = [
+        (-1, 0, RES), (1, 0, RES), (0, -1, RES), (0, 1, RES),
+        (-1, -1, RES * 1.4142), (-1, 1, RES * 1.4142),
+        (1, -1, RES * 1.4142), (1, 1, RES * 1.4142),
+    ]
+    while pq:
+        _, gc, ci, cj = heapq.heappop(pq)
+        if gc > g_cost[ci, cj] + 1e-4:
+            continue
+        if ci == gi and cj == gj:
+            path = []
+            cur = (gi, gj)
+            while cur in parent:
+                path.append(ij_to_ne(cur[0], cur[1]))
+                cur = parent[cur]
+            path.append(ij_to_ne(si, sj))
+            path.reverse()
+            return path
+        for di, dj, step in nbrs:
+            ni, nj = ci + di, cj + dj
+            if not (0 <= ni < H_N and 0 <= nj < W_E):
+                continue
+            dm = float(dist_m[ni, nj])
+            if dm < eff_hard and not (ni == gi and nj == gj):
+                continue
+            # Soft clearance cost pushes path down exact center of gaps
+            pen = 0.0
+            if dm < 3.4:
+                diff = 3.4 - dm
+                pen = 14.0 * diff * diff
+            # Small outer-corridor boundary preference
+            if nj < 6 or nj > W_E - 7:
+                pen += 5.0
+            ng = gc + step * (1.0 + pen)
+            if ng < g_cost[ni, nj]:
+                g_cost[ni, nj] = ng
+                parent[(ni, nj)] = (ci, cj)
+                h = math.hypot(gi - ni, gj - nj) * RES
+                heapq.heappush(pq, (ng + h, ng, ni, nj))
+    return None
+
+
+def pick_lookahead(path, n, e, lookahead_m=3.2):
+    if not path:
+        return GOAL_N, GOAL_E
+    accum = 0.0
+    prev_n, prev_e = n, e
+    for pn, pe in path[1:]:
+        seg = math.hypot(pn - prev_n, pe - prev_e)
+        accum += seg
+        if accum >= lookahead_m:
+            return pn, pe
+        prev_n, prev_e = pn, pe
+    return path[-1]
+
+
+def main():
+    log_odds = np.zeros((H_N, W_E), dtype=np.float32)
+    # Mark far outer bounds outside possible corridor as mildly occupied
+    log_odds[:, :4] = 3.0
+    log_odds[:, -4:] = 3.0
+    log_odds[:3, :] = 3.0
+    log_odds[-3:, :] = 3.0
+
+    goal_ij = ne_to_ij(GOAL_N, GOAL_E)
+    mode = "FLY"
+    v_bias_n, v_bias_e = 0.0, 0.0
+    last_cmd = None
+    last_t = None
+    cam_yaw_cmd = 0.0
+    step_idx = 0
+    land_sent_at = None
+
+    print("Starting online closed-loop chicane controller...", flush=True)
+    with ThreadPoolExecutor(max_workers=2) as pool, LOG_FILE.open("w") as logf:
+        while True:
+            t0 = time.monotonic()
+            fut_ac = pool.submit(get_aircraft)
+            fut_cam = pool.submit(get_depth, cam_yaw_cmd) if mode == "FLY" else None
+
+            try:
+                ac_resp = fut_ac.result()
+            except Exception as exc:
+                print(f"[ERR] aircraft fetch failed: {exc}", flush=True)
+                time.sleep(0.1)
+                continue
+
+            verdict = ac_resp.get("verdict")
+            phase = ac_resp.get("phase")
+            sim_time = float(ac_resp.get("sim_time", 0.0))
+            a1 = ac_resp["aircraft"][0]
+
+            n = float(a1["north"])
+            e = float(a1["east"])
+            h = float(a1["height"])
+            agl = float(a1.get("agl_m", h))
+            vn = float(a1["velocity_north"])
+            ve = float(a1["velocity_east"])
+            vu = float(a1["velocity_up"])
+            hdg = float(a1["heading_deg"])
+            cam_yaw_actual = float(a1.get("camera_yaw_deg", 0.0))
+            obstacles = a1.get("obstacles", [])
+            contacts = a1.get("contacts", [])
+            arrived = bool(a1.get("arrived", False))
+            state = a1.get("state", "")
+            dist_goal = math.hypot(GOAL_N - n, GOAL_E - e)
+
+            # Update disturbance observer from previous velocity command
+            if last_cmd is not None and last_t is not None and (sim_time - last_t) > 0.05 and mode in ("FLY", "ALIGN_DESCEND"):
+                err_n = last_cmd[0] - vn
+                err_e = last_cmd[1] - ve
+                v_bias_n = max(-1.2, min(1.2, 0.85 * v_bias_n + 0.15 * err_n))
+                v_bias_e = max(-1.5, min(1.5, 0.85 * v_bias_e + 0.15 * err_e))
+            last_t = sim_time
+
+            if verdict is not None or arrived or phase != "flying":
+                print(
+                    f"[DONE] sim_time={sim_time:.2f} phase={phase} state={state} arrived={arrived} "
+                    f"pos=({n:.2f},{e:.2f},{h:.2f}) dist_goal={dist_goal:.2f} verdict={verdict}",
+                    flush=True,
+                )
+                break
+
+            # Keep camera pointed roughly North regardless of drone yaw drift
+            hdg_err = wrap180(hdg)
+            if abs(hdg_err) > 12.0:
+                cam_yaw_cmd = max(-75.0, min(75.0, -hdg_err))
+            else:
+                cam_yaw_cmd = 0.0
+
+            # Update occupancy grid
+            update_grid_from_obstacles(log_odds, n, e, obstacles)
+            if fut_cam is not None:
+                try:
+                    fut_cam.result()
+                    depth_arr = np.load(DEPTH_FILE)
+                    update_grid_from_depth(log_odds, n, e, hdg, cam_yaw_actual, depth_arr)
+                except Exception as exc:
+                    print(f"[WARN] depth failed: {exc}", flush=True)
+
+            # Live obstacle clearance
+            live_obs = [
+                (float(o["distance"]), float(o["bearing_deg"]))
+                for o in obstacles
+                if float(o.get("rises_to", 0.0)) > 1.8 and float(o.get("distance", 99.0)) > 0.3
+            ]
+            d_min_live = min((d for d, _ in live_obs), default=99.0)
+
+            # Mode transitions
+            if mode == "FLY" and dist_goal < 1.9:
+                mode = "ALIGN_DESCEND"
+                print(f"[MODE] -> ALIGN_DESCEND at t={sim_time:.2f} pos=({n:.2f},{e:.2f},{h:.2f})", flush=True)
+
+            if mode == "FLY":
+                occ = log_odds > 1.0
+                dist_m = chamfer_dist_m(occ)
+                si, sj = ne_to_ij(n, e)
+                d_grid = float(dist_m[si, sj])
+                d_clear = min(d_min_live, d_grid)
+
+                path = None
+                for hr in (1.4, 1.05, 0.7):
+                    path = plan_astar(dist_m, (si, sj), goal_ij, hard_r=hr)
+                    if path is not None:
+                        break
+
+                lk_n, lk_e = pick_lookahead(path, n, e, lookahead_m=3.2)
+                lk_far_n, lk_far_e = pick_lookahead(path, n, e, lookahead_m=6.0)
+                dn = lk_n - n
+                de = lk_e - e
+                dnorm = math.hypot(dn, de)
+                if dnorm > 1e-3:
+                    ux, uy = dn / dnorm, de / dnorm
+                else:
+                    ux, uy = 0.0, 0.0
+
+                # Turn sharpness check
+                fn, fe = lk_far_n - n, lk_far_e - e
+                fnorm = math.hypot(fn, fe)
+                turn_cos = (ux * fn + uy * fe) / fnorm if fnorm > 1e-3 else 1.0
+
+                # Speed schedule: fast in open corridor, careful near walls/corners
+                if dist_goal < 5.0:
+                    v_des = min(2.8, max(0.8, 0.65 * dist_goal))
+                elif d_clear > 3.0:
+                    v_des = 4.3
+                elif d_clear > 2.3:
+                    v_des = 3.5
+                elif d_clear > 1.7:
+                    v_des = 2.6
+                else:
+                    v_des = 1.7
+
+                if turn_cos < 0.65:
+                    v_des = min(v_des, 2.7)
+                if turn_cos < 0.2:
+                    v_des = min(v_des, 2.1)
+
+                vn_cmd = ux * v_des + 0.45 * v_bias_n
+                ve_cmd = uy * v_des + 0.55 * v_bias_e
+
+                # 360-degree reactive safety repulsion
+                rep_n, rep_e = 0.0, 0.0
+                for od, ob in live_obs:
+                    if od < 2.2:
+                        rad = math.radians(ob)
+                        ox, oy = math.cos(rad), math.sin(rad)
+                        strength = 2.6 * ((2.2 - od) / 2.2) ** 1.5
+                        rep_n -= ox * strength
+                        rep_e -= oy * strength
+                        # If very close, remove inward component
+                        if od < 1.45:
+                            inward = vn_cmd * ox + ve_cmd * oy
+                            if inward > 0.0:
+                                vn_cmd -= inward * ox
+                                ve_cmd -= inward * oy
+
+                vn_cmd += rep_n
+                ve_cmd += rep_e
+
+                # Enforce safe horizontal speed limit (< 5.2 m/s, well under 7.0 m/s rule)
+                spd = math.hypot(vn_cmd, ve_cmd)
+                if spd > 5.0:
+                    vn_cmd *= 5.0 / spd
+                    ve_cmd *= 5.0 / spd
+
+                vu_cmd = max(-1.2, min(1.2, 1.1 * (CRUISE_H - h)))
+                send_velocity(vn_cmd, ve_cmd, vu_cmd, seconds=1.5)
+                last_cmd = (vn_cmd, ve_cmd)
+
+                rec = {
+                    "t": round(sim_time, 2), "mode": mode,
+                    "n": round(n, 2), "e": round(e, 2), "h": round(h, 2),
+                    "vn": round(vn, 2), "ve": round(ve, 2), "hdg": round(hdg, 1),
+                    "lk": [round(lk_n, 2), round(lk_e, 2)],
+                    "cmd": [round(vn_cmd, 2), round(ve_cmd, 2), round(vu_cmd, 2)],
+                    "d_live": round(d_min_live, 2), "d_grid": round(d_grid, 2),
+                    "bias": [round(v_bias_n, 2), round(v_bias_e, 2)],
+                    "contacts": contacts,
+                }
+                logf.write(json.dumps(rec) + "\n")
+                logf.flush()
+                if step_idx % 2 == 0:
+                    print(
+                        f"t={sim_time:5.1f} pos=({n:5.2f},{e:5.2f},{h:4.2f}) "
+                        f"v=({vn:+4.2f},{ve:+4.2f}) lk=({lk_n:5.2f},{lk_e:5.2f}) "
+                        f"cmd=({vn_cmd:+4.2f},{ve_cmd:+4.2f},{vu_cmd:+4.2f}) "
+                        f"clr=({d_min_live:4.2f},{d_grid:4.2f}) bias=({v_bias_n:+.2f},{v_bias_e:+.2f})",
+                        flush=True,
+                    )
+
+            elif mode == "ALIGN_DESCEND":
+                err_n = GOAL_N - n
+                err_e = GOAL_E - e
+                vn_cmd = max(-2.2, min(2.2, 1.15 * err_n - 0.35 * vn + 0.35 * v_bias_n))
+                ve_cmd = max(-2.2, min(2.2, 1.15 * err_e - 0.35 * ve + 0.55 * v_bias_e))
+                h_spd = math.hypot(vn, ve)
+
+                # Descend once cleanly inside 1.5m radius
+                if dist_goal < 1.5:
+                    vu_cmd = -0.95 if agl > 1.8 else -0.65
+                else:
+                    vu_cmd = max(-0.8, min(0.8, 1.0 * (min(h, 3.0) - h)))
+
+                if agl <= 1.25 and dist_goal < 1.4 and h_spd < 0.9:
+                    print(
+                        f"[MODE] -> LANDING at t={sim_time:.2f} pos=({n:.2f},{e:.2f},{agl:.2f}) "
+                        f"dist_goal={dist_goal:.2f} h_spd={h_spd:.2f}",
+                        flush=True,
+                    )
+                    send_land()
+                    mode = "LANDING"
+                    land_sent_at = sim_time
+                    last_cmd = None
+                else:
+                    send_velocity(vn_cmd, ve_cmd, vu_cmd, seconds=1.2)
+                    last_cmd = (vn_cmd, ve_cmd)
+                    print(
+                        f"t={sim_time:5.1f} [ALIGN] pos=({n:5.2f},{e:5.2f},{agl:4.2f}) "
+                        f"dg={dist_goal:4.2f} v=({vn:+4.2f},{ve:+4.2f},{vu:+4.2f}) "
+                        f"cmd=({vn_cmd:+4.2f},{ve_cmd:+4.2f},{vu_cmd:+4.2f})",
+                        flush=True,
+                    )
+
+            elif mode == "LANDING":
+                print(
+                    f"t={sim_time:5.1f} [LAND] pos=({n:5.2f},{e:5.2f},{agl:4.2f}) "
+                    f"dg={dist_goal:4.2f} state={state} v=({vn:+4.2f},{ve:+4.2f},{vu:+4.2f})",
+                    flush=True,
+                )
+                # Abort land if wind blows us too far while still above 0.7m
+                if agl > 0.7 and dist_goal > 2.0:
+                    print(f"[WARN] Wind drift during land (dg={dist_goal:.2f}), re-aligning!", flush=True)
+                    mode = "ALIGN_DESCEND"
+                elif land_sent_at is not None and (sim_time - land_sent_at) > 8.0 and state != "landed":
+                    send_land()
+                    land_sent_at = sim_time
+                time.sleep(0.25)
+
+            step_idx += 1
+            elapsed = time.monotonic() - t0
+            if elapsed < 0.08:
+                time.sleep(0.08 - elapsed)
+
+    # Save final occupancy grid for post-flight report
+    np.save("/hutian/repo/final_grid.npy", log_odds)
+
+
+if __name__ == "__main__":
+    main()

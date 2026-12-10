@@ -1,0 +1,53 @@
+#!/usr/bin/env python3
+"""A1 lockstep: depth wall/gap discovery and feedback velocity control.
+No obstacle truth is used by the controller. North-aligned corridor assumption.
+"""
+import json, math, subprocess, pathlib, time
+import numpy as np
+ROOT=pathlib.Path(__file__).resolve().parent
+LOG=ROOT/'telemetry.jsonl'
+def cli(*args):
+    p=subprocess.run(['ht-role',*map(str,args)],capture_output=True,text=True,check=True)
+    return json.loads(p.stdout)
+def state():return cli('aircraft')
+def rot(a,axis):
+    c,s=math.cos(math.radians(a)),math.sin(math.radians(a))
+    if axis=='z':return np.array([[c,-s,0],[s,c,0],[0,0,1]])
+    if axis=='y':return np.array([[c,0,s],[0,1,0],[-s,0,c]])
+    return np.array([[1,0,0],[0,c,-s],[0,s,c]])
+def cloud(d,a,yaw):
+    v,u=np.mgrid[65:245:4,0:640:3];z=d[v,u]
+    p=np.stack([z,(u-320)*z/320,-(v-180)*z/320],axis=-1).reshape(-1,3)
+    R=rot(a['heading_deg'],'z')@rot(-a['pitch_deg'],'y')@rot(-a['roll_deg'],'x')
+    cam=R@rot(yaw,'z')
+    p=p@cam.T+(R@np.array([.25,0,-.05]))+np.array([a['north'],a['east'],a['height']])
+    return p[(z.ravel()>.1)&(p[:,2]>.7)&(p[:,2]<6)]
+def scan(label):
+    s=state();a=s['aircraft'][0]; ps=[]
+    for yaw in [-60,0,60]:
+        path=ROOT/f'{label}_{yaw}'
+        cli('camera','A1','--pitch',0,'--yaw',yaw,'--output',str(path)+'.jpg','--depth',str(path)+'.npy')
+        ps.append(cloud(np.load(str(path)+'.npy'),a,yaw))
+    cli('camera','A1','--pitch',0,'--yaw',0)
+    p=np.concatenate(ps); np.save(ROOT/f'{label}_cloud.npy',p)
+    # Strong north planes; continuous side walls do not create histogram peaks.
+    p=p[(p[:,0]>a['north']+1.0)&(p[:,0]<47)&(abs(p[:,1])<8.7)]
+    hist,edges=np.histogram(p[:,0],np.arange(-10,60,.25))
+    candidates=[]
+    for j in np.argsort(hist)[::-1]:
+        n=(edges[j]+edges[j+1])/2
+        if hist[j]<90:break
+        if any(abs(n-w['north'])<1 for w in candidates):continue
+        sel=p[abs(p[:,0]-n)<.3]
+        lo,hi=np.quantile(sel[:,1],[.005,.995])
+        if hi-lo<2:continue
+        candidates.append({'north':round(float(np.median(sel[:,0])),2),'east_min':round(float(lo),2),'east_max':round(float(hi),2),'points':len(sel)})
+    candidates.sort(key=lambda w:w['north'])
+    record={'event':'depth_scan','time':s['sim_time'],'position':[a['north'],a['east'],a['height']],'walls':candidates}
+    with LOG.open('a') as f:f.write(json.dumps(record)+'\n')
+    print(json.dumps(record),flush=True)
+    return candidates
+
+def main():
+    scan('start')
+if __name__=='__main__':main()

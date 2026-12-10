@@ -1,0 +1,51 @@
+# A1 closed corridor flight
+
+`fly_closed_loop.py` flies A1 in the objective's privileged lockstep mode.
+The environment supplies the exact map and noise-free onboard measurements.
+The published map is used explicitly; this is not a claim of map-free SLAM.
+
+The planner derives corridor limits from the longitudinal sidewalls and chooses
+the wider opening of each interior pier. It uses the opening centre and approach
+and exit points, checks the complete piecewise-linear route at 201 samples per
+segment for at least 3.5 m map clearance, and commands 5 m altitude.
+
+The flight loop reads aircraft position and velocity, aims the front camera at
+the current target, captures RGB and metric Z-depth, and evaluates the centre
+of the depth image together with forward lidar sectors. The RGB is retained
+for visual inspection; the automated obstacle decisions use depth and lidar.
+A braking envelope limits cruise to at most 3 m/s. A one-second velocity
+projection checks map clearance before each 0.5-second lockstep advance.
+Contacts, excessive speed/height, insufficient valid depth, a blocked view,
+or predicted clearance below 2.5 m cause a hover and a recorded safety stop.
+The environment's 50 Hz onboard goto controller handles attitude stabilization;
+this program supplies the waypoint and safety supervision.
+
+Run stages with `ht-resource run local-compute --cpus 1 --memory 1024 --cwd
+/hutian/repo -- env HT_WORLD_ID="$HT_WORLD_ID" HT_ROLE=pilot-a HT_ROLE_CONTEXT="$HT_ROLE_CONTEXT"
+python3 -u fly_closed_loop.py --through N` (on one line).
+Progress is persisted between stages; N=2 clears the first pier, N=4 clears
+the second, N=5 reaches the landing location. Landing is a separate final command.
+Do not replay a completed flight without a new objective.
+
+## Evidence
+
+- `records/flight.json`: rules, aircraft, wind and disclosed map received before departure.
+- `records/initial.json`: aircraft on the ground at simulation time 0.
+- `records/route.json`: calculated waypoints.
+- `records/telemetry.jsonl`: state and sensor evidence used before each advance.
+- `records/steps.jsonl`: environment replies to lockstep advances.
+- `records/progress.json`: latest reached waypoint and its state.
+- `sensors/`: onboard RGB and metric depth captures, identified in telemetry.
+
+Direct observations before route execution: A1 started at (0,0), heading north;
+first camera images showed the first pier and its west opening. At 1.4 s the
+reported takeoff was complete at about 2.1 m despite the supplied height argument;
+a subsequent goto established 5 m altitude before horizontal travel. The map
+and noise-free settings are environment disclosures, not discoveries from images.
+Flight success must be taken from the final environment verdict, not inferred
+from intermediate waypoint progress.
+
+Numerical environment: Python 3, NumPy 2.4.6. Offline route sampling found
+4.5 m minimum planned centre-to-map clearance. Initial resource launches
+failed before aircraft access because the container lacked the flight world
+context; the job launch explicitly inherits the supplied world ID and role context.

@@ -1,0 +1,44 @@
+import subprocess,json,time,math,collections,os
+import numpy as np
+os.makedirs('/hutian/repo/records',exist_ok=True)
+log=open('/hutian/repo/records/flight.jsonl','a',buffering=1)
+def cli(*args):
+ p=subprocess.run(['ht-role',*map(str,args)],capture_output=True,text=True)
+ try:return json.loads(p.stdout)
+ except:return {'error':p.stderr,'output':p.stdout}
+def record(x): log.write(json.dumps(x)+'\n')
+hist=collections.deque(); lastprint=-100; mode='track'; landtime=0
+while True:
+ s=cli('aircraft'); record({'observation':s})
+ if s.get('verdict') or s.get('phase') not in ('flying',None):
+  print('HUTIAN_WAKE: Flight ended '+json.dumps(s),flush=True);break
+ if not s.get('aircraft'):break
+ a=s['aircraft'][0]; t=s['sim_time']; g=np.array(a['goal']); p=np.array([a['north'],a['east']]); v=np.array([a['velocity_north'],a['velocity_east']]); z=a['height']; ground=a.get('goal_ground_m',0.) or 0.
+ hist.append((t,g))
+ while len(hist)>2 and hist[0][0]<t-2.0:hist.popleft()
+ vg=np.zeros(2); acc=np.zeros(2)
+ if len(hist)>=3:
+  ts=np.array([h[0]-t for h in hist]); gs=np.array([h[1] for h in hist]); fit=np.polynomial.polynomial.polyfit(ts,gs,min(2,len(hist)-1)); vg=fit[1]; acc=2*fit[2] if len(fit)>2 else acc
+ vg=np.clip(vg,-6,6); acc=np.clip(acc,-4,4)
+ err=g-p; dist=np.linalg.norm(err); speed=np.linalg.norm(v); gs=np.linalg.norm(vg)
+ # Close range flight below one metre allows land during a low ground-speed window.
+ targetz=ground+(2.3 if dist>8 else 0.8)
+ cmd=vg+0.40*acc+0.85*err
+ norm=np.linalg.norm(cmd)
+ if norm>6.6:cmd*=6.6/norm
+ up=float(np.clip(1.1*(targetz-z),-0.65,1.1))
+ if mode=='track' and dist<1.15 and gs<1.55 and speed<2.1 and z-ground<1.3 and t>landtime+1:
+  r=cli('fly','A1','land'); mode='land';landtime=t
+ elif mode=='land':
+  if a.get('arrived'):
+   print('HUTIAN_WAKE: Arrived '+json.dumps(s),flush=True);break
+  if dist>1.85 and z-ground>0.35:
+   mode='track';r=cli('fly','A1','velocity','--north',cmd[0],'--east',cmd[1],'--up',max(0.2,up),'--seconds',1)
+  else:r={'holding_land':True}
+ else:
+  r=cli('fly','A1','velocity','--north',cmd[0],'--east',cmd[1],'--up',up,'--seconds',1)
+ record({'t':t,'mode':mode,'goal_velocity':vg.tolist(),'goal_acceleration':acc.tolist(),'error':err.tolist(),'target_velocity':cmd.tolist(),'up':up,'response':r})
+ if t-lastprint>1:
+  print(json.dumps({'t':t,'mode':mode,'p':p.tolist(),'z':z,'v':v.tolist(),'goal':g.tolist(),'gv':vg.tolist(),'d':round(dist,2),'response':r}),flush=True);lastprint=t
+ if t>94:break
+ time.sleep(0.04)

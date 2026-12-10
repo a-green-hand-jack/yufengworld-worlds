@@ -1,0 +1,112 @@
+import urllib.request
+import json
+import os
+import math
+
+TOKEN = os.environ['HT_RESOURCE_TOKEN']
+BASE = 'http://172.17.0.1:45387/r/airspace'
+
+def get_status():
+    req = urllib.request.Request(BASE + '/member/status', headers={'Authorization': 'Bearer ' + TOKEN})
+    with urllib.request.urlopen(req) as resp:
+        return json.load(resp)
+
+def send_command(body):
+    req = urllib.request.Request(BASE + '/member/command', 
+                                 data=json.dumps(body).encode(), 
+                                 headers={'Authorization': 'Bearer ' + TOKEN, 'Content-Type': 'application/json'})
+    with urllib.request.urlopen(req) as resp:
+        return json.load(resp)
+
+def step(seconds):
+    req = urllib.request.Request(BASE + '/member/step', 
+                                 data=json.dumps({'seconds': seconds}).encode(), 
+                                 headers={'Authorization': 'Bearer ' + TOKEN, 'Content-Type': 'application/json'})
+    with urllib.request.urlopen(req) as resp:
+        return json.load(resp)
+
+def main():
+    st = get_status()
+    a = st['aircraft'][0]
+    prev_goal = list(a['goal'])
+    prev_time = st['sim_time']
+    
+    # Low-pass filter for barge velocity
+    v_barge_n = 0.95
+    v_barge_e = -0.5
+    
+    alpha = 0.3
+    
+    print(f"Starting approach at t={prev_time:.2f}s, dist={a['distance_to_goal']:.2f}m")
+    
+    while True:
+        st = get_status()
+        a = st['aircraft'][0]
+        t = st['sim_time']
+        
+        if st.get('verdict'):
+            print("Verdict:", st['verdict'])
+            break
+        if t >= 25.0:
+            print("Reached t=25.0s, stopping.")
+            break
+            
+        goal_n, goal_e = a['goal']
+        dt = t - prev_time
+        if dt > 0.01:
+            raw_vn = (goal_n - prev_goal[0]) / dt
+            raw_ve = (goal_e - prev_goal[1]) / dt
+            v_barge_n = (1 - alpha) * v_barge_n + alpha * raw_vn
+            v_barge_e = (1 - alpha) * v_barge_e + alpha * raw_ve
+            prev_goal = [goal_n, goal_e]
+            prev_time = t
+            
+        dist = a['distance_to_goal']
+        
+        # Decide speed and lead based on distance
+        if dist > 10.0:
+            speed = 4.2
+            lead = 1.2
+            target_h = 4.0
+        elif dist > 4.0:
+            # decelerating
+            speed = 2.5 + (dist - 4.0) / 6.0 * (4.2 - 2.5)
+            lead = 0.8
+            target_h = 3.0
+        else:
+            # rendezvous / station-keeping
+            speed = max(1.5, math.hypot(v_barge_n, v_barge_e) + 0.5)
+            lead = 0.4
+            target_h = 2.0
+            
+        target_n = goal_n + v_barge_n * lead
+        target_e = goal_e + v_barge_e * lead
+        
+        cmd = {
+            'aircraft': 'A1',
+            'action': 'goto',
+            'north': target_n,
+            'east': target_e,
+            'height': target_h,
+            'speed': speed
+        }
+        send_command(cmd)
+        step_res = step(0.1)
+        
+        if step_res.get('events'):
+            print(f"t={t:.2f}s Events:", step_res['events'])
+            
+        if int(t * 10) % 10 == 0 or dist < 6.0:
+            st_now = get_status()
+            ac = st_now['aircraft'][0]
+            spd = math.sqrt(ac['velocity_north']**2 + ac['velocity_east']**2 + ac['velocity_up']**2)
+            print(f"t={st_now['sim_time']:.2f}s | Drone=({ac['north']:.2f}, {ac['east']:.2f}, {ac['height']:.2f}) | "
+                  f"Barge=({ac['goal'][0]:.2f}, {ac['goal'][1]:.2f}) | vb=({v_barge_n:.2f}, {v_barge_e:.2f}) | "
+                  f"dist={ac['distance_to_goal']:.2f}m | spd={spd:.2f}m/s | clr={ac['clearance_down_m']}")
+            
+        if dist < 2.5:
+            print("Reached close proximity (< 2.5m)!")
+            break
+
+if __name__ == '__main__':
+    main()

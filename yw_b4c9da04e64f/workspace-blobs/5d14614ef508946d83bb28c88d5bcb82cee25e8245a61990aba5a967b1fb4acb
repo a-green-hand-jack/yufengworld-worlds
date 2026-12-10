@@ -1,0 +1,43 @@
+import numpy as np, math
+
+def points(d, pitch_deg, cx=320.,cy=180.,fx=320.,fy=320.):
+    h,w=d.shape
+    u,v=np.meshgrid(np.arange(w),np.arange(h))
+    p=math.radians(pitch_deg); z=d
+    xb=z*math.cos(p)+z*(v-cy)/fy*math.sin(p)
+    yb=z*(u-cx)/fx
+    zb=z*math.sin(p)-z*(v-cy)/fy*math.cos(p)
+    return xb,yb,zb
+
+def fit_ground(xb,yb,zb):
+    # use points in lower image region: rows >= 210 -> forward 1.5..4.5m
+    m=(xb>1.0)&(xb<4.0)&(np.abs(yb)<2.5)&(zb<0.2)
+    if m.sum()<200:
+        m=(xb>1.0)&(xb<4.0)&(zb<0.5)
+    A=np.stack([xb[m],np.ones(m.sum())],1)
+    sol,*_=np.linalg.lstsq(A,zb[m],rcond=None)
+    resid=zb[m]-A@sol
+    return sol[0],sol[1],np.std(resid),m.sum()
+
+def analyze(d,pitch_deg,debug=False):
+    xb,yb,zb=points(d,pitch_deg)
+    a,b,sd,n=fit_ground(xb,yb,zb)
+    hgt=zb-(a*xb+b)
+    sel=(hgt>0.28)&(xb>1.2)&(xb<9.0)&(np.abs(yb)<6.0)&(hgt<6)
+    ox,oy=xb[sel],yb[sel]
+    bins=np.arange(-6,6.0001,0.25)
+    occ=np.zeros(len(bins)-1,bool)
+    idx=np.digitize(oy,bins)-1
+    good=(idx>=0)&(idx<len(occ))
+    occ[idx[good]]=True
+    free=~occ; iv=[]; i=0
+    while i<len(free):
+        if free[i]:
+            j=i
+            while j<len(free) and free[j]: j+=1
+            iv.append((bins[i],bins[j],bins[j]-bins[i]))
+            i=j
+        else: i+=1
+    iv.sort(key=lambda t:-t[2])
+    if debug: print('ground a,b,sd,n',round(a,3),round(b,2),round(sd,3),n,'obs',sel.sum())
+    return iv,(ox,oy)

@@ -1,0 +1,24 @@
+import json, sys
+import numpy as np
+key=sys.argv[1]
+d=np.load(f'records/depth-{key}.npy'); s=json.load(open(f'records/state-{key}.json'))['aircraft'][0]
+v,u=np.mgrid[:360,:640]; rays=np.stack(((u-320)/320,(v-180)/320,np.ones_like(u)),axis=-1)
+def plane(region):
+ y0,y1,x0,x1=region
+ rr=rays[y0:y1,x0:x1].reshape(-1,3); dd=d[y0:y1,x0:x1].ravel(); mask=dd>0
+ for _ in range(5):
+  a=np.linalg.lstsq(rr[mask],1/dd[mask],rcond=None)[0]
+  err=abs(1/dd-rr@a); mask=(dd>0)&(err<max(.0004,float(np.quantile(err[mask],.8))*1.5))
+ return a/np.linalg.norm(a),1/np.linalg.norm(a),a
+N,dn,an=plane((20,230,60,260))
+D,dh,ad=plane((325,355,80,380))
+E=np.cross(D,N); E/=np.linalg.norm(E); N=np.cross(E,D)
+pred=1/(rays@an)
+mask=(d>pred+1)&(u>200)&(u<430)&(v>30)&(v<240)
+pp=rays[mask]*pred[mask,None]
+coords=pp@np.array([N,E,-D]).T
+print('Nnormal,downnormal,front_distance,height',N,D,dn,dh)
+print('gate pixels',[int(u[mask].min()),int(u[mask].max()),int(v[mask].min()),int(v[mask].max())])
+print('opening local bounds',np.quantile(coords,[0,.01,.5,.99,1],axis=0))
+center=(np.quantile(coords,.01,axis=0)+np.quantile(coords,.99,axis=0))/2
+print('center world approx',center+np.array([s['north']+.25,s['east'],dh]))

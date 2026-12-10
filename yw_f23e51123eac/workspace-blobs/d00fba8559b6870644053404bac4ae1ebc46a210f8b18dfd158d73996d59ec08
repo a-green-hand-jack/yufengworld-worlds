@@ -1,0 +1,15 @@
+import os,json,urllib.request,subprocess,time,numpy as np
+URL=os.environ.get('AIRSPACE_URL') or subprocess.check_output(['ht-resource','url','airspace'],text=True).strip()
+opener=urllib.request.build_opener(urllib.request.ProxyHandler({}))
+def ask(path,body=None,raw=False):
+ r=urllib.request.Request(URL+path,data=None if body is None else json.dumps(body).encode(),headers={'Authorization':'Bearer '+os.environ['HT_RESOURCE_TOKEN'],'Content-Type':'application/json'})
+ with opener.open(r,timeout=5) as f:
+  b=f.read();return (b,dict(f.headers)) if raw else json.loads(b)
+def cmd(action,**kw):return ask('/member/command',dict(aircraft='A1',action=action,**kw))
+if __name__=='__main__':
+ ask('/member/gimbal',{'aircraft':'A1','pitch_deg':0,'yaw_deg':0})
+ time.sleep(1)
+ s=ask('/member/status');print(json.dumps(s),flush=True)
+ b,hd=ask('/member/camera/A1.depth',raw=True);np.save('/hutian/repo/ground-depth.npy',np.frombuffer(b,'<f4').reshape(360,640))
+ b,hd=ask('/member/camera/A1.jpg',raw=True);open('/hutian/repo/ground.jpg','wb').write(b)
+ print('headers',hd,flush=True)

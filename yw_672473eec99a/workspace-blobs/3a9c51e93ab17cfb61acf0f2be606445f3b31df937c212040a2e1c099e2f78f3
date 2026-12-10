@@ -1,0 +1,531 @@
+"""3D metric depth perception: corridor plane SLAM localization and yaw-tilted gate detection."""
+
+from __future__ import annotations
+
+from dataclasses import asdict, dataclass
+from typing import Any
+
+import numpy as np
+
+from .client import AirspaceClient
+
+CORRIDOR_HALF_WIDTH_M = 5.50
+MOUNT_FWD_M = 0.25
+MOUNT_RIGHT_M = 0.00
+MOUNT_UP_M = -0.05
+
+
+@dataclass
+class GateEstimate:
+    name: str
+    north: float
+    east: float
+    height: float
+    inner_width_east: float
+    inner_height: float
+    true_width: float
+    slope_dn_de: float
+    yaw_normal_deg: float
+    normal_ne: tuple[float, float]
+    e_left_inner: float
+    e_right_inner: float
+    h_bot_inner: float
+    h_top_inner: float
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+def camera_axes_in_ned_up(
+    heading_deg: float,
+    pitch_deg: float,
+    roll_deg: float,
+    cam_pitch_deg: float,
+    cam_yaw_deg: float,
+    gimbal_stabilized: bool = False,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Return (c_fwd, c_right, c_up, mount_offset) in world-aligned (North, East, Up)."""
+    hdg = np.radians(heading_deg)
+    b_fwd0 = np.array([np.cos(hdg), np.sin(hdg), 0.0], dtype=np.float64)
+    b_right0 = np.array([-np.sin(hdg), np.cos(hdg), 0.0], dtype=np.float64)
+    b_up0 = np.array([0.0, 0.0, 1.0], dtype=np.float64)
+
+    p = np.radians(pitch_deg)
+    r = np.radians(roll_deg)
+    b_fwd = np.cos(p) * b_fwd0 + np.sin(p) * b_up0
+    b_up_p = -np.sin(p) * b_fwd0 + np.cos(p) * b_up0
+    b_right = np.cos(r) * b_right0 - np.sin(r) * b_up_p
+    b_up = np.sin(r) * b_right0 + np.cos(r) * b_up_p
+
+    mount_offset = MOUNT_FWD_M * b_fwd + MOUNT_RIGHT_M * b_right + MOUNT_UP_M * b_up
+
+    base_fwd = b_fwd0 if gimbal_stabilized else b_fwd
+    base_right = b_right0 if gimbal_stabilized else b_right
+    base_up = b_up0 if gimbal_stabilized else b_up
+
+    cy = np.radians(cam_yaw_deg)
+    cp = np.radians(cam_pitch_deg)
+    g_fwd = np.cos(cy) * base_fwd + np.sin(cy) * base_right
+    g_right = -np.sin(cy) * base_fwd + np.cos(cy) * base_right
+    c_fwd = np.cos(cp) * g_fwd + np.sin(cp) * base_up
+    c_up = -np.sin(cp) * g_fwd + np.cos(cp) * base_up
+    c_right = g_right
+    return c_fwd, c_right, c_up, mount_offset
+
+
+def calibrate_camera_from_corridor(
+    depth: np.ndarray,
+    me: dict[str, Any],
+    cam_pitch_deg: float | None = None,
+    cam_yaw_deg: float | None = None,
+    stride: int = 2,
+    east_hint: float | None = None,
+    height_hint: float | None = None,
+) -> tuple[np.ndarray, float | None, float | None, dict[str, Any]]:
+    """
+    Self-calibrate camera->world rotation and true CG (east, height) from the corridor
+    floor (H=0) and side walls (E=+-5.50m), eliminating IMU attitude noise and INS drift.
+    """
+    H, W = depth.shape
+    Z = depth[::stride, ::stride]
+    ys = np.arange(0, H, stride, dtype=np.float64)[:, None]
+    xs = np.arange(0, W, stride, dtype=np.float64)[None, :]
+    m = (Z > 0.40) & (Z < 46.0)
+    if np.sum(m) < 200:
+        return np.zeros((0, 3), dtype=np.float64), None, None, {"calibrated": False}
+
+    zc = Z[m].astype(np.float64)
+    xc = ((xs - 320.0) / 320.0 * Z)[m].astype(np.float64)
+    yc = ((ys - 180.0) / 320.0 * Z)[m].astype(np.float64)
+    P_cam = np.stack([xc, yc, zc], axis=1)
+
+    cp = float(me.get("camera_pitch_deg", 0.0) if cam_pitch_deg is None else cam_pitch_deg)
+    cy = float(me.get("camera_yaw_deg", 0.0) if cam_yaw_deg is None else cam_yaw_deg)
+
+    c_fwd, c_right, c_up, _ = camera_axes_in_ned_up(
+        float(me.get("heading_deg", 0.0)),
+        float(me.get("pitch_deg", 0.0)),
+        float(me.get("roll_deg", 0.0)),
+        cp,
+        cy,
+        gimbal_stabilized=False,
+    )
+    M_seed = np.stack([c_right, -c_up, c_fwd], axis=1)
+    P_seed = P_cam @ M_seed.T
+
+    agl = me.get("agl_m")
+    h_ref = float(height_hint if height_hint is not None else (agl if agl is not None else me["height"]))
+    e_ref = float(east_hint if east_hint is not None else me["east"])
+
+    up_w_seed = P_seed[:, 2] + h_ref
+    e_w_seed = P_seed[:, 1] + e_ref
+
+    info: dict[str, Any] = {"floor_ok": False, "walls_ok": 0}
+
+    # 1. Floor plane fit (H_world = 0)
+    floor_m = (P_seed[:, 0] > 1.2) & (P_seed[:, 0] < 16.0) & (np.abs(e_w_seed) < 4.4) & (np.abs(up_w_seed) < 0.70)
+    u_vec_cam = M_seed[2, :].copy()
+    cam_height: float | None = None
+    if np.sum(floor_m) >= 120:
+        Pf = P_cam[floor_m]
+        if len(Pf) > 4000:
+            Pf = Pf[::2]
+        u_try = u_vec_cam.copy()
+        h_try = h_ref
+        for _ in range(4):
+            res = Pf @ u_try + h_try
+            inl = np.abs(res) < max(0.08, 2.0 * float(np.median(np.abs(res))))
+            if np.sum(inl) < 80:
+                break
+            Pfi = Pf[inl]
+            cen = Pfi.mean(axis=0)
+            _, _, vt = np.linalg.svd(Pfi - cen, full_matrices=False)
+            n = vt[-1]
+            if np.dot(n, M_seed[2, :]) < 0:
+                n = -n
+            n /= np.linalg.norm(n)
+            u_try = n
+            h_try = -float(np.median(Pfi @ u_try))
+        # Guard against bad fit (> 6 deg away from seed Up or > 0.7m jump)
+        ang_deg = float(np.degrees(np.arccos(np.clip(np.dot(u_try, M_seed[2, :]), -1.0, 1.0))))
+        if ang_deg < 6.5 and abs(h_try + 0.05 - h_ref) < 0.75:
+            u_vec_cam = u_try
+            cam_height = h_try
+            info["floor_ok"] = True
+            info["floor_tilt_corr_deg"] = round(ang_deg, 2)
+
+    h_for_walls = (cam_height if cam_height is not None else (h_ref - 0.05))
+    up_refined = P_cam @ u_vec_cam + h_for_walls
+
+    # 2. Left & right corridor wall plane fits (E_world = +-5.50m)
+    wall_cand = (P_seed[:, 0] > 1.5) & (P_seed[:, 0] < 24.0) & (up_refined > 0.65) & (up_refined < 7.8)
+    left_m = wall_cand & (np.abs(e_w_seed - (-CORRIDOR_HALF_WIDTH_M)) < 0.80)
+    right_m = wall_cand & (np.abs(e_w_seed - (+CORRIDOR_HALF_WIDTH_M)) < 0.80)
+
+    e_vec_cam = M_seed[1, :].copy()
+    e_vec_cam = e_vec_cam - np.dot(e_vec_cam, u_vec_cam) * u_vec_cam
+    e_vec_cam /= np.linalg.norm(e_vec_cam)
+
+    normals = []
+    valid_wall_masks = []
+    for side, wm, target_e in [("left", left_m, -CORRIDOR_HALF_WIDTH_M), ("right", right_m, +CORRIDOR_HALF_WIDTH_M)]:
+        if np.sum(wm) >= 120:
+            Pw = P_cam[wm]
+            if np.ptp(Pw[:, 2]) > 2.2:
+                Pws = Pw[::2] if len(Pw) > 4000 else Pw
+                n_cur = e_vec_cam.copy()
+                d_cur = -float(np.median(Pws @ n_cur))
+                inl_count = 0
+                med_res = 1.0
+                for _ in range(4):
+                    res = Pws @ n_cur + d_cur
+                    med_res = float(np.median(np.abs(res)))
+                    inl = np.abs(res) < max(0.07, 2.0 * med_res)
+                    inl_count = int(np.sum(inl))
+                    if inl_count < 70:
+                        break
+                    Pwi = Pws[inl]
+                    cen = Pwi.mean(axis=0)
+                    _, _, vt = np.linalg.svd(Pwi - cen, full_matrices=False)
+                    n = vt[-1]
+                    n = n - np.dot(n, u_vec_cam) * u_vec_cam
+                    if np.linalg.norm(n) < 1e-6:
+                        break
+                    n /= np.linalg.norm(n)
+                    if np.dot(n, M_seed[1, :]) < 0:
+                        n = -n
+                    n_cur = n
+                    d_cur = -float(np.median(Pwi @ n_cur))
+                ang_e = float(np.degrees(np.arccos(np.clip(np.dot(n_cur, e_vec_cam), -1.0, 1.0))))
+                if inl_count >= 70 and med_res < 0.08 and ang_e < 6.5:
+                    normals.append((n_cur, inl_count))
+                    valid_wall_masks.append((side, wm, target_e))
+
+    if normals:
+        w_sum = sum(w for _, w in normals)
+        e_try = sum(n * w for n, w in normals) / w_sum
+        e_try = e_try - np.dot(e_try, u_vec_cam) * u_vec_cam
+        e_try /= np.linalg.norm(e_try)
+        e_vec_cam = e_try
+        info["walls_ok"] = len(normals)
+
+    n_vec_cam = np.cross(u_vec_cam, e_vec_cam)
+    if np.dot(n_vec_cam, M_seed[0, :]) < 0:
+        n_vec_cam = -n_vec_cam
+    n_vec_cam /= np.linalg.norm(n_vec_cam)
+
+    R_cal = np.stack([n_vec_cam, e_vec_cam, u_vec_cam], axis=0)
+    P_rel_cam = P_cam @ R_cal.T
+
+    east_ests = []
+    for _, wm, target_e in valid_wall_masks:
+        de_wall = float(np.median(P_rel_cam[wm, 1]))
+        east_ests.append(target_e - de_wall)
+
+    c_fwd_world = R_cal @ np.array([0.0, 0.0, 1.0])
+    # Note: for yaw != 0, CG->cam offset is along body forward, not optical forward!
+    # Recover body forward in world by un-rotating gimbal (cp, cy):
+    cy_r = np.radians(cy)
+    cp_r = np.radians(cp)
+    # In cam basis (c_right, c_up, c_fwd) -> world columns [e_cam_r, u_cam_u, c_fwd_w]:
+    c_right_w = R_cal @ np.array([1.0, 0.0, 0.0])
+    c_up_w = R_cal @ np.array([0.0, -1.0, 0.0])
+    g_fwd_w = np.cos(cp_r) * c_fwd_world - np.sin(cp_r) * c_up_w
+    b_fwd_w = np.cos(cy_r) * g_fwd_w - np.sin(cy_r) * c_right_w
+    b_fwd_horiz = np.array([b_fwd_w[0], b_fwd_w[1], 0.0])
+    if np.linalg.norm(b_fwd_horiz) > 1e-6:
+        b_fwd_horiz /= np.linalg.norm(b_fwd_horiz)
+
+    cg_east: float | None = None
+    if east_ests:
+        cam_east = float(np.mean(east_ests))
+        cand_e = cam_east - MOUNT_FWD_M * b_fwd_horiz[1]
+        if abs(cand_e - e_ref) < 0.85:
+            cg_east = cand_e
+
+    cg_height: float | None = None
+    if cam_height is not None:
+        cg_height = cam_height - MOUNT_UP_M  # MOUNT_UP_M = -0.05 -> cg = cam + 0.05
+
+    info["true_body_heading_deg"] = round(float(np.degrees(np.arctan2(b_fwd_horiz[1], b_fwd_horiz[0]))), 2)
+
+    P_rel_cg = P_rel_cam + np.array([MOUNT_FWD_M * b_fwd_horiz[0], MOUNT_FWD_M * b_fwd_horiz[1], MOUNT_UP_M])[None, :]
+    return P_rel_cg, cg_east, cg_height, info
+
+
+class CorridorStateEstimator:
+    """Fuses noisy telemetry with drift-free corridor wall/floor/baffle 3D depth fixes."""
+
+    def __init__(self, bias_alpha: float = 0.25) -> None:
+        self.bias_alpha = bias_alpha
+        self.bias_north = 0.0
+        self.bias_east = 0.0
+        self.bias_height = 0.0
+        self.initialized = False
+
+    def update(
+        self,
+        me: dict[str, Any],
+        depth: np.ndarray | None = None,
+        stride: int = 2,
+        baffle_north_ref: tuple[float, float] | None = None,
+    ) -> tuple[np.ndarray, np.ndarray, dict[str, Any]]:
+        """
+        Return (pos_true_neu, P_rel_cg, info).
+        baffle_north_ref: optional (known_baffle_world_north, east_sign_or_center) for North drift fix.
+        """
+        n_obs = float(me["north"])
+        e_obs = float(me["east"])
+        h_obs = float(me["height"])
+
+        e_pred = e_obs - self.bias_east
+        h_pred = h_obs - self.bias_height
+        n_pred = n_obs - self.bias_north
+
+        P_rel_cg = np.zeros((0, 3), dtype=np.float64)
+        info: dict[str, Any] = {}
+
+        if depth is not None:
+            P_rel_cg, cg_east, cg_height, info = calibrate_camera_from_corridor(
+                depth, me, stride=stride, east_hint=e_pred, height_hint=h_pred
+            )
+            if cg_east is not None:
+                meas_be = e_obs - cg_east
+                self.bias_east = meas_be if not self.initialized else (
+                    (1.0 - self.bias_alpha) * self.bias_east + self.bias_alpha * meas_be
+                )
+                e_pred = cg_east
+            if cg_height is not None:
+                meas_bh = h_obs - cg_height
+                self.bias_height = meas_bh if not self.initialized else (
+                    (1.0 - self.bias_alpha) * self.bias_height + self.bias_alpha * meas_bh
+                )
+                h_pred = cg_height
+            elif me.get("agl_m") is not None:
+                # agl_m is direct downward altimeter
+                h_agl = float(me["agl_m"])
+                if abs(h_agl - h_pred) < 0.6:
+                    h_pred = 0.5 * h_pred + 0.5 * h_agl
+
+            if cg_east is not None or cg_height is not None:
+                self.initialized = True
+
+            # Optional North drift anchor against a known planar baffle or end wall
+            if baffle_north_ref is not None and len(P_rel_cg) > 200:
+                ref_n, ref_e = baffle_north_ref
+                exp_dn = ref_n - n_pred
+                if 2.0 < exp_dn < 22.0:
+                    w_pts = P_rel_cg[
+                        (np.abs(P_rel_cg[:, 0] - exp_dn) < 0.85)
+                        & (np.abs((P_rel_cg[:, 1] + e_pred) - ref_e) < 1.8)
+                        & ((P_rel_cg[:, 2] + h_pred) > 1.0)
+                        & ((P_rel_cg[:, 2] + h_pred) < 6.5)
+                    ]
+                    if len(w_pts) > 120 and np.std(w_pts[:, 0]) < 0.15:
+                        dn_meas = float(np.median(w_pts[:, 0]))
+                        n_fix = ref_n - dn_meas
+                        meas_bn = n_obs - n_fix
+                        self.bias_north = (1.0 - self.bias_alpha) * self.bias_north + self.bias_alpha * meas_bn
+                        n_pred = n_obs - self.bias_north
+                        info["north_fix"] = round(n_fix, 3)
+
+        info["bias_neu"] = [round(self.bias_north, 3), round(self.bias_east, 3), round(self.bias_height, 3)]
+        pos_true = np.array([n_pred, e_pred, h_pred], dtype=np.float64)
+        return pos_true, P_rel_cg, info
+
+
+def calibrated_panoramic_scan(
+    client: AirspaceClient,
+    estimator: CorridorStateEstimator,
+    aircraft: str = "A1",
+    yaws: tuple[float, ...] = (-25.0, 0.0, 25.0),
+    pitches: tuple[float, ...] = (0.0, 12.0),
+    stride: int = 1,
+) -> tuple[np.ndarray, np.ndarray, dict[str, Any]]:
+    """Capture multi-angle self-calibrated 3D scan at 0.0s lockstep simulation cost."""
+    st = client.status(aircraft)
+    me = st["me"]
+    # First capture center frame (pitch=0, yaw=0) to lock estimator state
+    client.set_gimbal(aircraft, pitch_deg=0.0, yaw_deg=0.0)
+    d0 = client.get_depth(aircraft)
+    pos_true, rel0, info = estimator.update(me, d0, stride=stride)
+
+    clouds = [rel0]
+    for p_deg in pitches:
+        for y_deg in yaws:
+            if abs(p_deg) < 1e-6 and abs(y_deg) < 1e-6:
+                continue
+            client.set_gimbal(aircraft, pitch_deg=p_deg, yaw_deg=y_deg)
+            d = client.get_depth(aircraft)
+            rel_k, _, _, _ = calibrate_camera_from_corridor(
+                d,
+                me,
+                cam_pitch_deg=p_deg,
+                cam_yaw_deg=y_deg,
+                stride=stride,
+                east_hint=float(pos_true[1]),
+                height_hint=float(pos_true[2]),
+            )
+            if len(rel_k) > 0:
+                clouds.append(rel_k)
+
+    client.set_gimbal(aircraft, pitch_deg=0.0, yaw_deg=0.0)
+    rel_all = np.concatenate(clouds, axis=0)
+    return pos_true, rel_all, info
+
+
+def detect_gate_in_window(
+    world_neu: np.ndarray,
+    n_min: float,
+    n_max: float,
+    name: str = "G",
+    min_cell_pts: int = 4,
+) -> GateEstimate:
+    """Detect a yaw-tilted rectangular gate frame & opening inside North in [n_min, n_max]."""
+    sub = world_neu[
+        (world_neu[:, 0] >= n_min)
+        & (world_neu[:, 0] <= n_max)
+        & (np.abs(world_neu[:, 1]) <= 4.95)
+        & (world_neu[:, 2] >= 0.25)
+        & (world_neu[:, 2] <= 8.50)
+    ]
+    if len(sub) < 300:
+        raise RuntimeError(f"Insufficient points ({len(sub)}) to detect gate {name} in [{n_min}, {n_max}]")
+
+    de = 0.125
+    dh = 0.125
+    e_edges = np.arange(-4.875, 4.875 + 1e-6, de)
+    h_edges = np.arange(0.25, 7.50 + 1e-6, dh)
+    ne = len(e_edges) - 1
+    nh = len(h_edges) - 1
+    h_centers = 0.5 * (h_edges[:-1] + h_edges[1:])
+
+    ei = np.clip(np.searchsorted(e_edges, sub[:, 1]) - 1, 0, ne - 1)
+    hi = np.clip(np.searchsorted(h_edges, sub[:, 2]) - 1, 0, nh - 1)
+
+    counts = np.zeros((nh, ne), dtype=np.int32)
+    np.add.at(counts, (hi, ei), 1)
+    occ = counts >= min_cell_pts
+
+    h_baffle_mask = (h_centers >= 0.5) & (h_centers <= 6.2)
+    col_fill = occ[h_baffle_mask, :].mean(axis=0)
+
+    occ_f = occ.astype(np.float64)
+    ps = np.zeros((nh + 1, ne + 1), dtype=np.float64)
+    ps[1:, 1:] = np.cumsum(np.cumsum(occ_f, axis=0), axis=1)
+
+    def rect_mean(r0: int, r1: int, c0: int, c1: int) -> float:
+        r0c = max(0, min(nh, r0))
+        r1c = max(0, min(nh, r1))
+        c0c = max(0, min(ne, c0))
+        c1c = max(0, min(ne, c1))
+        area = (r1c - r0c) * (c1c - c0c)
+        if area <= 0:
+            return 0.0
+        s = ps[r1c, c1c] - ps[r0c, c1c] - ps[r1c, c0c] + ps[r0c, c0c]
+        return float(s / area)
+
+    best_rect = None
+    best_score = -1.0
+    bar_thick = 3  # 0.375m
+
+    for c0 in range(2, ne - 10):
+        if col_fill[c0] > 0.72:
+            continue
+        for w_cols in range(9, 23):  # 1.125m .. 2.75m
+            c1 = c0 + w_cols
+            if c1 >= ne - 2:
+                break
+            if np.mean(col_fill[c0:c1]) > 0.55:
+                continue
+            for r0 in range(3, nh - 12):
+                for h_rows in range(9, 23):
+                    r1 = r0 + h_rows
+                    if r1 >= nh - 3:
+                        break
+                    inside = rect_mean(r0, r1, c0, c1)
+                    if inside > 0.08:
+                        continue
+                    top_bar = rect_mean(r1, r1 + bar_thick, c0, c1)
+                    bot_bar = rect_mean(r0 - bar_thick, r0, c0, c1)
+                    if top_bar < 0.48 or bot_bar < 0.48:
+                        continue
+                    left_post = rect_mean(r0, r1, c0 - bar_thick, c0)
+                    right_post = rect_mean(r0, r1, c1, c1 + bar_thick)
+                    if left_post < 0.32 or right_post < 0.32:
+                        continue
+                    above_top = rect_mean(r1 + bar_thick + 2, min(nh, r1 + bar_thick + 7), c0, c1)
+                    border_score = top_bar + bot_bar + 0.8 * (left_post + right_post)
+                    area_bonus = 0.025 * (w_cols * h_rows)
+                    score = border_score + area_bonus - 4.0 * inside - 1.0 * above_top
+                    if score > best_score:
+                        best_score = score
+                        best_rect = (r0, r1, c0, c1)
+
+    if best_rect is None:
+        raise RuntimeError(f"Could not find 4-bar rectangular gate opening for {name} in [{n_min}, {n_max}]")
+
+    r0, r1, c0, c1 = best_rect
+    e_left_inner = float(e_edges[c0])
+    e_right_inner = float(e_edges[c1])
+    h_bot_inner = float(h_edges[r0])
+    h_top_inner = float(h_edges[r1])
+
+    e_center = 0.5 * (e_left_inner + e_right_inner)
+    h_center = 0.5 * (h_bot_inner + h_top_inner)
+
+    top_pts = sub[
+        (sub[:, 1] >= e_left_inner - 0.15)
+        & (sub[:, 1] <= e_right_inner + 0.15)
+        & (sub[:, 2] >= h_top_inner)
+        & (sub[:, 2] <= h_top_inner + 0.55)
+    ]
+    bot_pts = sub[
+        (sub[:, 1] >= e_left_inner - 0.15)
+        & (sub[:, 1] <= e_right_inner + 0.15)
+        & (sub[:, 2] >= h_bot_inner - 0.55)
+        & (sub[:, 2] <= h_bot_inner)
+    ]
+    bar_pts = np.concatenate([top_pts, bot_pts], axis=0)
+    if len(bar_pts) < 30:
+        bar_pts = sub[
+            (sub[:, 1] >= e_left_inner - 0.4)
+            & (sub[:, 1] <= e_right_inner + 0.4)
+            & (sub[:, 2] >= h_bot_inner - 0.5)
+            & (sub[:, 2] <= h_top_inner + 0.5)
+        ]
+
+    x = bar_pts[:, 1] - e_center
+    y = bar_pts[:, 0]
+    slope, n_center = np.polyfit(x, y, 1)
+    for _ in range(4):
+        resid = y - (n_center + slope * x)
+        inliers = np.abs(resid) < max(0.18, 1.8 * float(np.median(np.abs(resid))))
+        if np.sum(inliers) >= 20:
+            slope, n_center = np.polyfit(x[inliers], y[inliers], 1)
+
+    slope = float(slope)
+    n_center = float(n_center)
+    norm_len = float(np.hypot(1.0, -slope))
+    nn = 1.0 / norm_len
+    ne_vec = -slope / norm_len
+    yaw_normal_deg = float(np.degrees(np.arctan2(ne_vec, nn)))
+    inner_w_east = e_right_inner - e_left_inner
+    true_width = float(inner_w_east * np.hypot(1.0, slope))
+
+    return GateEstimate(
+        name=name,
+        north=n_center,
+        east=e_center,
+        height=h_center,
+        inner_width_east=inner_w_east,
+        inner_height=h_top_inner - h_bot_inner,
+        true_width=true_width,
+        slope_dn_de=slope,
+        yaw_normal_deg=yaw_normal_deg,
+        normal_ne=(nn, ne_vec),
+        e_left_inner=e_left_inner,
+        e_right_inner=e_right_inner,
+        h_bot_inner=h_bot_inner,
+        h_top_inner=h_top_inner,
+    )

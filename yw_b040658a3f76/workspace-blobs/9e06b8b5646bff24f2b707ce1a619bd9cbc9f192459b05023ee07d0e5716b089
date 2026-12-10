@@ -1,0 +1,295 @@
+import argparse
+import json
+import math
+import os
+import subprocess
+import urllib.request
+
+import numpy as np
+
+
+AIRCRAFT = "A1"
+DT = 0.30
+HEIGHT = 3.5
+SPEED = 3.6
+
+
+class Airspace:
+    def __init__(self, record):
+        self.url = subprocess.check_output(["ht-resource", "url", "airspace"], text=True).strip()
+        self.token = os.environ["HT_RESOURCE_TOKEN"]
+        self.opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        self.record = record
+
+    def request(self, route, payload=None):
+        request = urllib.request.Request(
+            f"{self.url}/member/{route}",
+            data=None if payload is None else json.dumps(payload).encode(),
+            headers={"Authorization": f"Bearer {self.token}", "Content-Type": "application/json"},
+        )
+        with self.opener.open(request, timeout=30) as response:
+            if route.endswith(".depth"):
+                width = int(response.headers["X-Depth-Width"])
+                height = int(response.headers["X-Depth-Height"])
+                return np.frombuffer(response.read(), dtype="<f4").reshape(height, width)
+            return json.load(response)
+
+    def log(self, **entry):
+        print(json.dumps(entry, separators=(",", ":")), file=self.record, flush=True)
+
+    def status(self):
+        status = self.request("status")
+        return status, next(row for row in status["aircraft"] if row["aircraft"] == AIRCRAFT)
+
+    def fly(self, action, step=DT, **command):
+        result = self.request("command", {"aircraft": AIRCRAFT, "action": action, "step_seconds": step, **command})
+        if not result.get("accepted"):
+            raise RuntimeError(result)
+        if result.get("events") or result.get("phase") != "flying":
+            self.log(command=action, response=result)
+            print(json.dumps(result, ensure_ascii=False), flush=True)
+        return result
+
+
+def geometry(brief):
+    boxes = np.array([[wall["north"], wall["east"]] for wall in brief["obstacles"]], dtype=float)
+    sides = sorted((box for box in boxes if np.ptp(box[1]) > 25), key=lambda box: box[1, 0])
+    west, east = sides[0][1, 1], sides[1][1, 0]
+    first, second = sorted(
+        (box for box in boxes if west <= box[1, 0] and box[1, 1] <= east and np.ptp(box[1]) < east - west),
+        key=lambda box: box[0, 0],
+    )
+    middle = (first[0, 1] + second[0, 0]) / 2
+    first_center, second_center = (first[1, 1] + east) / 2, (second[1, 0] + west) / 2
+    aircraft = brief["your_aircraft"][AIRCRAFT]
+    route = np.array([
+        aircraft["start"], (first[0, 0] - 3.4, first_center), (middle, first_center),
+        (middle, second_center), (second[0, 1] + 3.5, second_center), aircraft["goal"],
+    ])
+    gates = {1: (first[0, 0], first[1, 1], east), 3: (second[0, 0], second[1, 0], west)}
+    return boxes, route, gates
+
+
+def rotation(heading, pitch, roll):
+    yaw, tilt, bank = np.radians([heading, pitch, roll])
+    yaw_cos, yaw_sin = np.cos(yaw), np.sin(yaw)
+    pitch_cos, pitch_sin = np.cos(tilt), np.sin(tilt)
+    roll_cos, roll_sin = np.cos(bank), np.sin(bank)
+    return np.array([
+        [yaw_cos * pitch_cos, yaw_cos * pitch_sin * roll_sin - yaw_sin * roll_cos,
+         yaw_cos * pitch_sin * roll_cos + yaw_sin * roll_sin],
+        [yaw_sin * pitch_cos, yaw_sin * pitch_sin * roll_sin + yaw_cos * roll_cos,
+         yaw_sin * pitch_sin * roll_cos - yaw_cos * roll_sin],
+        [-pitch_sin, pitch_cos * roll_sin, pitch_cos * roll_cos],
+    ])
+
+
+def depth_points(depth, aircraft, camera):
+    rows, columns = np.mgrid[2:depth.shape[0]:5, 2:depth.shape[1]:5]
+    distances = depth[rows, columns]
+    good = (distances > 0) & np.isfinite(distances)
+    intrinsic = camera["intrinsic_cv"]
+    rays = np.column_stack([
+        np.ones(np.count_nonzero(good)),
+        (columns[good] - intrinsic[0][2]) / intrinsic[0][0],
+        (rows[good] - intrinsic[1][2]) / intrinsic[1][1],
+    ])
+    body = rotation(aircraft["heading_deg"], aircraft["pitch_deg"], aircraft["roll_deg"])
+    gimbal = rotation(aircraft["camera_yaw_deg"], aircraft["camera_pitch_deg"], 0)
+    mount = np.array(camera["mount_xyz"]) * [1, 1, -1]
+    origin = np.array([aircraft["north"], aircraft["east"], -aircraft["height"]]) + body @ mount
+    return origin + (rays * distances[good, None]) @ (body @ gimbal).T
+
+
+def detect_tip(points, gate, height):
+    face, tip, outer = gate
+    sign = math.copysign(1, outer - tip)
+    nearby = points[abs(points[:, 2] + height) < 1.0]
+    side = nearby[(nearby[:, 0] > face + 0.20) & (nearby[:, 0] < face + 3.8)
+                  & (abs(nearby[:, 1] - tip) < 0.62)]
+    if len(side) >= 12 and np.ptp(side[:, 0]) > 0.55:
+        estimate = np.median(side[:, 1])
+        if np.median(abs(side[:, 1] - estimate)) < 0.21:
+            return float(estimate)
+    edge = nearby[(abs(nearby[:, 0] - face) < 0.55) & (abs(nearby[:, 1] - tip) < 1.35)]
+    if len(edge) < 8:
+        return None
+    estimate = sign * np.quantile(sign * edge[:, 1], 0.94)
+    return float(estimate) if abs(estimate - tip) < 0.75 else None
+
+
+def sector_distance(position, bearing, boxes):
+    angle = np.radians(bearing)
+    direction = np.array([np.cos(angle), np.sin(angle)])
+    best = math.inf
+    for box in boxes:
+        near, far = -math.inf, math.inf
+        for value, ray, (lower, upper) in zip(position, direction, box):
+            if abs(ray) < 1e-6:
+                if not lower <= value <= upper:
+                    break
+                continue
+            hits = sorted(((lower - value) / ray, (upper - value) / ray))
+            near, far = max(near, hits[0]), min(far, hits[1])
+        else:
+            if 0 <= near <= far:
+                best = min(best, near)
+    return best
+
+
+def wall_clearance(position, boxes):
+    offsets = position - np.clip(position, boxes[:, :, 0], boxes[:, :, 1])
+    distances = np.linalg.norm(offsets, axis=1)
+    index = np.argmin(distances)
+    return distances[index], offsets[index]
+
+
+def sensed_gap(points, sectors, position, height, command):
+    size = np.linalg.norm(command)
+    if size < 0.45:
+        return math.inf
+    look = command / size
+    relative = points[:, :2] - position
+    forward = relative @ look
+    lateral = relative @ np.array([-look[1], look[0]])
+    mask = (abs(points[:, 2] + height) < 0.72) & (abs(lateral) < 0.68) & (forward > 0.15)
+    gaps = [float(np.quantile(forward[mask], 0.06))] if np.count_nonzero(mask) >= 7 else []
+    for sector in sectors:
+        angle = np.radians(sector["bearing_deg"])
+        if look @ [np.cos(angle), np.sin(angle)] > 0.966:
+            gaps.append(sector["distance"])
+    return min(gaps, default=math.inf)
+
+
+def steer(air, route, boxes, gates, camera, leg):
+    origin, target = route[leg:leg + 2].copy()
+    direction = (target - origin) / np.linalg.norm(target - origin)
+    cross = np.array([-direction[1], direction[0]])
+    heading = np.degrees(np.arctan2(direction[1], direction[0]))
+    integral = np.zeros(2)
+    gate = gates.get(leg)
+    gate_confirmed = False
+    points = np.empty((0, 3))
+    for sample in range(85):
+        status, aircraft = air.status()
+        sim_time = status["sim_time"]
+        position = np.array([aircraft["north"], aircraft["east"]])
+        velocity = np.array([aircraft["velocity_north"], aircraft["velocity_east"]])
+        height = aircraft["height"]
+        speed = np.linalg.norm(velocity)
+        if status["phase"] != "flying" or aircraft["state"] != "flying":
+            raise RuntimeError(status)
+        if sim_time >= 47 or not 1.4 < height < 7.5 or speed > 6.6:
+            raise RuntimeError(f"outside cruise envelope: {status}")
+        sectors = aircraft["obstacles"]
+        visual_position = position.copy()
+        outer_measured = None
+        for sector in sectors:
+            bearing, measured = sector["bearing_deg"], sector["distance"]
+            if bearing not in (90, 270) or measured > 5.5:
+                continue
+            expected = sector_distance(position, bearing, boxes)
+            side = 1 if bearing == 90 else -1
+            if abs(expected - measured) < 0.85:
+                visual_position[1] += side * 0.20 * (expected - measured)
+                if gate and abs(position[1] + side * measured - gate[2]) < 0.85:
+                    outer_measured = position[1] + side * measured
+        tip_measured = None
+        if sample % 2 == 0:
+            if sample > 0:
+                points = depth_points(air.request(f"camera/{AIRCRAFT}.depth"), aircraft, camera)
+                if gate and position[0] < gate[0] - 0.65:
+                    tip_measured = detect_tip(points, gate, height)
+                    if tip_measured is not None and outer_measured is not None:
+                        target[1] = 0.70 * route[leg + 1, 1] + 0.15 * (tip_measured + outer_measured)
+                        gate_confirmed = True
+            camera_heading = heading
+            if gate and not gate_confirmed:
+                face, tip, _ = gate
+                camera_heading = np.degrees(np.arctan2(tip - position[1], face + 0.85 - position[0]))
+            yaw = float(np.clip((camera_heading - aircraft["heading_deg"] + 180) % 360 - 180, -90, 90))
+            air.request("gimbal", {"aircraft": AIRCRAFT, "pitch_deg": 0, "yaw_deg": yaw})
+        if gate and not gate_confirmed and sample >= 12:
+            raise RuntimeError(f"gate {leg} not confirmed before entry at {sim_time:.2f}s")
+        if np.linalg.norm(target - position) < (0.32 if leg == 4 else 0.38) and speed < 0.7:
+            print(f"leg {leg + 1}: t={sim_time:.2f}, position={position}, east aim={target[1]:.2f}", flush=True)
+            return
+
+        error = target - visual_position
+        along_error, cross_error = error @ direction, error @ cross
+        along_speed, cross_speed = velocity @ direction, velocity @ cross
+        integrate = cross * cross_error + (direction * along_error if abs(along_error) < 1.2 else 0)
+        integral = np.clip(0.985 * integral + 0.27 * DT * np.clip(integrate, -0.9, 0.9), -0.52, 0.52)
+        cap = float(np.clip(0.75 * (gate[0] - 1.5 - position[0]), 0, 1.05)) if gate and not gate_confirmed else SPEED
+        along = np.clip(1.48 * along_error - 0.16 * along_speed, -1.15, cap)
+        lateral = np.clip(1.65 * cross_error - 0.23 * cross_speed, -1.4, 1.4)
+        command = direction * along + cross * lateral + integral
+        command *= min(1.0, SPEED / max(0.01, np.linalg.norm(command)))
+        clearance, _ = wall_clearance(position, boxes)
+        predicted, normal = wall_clearance(position + 0.62 * velocity, boxes)
+        gap = sensed_gap(points, sectors, position, height, command)
+        if gap < 0.9 + speed**2 / 8.0 or aircraft["contacts"]:
+            command = np.zeros(2)
+        if predicted < 1.25 and np.linalg.norm(normal) > 0:
+            away = normal / np.linalg.norm(normal)
+            command += away * (0.9 - min(command @ away, 0))
+        up = float(np.clip(1.5 * (HEIGHT - height) - 0.21 * aircraft["velocity_up"], -0.85, 0.95))
+        air.log(leg=leg + 1, sim_time=sim_time, step=status["step"], position=[*position, height],
+                velocity=[*velocity, aircraft["velocity_up"]], clearance=round(float(clearance), 3),
+                predicted_clearance=round(float(predicted), 3), gate_depth=tip_measured, gate_lidar=outer_measured,
+                sensed_gap=round(gap, 3) if np.isfinite(gap) else None,
+                contacts=aircraft["contacts"], integral=integral.tolist(), command=[*command, up])
+        air.fly("velocity", north=float(command[0]), east=float(command[1]), up=up, seconds=1.2)
+    raise RuntimeError(f"leg {leg + 1} did not converge")
+
+
+def land(air):
+    status, aircraft = air.status()
+    speed = math.hypot(aircraft["velocity_north"], aircraft["velocity_east"])
+    if aircraft["distance_to_goal"] > 0.65 or speed > 0.7 or aircraft["agl_m"] < 1.0:
+        raise RuntimeError(f"not stabilized at landing target: {aircraft}")
+    air.log(pre_landing=status)
+    result = air.fly("land", step=1.20)
+    for _ in range(10):
+        if result.get("phase") != "flying":
+            break
+        status, aircraft = air.status()
+        air.log(landing=status)
+        if status.get("phase") != "flying":
+            return
+        print(f"landing t={status['sim_time']}, agl={aircraft['agl_m']}, goal error={aircraft['distance_to_goal']}", flush=True)
+        result = air.request("step", {"seconds": 0.60})
+        air.log(landing_step=result)
+        if result.get("events") or result.get("phase") != "flying":
+            print(json.dumps(result, ensure_ascii=False), flush=True)
+    status, _ = air.status()
+    air.log(final=status)
+    print(json.dumps(status, ensure_ascii=False), flush=True)
+    if status.get("phase") == "flying":
+        raise RuntimeError("landing did not end the flight")
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--first-leg", type=int, choices=range(1, 6), default=1)
+    parser.add_argument("--last-leg", type=int, choices=range(1, 6), default=5)
+    parser.add_argument("--record", default="flight-record.jsonl")
+    parser.add_argument("--land", action="store_true")
+    args = parser.parse_args()
+    with open(args.record, "a", encoding="utf-8") as record:
+        air = Airspace(record)
+        if args.land:
+            land(air)
+            return
+        brief = air.request("brief")
+        if brief["clock"] != "lockstep" or brief["scene"] != "s1-shear-step-dogleg":
+            raise RuntimeError("unsupported airspace")
+        boxes, route, gates = geometry(brief)
+        camera = brief["your_aircraft"][AIRCRAFT]["sensors"]["camera"]
+        air.log(route=route.tolist(), legs=[args.first_leg, args.last_leg])
+        for leg in range(args.first_leg - 1, args.last_leg):
+            steer(air, route, boxes, gates, camera, leg)
+
+
+if __name__ == "__main__":
+    main()

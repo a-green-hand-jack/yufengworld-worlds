@@ -1,0 +1,13 @@
+# Tower coordination log
+
+Objective: tower#1. Radio and self-assigned commitment: tower#2. Pilot-b request: tower#3.
+
+Tower owns global radar surveillance and traffic order; pilots own all aircraft control. The flight API reports continuous clock, 66.0 s deadline, height ceiling 11.5 m, speed ceiling 8.5 m/s, no reset, tower radar station at [0,0,24] with 160 m range.
+
+Direct observations: `ht-role tracks` at sim_time 9.8 and 28.3 both reported phase flying, station tower empty, verdict null. No track or obstacle coordinates were supplied. Raw /member/radar and /member/sensors returned 404.
+
+Orders on tower#3 and tower#2: concurrent departure and approach; A2 low layer 4 m to find and enter the side bay first; A1 high layer 7 m to approach south entry, enter the dogleg only after A2 stable in bay; release A2 for reverse transit only after A1 clears the opposite exit with separation. Suggested straight speed 4 m/s, blind corners 2 m/s, all navigation dependent on actual sensed free space. No invented dogleg or bay coordinates.
+
+Pilot reports (not direct tower observations): A1 started at N-24,E0, goal N24,E0; A2 starts N24,E0, goal N-24,E0. A1 camera failed HTTP503 RuntimeError KeyError A2; A2 camera failed KeyError A1. Both report takeoff command completing around H2.2 despite higher setpoints. A1 advanced toward south hold N-16,E0,H7 and A2 toward north hold N15,E0,H4. Both reported forward rock wall about 13 m from the initial pads.
+
+Flight ongoing. No success or verdict claimed.

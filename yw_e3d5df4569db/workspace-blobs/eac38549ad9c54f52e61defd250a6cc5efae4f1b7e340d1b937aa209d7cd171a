@@ -1,0 +1,163 @@
+#!/usr/bin/env python3
+"""Closed-loop pursuit and landing of A1 on the moving deck (lockstep clock).
+
+Run in stages: every call resumes from flight/state.pkl, flies until --until
+(sim seconds) and appends every control cycle to flight/log.jsonl.
+"""
+import argparse, json, math, os, pickle, subprocess, sys, urllib.request
+import numpy as np
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+STATE = os.path.join(HERE, 'state.pkl')
+LOG = os.path.join(HERE, 'log.jsonl')
+URL = subprocess.check_output(['ht-resource', 'url', 'airspace']).decode().strip()
+TOKEN = os.environ.get('HT_RESOURCE_TOKEN', '')
+OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+NAME = 'A1'
+
+
+def ask(path, body=None):
+    req = urllib.request.Request(URL + path, data=None if body is None else json.dumps(body).encode(),
+                                 headers={'Authorization': 'Bearer ' + TOKEN, 'Content-Type': 'application/json'})
+    try:
+        with OPENER.open(req, timeout=60) as ans:
+            return json.loads(ans.read())
+    except urllib.error.HTTPError as err:
+        return {'http_error': err.code, 'said': err.read().decode('utf-8', 'replace')}
+
+
+def status():
+    found = ask('/member/status')
+    return found, [a for a in found['aircraft'] if a['aircraft'] == NAME][0]
+
+
+def fit_axis(t, p, omegas):
+    """p(t) ~ a + b t + c sin(wt) + d cos(wt); the best w on the grid."""
+    best = None
+    for w in omegas:
+        A = np.stack([np.ones_like(t), t, np.sin(w * t), np.cos(w * t)], axis=1)
+        coef, *_ = np.linalg.lstsq(A, p, rcond=None)
+        res = float(np.sqrt(np.mean((A @ coef - p) ** 2)))
+        if best is None or res < best[0]:
+            best = (res, w, coef)
+    return best
+
+
+def model_eval(m, t):
+    """position, velocity, acceleration of one axis of the fitted model at t."""
+    _, w, (a, b, c, d) = m
+    s, k = math.sin(w * t), math.cos(w * t)
+    return a + b * t + c * s + d * k, b + w * (c * k - d * s), -w * w * (c * s + d * k)
+
+
+def local_est(hist, window):
+    """Quadratic fit of the last `window` seconds of deck positions: p, v, a now."""
+    t_now = hist[-1][0]
+    rows = [h for h in hist if h[0] >= t_now - window - 1e-9]
+    if len(rows) < 3:
+        return np.array(hist[-1][1:3]), np.zeros(2), np.zeros(2)
+    t = np.array([r[0] for r in rows]) - t_now
+    deg = 2 if len(rows) >= 5 else 1
+    out = []
+    for k in (1, 2):
+        c = np.polyfit(t, np.array([r[k] for r in rows]), deg)
+        out.append((c[-1], c[-2], 2 * c[-3] if deg == 2 else 0.0))
+    return (np.array([out[0][0], out[1][0]]), np.array([out[0][1], out[1][1]]),
+            np.array([out[0][2], out[1][2]]))
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument('--until', type=float, required=True)
+    ap.add_argument('--dt', type=float, default=0.1)
+    ap.add_argument('--set', nargs='*', default=[], help='KEY=VALUE controller parameters')
+    args = ap.parse_args()
+
+    if os.path.exists(STATE):
+        st = pickle.load(open(STATE, 'rb'))
+    else:
+        st = {'hist': [], 'integ': np.zeros(2), 'phase': 'pursue', 'model': None, 'lock_since': None,
+              'P': {'kp': 1.0, 'ki': 0.4, 'tau': 0.3, 'vmax': 6.0, 'h_cruise': 2.5, 'h_low': 1.0,
+                    'near': 2.5, 'win': 0.6, 'imax': 3.0, 'kz': 1.5, 't_land': 1e9, 'vz_land': -0.6,
+                    'land_agl': 0.55, 'use_model': 0, 'lead': 0.0, 'final': 'land'}}
+    P = st['P']
+    for item in args.set:
+        key, value = item.split('=')
+        P[key] = value if key == 'final' else float(value)
+
+    log = open(LOG, 'a')
+    while True:
+        world, ac = status()
+        t = world['sim_time']
+        if world.get('verdict') or world.get('phase') != 'flying':
+            print('END', json.dumps({k: world.get(k) for k in ('phase', 'verdict', 'sim_time')}))
+            log.write(json.dumps({'t': t, 'end': world.get('verdict'), 'phase': world.get('phase'), 'ac': ac}) + '\n')
+            break
+        if t >= args.until - 1e-6 or ac['state'] == 'landed' and st['phase'] == 'landing':
+            break
+        pos = np.array([ac['north'], ac['east']])
+        vel = np.array([ac['velocity_north'], ac['velocity_east']])
+        goal = np.array(ac['goal'], dtype=float)
+        if not st['hist'] or t > st['hist'][-1][0] + 1e-9:
+            st['hist'].append((t, goal[0], goal[1]))
+        gp, gv, ga = local_est(st['hist'], P['win'])
+        gp = goal
+        if P['use_model'] and st['model']:
+            mn, me = st['model']
+            pn, vn, an = model_eval(mn, t)
+            pe, ve, ae = model_eval(me, t)
+            gv, ga = np.array([vn, ve]), np.array([an, ae])
+        tau = P['tau']
+        target = gp + gv * P['lead']
+        err = target - pos
+        dist = float(np.linalg.norm(goal - pos))
+        ff = gv + ga * tau
+        if dist < P['near']:
+            st['integ'] = np.clip(st['integ'] + P['ki'] * err * args.dt, -P['imax'], P['imax'])
+        cmd = ff + P['kp'] * err + st['integ']
+        speed = float(np.linalg.norm(cmd))
+        if speed > P['vmax']:
+            cmd *= P['vmax'] / speed
+        h = ac['height']
+        row = {'t': t, 'phase': st['phase'], 'pos': pos.tolist(), 'h': h, 'agl': ac['agl_m'],
+               'vel': vel.tolist(), 'vu': ac['velocity_up'], 'goal': goal.tolist(), 'gv': gv.tolist(),
+               'ga': ga.tolist(), 'dist': dist, 'integ': st['integ'].tolist(), 'state': ac['state'],
+               'roll': ac['roll_deg'], 'pitch': ac['pitch_deg'], 'cd': ac.get('clearance_down_m'),
+               'ggm': ac.get('goal_ground_m')}
+        if st['phase'] == 'pursue' and t >= P['t_land'] and dist < 1.0:
+            st['phase'] = 'descend'
+        if st['phase'] == 'landing':
+            body = None
+        elif st['phase'] == 'descend' and ac['agl_m'] <= P['land_agl'] and P['final'] == 'land':
+            st['phase'] = 'landing'
+            body = {'aircraft': NAME, 'action': 'land'}
+        else:
+            if st['phase'] == 'descend':
+                vz = P['vz_land']
+            else:
+                h_ref = P['h_low'] if dist < P['near'] else P['h_cruise']
+                vz = float(np.clip(P['kz'] * (h_ref - h), -1.5, 2.0))
+            body = {'aircraft': NAME, 'action': 'velocity', 'north': float(cmd[0]), 'east': float(cmd[1]),
+                    'up': vz, 'seconds': 1.0}
+            row['cmd'] = [float(cmd[0]), float(cmd[1]), vz]
+        if body is None:
+            answer = ask('/member/step', {'seconds': args.dt})
+        else:
+            body['step_seconds'] = args.dt
+            answer = ask('/member/command', body)
+        if 'http_error' in answer or len(st['hist']) <= 2:
+            print('ANSWER', json.dumps(answer)[:1500])
+        if 'http_error' in answer:
+            break
+        log.write(json.dumps(row) + '\n')
+    log.close()
+    pickle.dump(st, open(STATE, 'wb'))
+    world, ac = status()
+    print(json.dumps({'t': world['sim_time'], 'phase': st['phase'], 'state': ac['state'],
+                      'pos': [ac['north'], ac['east'], ac['height']], 'agl': ac['agl_m'],
+                      'vel': [ac['velocity_north'], ac['velocity_east'], ac['velocity_up']], 'goal': ac['goal'],
+                      'dist': ac['distance_to_goal'], 'command': ac.get('command'), 'verdict': world.get('verdict')}))
+
+
+if __name__ == '__main__':
+    main()

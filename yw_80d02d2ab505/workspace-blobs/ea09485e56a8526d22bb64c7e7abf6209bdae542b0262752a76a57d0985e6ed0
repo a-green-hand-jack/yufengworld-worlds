@@ -1,0 +1,17 @@
+import json, subprocess, time
+LOG = '/hutian/repo/ctl/track.jsonl'
+def sh(*a):
+    r = subprocess.run(['ht-role', *a], capture_output=True, text=True)
+    if r.returncode: print('ERR', a, r.stdout[-300:], r.stderr[-300:])
+    return r.stdout
+def state():
+    d = json.loads(sh('aircraft'))
+    a = d['aircraft'][0]
+    rec = dict(t=d['sim_time'], n=a['north'], e=a['east'], h=a['height'], agl=a['agl_m'],
+               vn=a['velocity_north'], ve=a['velocity_east'], vu=a['velocity_up'],
+               gn=a['goal'][0], ge=a['goal'][1], st=a['state'], arr=a['arrived'],
+               gg=a.get('goal_ground_m'), phase=d['phase'], verdict=d['verdict'])
+    with open(LOG, 'a') as f: f.write(json.dumps(rec) + '\n')
+    return rec, d
+def fly(*a): return sh('fly', 'A1', *[str(x) for x in a])
+def step(s): return sh('step', '--seconds', str(s))

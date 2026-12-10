@@ -1,0 +1,33 @@
+"""Finite-horizon outer loop. Targets are approved from on-board point clouds only."""
+from flight_io import *
+import sys
+nt,et,ht=map(float,sys.argv[1:4]); max_s=float(sys.argv[4]) if len(sys.argv)>4 else 8
+vmax=float(sys.argv[5]) if len(sys.argv)>5 else 4.0
+s=status(); t0=s['sim_time']; filt=None; integ=np.zeros(3); last_capture=-9
+log=open(LOG/'control.jsonl','a',buffering=1)
+while s['phase']=='flying' and s['sim_time']-t0<max_s:
+ a=s['aircraft'][0]; t=s['sim_time']; pos=np.array([a['north'],a['east'],a['height']]); vel=np.array([a['velocity_north'],a['velocity_east'],a['velocity_up']])
+ # Downward range/AGL protect height from persistent position offset.
+ down=[x for x in [a.get('agl_m'),a.get('clearance_down_m')] if x is not None]
+ if down: pos[2]=.25*pos[2]+.75*np.median(down)
+ if filt is None: filt=pos
+ else: filt=.65*pos+.35*(filt+vel*.2)
+ err=np.array([nt,et,ht])-filt
+ integ=np.clip(integ+err*.2,-.8,.8)
+ desired=1.5*err+.1*integ-.12*vel
+ desired[:2]*=min(1.,vmax/max(.01,np.linalg.norm(desired[:2])))
+ desired[2]=np.clip(desired[2],-1.1,1.1)
+ if np.linalg.norm(err[:2])<.45 and abs(err[2])<.3 and np.linalg.norm(vel)<.8:
+  command('hover'); print('REACHED',json.dumps(s),flush=True); break
+ if a.get('contacts'): print('CONTACT',json.dumps(s),flush=True); break
+ if t-last_capture>=.75:
+  capture('control'); last_capture=t
+ rec={'time':t,'target':[nt,et,ht],'position':pos.tolist(),'velocity':vel.tolist(),'command':desired.tolist(),'lidar':a['obstacles'],'up':a.get('clearance_up_m'),'down':a.get('clearance_down_m')}; log.write(json.dumps(rec)+'\n')
+ command('velocity',north=float(desired[0]),east=float(desired[1]),up=float(desired[2]),seconds=.3)
+ result=step(.2); s=status()
+ print(json.dumps({'t':s['sim_time'],'p': [s['aircraft'][0][k] for k in ['north','east','height']],'v':[s['aircraft'][0][k] for k in ['velocity_north','velocity_east','velocity_up']],'phase':s['phase']}),flush=True)
+ if s.get('verdict'):
+  (LOG/'verdict.json').write_text(json.dumps(s,indent=2)); break
+command('hover') if s['phase']=='flying' else None
+capture('segment_end') if s['phase']=='flying' else None
+print('FINAL',json.dumps(s),flush=True)

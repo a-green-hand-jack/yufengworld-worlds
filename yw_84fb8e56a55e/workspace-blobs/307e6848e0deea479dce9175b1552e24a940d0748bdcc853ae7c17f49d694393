@@ -1,0 +1,97 @@
+"""Closed-loop deck chase/landing controller for A1 (lockstep, 50 Hz).
+Restartable: state is pickled between stages so the flight can be advanced in pieces."""
+import argparse, json, math, os, pickle, sys
+import numpy as np
+import api
+
+DT = 0.02
+ap = argparse.ArgumentParser()
+ap.add_argument('--until', type=float, required=True)
+ap.add_argument('--cruise', type=float, default=3.0)
+ap.add_argument('--shadow', type=float, default=1.5)
+ap.add_argument('--allow-descend', action='store_true')
+ap.add_argument('--vmax', type=float, default=5.5)
+ap.add_argument('--kp', type=float, default=1.2)
+ap.add_argument('--ki', type=float, default=0.4)
+ap.add_argument('--lead', type=float, default=0.3)
+ap.add_argument('--land-speed', type=float, default=1.2, help='deck speed below which to commit descent')
+ap.add_argument('--sink', type=float, default=0.7)
+args = ap.parse_args()
+
+SF = 'state.pkl'
+if os.path.exists(SF):
+    S = pickle.load(open(SF, 'rb'))
+else:
+    S = dict(p=None, b=np.zeros(3), ei=np.zeros(2), goal=[], mode='chase', cmd=np.zeros(3), landcmd=False, low=0)
+log = open('log.jsonl', 'a')
+
+def deck_fit(goal, n=25):
+    g = np.array(goal[-n:])
+    t = g[:, 0] - g[-1, 0]
+    if len(g) < 3:
+        return g[-1, 1:], np.zeros(2), np.zeros(2)
+    deg = 2 if len(g) >= 10 else 1
+    c = np.polyfit(t, g[:, 1:], deg)
+    if deg == 2:
+        return c[2], c[1], 2 * c[0]
+    return c[1], c[0], np.zeros(2)
+
+while True:
+    st = api.status()
+    a = st['aircraft'][0]
+    t = st['step'] * DT
+    if st.get('verdict') or st.get('phase') != 'flying':
+        print('END', json.dumps(st)[:1500]); break
+    pm = np.array([a['north'], a['east'], a['height']])
+    vm = np.array([a['velocity_north'], a['velocity_east'], a['velocity_up']])
+    if S['p'] is None:
+        S['p'] = pm.copy()
+    else:
+        S['p'] = S['p'] + (vm - S['b']) * DT
+        inn = pm - S['p']
+        S['p'] = S['p'] + 0.06 * inn
+        S['b'] = S['b'] - 0.045 * inn
+    if not S['goal'] or S['goal'][-1][0] < t:
+        S['goal'].append((t, a['goal'][0], a['goal'][1]))
+    gp, gv, ga = deck_fit(S['goal'])
+    p = S['p']
+    err = gp - p[:2]
+    dist = float(np.hypot(*err))
+    gspeed = float(np.hypot(*gv))
+    mode = S['mode']
+    if mode == 'chase' and dist < 4.0:
+        mode = 'shadow'
+    if mode == 'shadow' and args.allow_descend and dist < 0.5 and gspeed < args.land_speed and abs(p[2] - args.shadow) < 0.5:
+        mode = 'descend'
+    S['mode'] = mode
+    vff = gv + ga * args.lead
+    if dist < 3.0:
+        S['ei'] = np.clip(S['ei'] + err * DT * args.ki, -2.0, 2.0)
+    vh = vff + args.kp * err + S['ei']
+    if mode == 'chase':
+        vh = vff + 1.0 * err
+    sp = float(np.hypot(*vh))
+    if sp > args.vmax:
+        vh = vh * args.vmax / sp
+    if mode == 'chase':
+        up = float(np.clip(1.5 * (args.cruise - p[2]), -1.5, 1.5))
+    elif mode == 'shadow':
+        up = float(np.clip(1.5 * (args.shadow - p[2]), -1.5, 1.5))
+    else:
+        up = -args.sink if a['agl_m'] > 0.6 else -0.4
+    cmd = np.array([vh[0], vh[1], up])
+    log.write(json.dumps(dict(t=t, pm=pm.tolist(), vm=vm.tolist(), p=p.tolist(), b=S['b'].tolist(), goal=a['goal'],
+                              gv=gv.tolist(), ga=ga.tolist(), err=err.tolist(), dist=dist, mode=mode, cmd=cmd.tolist(),
+                              ei=S['ei'].tolist(), state=a['state'], agl=a['agl_m'], roll=a['roll_deg'], pitch=a['pitch_deg'],
+                              hd=a['heading_deg'], dg=a['distance_to_goal'], arrived=a['arrived'],
+                              sf=a.get('specific_force_body'), cu=a.get('clearance_down_m'))) + '\n')
+    if t >= args.until - 1e-9:
+        break
+    r = api.command('velocity', north=float(cmd[0]), east=float(cmd[1]), up=float(cmd[2]), seconds=0.6, step_seconds=DT)
+    if 'http_error' in r or r.get('events'):
+        print('t', t, json.dumps(r)[:600])
+    if 'http_error' in r:
+        break
+log.close()
+pickle.dump(S, open(SF, 'wb'))
+print('t', t, 'mode', S['mode'], 'p', np.round(S['p'], 2), 'pm', pm, 'goal', a['goal'], 'dist', round(dist, 2), 'state', a['state'], 'gv', np.round(gv, 2))

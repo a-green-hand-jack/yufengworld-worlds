@@ -1,0 +1,95 @@
+#!/usr/bin/env python3
+"""Quick state + depth-camera canyon mapper & centerline estimator for A1."""
+import json
+import math
+import subprocess
+import sys
+import numpy as np
+
+
+def main():
+    tag = sys.argv[1] if len(sys.argv) > 1 else "now"
+    st_all = json.loads(subprocess.check_output(["ht-role", "aircraft"]).decode())
+    sim_t = st_all["sim_time"]
+    st = st_all["aircraft"][0]
+    N0, E0, H0 = st["north"], st["east"], st["height"]
+    vn, ve, vu = st["velocity_north"], st["velocity_east"], st["velocity_up"]
+    spd3 = math.sqrt(vn * vn + ve * ve + vu * vu)
+    spd2 = math.sqrt(vn * vn + ve * ve)
+    print(
+        f"[t={sim_t:5.2f}s] pos=({N0:+6.2f}, {E0:+6.2f}, {H0:5.2f}) "
+        f"vel=({vn:+5.2f}, {ve:+5.2f}, {vu:+5.2f}) |v3|={spd3:4.2f} |v2|={spd2:4.2f} "
+        f"hdg={st['heading_deg']:5.1f} rpy=({st['roll_deg']:+4.1f},{st['pitch_deg']:+4.1f}) "
+        f"dist_goal={st['distance_to_goal']:5.2f} bat={st['battery_percent']:.1f}% "
+        f"cmd={st['command']} contacts={st['contacts']}"
+    )
+    if st.get("other_aircraft"):
+        print("OTHER AIRCRAFT:", st["other_aircraft"])
+    obs = st.get("obstacles", [])
+    if obs:
+        obs_str = ", ".join(f"{o['bearing_deg']:.0f}°:{o['distance']:.1f}m(h{o['rises_to']:.0f})" for o in obs)
+        print("OBSTACLES:", obs_str)
+
+    # Capture depth without --pitch/--yaw
+    jpg = f"/tmp/a1_{tag}.jpg"
+    npy = f"/tmp/a1_{tag}.npy"
+    try:
+        subprocess.check_output(["ht-role", "camera", "A1", "--output", jpg, "--depth", npy], stderr=subprocess.STDOUT)
+    except subprocess.CalledProcessError as e:
+        print("Camera error:", e.output.decode())
+        return
+
+    d = np.load(npy)
+    H, W = d.shape
+    fx, fy, cx, cy = 320.0, 320.0, 320.0, 180.0
+    uu, vv = np.meshgrid(np.arange(W), np.arange(H))
+    valid = (d > 0.5) & (d < 49.5)
+
+    hdg = math.radians(st["heading_deg"] + st["camera_yaw_deg"])
+    pitch = math.radians(st["camera_pitch_deg"] + st["pitch_deg"])
+    roll = math.radians(st["roll_deg"])
+
+    fwd_c = d
+    right_c = (uu - cx) / fx * d
+    up_c = -(vv - cy) / fy * d
+
+    right_r = right_c * math.cos(roll) + up_c * math.sin(roll)
+    up_r = -right_c * math.sin(roll) + up_c * math.cos(roll)
+    fwd_b = fwd_c * math.cos(pitch) - up_r * math.sin(pitch) + 0.25
+    right_b = right_r
+    up_b = fwd_c * math.sin(pitch) + up_r * math.cos(pitch) - 0.05
+
+    N_w = N0 + fwd_b * math.cos(hdg) - right_b * math.sin(hdg)
+    E_w = E0 + fwd_b * math.sin(hdg) + right_b * math.cos(hdg)
+    H_w = H0 + up_b
+
+    h_lo = max(2.0, H0 - 1.5)
+    h_hi = min(11.0, H0 + 1.5)
+    mask = valid & (H_w >= h_lo) & (H_w <= h_hi)
+
+    # 1. Angular scan relative to heading
+    ang_rel = np.degrees(np.arctan2(right_c, fwd_c))
+    print(f"Depth scan (H in [{h_lo:.1f},{h_hi:.1f}]m, pts={mask.sum()}):")
+    line = []
+    for a in range(-40, 45, 5):
+        m = mask & (ang_rel >= a - 2.5) & (ang_rel < a + 2.5)
+        if m.sum() >= 15:
+            dist = float(np.percentile(d[m], 20))
+            med_n = float(np.median(N_w[m]))
+            med_e = float(np.median(E_w[m]))
+            line.append(f"{a:+3d}°:{dist:4.1f}m({med_n:+5.1f},{med_e:+5.1f})")
+    for i in range(0, len(line), 4):
+        print("  " + "  |  ".join(line[i : i + 4]))
+
+    # 2. Closest wall points in N/E bins around the canyon (N in [-16..16], E in [-12..12])
+    # Report 10th-percentile distance in forward, left, right sectors
+    for label, alo, ahi in [("LEFT(-45..-20)", -45, -20), ("CENTER(-15..+15)", -15, 15), ("RIGHT(+20..+45)", 20, 45)]:
+        m = mask & (ang_rel >= alo) & (ang_rel <= ahi)
+        if m.sum() >= 20:
+            p10 = float(np.percentile(d[m], 10))
+            p50 = float(np.percentile(d[m], 50))
+            print(f"  Sector {label:16s}: p10={p10:5.2f}m, p50={p50:5.2f}m")
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,91 @@
+#!/usr/bin/env python3
+"""Direct HTTP client for YuFengWorld airspace resource in lockstep mode."""
+
+import json
+import os
+import subprocess
+import urllib.error
+import urllib.request
+import numpy as np
+
+
+class AirspaceClient:
+    def __init__(self, timeout_s: float = 30.0):
+        url = subprocess.check_output(
+            ["ht-resource", "url", "airspace"], text=True
+        ).strip()
+        if not url:
+            raise RuntimeError("airspace resource URL is empty")
+        self.base_url = url.rstrip("/")
+        self.token = os.environ.get("HT_RESOURCE_TOKEN", "")
+        self.timeout_s = timeout_s
+        self.opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+    def _ask_raw(self, path: str, body: dict | None = None):
+        data = None if body is None else json.dumps(body).encode("utf-8")
+        req = urllib.request.Request(
+            self.base_url + path,
+            data=data,
+            headers={
+                "Authorization": "Bearer " + self.token,
+                "Content-Type": "application/json",
+            },
+        )
+        try:
+            with self.opener.open(req, timeout=self.timeout_s) as resp:
+                headers = {k.lower(): v for k, v in resp.headers.items()}
+                return resp.read(), resp.headers.get_content_type(), headers
+        except urllib.error.HTTPError as err:
+            raw = err.read().decode("utf-8", "replace")
+            try:
+                msg = json.loads(raw).get("error") or raw
+            except ValueError:
+                msg = raw
+            raise RuntimeError(f"HTTP {err.code} on {path}: {msg}") from None
+
+    def brief(self) -> dict:
+        raw, _, _ = self._ask_raw("/member/brief")
+        return json.loads(raw)
+
+    def status(self) -> dict:
+        raw, _, _ = self._ask_raw("/member/status")
+        return json.loads(raw)
+
+    def aircraft(self, name: str = "A1") -> tuple[dict, dict]:
+        st = self.status()
+        for row in st.get("aircraft", []):
+            if row.get("aircraft") == name:
+                return row, st
+        raise KeyError(f"Aircraft {name} not found in status")
+
+    def step(self, seconds: float) -> dict:
+        raw, _, _ = self._ask_raw("/member/step", {"seconds": float(seconds)})
+        return json.loads(raw)
+
+    def command(self, aircraft: str, action: str, **kwargs) -> dict:
+        body = {"aircraft": aircraft, "action": action}
+        for k, v in kwargs.items():
+            if v is not None:
+                body[k] = v
+        raw, _, _ = self._ask_raw("/member/command", body)
+        return json.loads(raw)
+
+    def gimbal(self, aircraft: str, pitch_deg: float | None = None, yaw_deg: float | None = None) -> dict:
+        body: dict = {"aircraft": aircraft}
+        if pitch_deg is not None:
+            body["pitch_deg"] = float(pitch_deg)
+        if yaw_deg is not None:
+            body["yaw_deg"] = float(yaw_deg)
+        raw, _, _ = self._ask_raw("/member/gimbal", body)
+        return json.loads(raw)
+
+    def depth(self, aircraft: str = "A1") -> np.ndarray:
+        raw, ctype, headers = self._ask_raw(f"/member/camera/{aircraft}.depth")
+        if ctype != "application/octet-stream":
+            raise RuntimeError(f"Unexpected depth content-type: {ctype}")
+        w = int(headers.get("x-depth-width", "0") or 0)
+        h = int(headers.get("x-depth-height", "0") or 0)
+        arr = np.frombuffer(raw, dtype="<f4")
+        if w > 0 and h > 0:
+            return arr.reshape((h, w)).copy()
+        return arr.copy()

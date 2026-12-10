@@ -1,0 +1,99 @@
+"""Gap-following flight controller for the slalom corridor.
+
+Each cycle: take a depth frame, turn it into a range fan over the flight band,
+pick the free bearing that makes the most progress north, and fly a carrot
+point 3.5 m that way with the backend's position controller.
+"""
+import json
+import math
+import sys
+import numpy as np
+import sim
+import frames
+import calib
+import fan as fanmod
+import occ
+
+LOG = []
+
+
+def pose_now():
+    a = sim.me()
+    return a
+
+
+def measure(pose, pitch=-20, yaws=(0,), band=(1.2, 3.2), width=5.0):
+    allP = []
+    for yaw in yaws:
+        d, _ = sim.depth_array(pitch=pitch, yaw=yaw)
+        if not (d > 0).any():
+            continue
+        P = frames.world_cloud(d, pose, pitch, yaw)[d > 0]
+        f = calib.fit_ground(P)
+        if f:
+            P = calib.rectify(P, f)
+        allP.append(P)
+    if not allP:
+        return None
+    P = np.concatenate(allP)
+    P[:, 0] -= pose['north']
+    P[:, 1] -= pose['east']
+    b, r, h = fanmod.fan(P, pose['heading_deg'], band[0], band[1], width=width)
+    return b, r, h
+
+
+def choose(b, r, reach=26.0):
+    """Free bearing maximizing progress north."""
+    best = None
+    for i in range(len(b)):
+        if not np.isfinite(r[i]):
+            continue
+        beta = math.radians(b[i])
+        score = min(r[i], reach) * math.cos(beta) - 0.10 * abs(b[i])
+        if best is None or score > best[0]:
+            best = (score, b[i], r[i])
+    return best
+
+
+def main(duration=50.0, h_target=2.3, speed=2.2, carrot=3.5):
+    t0 = sim.me()
+    start_sim = sim.status()['sim_time']
+    step = 0.4
+    while True:
+        pose = sim.me()
+        st = sim.status()
+        now = st['sim_time']
+        if now - start_sim > duration or st.get('phase') != 'flying' or pose.get('arrived'):
+            break
+        m = measure(pose, pitch=-20, yaws=(0, -30, 30))
+        if m is None:
+            print('no depth'); break
+        b, r, h = m
+        pick = choose(b, r)
+        score, beta, rng = pick
+        # world direction
+        th = math.radians(pose['heading_deg'] + beta)
+        # nearest range ahead inside +-20 deg for the speed cap
+        near = min([rr for bb, rr in zip(b, r) if abs(bb) < 25 and np.isfinite(rr)] or [99])
+        vlim = max(0.0, min(speed, (near - 1.6) / 0.7))
+        # carrot point
+        dist = min(carrot, max(1.2, near - 1.8))
+        tn = pose['north'] + dist * math.cos(th)
+        te = pose['east'] + dist * math.sin(th)
+        te = max(-8.0, min(8.0, te))
+        sim.command(aircraft='A1', action='goto', north=round(tn, 2), east=round(te, 2),
+                    height=h_target, speed=round(max(0.6, vlim), 2))
+        row = {'t': round(now, 2), 'n': round(pose['north'], 2), 'e': round(pose['east'], 2),
+               'h': round(pose['height'], 2), 'hdg': round(pose['heading_deg'], 1),
+               'beta': beta, 'r': round(rng, 1), 'near': round(near, 1), 'v': round(vlim, 2),
+               'tn': round(tn, 2), 'te': round(te, 2)}
+        LOG.append(row)
+        print(json.dumps(row))
+        sim.step(step)
+    print('--- end, sim', sim.status()['sim_time'], json.dumps(sim.me()))
+    with open('/tmp/f/log_%s.json' % sys.argv[1] if len(sys.argv) > 1 else '/tmp/f/log.json', 'w') as fh:
+        json.dump(LOG, fh, indent=1)
+
+
+if __name__ == '__main__':
+    main()

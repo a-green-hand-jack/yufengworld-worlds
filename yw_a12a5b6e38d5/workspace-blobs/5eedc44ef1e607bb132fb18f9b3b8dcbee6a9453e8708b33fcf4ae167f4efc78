@@ -1,0 +1,46 @@
+"""Hold until TOWER CLEAR A2, then mouth and north leg (lidar-centred) until the cross wall is near; hover and look."""
+import sys, math
+from lib import *
+from look import look
+HOLD = (23.0, 12.0, 7.5)
+H = 7.0
+maxt = float(sys.argv[1]) if len(sys.argv) > 1 else 40.0
+turned = False
+while True:
+    x = state()
+    print(brief(x), flush=True)
+    if x['verdict'] or x['phase'] != 'flying':
+        print('PHASE', x['phase'], x['verdict']); sys.exit()
+    c, last = cleared()
+    if c == 'clear':
+        print('CLEARED:', last, flush=True); break
+    d = math.hypot(x['north'] - HOLD[0], x['east'] - HOLD[1])
+    if d < 1.0 and not turned:
+        print(fly('turn', heading=225, yaw_rate=90)); turned = True
+    if x['sim_time'] >= maxt:
+        print('MAXT; last tower:', last); sys.exit()
+    step(0.5)
+
+# to the mouth line, then south down the leg
+print(path([(20.0, 4.5, H), (17.0, 4.5, H)], 3.8))
+ec = 4.5
+inleg = False
+while True:
+    step(0.5)
+    x = state()
+    s = {int(o['bearing_deg']): o['distance'] for o in x['obstacles']}
+    print(brief(x), 'dE=%s dW=%s dS=%s' % (s.get(90), s.get(270), s.get(180)), flush=True)
+    if x['verdict'] or x['phase'] != 'flying':
+        print('PHASE', x['phase'], x['verdict']); sys.exit()
+    if not inleg and x['north'] < 20.5 and abs(x['east'] - 4.5) < 1.5:
+        inleg = True
+    if inleg:
+        dE, dW, dS = s.get(90, 99), s.get(270, 99), s.get(180, 99)
+        if dE < 8 and dW < 8:
+            ec = x['east'] + max(-1.5, min(1.5, (dE - dW) / 2.0))
+        if dS < 7.5 or x['north'] < 6.5:
+            print(fly('hover')); break
+        fly('goto', north=x['north'] - 6.0, east=ec, height=H, speed=3.5)
+for _ in range(2):
+    step(0.5)
+look('leg1')

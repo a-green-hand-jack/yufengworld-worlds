@@ -1,0 +1,233 @@
+"""Closed-loop corridor flight for A1 (lockstep): depth -> occupancy grid -> A* -> velocity pursuit.
+
+Usage: python3 fly.py MAX_STEPS   (state persists in state.pkl so the flight can be run in stages)
+"""
+import heapq
+import json
+import math
+import os
+import pickle
+import sys
+
+import numpy as np
+
+import client as c
+
+DT = 0.2
+RES = 0.25
+N0, N1, E0, E1 = -3.0, 46.0, -8.0, 8.0
+NN, NE = int((N1 - N0) / RES), int((E1 - E0) / RES)
+GOAL = (40.0, 0.0)
+H_REF = 2.5
+V_MAX = 2.2
+STATE = 'state.pkl'
+LOG = 'flight_log.jsonl'
+
+
+def cell(n, e):
+    return int((n - N0) / RES), int((e - E0) / RES)
+
+
+def load():
+    if os.path.exists(STATE):
+        with open(STATE, 'rb') as fh:
+            return pickle.load(fh)
+    return {'cnt': np.zeros((NN, NE), np.int32), 'pos': None, 'vel': np.zeros(2), 'bias': np.zeros(2),
+            'phase': 'cruise', 'settle': 0, 'k': 0, 'path': None}
+
+
+def add_depth(st, d, pn, pe, hdg):
+    band = d[60:170, ::2].astype(np.float64)
+    band[band <= 0.05] = np.nan
+    ok = np.sum(~np.isnan(band), axis=0) > 40
+    med = np.nanmedian(band[:, ok], axis=0)
+    u = np.arange(0, 640, 2)[ok]
+    keep = med < 11.0
+    med, u = med[keep], u[keep]
+    x = med + 0.25
+    y = med * (u - 320.0) / 320.0
+    ch, sh = math.cos(math.radians(hdg)), math.sin(math.radians(hdg))
+    n = pn + x * ch - y * sh
+    e = pe + x * sh + y * ch
+    i = ((n - N0) / RES).astype(int)
+    j = ((e - E0) / RES).astype(int)
+    inb = (i >= 0) & (i < NN) & (j >= 0) & (j < NE)
+    hit = np.zeros((NN, NE), bool)
+    hit[i[inb], j[inb]] = True
+    st['cnt'] += hit
+
+
+def add_lidar(st, obstacles, pn, pe, hdg):
+    for o in obstacles:
+        rel = o['bearing_deg']
+        if rel in (90.0, 270.0) and o['distance'] < 8.0:
+            b = math.radians(rel)  # bearings are absolute; side sectors see the side walls square on
+            i, j = cell(pn + o['distance'] * math.cos(b), pe + o['distance'] * math.sin(b))
+            if 0 <= i < NN and 0 <= j < NE:
+                st['cnt'][i, j] += 1
+
+
+def dist_field(occ):
+    pts = np.argwhere(occ).astype(np.float32)
+    gi, gj = np.meshgrid(np.arange(NN, dtype=np.float32), np.arange(NE, dtype=np.float32), indexing='ij')
+    best = np.full((NN, NE), 1e9, np.float32)
+    for k in range(0, len(pts), 256):
+        p = pts[k:k + 256]
+        dd = (gi[..., None] - p[:, 0]) ** 2 + (gj[..., None] - p[:, 1]) ** 2
+        best = np.minimum(best, dd.min(axis=2))
+    return np.sqrt(best) * RES
+
+
+def plan(dist, start, goal):
+    cost = np.ones((NN, NE), np.float32)
+    near = dist < 2.6
+    cost[near] += 6.0 * (2.6 - dist[near]) ** 2
+    cost[dist < 0.9] += 1000.0
+    s, g = cell(*start), cell(*goal)
+    s = (min(max(s[0], 0), NN - 1), min(max(s[1], 0), NE - 1))
+    best = {s: 0.0}
+    came = {}
+    heap = [(0.0, s)]
+    done = set()
+    while heap:
+        _, cur = heapq.heappop(heap)
+        if cur in done:
+            continue
+        done.add(cur)
+        if cur == g:
+            break
+        ci, cj = cur
+        for di in (-1, 0, 1):
+            for dj in (-1, 0, 1):
+                if di == 0 and dj == 0:
+                    continue
+                ni, nj = ci + di, cj + dj
+                if not (0 <= ni < NN and 0 <= nj < NE):
+                    continue
+                w = (1.414 if di and dj else 1.0) * float(cost[ni, nj])
+                nb = best[cur] + w
+                if nb < best.get((ni, nj), 1e18):
+                    best[(ni, nj)] = nb
+                    came[(ni, nj)] = cur
+                    heapq.heappush(heap, (nb + math.hypot(ni - g[0], nj - g[1]), (ni, nj)))
+    if g not in came and g != s:
+        return None
+    path = [g]
+    while path[-1] != s:
+        path.append(came[path[-1]])
+    path.reverse()
+    return [(N0 + (i + 0.5) * RES, E0 + (j + 0.5) * RES) for i, j in path]
+
+
+def lookahead(path, pos, dist_ahead):
+    d = [math.hypot(p[0] - pos[0], p[1] - pos[1]) for p in path]
+    k = int(np.argmin(d))
+    while k < len(path) - 1 and d[k] < dist_ahead:
+        k += 1
+    return path[k]
+
+
+def show(st, pos):
+    occ = st['cnt'] >= 3
+    rows = []
+    pi, pj = cell(*pos)
+    pc = set(cell(*p) for p in (st['path'] or []))
+    for i in range(NN - 1, -1, -2):
+        row = ''
+        for j in range(0, NE, 1):
+            ch = '#' if occ[i, j] or occ[max(i - 1, 0), j] else ('.' if ((i, j) in pc or (i - 1, j) in pc) else ' ')
+            if abs(i - pi) <= 1 and j == pj:
+                ch = 'A'
+            row += ch
+        rows.append('%5.1f |%s|' % (N0 + i * RES, row))
+    print('\n'.join(rows))
+
+
+def main():
+    max_steps = int(sys.argv[1])
+    st = load()
+    log = open(LOG, 'a')
+    for _ in range(max_steps):
+        s, a = c.status()
+        if s.get('verdict') is not None or s.get('phase') != 'flying':
+            print('END', s.get('phase'), json.dumps(s.get('verdict')))
+            break
+        meas = np.array([a['north'], a['east']])
+        vmeas = np.array([a['velocity_north'], a['velocity_east']])
+        if st['pos'] is None:
+            st['pos'] = meas.copy()
+        st['vel'] = 0.5 * st['vel'] + 0.5 * vmeas
+        st['pos'] = st['pos'] + st['vel'] * 0.0  # prediction was applied at the end of the previous step
+        st['pos'] = st['pos'] + 0.3 * (meas - st['pos'])
+        pos, vel = st['pos'], st['vel']
+        hdg, agl = a['heading_deg'], a['agl_m']
+        dgoal = math.hypot(GOAL[0] - pos[0], GOAL[1] - pos[1])
+        sect = {o['bearing_deg']: o['distance'] for o in a['obstacles']}
+        dmin = min(sect.values()) if sect else 99.0
+
+        if st['phase'] == 'land':
+            r = c.command('land', step_seconds=DT) if not st.get('land_sent') else c.step(DT)
+            st['land_sent'] = True
+            cmd = ('land',)
+        else:
+            add_depth(st, c.depth(), pos[0], pos[1], hdg)
+            add_lidar(st, a['obstacles'], pos[0], pos[1], hdg)
+            if st['k'] % 3 == 0 or st['path'] is None:
+                occ = st['cnt'] >= 3
+                st['dist'] = dist_field(occ) if occ.any() else np.full((NN, NE), 99.0, np.float32)
+                p = plan(st['dist'], pos, GOAL)
+                if p:
+                    st['path'] = p
+            tgt = lookahead(st['path'], pos, 1.5)
+            if dgoal < 1.6:
+                tgt = GOAL
+            to = np.array(tgt) - pos
+            dn = float(np.linalg.norm(to))
+            speed = float(np.clip(0.9 * (dmin - 0.6), 0.7, V_MAX))
+            speed = min(speed, 0.7 * dgoal + 0.05)
+            vdes = to / max(dn, 1e-6) * speed
+            st['bias'] = np.clip(st['bias'] + 0.3 * (vdes - vel) * DT, -2.5, 2.5)
+            # reactive push away from anything the lidar sectors put close
+            push = np.zeros(2)
+            for b, dd in sect.items():
+                if dd < 1.4:
+                    br = math.radians(b)
+                    push -= (1.4 - dd) * 2.0 * np.array([math.cos(br), math.sin(br)])
+            vc = vdes + st['bias'] + push
+            nv = float(np.linalg.norm(vc))
+            if nv > 3.5:
+                vc *= 3.5 / nv
+            if st['phase'] == 'cruise':
+                up = float(np.clip(1.2 * (H_REF - agl), -1.0, 1.0))
+                if dgoal < 0.6 and float(np.linalg.norm(vel)) < 0.45:
+                    st['settle'] += 1
+                else:
+                    st['settle'] = 0
+                if st['settle'] >= 5:
+                    st['phase'] = 'descend'
+            else:
+                up = -0.7 if dgoal < 1.2 else 0.0
+                if agl < 0.7:
+                    st['phase'] = 'land'
+            cmd = ('vel', round(float(vc[0]), 2), round(float(vc[1]), 2), round(up, 2))
+            r = c.command('velocity', north=float(vc[0]), east=float(vc[1]), up=up, seconds=1.0, step_seconds=DT)
+            # predict the filtered position through the step just flown
+            st['pos'] = st['pos'] + st['vel'] * DT
+        st['k'] += 1
+        rec = {'t': s['sim_time'], 'phase': st['phase'], 'meas': [a['north'], a['east'], a['height']], 'agl': agl,
+               'est': [round(float(pos[0]), 2), round(float(pos[1]), 2)], 'vel': [round(float(vel[0]), 2), round(float(vel[1]), 2)],
+               'hdg': hdg, 'dmin': dmin, 'dgoal': round(dgoal, 2), 'cmd': cmd, 'state': a['state'],
+               'bias': [round(float(x), 2) for x in st['bias']], 'events': r.get('events')}
+        log.write(json.dumps(rec) + '\n')
+        print(json.dumps(rec))
+    log.close()
+    with open(STATE, 'wb') as fh:
+        pickle.dump(st, fh)
+    if st['pos'] is not None:
+        show(st, st['pos'])
+    s, a = c.status()
+    print('NOW', s['sim_time'], s['phase'], s.get('verdict'), a['state'], a['north'], a['east'], a['agl_m'], a['arrived'])
+
+
+if __name__ == '__main__':
+    main()

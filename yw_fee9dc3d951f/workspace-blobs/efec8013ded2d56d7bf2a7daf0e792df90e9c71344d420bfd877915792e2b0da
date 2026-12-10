@@ -1,0 +1,40 @@
+#!/usr/bin/env python3
+"""Capture A2 state + depth, project to world with attitude, print top-down map. usage: look.py tag [sign_roll sign_pitch]"""
+import json, subprocess, sys, numpy as np
+tag = sys.argv[1]
+s = json.loads(subprocess.check_output(["ht-role", "aircraft"])); a = s["aircraft"][0]
+subprocess.check_output(["ht-role", "camera", "A2", "--output", f"/tmp/cam/{tag}.jpg", "--depth", f"/tmp/cam/{tag}.npy"])
+json.dump(s, open(f"/tmp/cam/{tag}.json", "w"))
+print(f"t={s['sim_time']} N={a['north']} E={a['east']} H={a['height']} hdg={a['heading_deg']} roll={a['roll_deg']} pitch={a['pitch_deg']} "
+      f"v=({a['velocity_north']},{a['velocity_east']},{a['velocity_up']}) cmd={a['command']} verdict={s['verdict']}")
+print("obs:", " ".join(f"{int(o['bearing_deg'])}:{o['distance']}/{o['rises_to']}" for o in a["obstacles"]))
+print("contacts:", a["contacts"])
+d = np.load(f"/tmp/cam/{tag}.npy")
+sr = float(sys.argv[2]) if len(sys.argv) > 2 else 1.0; sp = float(sys.argv[3]) if len(sys.argv) > 3 else 1.0
+cp = np.radians(a.get("camera_pitch_deg", -10.0))
+u, v = np.meshgrid(np.arange(640), np.arange(360))
+x = (u - 320) / 320 * d; y = (v - 180) / 320 * d; z = d
+# body frame (fwd, right, up)
+bf = z * np.cos(cp) + y * np.sin(cp); br = x; bu = -y * np.cos(cp) + z * np.sin(cp)
+ro = np.radians(sr * a["roll_deg"]); pi = np.radians(sp * a["pitch_deg"])
+# roll about forward (right wing down positive): right,up rotate
+br2 = br * np.cos(ro) - bu * np.sin(ro); bu2 = br * np.sin(ro) + bu * np.cos(ro)
+# pitch about right (nose up positive)
+bf2 = bf * np.cos(pi) - bu2 * np.sin(pi); bu3 = bf * np.sin(pi) + bu2 * np.cos(pi)
+th = np.radians(a["heading_deg"])
+n = a["north"] + bf2 * np.cos(th) - br2 * np.sin(th); e = a["east"] + bf2 * np.sin(th) + br2 * np.cos(th); hh = a["height"] + bu3
+ok = d > 0.2; n, e, hh = n[ok], e[ok], hh[ok]
+np.save(f"/tmp/cam/{tag}_pts.npy", np.stack([n, e, hh], 1))
+print(f"height range of points: {hh.min():.1f}..{hh.max():.1f}; ground pts median h {np.median(hh[hh<1.0]) if (hh<1.0).any() else None}")
+obs = hh > 0.8
+es = np.arange(-14, 20, 1.0)
+print("      " + "".join(f"{int(x)%10}" for x in np.abs(es)), " east -14..19; #=tall o=low ^=overhead only")
+for nn in np.arange(30, -30, -1.0):
+    row = ""
+    for ee in es:
+        m = obs & (n >= nn - 1) & (n < nn) & (e >= ee) & (e < ee + 1)
+        if m.sum() < 15: row += "."
+        else:
+            lo, hi = np.percentile(hh[m], [2, 98])
+            row += "^" if lo > 4 else ("#" if hi > 4 else "o")
+    if row.strip("."): print(f"{nn:5.0f}  {row}")

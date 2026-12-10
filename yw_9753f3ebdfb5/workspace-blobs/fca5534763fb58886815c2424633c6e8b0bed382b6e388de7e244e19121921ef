@@ -1,0 +1,242 @@
+#!/usr/bin/env python3
+"""Closed-loop 3D perception, bias calibration, and stick/velocity helper for A1."""
+
+import json
+import math
+import os
+import subprocess
+import sys
+import numpy as np
+
+STATE_PATH = "/tmp/obs/nav_state.json"
+DEPTH_PATH = "/tmp/obs/latest_depth.npy"
+
+
+def rot_x(deg: float) -> np.ndarray:
+    r = math.radians(deg)
+    c, s = math.cos(r), math.sin(r)
+    return np.array([[1.0, 0.0, 0.0], [0.0, c, -s], [0.0, s, c]])
+
+
+def rot_y(deg: float) -> np.ndarray:
+    r = math.radians(deg)
+    c, s = math.cos(r), math.sin(r)
+    return np.array([[c, 0.0, s], [0.0, 1.0, 0.0], [-s, 0.0, c]])
+
+
+def rot_z(deg: float) -> np.ndarray:
+    r = math.radians(deg)
+    c, s = math.cos(r), math.sin(r)
+    return np.array([[c, -s, 0.0], [s, c, 0.0], [0.0, 0.0, 1.0]])
+
+
+def body_to_ned(roll_deg: float, pitch_deg: float, yaw_deg: float) -> np.ndarray:
+    """Convert body [fwd, right, down] to NED [North, East, Down].
+    Note: unit spec says body frame is [forward, right, up], pitch +nose up, roll +right wing down,
+    heading clockwise from north.
+    In FRD (forward, right, down): +pitch nose up is +rot_y, +roll right wing down is +rot_x, +yaw CW is +rot_z.
+    """
+    return rot_z(yaw_deg) @ rot_y(pitch_deg) @ rot_x(roll_deg)
+
+
+def load_state() -> dict:
+    if os.path.exists(STATE_PATH):
+        with open(STATE_PATH, "r") as f:
+            return json.load(f)
+    return {
+        "bias_n": 0.0,
+        "bias_e": 0.0,
+        "bias_h": 0.0,
+        "bias_samples": 0,
+        "history": [],
+        "last_cmd_vn": 0.0,
+        "last_cmd_ve": 0.0,
+        "wind_comp_n": 0.0,
+        "wind_comp_e": 0.0,
+    }
+
+
+def save_state(st: dict) -> None:
+    os.makedirs(os.path.dirname(STATE_PATH), exist_ok=True)
+    with open(STATE_PATH, "w") as f:
+        json.dump(st, f, indent=2)
+
+
+def analyze_depth(ac: dict, st: dict) -> dict:
+    os.makedirs("/tmp/obs", exist_ok=True)
+    res = subprocess.run(
+        ["ht-role", "camera", "A1", "--depth", DEPTH_PATH],
+        capture_output=True,
+        text=True,
+    )
+    if res.returncode != 0 or not os.path.exists(DEPTH_PATH):
+        return {"ok": False, "err": res.stdout + res.stderr}
+
+    d = np.load(DEPTH_PATH)
+    H, W = d.shape
+    # Subsample 4x4 for fast ~5ms processing
+    ds = d[2::4, 2::4]
+    us, vs = np.meshgrid(np.arange(2, W, 4), np.arange(2, H, 4))
+    valid = (ds > 0.4) & (ds < 48.0)
+    if not np.any(valid):
+        return {"ok": True, "wall_points": 0}
+
+    z_c = ds[valid].astype(np.float64)
+    x_c = (us[valid] - 320.0) / 320.0 * z_c  # right
+    y_c = (vs[valid] - 180.0) / 320.0 * z_c  # down
+
+    # Camera frame [right, down, forward] -> FRD [forward, right, down]
+    pts_cam_frd = np.stack([z_c, x_c, y_c], axis=0)  # 3 x M
+    cam_pitch = float(ac.get("camera_pitch_deg", 0.0))
+    cam_yaw = float(ac.get("camera_yaw_deg", 0.0))
+    R_bc = rot_z(cam_yaw) @ rot_y(cam_pitch)
+    # mount_xyz in [forward, right, up] = [0.25, 0.0, -0.05] -> FRD [0.25, 0.0, +0.05]
+    pts_body_frd = R_bc @ pts_cam_frd + np.array([[0.25], [0.0], [0.05]])
+
+    R_nb = body_to_ned(
+        float(ac["roll_deg"]),
+        float(ac["pitch_deg"]),
+        float(ac["heading_deg"]),
+    )
+    pts_ned_rel = R_nb @ pts_body_frd  # [dN, dE, dD] relative to aircraft
+
+    n_est = float(ac["north"]) - st["bias_n"]
+    e_est = float(ac["east"]) - st["bias_e"]
+    h_est = float(ac["height"]) - st["bias_h"]
+
+    pts_n = n_est + pts_ned_rel[0]
+    pts_e = e_est + pts_ned_rel[1]
+    pts_h = h_est - pts_ned_rel[2]
+
+    # Filter obstacle/wall points well above ground and below ceiling
+    wall = (pts_h > 1.2) & (pts_h < 10.5)
+    dn_w = pts_ned_rel[0][wall]
+    de_w = pts_ned_rel[1][wall]
+    nw = pts_n[wall]
+    ew = pts_e[wall]
+
+    # Also body-horizontal forward/right distances (level-yaw frame aligned with heading)
+    psi = math.radians(float(ac["heading_deg"]))
+    fwd_lvl = dn_w * math.cos(psi) + de_w * math.sin(psi)
+    rgt_lvl = -dn_w * math.sin(psi) + de_w * math.cos(psi)
+
+    fwd_cone = (fwd_lvl > 0.3) & (np.abs(rgt_lvl) < 1.1)
+    fwd_clear = float(np.percentile(fwd_lvl[fwd_cone], 5)) if np.any(fwd_cone) else 50.0
+
+    left_band = (fwd_lvl > 0.5) & (fwd_lvl < 8.0) & (rgt_lvl < -0.5) & (rgt_lvl > -6.0)
+    right_band = (fwd_lvl > 0.5) & (fwd_lvl < 8.0) & (rgt_lvl > 0.5) & (rgt_lvl < 6.0)
+    left_clear = float(np.percentile(-rgt_lvl[left_band], 10)) if np.any(left_band) else None
+    right_clear = float(np.percentile(rgt_lvl[right_band], 10)) if np.any(right_band) else None
+
+    # World-frame slice summaries near aircraft
+    near_n = (np.abs(dn_w) < 12.0) & (np.abs(de_w) < 12.0)
+    summary = {
+        "ok": True,
+        "wall_points": int(wall.sum()),
+        "fwd_clear_m": round(fwd_clear, 2),
+        "left_clear_m": round(left_clear, 2) if left_clear is not None else None,
+        "right_clear_m": round(right_clear, 2) if right_clear is not None else None,
+    }
+    if np.any(near_n):
+        # Bin East walls when looking North, and North walls when looking East
+        ahead_3_10 = (fwd_lvl > 1.5) & (fwd_lvl < 10.0)
+        if np.any(ahead_3_10):
+            ew_a = ew[ahead_3_10]
+            nw_a = nw[ahead_3_10]
+            summary["ahead_N_p5_p50_p95"] = [
+                round(float(np.percentile(nw_a, p)), 2) for p in (5, 50, 95)
+            ]
+            summary["ahead_E_p5_p50_p95"] = [
+                round(float(np.percentile(ew_a, p)), 2) for p in (5, 50, 95)
+            ]
+    return summary
+
+
+def world_vel_to_stick(vn: float, ve: float, vu: float, cur_hdg_deg: float, target_hdg_deg: float) -> dict:
+    psi = math.radians(cur_hdg_deg)
+    v_fwd = vn * math.cos(psi) + ve * math.sin(psi)
+    v_rgt = -vn * math.sin(psi) + ve * math.cos(psi)
+    err = (target_hdg_deg - cur_hdg_deg + 180.0) % 360.0 - 180.0
+    yaw_rate = max(-75.0, min(75.0, 1.8 * err))
+    return {
+        "forward": round(v_fwd, 3),
+        "right": round(v_rgt, 3),
+        "up": round(vu, 3),
+        "yaw_rate": round(yaw_rate, 2),
+    }
+
+
+def main():
+    st = load_state()
+    if len(sys.argv) >= 4 and sys.argv[1] == "set-radar":
+        # Usage: nav_helper.py set-radar <radar_N> <radar_E> [radar_H]
+        rn, re = float(sys.argv[2]), float(sys.argv[3])
+        rh = float(sys.argv[4]) if len(sys.argv) >= 5 else None
+        raw = json.loads(subprocess.check_output(["ht-role", "aircraft"]))
+        ac = raw["aircraft"][0]
+        bn = float(ac["north"]) - rn
+        be = float(ac["east"]) - re
+        alpha = 0.5 if st["bias_samples"] > 0 else 1.0
+        st["bias_n"] = (1 - alpha) * st["bias_n"] + alpha * bn
+        st["bias_e"] = (1 - alpha) * st["bias_e"] + alpha * be
+        if rh is not None:
+            bh = float(ac["height"]) - rh
+            st["bias_h"] = (1 - alpha) * st["bias_h"] + alpha * bh
+        st["bias_samples"] += 1
+        save_state(st)
+        print(json.dumps({"updated_bias": [round(st["bias_n"], 3), round(st["bias_e"], 3), round(st["bias_h"], 3)], "samples": st["bias_samples"]}))
+        return
+
+    raw = json.loads(subprocess.check_output(["ht-role", "aircraft"]))
+    ac = raw["aircraft"][0]
+    t = float(raw["sim_time"])
+
+    n_corr = float(ac["north"]) - st["bias_n"]
+    e_corr = float(ac["east"]) - st["bias_e"]
+    h_corr = float(ac["height"]) - st["bias_h"]
+    spd_3d = math.sqrt(ac["velocity_north"] ** 2 + ac["velocity_east"] ** 2 + ac["velocity_up"] ** 2)
+
+    st["history"].append({
+        "t": t,
+        "n_raw": ac["north"],
+        "e_raw": ac["east"],
+        "h_raw": ac["height"],
+        "n": round(n_corr, 3),
+        "e": round(e_corr, 3),
+        "h": round(h_corr, 3),
+        "vn": ac["velocity_north"],
+        "ve": ac["velocity_east"],
+        "vu": ac["velocity_up"],
+        "hdg": ac["heading_deg"],
+    })
+    st["history"] = st["history"][-40:]
+    save_state(st)
+
+    depth_info = analyze_depth(ac, st)
+    obs_near = [o for o in ac.get("obstacles", []) if o["rises_to"] > 1.5 and o["distance"] < 15.0]
+
+    out = {
+        "sim_time": t,
+        "step": raw["step"],
+        "phase": raw["phase"],
+        "verdict": raw["verdict"],
+        "state": ac["state"],
+        "arrived": ac["arrived"],
+        "contacts": ac["contacts"],
+        "pos_raw": [ac["north"], ac["east"], ac["height"]],
+        "pos_corr": [round(n_corr, 3), round(e_corr, 3), round(h_corr, 3)],
+        "agl_m": ac["agl_m"],
+        "bias": [round(st["bias_n"], 3), round(st["bias_e"], 3), round(st["bias_h"], 3)],
+        "vel": [ac["velocity_north"], ac["velocity_east"], ac["velocity_up"]],
+        "speed_3d": round(spd_3d, 2),
+        "att_rph": [ac["roll_deg"], ac["pitch_deg"], ac["heading_deg"]],
+        "dist_goal_corr": round(math.hypot(20.0 - n_corr, -3.0 - e_corr), 2),
+        "depth": depth_info,
+        "obs_near": obs_near,
+        "other_aircraft": [x for x in raw["aircraft"][1:]],
+    }
+    print(json.dumps(out, indent=2))
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,164 @@
+"""Closed-loop deck landing for A1 (lockstep).  Runs in the sandbox, drives the
+airspace member API directly: read telemetry -> compute velocity command ->
+advance the horizon by one control tick."""
+import argparse
+import csv
+import math
+import sys
+import time
+
+import air
+
+LIM_SPEED = 7.5
+LIM_HEIGHT = 16.0
+
+
+def clamp(v, lo, hi):
+    return max(lo, min(hi, v))
+
+
+class DeckEst:
+    """Deck (goal) position/velocity from the live telemetry stream."""
+
+    def __init__(self, window=5):
+        self.hist = []          # (t, n, e)
+        self.window = window
+
+    def push(self, t, n, e):
+        self.hist.append((t, n, e))
+        while len(self.hist) > self.window:
+            self.hist.pop(0)
+
+    def vel(self):
+        if len(self.hist) < 2:
+            return 0.0, 0.0
+        t0, n0, e0 = self.hist[0]
+        t1, n1, e1 = self.hist[-1]
+        dt = t1 - t0
+        if dt <= 1e-6:
+            return 0.0, 0.0
+        return (n1 - n0) / dt, (e1 - e0) / dt
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--log", default="/tmp/oc/flight.csv")
+    ap.add_argument("--cruise", type=float, default=4.5)
+    ap.add_argument("--vmax", type=float, default=6.4)
+    ap.add_argument("--kp", type=float, default=0.85)
+    ap.add_argument("--land-radius", type=float, default=0.55)
+    ap.add_argument("--descend", type=float, default=0.45)
+    ap.add_argument("--maxt", type=float, default=115.0)
+    args = ap.parse_args()
+
+    f = open(args.log, "w", newline="")
+    w = csv.writer(f)
+    w.writerow(["t", "n", "e", "h", "agl", "vn", "ve", "vu", "gn", "ge",
+                "gvn", "gve", "en", "ee", "vcn", "vce", "vcu", "phase", "state", "dist", "arrived"])
+
+    est = DeckEst(window=5)
+    s = air.status()
+    t = s["sim_time"]
+    a = s["aircraft"][0]
+    est.push(t, a["goal"][0], a["goal"][1])
+    phase = "transit"
+    last_print = -1.0
+
+    while True:
+        s = air.status()
+        t = s["sim_time"]
+        a = s["aircraft"][0]
+        if s["phase"] != "flying" or a["arrived"]:
+            print("END phase=%s sim=%s arrived=%s verdict=%s" %
+                  (s["phase"], t, a["arrived"], s.get("verdict")))
+            break
+        if t >= args.maxt:
+            print("TIME LIMIT GUARD at", t)
+            break
+
+        gn, ge = a["goal"]
+        est.push(t, gn, ge)
+        gvn, gve = est.vel()
+
+        pn, pe, ph = a["north"], a["east"], a["height"]
+        en, ee = gn - pn, ge - pe
+        dist = math.hypot(en, ee)
+        agl = a["agl_m"] if a["agl_m"] is not None else ph
+
+        # --- vertical target -------------------------------------------------
+        if phase == "transit":
+            if dist < 6.0:
+                phase = "approach"
+            h_tgt = args.cruise
+        if phase in ("approach", "align"):
+            if dist > 8.0:
+                phase = "transit"
+                h_tgt = args.cruise
+            elif dist < 1.6 and abs(a["velocity_north"] - gvn) < 1.0 and abs(a["velocity_east"] - gve) < 1.0:
+                phase = "align"
+                h_tgt = 1.2
+            elif dist < 3.0:
+                phase = "align"
+                h_tgt = 1.2
+            else:
+                h_tgt = 1.6
+        if phase == "align":
+            if dist > 4.0:
+                phase = "approach"
+                h_tgt = 1.6
+            elif dist < args.land_radius and agl < 1.5:
+                phase = "land"
+                h_tgt = 0.0
+            else:
+                h_tgt = 1.2
+        if phase == "land":
+            h_tgt = -0.3
+            if dist > 1.6:
+                phase = "align"
+
+        # --- horizontal velocity command ------------------------------------
+        vn_ff, ve_ff = gvn, gve
+        vn = vn_ff + args.kp * en
+        ve = ve_ff + args.kp * ee
+        sp = math.hypot(vn, ve)
+        vcap = args.vmax if phase == "transit" else min(args.vmax, 3.0)
+        if sp > vcap:
+            vn *= vcap / sp
+            ve *= vcap / sp
+            sp = vcap
+
+        # --- vertical velocity command --------------------------------------
+        if phase == "land":
+            vu = -args.descend
+        else:
+            vu = clamp(1.2 * (h_tgt - ph), -1.2, 1.5)
+
+        # safety: height ceiling
+        if ph > 13.0:
+            vu = min(vu, -1.0)
+
+        air.cmd("velocity", north=round(vn, 4), east=round(ve, 4), up=round(vu, 4),
+                seconds=0.2)
+        air.step(0.2)
+
+        w.writerow([round(t, 3), round(pn, 3), round(pe, 3), round(ph, 3),
+                    round(agl, 3), round(a["velocity_north"], 3), round(a["velocity_east"], 3),
+                    round(a["velocity_up"], 3), round(gn, 3), round(ge, 3),
+                    round(gvn, 3), round(gve, 3), round(en, 3), round(ee, 3),
+                    round(vn, 3), round(ve, 3), round(vu, 3), phase, a["state"],
+                    round(dist, 3), a["arrived"]])
+        f.flush()
+        if t - last_print >= 1.0:
+            last_print = t
+            print("%6.2f %-8s p=(%6.2f,%6.2f,%5.2f) g=(%7.2f,%7.2f) gv=(%5.2f,%5.2f) "
+                  "e=(%5.2f,%5.2f) vcmd=(%5.2f,%5.2f,%5.2f) dist=%5.2f" %
+                  (t, phase, pn, pe, ph, gn, ge, gvn, gve, en, ee, vn, ve, vu, dist))
+
+    f.close()
+    s = air.status()
+    print("FINAL", s["sim_time"], s["phase"], s["aircraft"][0]["state"],
+          s["aircraft"][0]["arrived"], s.get("verdict"))
+
+
+if __name__ == "__main__":
+    main()

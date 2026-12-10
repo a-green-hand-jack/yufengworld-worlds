@@ -1,0 +1,64 @@
+import math
+import json
+
+OBSTACLES = [
+    {"name": "west_wall",     "east": [-42.0, -14.0], "north": [-36.0, 36.0],  "bottom": 0.0, "top": 18.0},
+    {"name": "east_wall",     "east": [14.0, 42.0],   "north": [-36.0, 36.0],  "bottom": 0.0, "top": 18.0},
+    {"name": "south_wall",    "east": [-14.0, 14.0],  "north": [-36.0, -32.0], "bottom": 0.0, "top": 18.0},
+    {"name": "north_wall",    "east": [-14.0, 14.0],  "north": [32.0, 36.0],   "bottom": 0.0, "top": 18.0},
+    {"name": "south_baffle",  "east": [-7.0, 14.0],   "north": [-17.2, -14.8], "bottom": 0.0, "top": 18.0},
+    {"name": "middle_baffle", "east": [-14.0, 7.0],   "north": [-1.2, 1.2],    "bottom": 0.0, "top": 18.0},
+    {"name": "north_baffle",  "east": [-7.0, 14.0],   "north": [14.8, 17.2],   "bottom": 0.0, "top": 18.0},
+]
+
+# Agreed B1 waypoints (North, East, Height)
+B1_WAYPOINTS = [
+    (25.0,   4.0, 8.0),  # Start hover
+    (19.5, -10.5, 8.0),  # North approach to Gap 3
+    (12.5, -10.5, 8.0),  # Exit Gap 3 into North-Middle chamber
+    ( 4.5, -10.5, 8.0),  # Move to South lane of North-Middle chamber
+    ( 4.5,  10.2, 8.0),  # Cross east along South lane (yield if A1 not clear N>=8.0)
+    (-3.8,  10.2, 8.0),  # Exit Gap 2 into South-Middle chamber
+    (-12.5, -10.5, 8.0), # Cross diagonally to Gap 1 approach
+    (-19.5, -10.5, 8.0), # Exit Gap 1 into South chamber
+    (-25.0,  4.0, 8.0),  # Arrive over Goal
+]
+
+
+def point_to_box_2d(n, e, obs):
+    dn = max(obs["north"][0] - n, 0.0, n - obs["north"][1])
+    de = max(obs["east"][0] - e, 0.0, e - obs["east"][1])
+    return math.hypot(dn, de)
+
+
+def min_clearance_along_segment(p1, p2, samples=200):
+    min_d = float("inf")
+    worst_obs = None
+    worst_pt = None
+    for i in range(samples + 1):
+        t = i / samples
+        n = p1[0] + t * (p2[0] - p1[0])
+        e = p1[1] + t * (p2[1] - p1[1])
+        for obs in OBSTACLES:
+            d = point_to_box_2d(n, e, obs)
+            if d < min_d:
+                min_d = d
+                worst_obs = obs["name"]
+                worst_pt = (n, e)
+    return min_d, worst_obs, worst_pt
+
+
+total_dist = 0.0
+global_min_clear = float("inf")
+print("B1 Route Segment Clearance Analysis:")
+for i in range(len(B1_WAYPOINTS) - 1):
+    p1, p2 = B1_WAYPOINTS[i], B1_WAYPOINTS[i + 1]
+    seg_len = math.hypot(p2[0] - p1[0], p2[1] - p1[1])
+    total_dist += seg_len
+    c, obs, pt = min_clearance_along_segment(p1, p2)
+    global_min_clear = min(global_min_clear, c)
+    print(f"  Seg {i+1}: ({p1[0]:6.1f}, {p1[1]:6.1f}) -> ({p2[0]:6.1f}, {p2[1]:6.1f}) | len={seg_len:5.2f}m | min_clear={c:.2f}m ({obs} at N={pt[0]:.2f}, E={pt[1]:.2f})")
+
+print(f"\nTotal horizontal path length: {total_dist:.2f} m")
+print(f"Global minimum obstacle clearance: {global_min_clear:.2f} m")
+print(f"Est. cruise time @ 4.5 m/s avg: {total_dist / 4.5:.1f} s (+ ~8 s takeoff/land = {total_dist / 4.5 + 8:.1f} s vs 68.0 s limit)")

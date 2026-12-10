@@ -1,0 +1,61 @@
+"""Depth scan -> world-frame points -> printed maps. Time does not advance."""
+import math, sys
+import numpy as np
+import api
+
+K = (320.0, 320.0, 320.0, 180.0)
+
+
+def cloud(yaws=(-70, -35, 0, 35, 70), pitch=0.0, stride=4, zmax=30.0):
+    s, a = api.status()
+    hd = math.radians(a['heading_deg'])
+    pts = []
+    for yaw in yaws:
+        api.gimbal(pitch=pitch, yaw=yaw)
+        d, _ = api.depth()
+        v, u = np.mgrid[0:d.shape[0]:stride, 0:d.shape[1]:stride]
+        z = d[::stride, ::stride]
+        ok = (z > 0.3) & (z < zmax)
+        z = z[ok]; x = (u[ok] - K[2]) / K[0] * z; y = (v[ok] - K[3]) / K[1] * z
+        # camera (x right, y down, z fwd) -> gimbal pitch (up positive) -> yaw (right positive)
+        p = math.radians(pitch)
+        fwd = z * math.cos(p) + y * math.sin(p) * -1.0
+        up = -y * math.cos(p) + z * math.sin(p)
+        fwd, up = z * math.cos(p) - y * math.sin(p) * -1.0 * -1.0, up
+        yw = math.radians(yaw) + hd
+        fb = fwd + 0.25
+        north = a['north'] + (fwd * math.cos(yw) - x * math.sin(yw)) + 0.25 * math.cos(hd)
+        east = a['east'] + (fwd * math.sin(yw) + x * math.cos(yw)) + 0.25 * math.sin(hd)
+        height = a['height'] + up - 0.05
+        pts.append(np.stack([north, east, height, z], 1))
+    api.gimbal(pitch=0.0, yaw=0.0)
+    return np.concatenate(pts), a
+
+
+def topdown(P, a, hmin, hmax, n0, n1, e0=-12, e1=12, res=0.5):
+    m = (P[:, 2] > hmin) & (P[:, 2] < hmax)
+    H, _, _ = np.histogram2d(P[m, 0], P[m, 1], bins=[np.arange(n0, n1 + res, res), np.arange(e0, e1 + res, res)])
+    print(f'top-down h in [{hmin},{hmax}] rows=north (top = far), cols east {e0}..{e1} res {res}')
+    for i in range(H.shape[0] - 1, -1, -1):
+        row = ''.join('#' if c > 8 else ('+' if c > 2 else '.') for c in H[i])
+        print(f'{n0 + i * res:6.1f} {row}')
+    print('       ' + ''.join(str(abs(int(e0 + j * res)) % 10) if (e0 + j * res) == int(e0 + j * res) else ' ' for j in range(H.shape[1])))
+
+
+def slab(P, n0, n1, e0=-12, e1=12, h0=0, h1=10, res=0.5):
+    """Front view (east x height) of points with north in [n0, n1]."""
+    m = (P[:, 0] > n0) & (P[:, 0] < n1)
+    H, _, _ = np.histogram2d(P[m, 2], P[m, 1], bins=[np.arange(h0, h1 + res, res), np.arange(e0, e1 + res, res)])
+    print(f'front view north in [{n0},{n1}] rows=height, cols east {e0}..{e1} res {res}')
+    for i in range(H.shape[0] - 1, -1, -1):
+        row = ''.join('#' if c > 8 else ('+' if c > 2 else '.') for c in H[i])
+        print(f'{h0 + i * res:6.1f} {row}')
+    print('       ' + ''.join(str(abs(int(e0 + j * res)) % 10) if (e0 + j * res) == int(e0 + j * res) else ' ' for j in range(H.shape[1])))
+
+
+if __name__ == '__main__':
+    pitch = float(sys.argv[1]) if len(sys.argv) > 1 else 0.0
+    P, a = cloud(pitch=pitch)
+    np.save('/tmp/cloud.npy', P)
+    print('pose', a['north'], a['east'], a['height'], a['heading_deg'], a['roll_deg'], a['pitch_deg'])
+    topdown(P, a, a['height'] - 0.5, a['height'] + 0.5, math.floor(a['north']) - 2, math.floor(a['north']) + 26)

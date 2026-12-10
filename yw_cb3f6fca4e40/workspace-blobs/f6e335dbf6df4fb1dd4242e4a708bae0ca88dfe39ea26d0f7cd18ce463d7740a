@@ -1,0 +1,167 @@
+#!/usr/bin/env python3
+"""Closed-loop pilot for A1: intercept and land on the moving steady-sway pontoon.
+
+Talks to the airspace gateway directly. Lockstep: every cycle issues one
+velocity command and then advances simulation by DT seconds.
+"""
+import json, math, os, subprocess, sys, time
+import urllib.request
+
+URL = subprocess.check_output(["ht-resource", "url", "airspace"], text=True).strip().rstrip("/")
+TOKEN = os.environ.get("HT_RESOURCE_TOKEN", "")
+H = {"Authorization": "Bearer " + TOKEN, "Content-Type": "application/json"}
+
+
+def call(path, body=None, raw=False):
+    data = None if body is None else json.dumps(body).encode()
+    req = urllib.request.Request(URL + path, data=data, headers=H)
+    with urllib.request.urlopen(req, timeout=30) as r:
+        return r.read()
+
+
+def status():
+    return json.loads(call("/member/status"))
+
+
+def command(body):
+    return json.loads(call("/member/command", body))
+
+
+def step(dt):
+    return json.loads(call("/member/step", {"seconds": dt}))
+
+
+# ---- platform model, fitted from live goal telemetry -----------------------
+# north(t) = 40 + VN*t
+# east(t)  = A*sin(2*pi*(PHASE0 - t)/T)
+VN = 0.5
+A = 2.2
+T = 18.0
+PHASE0 = 4.5
+
+
+def goal_pos(t):
+    return (40.0 + VN * t, A * math.sin(2.0 * math.pi * (PHASE0 - t) / T))
+
+
+def goal_vel(t):
+    return (VN, -A * 2.0 * math.pi / T * math.cos(2.0 * math.pi * (PHASE0 - t) / T))
+
+
+DT = 0.1
+LOG = open("/hutian/repo/flight_log.jsonl", "a")
+LIMIT = 41.0
+MAXV = 4.2
+last = 0.0
+
+
+def log(rec):
+    rec["wall"] = round(time.time(), 3)
+    LOG.write(json.dumps(rec) + "\n")
+    LOG.flush()
+
+
+def clamp(x, lo, hi):
+    return max(lo, min(hi, x))
+
+
+def fly_cycle(st):
+    a = st["aircraft"][0]
+    t = st["sim_time"]
+    n, e, h = a["north"], a["east"], a["height"]
+    vn, ve, vu = a["velocity_north"], a["velocity_east"], a["velocity_up"]
+    gn, ge = a["goal"]
+    # live model error, applied as a small correction to the aim only
+    pn, pe = goal_pos(t)
+    err_n, err_e = gn - pn, ge - pe
+    if abs(err_n) > 1.0 or abs(err_e) > 1.0:   # model broken, trust telemetry
+        err_n = err_e = 0.0
+
+    # predicted platform position over the closing horizon
+    def aim(tau):
+        qn, qe = goal_pos(t + tau)
+        return qn + err_n, qe + err_e
+
+    dist_now = math.hypot(gn - n, ge - e)
+    vgp = goal_vel(t)
+
+    if h < 2.6 and dist_now > 8.0:
+        zt = 6.0
+        tau = 0.6
+        kp = 0.55
+        vmax = MAXV
+    elif dist_now > 6.0:
+        zt = min(6.0, 1.6 + 0.35 * dist_now)
+        tau = 0.8
+        kp = 0.6
+        vmax = MAXV
+    elif dist_now > 2.6:
+        zt = 2.6
+        tau = 0.6
+        kp = 0.8
+        vmax = min(MAXV, 0.8 * dist_now + 0.6)
+    else:
+        zt = 2.6
+        tau = 0.5
+        kp = 1.0
+        vmax = min(MAXV, 0.8 * dist_now + 0.5)
+
+    tn, te = aim(tau)
+    dvn = kp * (tn - n) + vgp[0] * (0.6 if dist_now < 8 else 0.85)
+    dve = kp * (te - e) + vgp[1] * (0.6 if dist_now < 8 else 0.85)
+    sp = math.hypot(dvn, dve)
+    if sp > vmax:
+        dvn *= vmax / sp
+        dve *= vmax / sp
+
+    # vertical: descend only once we are close and slow horizontally
+    rel = math.hypot(vn - vgp[0], ve - vgp[1])
+    if dist_now < 2.6 and rel < 1.3:
+        zt = 0.30
+        up_cmd = -0.55
+        # tighter horizontal hold over the deck, matching its motion
+        dvn = 1.6 * (tn - n) + vgp[0]
+        dve = 1.6 * (te - e) + vgp[1]
+        sp = math.hypot(dvn, dve)
+        if sp > 2.5:
+            dvn *= 2.5 / sp
+            dve *= 2.5 / sp
+    else:
+        up_cmd = clamp(1.0 * (zt - h), -0.9, 0.9)
+
+    body = {"aircraft": "A1", "action": "velocity", "north": dvn, "east": dve,
+            "up": up_cmd, "seconds": DT + 0.25}
+    command(body)
+    st2 = step(DT)
+    log({"kind": "cycle", "t": round(t, 2), "n": round(n, 2), "e": round(e, 2),
+         "h": round(h, 2), "v": [round(vn, 2), round(ve, 2), round(vu, 2)],
+         "goal": [round(gn, 2), round(ge, 2)], "dist": round(dist_now, 2),
+         "cmd": [round(dvn, 2), round(dve, 2), round(up_cmd, 2)],
+         "state": a.get("state"), "events": st2.get("events")})
+    return st2
+
+
+def main():
+    st = status()
+    log({"kind": "start", "status": st})
+    while True:
+        a = st["aircraft"][0]
+        if st.get("phase") != "flying":
+            break
+        if a.get("state") == "landed" and st["sim_time"] > 1.0:
+            break
+        if st["sim_time"] >= LIMIT:
+            break
+        st = fly_cycle(st)
+    log({"kind": "end", "status": st})
+    print(json.dumps({"sim_time": st.get("sim_time"), "phase": st.get("phase"),
+                      "verdict": st.get("verdict"),
+                      "aircraft": [{k: a.get(k) for k in
+                                    ("aircraft", "state", "north", "east", "height",
+                                     "agl_m", "goal", "goal_ground_m", "distance_to_goal",
+                                     "arrived", "battery_percent")}
+                                   for a in st.get("aircraft", [])]}, indent=1))
+
+
+if __name__ == "__main__":
+    main()

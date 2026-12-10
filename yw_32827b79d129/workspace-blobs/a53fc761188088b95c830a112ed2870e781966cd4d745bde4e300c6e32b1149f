@@ -1,0 +1,145 @@
+#!/usr/bin/env python3
+import json
+import math
+import subprocess
+import sys
+
+def get_state():
+    out = subprocess.check_output(["ht-role", "aircraft"], text=True)
+    d = json.loads(out)
+    return d, d["aircraft"][0]
+
+def send_vel(vn, ve, vu, step_s=0.5, dur_s=1.5):
+    # Clamp 3D commanded speed strictly <= 6.5 m/s (hard limit is 8.5 m/s)
+    spd = math.sqrt(vn*vn + ve*ve + vu*vu)
+    max_cmd = 6.5
+    if spd > max_cmd:
+        scale = max_cmd / spd
+        vn *= scale
+        ve *= scale
+        vu *= scale
+    cmd = [
+        "ht-role", "fly", "A2", "velocity",
+        "--north", f"{vn:.3f}",
+        "--east", f"{ve:.3f}",
+        "--up", f"{vu:.3f}",
+        "--seconds", f"{dur_s:.2f}",
+        "--step-seconds", f"{step_s:.2f}",
+    ]
+    out = subprocess.check_output(cmd, text=True)
+    return json.loads(out)
+
+def clamp(x, lo, hi):
+    return max(lo, min(hi, x))
+
+def main():
+    # Wind is [+0.55 N, -1.35 E, 0.0 U]
+    # Seed modest feedforward wind trim against steady wind drift
+    trim_n = -0.15
+    trim_e = +0.35
+
+    seg = 1
+    # Seg 1: Approach & align with North Portal centerline at (16.0, -9.0, 7.5)
+    # Seg 2: Transit North Portal south along east = -9.0 to (0.5, -9.0, 7.5) with smooth braking
+    # Seg 3: Turn west into West Passing Bay along north = 0.0 to (0.0, -17.5, 7.5) and hold
+
+    log_lines = []
+    max_steps = 40  # up to 20s max for Phase 1
+
+    for step_idx in range(max_steps):
+        world, ac = get_state()
+        t = world["sim_time"]
+        n = ac["north"]
+        e = ac["east"]
+        h = ac["height"]
+        vn = ac["velocity_north"]
+        ve = ac["velocity_east"]
+        vu = ac["velocity_up"]
+        spd3d = math.sqrt(vn*vn + ve*ve + vu*vu)
+
+        # Minimum LiDAR distance for perception fusion logging (ignore ground hits when low)
+        obs = ac.get("obstacles", [])
+        min_obs = min((o["distance"] for o in obs), default=99.0)
+
+        # Altitude control to 7.5 m AGL
+        z_target = 7.5
+        vu_cmd = clamp(1.35 * (z_target - h) - 0.25 * vu, -2.2, 3.0)
+
+        # Segment transitions
+        if seg == 1:
+            if n <= 16.5 and abs(e - (-9.0)) <= 1.2:
+                seg = 2
+            elif n <= 14.5:
+                seg = 2
+
+        if seg == 2:
+            if n <= 0.75:
+                seg = 3
+
+        dt = 0.5
+        if seg == 2 and n < 5.0:
+            dt = 0.25  # finer 4 Hz closed-loop control around the 90-deg corner
+        elif seg == 3 and e > -14.0:
+            dt = 0.25
+
+        if seg == 1:
+            # Target W1 = (15.5, -9.0)
+            dn = 15.5 - n
+            de = -9.0 - e
+            # Decelerate eastward smoothly as east approaches -9.0 so zero overshoot west
+            ve_des = clamp(1.15 * de, -4.2, 2.5) + trim_e
+            # Keep steady southward speed ~4.8 m/s into Segment 2
+            vn_des = clamp(0.9 * dn - 2.2, -5.2, 1.0) + trim_n
+        elif seg == 2:
+            # Locked strictly on North Portal centerline east = -9.0
+            e_err = -9.0 - e
+            trim_e = clamp(trim_e + 0.35 * e_err * dt, -1.5, 1.8)
+            ve_des = clamp(1.75 * e_err - 0.30 * ve + trim_e, -2.5, 2.5)
+
+            # Smooth braking toward north = 0.2
+            d_south = max(0.0, n - 0.15)
+            v_south = min(5.6, 1.08 * d_south + 0.35)
+            if n <= 0.2:
+                v_south = 0.0
+            vn_des = -v_south + trim_n
+        else:
+            # Seg 3: West Passing Bay along north = 0.0 to east = -17.5
+            n_err = 0.0 - n
+            trim_n = clamp(trim_n + 0.35 * n_err * dt, -1.5, 1.5)
+            vn_des = clamp(1.75 * n_err - 0.30 * vn + trim_n, -2.5, 2.5)
+
+            e_err = -17.5 - e
+            if abs(e_err) < 2.0:
+                trim_e = clamp(trim_e + 0.30 * e_err * dt, -1.5, 1.8)
+            ve_des = clamp(1.10 * e_err - 0.20 * (ve if abs(e_err) < 1.5 else 0.0) + trim_e, -5.2, 2.5)
+
+        line = (f"t={t:5.2f}s seg={seg} pos=[{n:6.2f}, {e:6.2f}, {h:4.2f}] "
+                f"vel=[{vn:5.2f}, {ve:5.2f}, {vu:5.2f}] spd={spd3d:4.2f} "
+                f"min_lidar={min_obs:4.1f}m -> cmd=[{vn_des:5.2f}, {ve_des:5.2f}, {vu_cmd:5.2f}]")
+        print(line, flush=True)
+        log_lines.append(line)
+
+        # Check if stably established inside West Passing Bay!
+        # Tower criterion: east <= -15.5, |north| <= 1.6; we aim for east <= -16.5, |north| <= 0.6, speed < 0.8
+        if seg == 3 and e <= -16.5 and abs(n) <= 0.7 and abs(h - 7.5) <= 0.5 and math.hypot(vn, ve) <= 0.85:
+            # Send active station-keeping velocity command for next 3s without stepping further
+            subprocess.check_output([
+                "ht-role", "fly", "A2", "velocity",
+                "--north", f"{vn_des:.3f}",
+                "--east", f"{ve_des:.3f}",
+                "--up", f"{vu_cmd:.3f}",
+                "--seconds", "4.0",
+            ], text=True)
+            print("ESTABLISHED_IN_WEST_BAY!", flush=True)
+            break
+
+        res = send_vel(vn_des, ve_des, vu_cmd, step_s=dt, dur_s=2.0)
+        if res.get("phase") != "flying":
+            print("Phase changed:", res, flush=True)
+            break
+
+    with open("/tmp/phase1_log.txt", "w") as f:
+        f.write("\n".join(log_lines) + "\n")
+
+if __name__ == "__main__":
+    main()

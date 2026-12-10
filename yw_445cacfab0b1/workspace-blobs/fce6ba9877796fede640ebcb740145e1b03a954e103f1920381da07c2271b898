@@ -1,0 +1,8 @@
+# pilot-a — 随机扰动大幅摆动甲板预测跟踪与回转窗口着陆
+
+本仓库包含 `pilot-a` 岗位驾驶四旋翼 `A1` 执行移动摆动甲板在线预测跟踪与回转窗口精准着陆的控制代码、辨识结果、遥测数据与策略记录：
+
+- [`FLIGHT_STRATEGY.md`](FLIGHT_STRATEGY.md)：完整飞行与控制策略记录、在线辨识模型参数、遥测摘要与安全裕度核查。
+- [`deck_controller.py`](deck_controller.py)：在线甲板运动参数辨识（`OnlineDeckEstimator`）、超前速度前馈 + PI 伴飞压高控制及回转窗口着陆触发器。
+- [`identified_model.json`](identified_model.json)：`A1` 在线辨识所得甲板漂移-简谐摆动模型参数及触发 `land` 前状态快照。
+- [`telemetry.jsonl`](telemetry.jsonl)：锁步飞行全程机载与目标遥测日志。

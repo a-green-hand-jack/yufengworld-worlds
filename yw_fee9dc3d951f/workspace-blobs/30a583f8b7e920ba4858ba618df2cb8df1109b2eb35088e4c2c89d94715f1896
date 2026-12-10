@@ -1,0 +1,41 @@
+#!/usr/bin/env python3
+"""Step alongside the pilots, log the tracks, and call the release of A2 when the track picture allows it."""
+import json, subprocess, sys, time, os
+
+until_t, wall = float(sys.argv[1]), float(sys.argv[2])
+dt = float(sys.argv[3]) if len(sys.argv) > 3 else 0.5
+STATE = "/hutian/repo/released.flag"
+
+def sh(*a, timeout=90):
+    return subprocess.run(a, capture_output=True, text=True, timeout=timeout).stdout
+
+def say(text):
+    sh("forge", "issue", "comment", "2", "-b", text)
+    print("SAID:", text, flush=True)
+
+start, last = time.time(), None
+while True:
+    try:
+        out = json.loads(sh("ht-role", "step", "--seconds", str(dt)))
+    except Exception as e:
+        print("step failed", e, flush=True); break
+    t = out.get("sim_time")
+    tr = json.loads(sh("ht-role", "tracks"))
+    ac = {a["aircraft"]: a for a in tr["stations"]["tower"]}
+    if t != last or out.get("events"):
+        row = " | ".join(f'{k} N{a["north"]:+.1f} E{a["east"]:+.1f} H{a["height"]:.1f} v{a["speed"]:.1f} hdg{a["heading_deg"]:.0f} age{a["seen_seconds_ago"]:.1f}' for k, a in sorted(ac.items()))
+        line = f't={t} {row} ev={out.get("events")} wait={out.get("waiting_for")}'
+        print(line, flush=True)
+        open("/hutian/repo/tracks.log", "a").write(json.dumps(tr) + "\n")
+        last = t
+    if out.get("phase") != "flying" or tr.get("verdict"):
+        print("END", out, tr, flush=True); break
+    a1, a2 = ac.get("A1"), ac.get("A2")
+    if a1 and a2 and not os.path.exists(STATE):
+        passed = a1["north"] >= a2["north"] + 3.0 and a1["north"] >= -9.0
+        if passed or a1["north"] >= 12.0:
+            open(STATE, "w").write(str(t))
+            say(f'A2, TOWER: **A2 released** (sim t={t}). A1 is past you: A1 at N{a1["north"]:+.1f} E{a1["east"]:+.1f} H{a1["height"]:.1f} heading {a1["heading_deg"]:.0f}, you at N{a2["north"]:+.1f} E{a2["east"]:+.1f} H{a2["height"]:.1f}. Leave the bay now, keep 6.5 m until inside the south choke (opening at N≈-15, E -9.3…-4.2), then descend to your goal [-23.5, 4.0]. South choke is clear of A1. A1: continue through the north choke (opening at N≈15.7, E -3.3…+4) to [23.5, -6.5].')
+            break
+    if t is not None and t >= until_t: break
+    if time.time() - start > wall: print("WALL", flush=True); break

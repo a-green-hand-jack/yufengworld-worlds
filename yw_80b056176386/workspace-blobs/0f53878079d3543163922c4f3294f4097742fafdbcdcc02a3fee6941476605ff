@@ -1,0 +1,17 @@
+# A1 flight observations
+
+Objective: pilot-a#1. Commitment: pilot-a#2. Single flight, no reset.
+
+The privileged runtime publishes the obstacle map. The route uses height 3 m and planar waypoints (north,east): (8,8), (20.5,8), (20.5,-8), (32,-8), (41,0). This passes inside the enclosed corridor through both staggered openings. North 20.5 m is midway between the first wall ending at 16 m and the second beginning at 25 m.
+
+The outer loop samples aircraft position/velocity and obstacle/contact reports after each 0.2 s lockstep advance. It decomposes goal error into along-track and cross-track errors, applies respective gains 1.35 and 1.6, and adds bounded integral correction (gain 0.16, integral bounded at +/-2) for cross-track error and near-target along-track error. Desired horizontal velocity is capped at 3 m/s, with an additional velocity-error correction of gain 0.18. Vertical velocity uses height and vertical-speed feedback. The onboard velocity controller supplies attitude/motor regulation. Each waypoint requires position error below 0.35 m and horizontal speed below 0.65 m/s before proceeding.
+
+Live camera/depth checks: start centre depth 11.75 m; at the east approach centre 16.86 m, left 4.79 m, right 5.22 m; between walls looking west centre 18.97 m; west opening looking north centre 25.31 m. These confirmed the map-selected openings and crossing. Aircraft obstacle reports supply onboard range observations; contacts remained empty, so there was no separate radar target confirmation. Initial ground-level obstacle summaries showed 1 m returns; airborne readings became consistent with the wall geometry.
+
+Observed waypoint states: (8.1,8.1) at 5.8 s; (20.7,8.0) at 10.8 s; (20.5,-8.2) at 17.0 s; (32.2,-8.0) at 21.6 s. Altitude was approximately 3 m during the corridor traversal.
+
+Actual runtime configuration is saved in flight-config.json: wind [-0.8,3.3,0] m/s, zero configured gust amplitude, mass scale 1.0, motor time constant 0.02 s, ground effect 0.45, sensor noise off. These are the runtime facts, distinct from the more demanding general task brief.
+
+flight-log.jsonl preserves observations and executed control commands. Camera JPEGs and metric float32 depth arrays preserve the live visual checks. latest-state.json is the last completed route waypoint. No final success claim is made here: landing and the environment verdict are pending.
+
+Goal approach completed at 26.2 s, position (41.1,0.1,3.0), horizontal velocity (0.3,0.3) m/s. This is a live observation before landing, not a final verdict.

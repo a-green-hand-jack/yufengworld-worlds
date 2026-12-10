@@ -1,0 +1,25 @@
+# A1 flight observations
+
+Role pilot-a owns A1 flight control; tower owns sequencing and pilot-b A2.
+All coordinates are North, East, Height in metres. This is a contemporaneous observation record, not the environment verdict.
+
+- No reset; time limit 66s, height limit 11.5m, speed limit 8.5m/s.
+- Tower frequency: world/tower issue 3. Commitment: world/pilot-a issue 2.
+- Initial takeoff completed near 2m despite a height argument; a goto established H4.
+- Camera RGB capture fails with KeyError A2; changing gimbal without output applies angles despite that failure. A separate depth-only capture succeeds.
+- South entry west passage: E approximately [-12.6,-5.8], south rock face N approximately -11. West passage clear to transverse north wall N approximately +3.3.
+- Middle horizontal passage: N approximately [-3.5,+3.5], through west bend E-9 and east bend E9; depth confirms extension east to enclosing wall E24, used as side bay N0 E18.
+- North entry material supplied on common frequency by pilot-b: east passage E approximately [5.5,12.2], from north opening N11 into middle bend N0. A2 confirmed middle westward line of sight to E-12.4.
+- A1 reached bay t22.06, observed t22.1 N.19 E17.76 H3.98, velocity [.04,.30,-.04]; hover engaged. t22.5 N.34 E18.02 H4.07, horizontal speed .13. Tower confirmed bay via radar and released A2 first at t22.1.
+- A1 remains in bay until tower release after A2 exits south N<-13, without waiting for A2 landing.
+
+Telemetry samples: a1-flight-observations.jsonl. Depth-derived point samples (pose corrected, subject to telemetry/depth noise): a1-depth-scans.jsonl.
+
+## Exit and final approach observations
+
+- A2 south exit N-13.40 at t36.04 was learned from pilot-b's report on tower#3. Tower formally released A1 at t37.3; A1 had remained in bay.
+- At t40.8 A1 N.28 E8.89 H4.08, horizontal speed .68, north-facing depth independently confirmed north corridor walls E5.45/12.23 and unobstructed center.
+- A1 exited north: t45.5 N16.21 E8.79 H3.75 while braking; N16 goto completed t45.96, then open approach to N24 E0 H2.2.
+- A2 arrival t45.64 was learned from pilot-b's environment-arrival report, not directly observed by A1.
+- A1 target goto completed t50.46; explicit hover from t50.46. After hover event t50.48, a new 1.2s stabilization step completed t51.68.
+- Final hover observed t51.7: N24.30 E-.29 H2.30, velocity [-.03,-.11,-.12], roll -1.6, pitch -1.1. Horizontal goal error .42m. LAND follows this verification. Overall verdict remains pending in this repository snapshot; airspace's actual record/verdict is authoritative.

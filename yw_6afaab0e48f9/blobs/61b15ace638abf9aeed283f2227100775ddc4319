@@ -1,0 +1,443 @@
+#!/usr/bin/env python3
+"""Closed-loop PX4 corridor guidance controller for A1 (s7-px4-gated-wind-bend).
+
+Uses lockstep ht-role CLI calls at 0.2s cadence to navigate:
+  Start (0, 0, 0) -> Baffle 1 east gap (E=+4.5) -> Gate G1 (N=22.0, E=+4.5, H=4.2)
+  -> S-bend -> Baffle 2 west gap (E=-4.5) -> Goal (48.0, 0.0) gentle landing.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import math
+import subprocess
+import sys
+from pathlib import Path
+from typing import Any
+
+
+PHASES = [
+    "ALIGN_CORRIDOR_EAST",
+    "THROUGH_BAFFLE1",
+    "GATE_G1_TRANSIT",
+    "SBEND_TO_BAFFLE2",
+    "THROUGH_BAFFLE2",
+    "APPROACH_GOAL",
+    "LAND",
+]
+
+# Scene geometry constants (from ht-role flight)
+GOAL_N = 48.0
+GOAL_E = 0.0
+GATE_N_START = 21.4
+GATE_N_END = 22.6
+GATE_E = 4.50
+GATE_H = 4.20
+GAP2_E = -4.50
+
+STATE_FILE = Path("/hutian/repo/controller_state.json")
+LOG_FILE = Path("/hutian/repo/flight_telemetry.jsonl")
+
+
+def clamp(x: float, lo: float, hi: float) -> float:
+    return max(lo, min(hi, x))
+
+
+def run_json(cmd: list[str]) -> dict[str, Any]:
+    proc = subprocess.run(cmd, capture_output=True, text=True, check=True)
+    out = proc.stdout.strip()
+    if not out:
+        return {}
+    return json.loads(out)
+
+
+def get_aircraft() -> dict[str, Any]:
+    return run_json(["ht-role", "aircraft"])
+
+
+def fly_velocity(vn: float, ve: float, vu: float, cmd_s: float, step_s: float) -> dict[str, Any]:
+    return run_json([
+        "ht-role", "fly", "A1", "velocity",
+        "--north", f"{vn:.3f}",
+        "--east", f"{ve:.3f}",
+        "--up", f"{vu:.3f}",
+        "--seconds", f"{cmd_s:.2f}",
+        "--step-seconds", f"{step_s:.2f}",
+    ])
+
+
+def fly_land(step_s: float) -> dict[str, Any]:
+    return run_json([
+        "ht-role", "fly", "A1", "land",
+        "--step-seconds", f"{step_s:.2f}",
+    ])
+
+
+def step_sim(step_s: float) -> dict[str, Any]:
+    return run_json([
+        "ht-role", "step",
+        "--seconds", f"{step_s:.2f}",
+    ])
+
+
+def load_state(default_phase: str) -> dict[str, Any]:
+    if STATE_FILE.exists():
+        data = json.loads(STATE_FILE.read_text())
+        if default_phase:
+            data["phase"] = default_phase
+        return data
+    return {
+        "phase": default_phase or "ALIGN_CORRIDOR_EAST",
+        "int_e": 0.0,
+        "int_z": 0.0,
+        "int_n": 0.0,
+        "land_sent": False,
+        "max_speed_3d": 0.0,
+        "max_height": 0.0,
+        "gate_max_err_e": 0.0,
+        "gate_max_err_h": 0.0,
+        "gate_samples": 0,
+    }
+
+
+def save_state(st: dict[str, Any]) -> None:
+    STATE_FILE.write_text(json.dumps(st, indent=2) + "\n")
+
+
+def compute_velocity_cmd(
+    ac: dict[str, Any],
+    sim_time: float,
+    st: dict[str, Any],
+    dt: float,
+) -> tuple[str, float, float, float]:
+    n = float(ac["north"])
+    e = float(ac["east"])
+    h = float(ac["height"])
+    vn_m = float(ac["velocity_north"])
+    ve_m = float(ac["velocity_east"])
+    vu_m = float(ac["velocity_up"])
+    v_meas_3d = math.sqrt(vn_m * vn_m + ve_m * ve_m + vu_m * vu_m)
+    v_meas_xy = math.hypot(vn_m, ve_m)
+
+    phase = st["phase"]
+    int_e = float(st["int_e"])
+    int_z = float(st["int_z"])
+    int_n = float(st["int_n"])
+
+    # Phase transition checks
+    if phase == "ALIGN_CORRIDOR_EAST":
+        if e >= 3.8 and n >= 6.5 and h >= 3.4:
+            phase = "THROUGH_BAFFLE1"
+    elif phase == "THROUGH_BAFFLE1":
+        if n >= 16.5:
+            phase = "GATE_G1_TRANSIT"
+    elif phase == "GATE_G1_TRANSIT":
+        if n >= 24.5:
+            phase = "SBEND_TO_BAFFLE2"
+    elif phase == "SBEND_TO_BAFFLE2":
+        if e <= -3.7 and n >= 32.0:
+            phase = "THROUGH_BAFFLE2"
+    elif phase == "THROUGH_BAFFLE2":
+        if n >= 39.2:
+            phase = "APPROACH_GOAL"
+            int_n = 0.0
+    elif phase == "APPROACH_GOAL":
+        dist_xy = math.hypot(GOAL_N - n, GOAL_E - e)
+        ready_to_land = (
+            dist_xy <= 0.45
+            and v_meas_xy <= 0.45
+            and h <= 1.25
+            and abs(vu_m) <= 0.55
+        )
+        time_fallback = sim_time >= 42.0 and dist_xy <= 1.6
+        if ready_to_land or time_fallback:
+            phase = "LAND"
+
+    st["phase"] = phase
+    if phase == "LAND":
+        return phase, 0.0, 0.0, 0.0
+
+    # Compute control command per phase
+    max_3d = 4.6
+    if phase == "ALIGN_CORRIDOR_EAST":
+        e_ref = GATE_E
+        h_ref = GATE_H
+        n_ref = 6.2 if e < 3.0 else 9.5
+        vn_cmd = clamp(1.10 * (n_ref - n), -1.0, 3.6)
+        err_e = e_ref - e
+        err_h = h_ref - h
+        if abs(err_e) < 1.2:
+            int_e = clamp(int_e + 0.25 * err_e * dt, -0.8, 0.8)
+        if abs(err_h) < 1.2:
+            int_z = clamp(int_z + 0.20 * err_h * dt, -0.5, 0.5)
+        ve_cmd = clamp(1.25 * err_e + int_e, -3.5, 3.5)
+        vu_cmd = clamp(1.25 * err_h + int_z, -1.2, 2.0)
+
+    elif phase == "THROUGH_BAFFLE1":
+        err_e = GATE_E - e
+        err_h = GATE_H - h
+        if abs(err_e) < 1.2:
+            int_e = clamp(int_e + 0.28 * err_e * dt, -0.8, 0.8)
+        if abs(err_h) < 1.2:
+            int_z = clamp(int_z + 0.22 * err_h * dt, -0.5, 0.5)
+        ramp = clamp((16.5 - n) / 2.5, 0.0, 1.0)
+        vn_cmd = 2.6 + 1.4 * ramp
+        ve_cmd = clamp(1.35 * err_e + int_e, -2.5, 2.5)
+        vu_cmd = clamp(1.35 * err_h + int_z, -1.2, 1.8)
+
+    elif phase == "GATE_G1_TRANSIT":
+        max_3d = 3.3
+        err_e = GATE_E - e
+        err_h = GATE_H - h
+        if abs(err_e) < 1.2:
+            int_e = clamp(int_e + 0.30 * err_e * dt, -0.9, 0.9)
+        if abs(err_h) < 1.2:
+            int_z = clamp(int_z + 0.25 * err_h * dt, -0.6, 0.6)
+        ve_cmd = clamp(1.45 * err_e + int_e, -2.0, 2.0)
+        vu_cmd = clamp(1.45 * err_h + int_z, -1.2, 1.5)
+
+        if n < 21.1:
+            if abs(err_e) > 0.25 or abs(err_h) > 0.25:
+                vn_cmd = clamp(1.0 * (19.6 - n), -1.0, 0.25)
+            elif abs(err_e) > 0.15 or abs(err_h) > 0.15:
+                vn_cmd = 1.4
+            else:
+                vn_cmd = 2.6
+        else:
+            vn_cmd = 2.8
+
+    elif phase == "SBEND_TO_BAFFLE2":
+        max_3d = 3.1
+        # Conservative speed (2.8 m/s) because wind (-2.2 m/s E) is a tailwind on the westward bend
+        p0_n, p0_e = 24.5, 4.5
+        p1_n, p1_e = 33.0, GAP2_E
+        dn_seg = p1_n - p0_n
+        de_seg = p1_e - p0_e
+        seg_len2 = dn_seg * dn_seg + de_seg * de_seg
+        seg_len = math.sqrt(seg_len2)
+        s = clamp(((n - p0_n) * dn_seg + (e - p0_e) * de_seg) / seg_len2, 0.0, 1.0)
+        s_look = min(1.0, s + 3.0 / seg_len)
+        cn = p0_n + s_look * dn_seg
+        ce = p0_e + s_look * de_seg
+        dn_c = cn - n
+        de_c = ce - e
+        dist_c = math.hypot(dn_c, de_c)
+        spd = 2.8 if dist_c > 1.0 else max(1.4, 2.8 * dist_c)
+        if dist_c > 1e-3:
+            vn_cmd = spd * (dn_c / dist_c)
+            ve_cmd = spd * (de_c / dist_c)
+        else:
+            vn_cmd, ve_cmd = 1.4, 0.0
+
+        # Safety barrier against Baffle 2 (N=35.0, E>=-1.5)
+        if e > -2.5 and n > 31.8:
+            vn_cmd = min(vn_cmd, 0.0)
+        # Safety barrier against West wall (E=-7.5)
+        if e < -5.0:
+            ve_cmd = max(ve_cmd, 0.9 * (GAP2_E - e))
+
+        err_h = GATE_H - h
+        if abs(err_h) < 1.2:
+            int_z = clamp(int_z + 0.20 * err_h * dt, -0.5, 0.5)
+        vu_cmd = clamp(1.30 * err_h + int_z, -1.0, 1.2)
+
+    elif phase == "THROUGH_BAFFLE2":
+        max_3d = 3.2
+        err_e = GAP2_E - e
+        if abs(err_e) < 1.2:
+            int_e = clamp(int_e + 0.28 * err_e * dt, -0.8, 0.8)
+        frac = clamp((n - 33.0) / 6.2, 0.0, 1.0)
+        h_ref = 4.2 - 1.2 * frac
+        err_h = h_ref - h
+        if abs(err_h) < 1.2:
+            int_z = clamp(int_z + 0.20 * err_h * dt, -0.5, 0.5)
+        vn_cmd = 3.0
+        ve_cmd = clamp(1.35 * err_e + int_e, -2.0, 2.0)
+        vu_cmd = clamp(1.30 * err_h + int_z, -1.0, 1.0)
+
+    elif phase == "APPROACH_GOAL":
+        max_3d = 3.1
+        dn_g = GOAL_N - n
+        de_g = GOAL_E - e
+        dist_xy = math.hypot(dn_g, de_g)
+        h_ref = max(0.85, min(3.0, 0.85 + 0.22 * dist_xy))
+        err_h = h_ref - h
+
+        v_xy_mag = min(2.8, 0.85 * dist_xy)
+        if dist_xy > 0.05:
+            vn_cmd = v_xy_mag * (dn_g / dist_xy)
+            ve_cmd = v_xy_mag * (de_g / dist_xy)
+        else:
+            vn_cmd = 0.0
+            ve_cmd = 0.0
+
+        if dist_xy < 2.5:
+            int_n = clamp(int_n + 0.25 * dn_g * dt, -0.6, 0.6)
+            int_e = clamp(int_e + 0.28 * de_g * dt, -0.9, 0.9)
+            vn_cmd += int_n
+            ve_cmd += int_e
+        if abs(err_h) < 1.0:
+            int_z = clamp(int_z + 0.22 * err_h * dt, -0.5, 0.5)
+        vu_cmd = clamp(1.25 * err_h + int_z, -0.9, 0.9)
+
+    else:
+        raise ValueError(f"Unknown phase: {phase}")
+
+    # Global envelope safety clamps
+    v_xy_cmd = math.hypot(vn_cmd, ve_cmd)
+    if v_xy_cmd > 4.2:
+        scale = 4.2 / v_xy_cmd
+        vn_cmd *= scale
+        ve_cmd *= scale
+    if h > 6.0:
+        vu_cmd = min(vu_cmd, -0.5)
+    v_3d_cmd = math.sqrt(vn_cmd * vn_cmd + ve_cmd * ve_cmd + vu_cmd * vu_cmd)
+    if v_3d_cmd > max_3d:
+        scale = max_3d / v_3d_cmd
+        vn_cmd *= scale
+        ve_cmd *= scale
+        vu_cmd *= scale
+    # Active overspeed guard against actual measured speed
+    if v_meas_3d > 4.4:
+        vn_cmd *= 0.72
+        ve_cmd *= 0.72
+        vu_cmd *= 0.72
+
+    st["int_e"] = round(int_e, 4)
+    st["int_z"] = round(int_z, 4)
+    st["int_n"] = round(int_n, 4)
+    return phase, vn_cmd, ve_cmd, vu_cmd
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--dt", type=float, default=0.2, help="Lockstep control period (s)")
+    parser.add_argument("--start-phase", type=str, default="", help="Override starting phase")
+    parser.add_argument(
+        "--stop-after",
+        type=str,
+        default="",
+        help="Stop cleanly once this phase completes (transitions to next phase)",
+    )
+    parser.add_argument("--max-steps", type=int, default=300)
+    args = parser.parse_args()
+
+    st = load_state(args.start_phase)
+    stop_after = args.stop_after
+    dt = args.dt
+
+    with LOG_FILE.open("a", encoding="utf-8") as logf:
+        for i in range(args.max_steps):
+            snap = get_aircraft()
+            verdict = snap.get("verdict")
+            sim_time = float(snap.get("sim_time", 0.0))
+            ac = snap["aircraft"][0]
+            n = float(ac["north"])
+            e = float(ac["east"])
+            h = float(ac["height"])
+            vn_m = float(ac["velocity_north"])
+            ve_m = float(ac["velocity_east"])
+            vu_m = float(ac["velocity_up"])
+            spd_3d = math.sqrt(vn_m * vn_m + ve_m * ve_m + vu_m * vu_m)
+
+            st["max_speed_3d"] = max(float(st["max_speed_3d"]), round(spd_3d, 3))
+            st["max_height"] = max(float(st["max_height"]), round(h, 3))
+            if GATE_N_START - 0.3 <= n <= GATE_N_END + 0.3:
+                st["gate_max_err_e"] = max(float(st["gate_max_err_e"]), round(abs(e - GATE_E), 3))
+                st["gate_max_err_h"] = max(float(st["gate_max_err_h"]), round(abs(h - GATE_H), 3))
+                st["gate_samples"] = int(st["gate_samples"]) + 1
+
+            if verdict is not None or ac.get("arrived") or snap.get("phase") != "flying":
+                rec = {
+                    "sim_time": sim_time,
+                    "phase": st["phase"],
+                    "north": n,
+                    "east": e,
+                    "height": h,
+                    "spd_3d": round(spd_3d, 3),
+                    "arrived": ac.get("arrived"),
+                    "state": ac.get("state"),
+                    "verdict": verdict,
+                }
+                logf.write(json.dumps(rec) + "\n")
+                logf.flush()
+                save_state(st)
+                print(f"[DONE] t={sim_time:.2f}s state={ac.get('state')} arrived={ac.get('arrived')} verdict={verdict}")
+                return 0
+
+            prev_phase = st["phase"]
+            phase, vn_c, ve_c, vu_c = compute_velocity_cmd(ac, sim_time, st, dt)
+
+            # Check if we just finished the requested stop_after phase
+            if stop_after and prev_phase == stop_after and phase != stop_after:
+                save_state(st)
+                print(
+                    f"[CHECKPOINT] Completed {stop_after} -> next={phase} at t={sim_time:.2f}s "
+                    f"pos=({n:.1f}, {e:.1f}, {h:.1f}) vel=({vn_m:.1f}, {ve_m:.1f}, {vu_m:.1f}) "
+                    f"spd={spd_3d:.2f} max_spd={st['max_speed_3d']:.2f} "
+                    f"gate_err=(E:{st['gate_max_err_e']:.2f}, H:{st['gate_max_err_h']:.2f})"
+                )
+                return 0
+
+            if phase == "LAND":
+                dist_xy = math.hypot(GOAL_N - n, GOAL_E - e)
+                if st.get("land_sent") and h > 0.45 and dist_xy > 1.5 and sim_time < 43.0:
+                    st["phase"] = "APPROACH_GOAL"
+                    st["land_sent"] = False
+                    print(f"[LAND-ABORT] t={sim_time:.2f}s dist={dist_xy:.2f}m h={h:.1f}m -> re-centering")
+                    continue
+
+                if not st.get("land_sent"):
+                    resp = fly_land(dt)
+                    st["land_sent"] = True
+                    cmd_str = "land"
+                else:
+                    resp = step_sim(dt)
+                    cmd_str = "step(land)"
+            else:
+                st["land_sent"] = False
+                resp = fly_velocity(vn_c, ve_c, vu_c, 1.0, dt)
+                cmd_str = f"vel({vn_c:.2f},{ve_c:.2f},{vu_c:.2f})"
+
+            rec = {
+                "sim_time": sim_time,
+                "phase": phase,
+                "north": n,
+                "east": e,
+                "height": h,
+                "vn": vn_m,
+                "ve": ve_m,
+                "vu": vu_m,
+                "spd_3d": round(spd_3d, 3),
+                "roll": ac.get("roll_deg"),
+                "pitch": ac.get("pitch_deg"),
+                "yaw": ac.get("heading_deg"),
+                "cmd": cmd_str,
+                "int_e": st["int_e"],
+                "int_z": st["int_z"],
+                "events": resp.get("events", []),
+                "contacts": ac.get("contacts", []),
+            }
+            logf.write(json.dumps(rec) + "\n")
+            logf.flush()
+            save_state(st)
+
+            print(
+                f"t={sim_time:5.2f}s [{phase:18s}] pos=({n:5.1f},{e:5.1f},{h:4.1f}) "
+                f"v=({vn_m:4.1f},{ve_m:4.1f},{vu_m:4.1f}) |v|={spd_3d:4.2f} "
+                f"cmd={cmd_str} ev={resp.get('events', [])}"
+            )
+            sys.stdout.flush()
+
+            if resp.get("phase") != "flying":
+                final_snap = get_aircraft()
+                print(f"[PHASE-END] t={final_snap.get('sim_time')} phase={final_snap.get('phase')} verdict={final_snap.get('verdict')}")
+                return 0
+
+    print("[MAX-STEPS] Reached max-steps limit")
+    return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

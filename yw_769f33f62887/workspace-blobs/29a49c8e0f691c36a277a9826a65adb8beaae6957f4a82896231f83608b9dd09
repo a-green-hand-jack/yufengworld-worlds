@@ -1,0 +1,172 @@
+#!/usr/bin/env python3
+"""Closed-loop 3D stereo-depth + lidar perception and telemetry inspector for A1."""
+import json
+import math
+import subprocess
+import sys
+import numpy as np
+
+CORRIDOR_HALF_WIDTH = 7.5  # Corridor walls at true East = -7.5m and +7.5m
+
+
+def run_json(cmd):
+    out = subprocess.check_output(cmd, text=True)
+    return json.loads(out)
+
+
+def rot_x(deg):
+    r = math.radians(deg)
+    c, s = math.cos(r), math.sin(r)
+    return np.array([[1, 0, 0], [0, c, -s], [0, s, c]], dtype=np.float64)
+
+
+def rot_y(deg):
+    r = math.radians(deg)
+    c, s = math.cos(r), math.sin(r)
+    return np.array([[c, 0, s], [0, 1, 0], [-s, 0, c]], dtype=np.float64)
+
+
+def rot_z(deg):
+    r = math.radians(deg)
+    c, s = math.cos(r), math.sin(r)
+    return np.array([[c, -s, 0], [s, c, 0], [0, 0, 1]], dtype=np.float64)
+
+
+def project_depth_to_world_rel(depth, ac, cam_pitch_override=None, cam_yaw_override=None):
+    """
+    Project (360, 640) metric Z-depth into relative world-aligned (dNorth, dEast, dUp)
+    from the aircraft center of mass, compensating for aircraft (roll, pitch, heading)
+    and camera gimbal (camera_pitch_deg, camera_yaw_deg).
+
+    Units from `ht-role flight`:
+    - World frame: North (+X_w), East (+Y_w), Up (+Z_w) (note: right-handed NED vs NEU:
+      let's use explicit basis vectors in (North, East, Up)!).
+    - Headings/bearings: clockwise from North (0=N, 90=E).
+    - Body frame: Forward, Right, Up.
+      - roll_deg: +right wing down (rotation around Forward: Right -> -Up, Up -> +Right)
+      - pitch_deg: +nose up (rotation around Right: Forward -> +Up, Up -> -Forward)
+      - heading_deg: clockwise from North (Forward at h=0 is North, at h=90 is East)
+    - Camera gimbal relative to body (or stabilized? let's check; at small angles body-attached):
+      - camera_yaw_deg: +right (clockwise around body Up)
+      - camera_pitch_deg: +up (-90 straight down, 0 horizon, +20 up)
+    """
+    # Subsample 2x2 for speed (180x320 = 57,600 rays)
+    z = depth[::2, ::2].astype(np.float64)
+    v, u = np.mgrid[0:360:2, 0:640:2]
+    valid = (z > 0.15) & (z < 49.5)
+    zv = z[valid]
+    uv = u[valid]
+    vv = v[valid]
+
+    # Camera optical coordinates: z_c along optical axis, x_c right, y_c down
+    x_c = (uv - 320.0) / 320.0 * zv
+    y_c = (vv - 180.0) / 320.0 * zv
+    # Convert to camera local (Fwd_c, Right_c, Up_c)
+    p_cam = np.stack([zv, x_c, -y_c], axis=0)  # (3, N)
+
+    cp = ac["camera_pitch_deg"] if cam_pitch_override is None else cam_pitch_override
+    cy = ac["camera_yaw_deg"] if cam_yaw_override is None else cam_yaw_override
+
+    # Camera to body (Fwd_b, Right_b, Up_b):
+    # Pitch cp (+up): Fwd_c -> cos(cp)*Fwd + sin(cp)*Up; Up_c -> -sin(cp)*Fwd + cos(cp)*Up
+    ca, sa = math.cos(math.radians(cp)), math.sin(math.radians(cp))
+    R_cp = np.array([[ca, 0.0, -sa], [0.0, 1.0, 0.0], [sa, 0.0, ca]])
+    # Yaw cy (+right): Fwd -> cos(cy)*Fwd + sin(cy)*Right; Right -> -sin(cy)*Fwd + cos(cy)*Right
+    cb, sb = math.cos(math.radians(cy)), math.sin(math.radians(cy))
+    R_cy = np.array([[cb, -sb, 0.0], [sb, cb, 0.0], [0.0, 0.0, 1.0]])
+
+    mount = np.array([[0.25], [0.0], [-0.05]])
+    p_body = R_cy @ (R_cp @ p_cam) + mount
+
+    # Body (Fwd_b, Right_b, Up_b) to World-relative (dNorth, dEast, dUp):
+    # 1) Roll (+right wing down): Right_b -> cos(r)*Right - sin(r)*Up; Up_b -> sin(r)*Right + cos(r)*Up
+    cr, sr = math.cos(math.radians(ac["roll_deg"])), math.sin(math.radians(ac["roll_deg"]))
+    R_roll = np.array([[1.0, 0.0, 0.0], [0.0, cr, sr], [0.0, -sr, cr]])
+    # 2) Pitch (+nose up): Fwd -> cos(p)*Fwd + sin(p)*Up; Up -> -sin(p)*Fwd + cos(p)*Up
+    cp_b, sp_b = math.cos(math.radians(ac["pitch_deg"])), math.sin(math.radians(ac["pitch_deg"]))
+    R_pitch = np.array([[cp_b, 0.0, -sp_b], [0.0, 1.0, 0.0], [sp_b, 0.0, cp_b]])
+    # 3) Heading (+clockwise from North): Fwd -> cos(h)*N + sin(h)*E; Right -> -sin(h)*N + cos(h)*E
+    ch, sh = math.cos(math.radians(ac["heading_deg"])), math.sin(math.radians(ac["heading_deg"]))
+    R_yaw = np.array([[ch, -sh, 0.0], [sh, ch, 0.0], [0.0, 0.0, 1.0]])
+
+    p_world_rel = R_yaw @ (R_pitch @ (R_roll @ p_body))
+    return p_world_rel[0], p_world_rel[1], p_world_rel[2]  # dNorth, dEast, dUp
+
+
+def summarize_state(depth_path=None, cam_pitch_override=None):
+    st = run_json(["ht-role", "aircraft"])
+    ac = st["aircraft"][0]
+    vn, ve, vu = ac["velocity_north"], ac["velocity_east"], ac["velocity_up"]
+    spd = math.sqrt(vn * vn + ve * ve + vu * vu)
+    print(
+        f"[t={st['sim_time']:.2f}s step={st['step']} phase={st['phase']} verdict={st['verdict']}] "
+        f"state={ac['state']} arrived={ac['arrived']} bat={ac['battery_percent']:.1f}%"
+    )
+    print(
+        f"  Pos(telem): N={ac['north']:.2f} E={ac['east']:.2f} H={ac['height']:.2f} (AGL={ac['agl_m']:.2f}) "
+        f"dist_goal={ac['distance_to_goal']:.2f} | Att: R={ac['roll_deg']:.1f} P={ac['pitch_deg']:.1f} Y={ac['heading_deg']:.1f}"
+    )
+    print(
+        f"  Vel: vN={vn:.2f} vE={ve:.2f} vU={vu:.2f} | 3D_speed={spd:.2f} m/s | "
+        f"Clearance: up={ac['clearance_up_m']} dn={ac['clearance_down_m']} contacts={ac['contacts']}"
+    )
+    obs_str = " ".join(
+        f"{int(o['bearing_deg'])}°:{o['distance']:.1f}m(h{o['rises_to']:.1f})"
+        for o in ac.get("obstacles", [])
+    )
+    print(f"  Lidar360: {obs_str}")
+
+    if depth_path:
+        d = np.load(depth_path)
+        dn, de, du = project_depth_to_world_rel(d, ac, cam_pitch_override=cam_pitch_override)
+        # Height above ground using agl_m (+0.25m CG height when agl=0)
+        h_abs = du + ac["agl_m"] + 0.25
+        # Filter obstacle points between height 0.6m and 9.0m
+        m = (h_abs > 0.6) & (h_abs < 9.0) & (dn > 0.3)
+        dn_o, de_o = dn[m], de[m]
+
+        # Estimate true East from left/right outer walls using points near extreme East/West
+        # Outer walls are 15.0m apart (East_true = -7.5 and +7.5)
+        if len(de_o) > 100:
+            e_min_wall = np.percentile(de_o, 1.0)
+            e_max_wall = np.percentile(de_o, 99.0)
+            width_seen = e_max_wall - e_min_wall
+            east_ests = []
+            if width_seen > 14.2 and width_seen < 15.8:
+                # Both outer walls visible!
+                e_true_both = -0.5 * (e_min_wall + e_max_wall)
+                print(
+                    f"  Walls(both): dE_left={e_min_wall:.2f} dE_right={e_max_wall:.2f} (span={width_seen:.2f}m) "
+                    f"=> East_true={e_true_both:.2f} (telem_bias_E={ac['east'] - e_true_both:+.2f}m)"
+                )
+            else:
+                print(f"  Depth span dE=[{e_min_wall:.2f}, {e_max_wall:.2f}] (span={width_seen:.2f}m)")
+
+        # Top-down relative map: dNorth 0..32m (1m), dEast -9..+9m (0.5m -> 37 cols, center=18)
+        rows_n = 33
+        cols_e = 37
+        grid = np.full((rows_n, cols_e), " ")
+        for n_pt, e_pt in zip(dn_o, de_o):
+            ni = int(round(n_pt))
+            ei = int(round((e_pt + 9.0) / 0.5))
+            if 0 <= ni < rows_n and 0 <= ei < cols_e:
+                grid[ni, ei] = "#"
+        grid[0, 18] = "A"
+        print("  Rel Top-Down (A=drone, dNorth 0..32m, dEast -9..+9m step 0.5m, col '|' is dE=0):")
+        hdr = "".join(
+            f"{e:+3d} " if e % 2 == 0 else "" for e in range(-8, 9, 2)
+        )
+        print("      -8  -6  -4  -2   0  +2  +4  +6  +8")
+        for ni in range(rows_n - 1, -1, -1):
+            row_chars = list(grid[ni])
+            if row_chars[18] == " ":
+                row_chars[18] = ":"
+            line = "".join(row_chars)
+            if ni <= 26 or "#" in line:
+                print(f"  +{ni:02d} {line}")
+
+
+if __name__ == "__main__":
+    dp = sys.argv[1] if len(sys.argv) > 1 else None
+    cp_ov = float(sys.argv[2]) if len(sys.argv) > 2 else None
+    summarize_state(dp, cp_ov)

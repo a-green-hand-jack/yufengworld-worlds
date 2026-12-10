@@ -1,0 +1,131 @@
+"""Track A1's observed moving goal without issuing a landing command."""
+
+import argparse
+import json
+import math
+import subprocess
+from pathlib import Path
+
+import numpy as np
+
+
+LOG = Path(__file__).with_name('flight-telemetry.jsonl')
+
+
+def role(*args):
+    return json.loads(subprocess.check_output(['ht-role', *map(str, args)], text=True))
+
+
+def record(kind, **fields):
+    with LOG.open('a', encoding='utf-8') as stream:
+        stream.write(json.dumps({'kind': kind, **fields}, ensure_ascii=False) + '\n')
+
+
+def observe(control_dt):
+    state = role('aircraft')
+    time = round(state['step'] * control_dt, 4)
+    aircraft = next(aircraft for aircraft in state['aircraft'] if aircraft['aircraft'] == 'A1')
+    record('observation', time=time, state=state)
+    return time, aircraft, state
+
+
+def estimate(samples, now):
+    ordered = sorted(samples.items())
+    times = np.array([time - now for time, _ in ordered])
+    positions = np.array([position for _, position in ordered])
+    recent = times >= -2.75
+    degree = min(int(np.count_nonzero(recent)) - 1, 2)
+    east_poly = np.polynomial.Polynomial.fit(times[recent], positions[recent, 1], degree).convert() if degree else np.polynomial.Polynomial([positions[-1, 1]])
+    north_poly = np.polynomial.Polynomial.fit(times, positions[:, 0], 1).convert() if len(ordered) > 1 else np.polynomial.Polynomial([positions[-1, 0]])
+    east, east_rate = east_poly, east_poly.deriv()
+    model = {'kind': 'local', 'samples': len(ordered), 'span': float(-times[0])}
+    if len(ordered) >= 8 and times[0] <= -5.0:
+        best = None
+        for omega in np.linspace(0.065, 1.2, 600):
+            design = np.column_stack([np.ones(len(times)), np.cos(omega * times), np.sin(omega * times)])
+            coefficients = np.linalg.lstsq(design, positions[:, 1], rcond=None)[0]
+            rmse = np.sqrt(np.mean(np.square(design @ coefficients - positions[:, 1])))
+            if best is None or rmse < best[0]:
+                best = rmse, omega, coefficients
+        rmse, omega, (offset, cosine, sine) = best
+        if rmse <= 0.12 and omega > 0.065 and omega < 1.2:
+            east = lambda delay: offset + cosine * np.cos(omega * delay) + sine * np.sin(omega * delay)
+            east_rate = lambda delay: omega * (-cosine * np.sin(omega * delay) + sine * np.cos(omega * delay))
+            model.update(kind='periodic', omega=float(omega), rmse=float(rmse))
+    return north_poly, north_poly.deriv(), east, east_rate, model
+
+
+def load_samples(now):
+    if not LOG.exists():
+        return {}
+    samples = {}
+    for line in LOG.read_text(encoding='utf-8').splitlines():
+        entry = json.loads(line)
+        if entry['kind'] == 'observation' and 0 <= now - entry['time'] <= 16.0:
+            aircraft = next(item for item in entry['state']['aircraft'] if item['aircraft'] == 'A1')
+            samples[entry['time']] = aircraft['goal']
+    return samples
+
+
+def run(args):
+    brief = role('flight')
+    control_dt = brief['control_dt']
+    now, aircraft, state = observe(control_dt)
+    samples = load_samples(now)
+    end = min(now + args.duration, brief['rules']['time_limit_s'] - 4.0)
+    while state['phase'] == 'flying':
+        samples[now] = aircraft['goal']
+        samples = {time: goal for time, goal in samples.items() if now - time <= 16.0}
+        north, north_rate, east, east_rate, model = estimate(samples, now)
+        actual = np.array([aircraft['north'], aircraft['east']])
+        target = np.array([north(args.lead), east(args.lead)])
+        error = target - actual
+        velocity = np.array([aircraft['velocity_north'], aircraft['velocity_east'], aircraft['velocity_up']])
+        goal_velocity = np.array([north_rate(args.lead), east_rate(args.lead)])
+        measured_error = np.linalg.norm(np.array(aircraft['goal']) - actual)
+        prediction = [[round(float(north(delay)), 3), round(float(east(delay)), 3)] for delay in (0, 0.5, 1, 1.5, 2)]
+        model.update(target_positions=prediction, east_rates=[round(float(east_rate(delay)), 3) for delay in (0, 0.5, 1, 1.5, 2)], north_rate=round(float(north_rate(0)), 3))
+        record('estimate', time=now, **model)
+        print(f"{now:5.2f} pos=({actual[0]:6.2f},{actual[1]:6.2f}) alt={aircraft['height']:.2f} "
+              f"v=({velocity[0]:5.2f},{velocity[1]:5.2f},{velocity[2]:5.2f}) "
+              f"goal={aircraft['goal']} dist={measured_error:.2f} east_rates={model['east_rates']} "
+              f"model={model['kind']}", flush=True)
+        ticks = math.floor((end - now) / control_dt + 1e-6)
+        if not ticks or now >= end:
+            return
+        if aircraft['state'] != 'flying' or aircraft['arrived']:
+            return
+        if np.linalg.norm(velocity) >= 6.8 or aircraft['height'] >= 18.0:
+            raise RuntimeError('Safety hold: measured speed or height exceeds tracking guard')
+        if any(obstacle['distance'] <= 8.0 and obstacle['rises_to'] > aircraft['height'] - 0.3 for obstacle in aircraft['obstacles']):
+            raise RuntimeError('Safety hold: nearby obstacle at flight height')
+        step = min(round(ticks * control_dt, 4), args.step)
+        horizontal = goal_velocity + args.gain * error
+        horizontal *= min(1.0, args.speed / max(np.linalg.norm(horizontal), 0.001))
+        follow_height = max(args.height, 1.55) if measured_error > 3.0 else args.height
+        up = np.clip(1.15 * (aircraft['goal_ground_m'] + follow_height - aircraft['height']), -0.55, 0.7)
+        command = ['fly', 'A1', 'velocity', '--north', f'{horizontal[0]:.3f}', '--east', f'{horizontal[1]:.3f}',
+                   '--up', f'{up:.3f}', '--seconds', f'{step + 0.06:.3f}', '--step-seconds', f'{step:.3f}']
+        record('command', time=now, args=command)
+        result = role(*command)
+        record('response', time=now, result=result)
+        if not result.get('accepted') or result.get('phase') != 'flying':
+            raise RuntimeError(f'Unexpected command response: {result}')
+        previous = now
+        now, aircraft, state = observe(control_dt)
+        if now <= previous:
+            raise RuntimeError(f'No lockstep progress: {result}')
+
+
+if __name__ == '__main__':
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('duration', type=float)
+    parser.add_argument('--step', type=float, default=0.4)
+    parser.add_argument('--height', type=float, default=1.65)
+    parser.add_argument('--speed', type=float, default=5.15)
+    parser.add_argument('--lead', type=float, default=0.4)
+    parser.add_argument('--gain', type=float, default=0.95)
+    args = parser.parse_args()
+    if not (args.duration >= 0 and 0.02 <= args.step <= 0.8 and 0.66 <= args.height <= 3 and 0 < args.speed <= 5.15):
+        parser.error('tracking parameters outside the flight envelope')
+    run(args)

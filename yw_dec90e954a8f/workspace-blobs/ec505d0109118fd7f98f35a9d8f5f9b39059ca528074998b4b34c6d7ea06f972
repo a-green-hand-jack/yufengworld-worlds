@@ -1,0 +1,38 @@
+import json
+import sys
+import time
+
+import sim
+
+rows = []
+
+
+def snap(tag, state=None):
+    s = state or sim.status()
+    a = sim.me(s)
+    row = {
+        "tag": tag,
+        "t": round(s["sim_time"], 3),
+        "step": s.get("step"),
+        "phase": s.get("phase"),
+        "n": a["north"], "e": a["east"], "h": a["height"], "agl": a["agl_m"],
+        "vn": a["velocity_north"], "ve": a["velocity_east"], "vu": a["velocity_up"],
+        "goal": a["goal"], "dg": a["distance_to_goal"], "gg": a["goal_ground_m"],
+        "hdg": a["heading_deg"], "state": a["state"], "cmd": a.get("command"),
+        "batt": a["battery_percent"],
+    }
+    rows.append(row)
+    print(json.dumps(row), flush=True)
+    return row
+
+
+r = sim.command("A1", "takeoff", step_seconds=0.2)
+print("takeoff ->", json.dumps(r)[:300], flush=True)
+snap("after-takeoff")
+for i in range(int(sys.argv[1]) if len(sys.argv) > 1 else 20):
+    sim.step(0.2)
+    snap("step%d" % i)
+
+with open("/tmp/probe1.jsonl", "w") as fh:
+    for row in rows:
+        fh.write(json.dumps(row) + "\n")

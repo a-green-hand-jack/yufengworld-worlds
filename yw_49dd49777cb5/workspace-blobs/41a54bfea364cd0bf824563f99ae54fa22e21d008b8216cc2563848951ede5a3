@@ -1,0 +1,75 @@
+"""Gate perception from the stereo depth map: nearest barrier plane ahead and the opening in it."""
+import numpy as np
+
+FX = 320.0; CX = 320.0; CY = 180.0
+_u, _v = np.meshgrid(np.arange(640), np.arange(360))
+XR = (_u - CX) / FX          # right per unit Z
+YU = -(_v - CY) / FX         # up per unit Z
+
+def floor_fit(d):
+    """Camera pitch (deg, + up) and height above the floor from the bottom rows, or None."""
+    m = (_v >= 290) & (d > 0.2) & (d < 15)
+    if m.sum() < 3000:
+        return None
+    Z = d[m]; U = YU[m] * Z
+    A = np.stack([Z, U], 1)
+    for _ in range(3):
+        sol, *_r = np.linalg.lstsq(A, -np.ones(len(A)), rcond=None)
+        res = A @ sol + 1
+        keep = np.abs(res) < max(2 * np.median(np.abs(res)), 0.02)
+        if keep.sum() < 2000:
+            return None
+        A = A[keep]
+    a, b = sol
+    h = 1 / np.hypot(a, b)
+    res = (A @ sol + 1) * h
+    if np.sqrt(np.mean(res ** 2)) > 0.15:
+        return None
+    return float(np.degrees(np.arctan2(a, b))), float(h)
+
+def points(d, pitch_deg, heading_deg):
+    """Per pixel offsets from the camera: north, east, up (metres); valid mask."""
+    th = np.radians(pitch_deg); ps = np.radians(heading_deg)
+    Z = d; U = YU * Z; R = XR * Z
+    fwd = Z * np.cos(th) - U * np.sin(th) + 0.25
+    up = Z * np.sin(th) + U * np.cos(th)
+    n = fwd * np.cos(ps) - R * np.sin(ps)
+    e = fwd * np.sin(ps) + R * np.cos(ps)
+    return n, e, up, d > 0.2
+
+def find_gate(d, pitch_deg, heading_deg, cam_h, n_min=1.0, n_max=40.0):
+    """Nearest barrier with north offset in [n_min, n_max] and its opening.
+    Returns dict(wall, e_lo, e_hi, e_c, h_lo, h_hi, h_c, npix, touch) with offsets from the aircraft
+    in north/east and heights above the floor, or None."""
+    n, e, up, ok = points(d, pitch_deg, heading_deg)
+    h = up + cam_h
+    m = ok & (h > 0.4) & (n > n_min) & (n < n_max)
+    if m.sum() < 500:
+        return None
+    # weight by n^2: a fronto-parallel wall covers pixels ~ 1/n^2
+    bins = np.arange(n_min, n_max + 0.25, 0.25)
+    hist, _ = np.histogram(n[m], bins=bins, weights=(n[m] ** 2))
+    sm = hist + np.roll(hist, 1) + np.roll(hist, -1)
+    thr = 0.35 * sm.max()
+    i = int(np.argmax(sm >= thr))
+    j = i + int(np.argmax(sm[i:i + 6]))
+    sel = m & (np.abs(n - (bins[j] + 0.125)) < 0.6)
+    if sel.sum() < 300:
+        return None
+    wall = float(np.median(n[sel]))
+    # rays that go beyond the wall: where do they cross its plane
+    thru = ok & (n > wall + 1.2)
+    if thru.sum() < 40:
+        return dict(wall=wall, npix=int(thru.sum()))
+    s = (wall - 0.25 * np.cos(np.radians(heading_deg))) / np.maximum(n[thru] - 0.25 * np.cos(np.radians(heading_deg)), 1e-3)
+    ec = e[thru] * s
+    hc = up[thru] * s + cam_h
+    good = (hc > 0.15) & (hc < 9.8)
+    ec, hc = ec[good], hc[good]
+    if len(ec) < 40:
+        return dict(wall=wall, npix=int(len(ec)))
+    e_lo, e_hi = np.percentile(ec, [3, 97]); h_lo, h_hi = np.percentile(hc, [3, 97])
+    vv, uu = _v[thru][good], _u[thru][good]
+    touch = dict(top=bool(vv.min() <= 2), bottom=bool(vv.max() >= 357), left=bool(uu.min() <= 2), right=bool(uu.max() >= 637))
+    return dict(wall=wall, e_lo=float(e_lo), e_hi=float(e_hi), e_c=float((e_lo + e_hi) / 2), h_lo=float(h_lo),
+                h_hi=float(h_hi), h_c=float((h_lo + h_hi) / 2), npix=int(len(ec)), touch=touch)

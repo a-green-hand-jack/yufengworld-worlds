@@ -1,0 +1,17 @@
+# A1 online flight controller
+
+`controller.py` controls A1 using only the member's noisy telemetry, lidar summaries, and live RGB/metric depth images. The goal and limits come from the flight brief; no obstacle coordinates are supplied to the planner.
+
+Each iteration scans the gimbal at -90, 0, and +90 degrees, records RGB and depth, transforms sampled depth through the aircraft attitude, rejects near-ground returns, and accumulates elevated surfaces in a 0.5 m occupancy grid. A* uses a 2.2 m obstacle inflation, checks diagonal corner crossings and the lookahead segment, and sends at most 4 m lookahead targets at 2.5 m/s and 5 m altitude. It replans every 0.8 simulation seconds. Lidar ranges below 2 m or a planning exception trigger a hover command. Flight advances only through explicit lockstep command horizons.
+
+The map is an online sensor estimate, not environment ground truth. Camera intrinsics are fx=fy=320, cx=320, cy=180. Depth patches use medians to reduce stereo noise. The initial horizontal-only projection falsely mapped ground during a pitched turn; the final implementation uses roll, pitch, yaw and rejects endpoints below 1.5 m. Saved frames were reprojected after that correction. No reset was used.
+
+Run on the compute resource:
+
+```
+ht-resource run local-compute --cpus 1 --memory 1024 -- python3 /hutian/repo/controller.py --steps 12
+```
+
+A zero-step invocation only captures and plans. Each bounded run stops for supervisory review; reaching within 1 m of the goal requests landing review. `flight-log.jsonl` contains observed telemetry, planned paths, and command responses. `sensor-STEP-YAW.jpg/.npy` are local raw sensor records. A final verdict must be obtained from the environment, not inferred from these observations.
+
+Dependencies: Python standard library and the environment-provided NumPy.

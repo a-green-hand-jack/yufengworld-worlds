@@ -1,0 +1,188 @@
+#!/usr/bin/env python3
+import json
+import math
+import os
+import subprocess
+import sys
+import numpy as np
+
+WORK_DIR = "/hutian/repo/work"
+LOG_FILE = os.path.join(WORK_DIR, "aircraft_log.jsonl")
+PTS_FILE = os.path.join(WORK_DIR, "map_points.jsonl")
+
+
+def run_cmd(cmd):
+    res = subprocess.run(cmd, capture_output=True, text=True)
+    if res.returncode != 0:
+        raise RuntimeError(f"Command failed ({res.returncode}): {res.stdout} {res.stderr}")
+    return res.stdout
+
+
+def get_aircraft():
+    out = run_cmd(["ht-role", "aircraft"])
+    data = json.loads(out)
+    os.makedirs(WORK_DIR, exist_ok=True)
+    with open(LOG_FILE, "a") as f:
+        f.write(json.dumps(data) + "\n")
+    return data
+
+
+def print_status(data):
+    ac = data["aircraft"][0]
+    t = data["sim_time"]
+    step = data["step"]
+    N, E, H = ac["north"], ac["east"], ac["height"]
+    vN, vE, vU = ac["velocity_north"], ac["velocity_east"], ac["velocity_up"]
+    spd = math.sqrt(vN**2 + vE**2 + vU**2)
+    print(
+        f"t={t:5.2f}s step={step:4d} state={ac['state']:7s} "
+        f"pos=({N:6.2f}N, {E:6.2f}E, {H:5.2f}H agl={ac['agl_m']:4.2f}) "
+        f"vel=({vN:5.2f}, {vE:5.2f}, {vU:5.2f}) |v|={spd:4.2f} "
+        f"hdg={ac['heading_deg']:5.1f} r/p=({ac['roll_deg']:5.1f},{ac['pitch_deg']:5.1f}) "
+        f"batt={ac['battery_percent']:5.1f}% d_goal={ac['distance_to_goal']:5.2f} "
+        f"clr_up={ac['clearance_up_m']} clr_dn={ac['clearance_down_m']}"
+    )
+    if ac.get("contacts"):
+        print("  CONTACTS:", json.dumps(ac["contacts"]))
+    print("  OBSTACLES (30deg lidar sectors -> world N,E):")
+    pts = []
+    for o in ac.get("obstacles", []):
+        b = o["bearing_deg"]
+        d = o["distance"]
+        r = o["rises_to"]
+        rad = math.radians(b)
+        oN = N + d * math.cos(rad)
+        oE = E + d * math.sin(rad)
+        print(f"    brg={b:5.1f} dist={d:5.2f}m rises={r:5.2f}m -> ({oN:6.2f}N, {oE:6.2f}E)")
+        if d > 1.3 and r > 2.0:
+            pts.append({"t": t, "src": "lidar", "N": round(oN, 2), "E": round(oE, 2), "H": round(r, 2)})
+    if pts:
+        with open(PTS_FILE, "a") as f:
+            for p in pts:
+                f.write(json.dumps(p) + "\n")
+    return ac
+
+
+def scan_camera(ac, tag="cam"):
+    os.makedirs(WORK_DIR, exist_ok=True)
+    jpg = os.path.join(WORK_DIR, f"{tag}.jpg")
+    npy = os.path.join(WORK_DIR, f"{tag}.npy")
+    cmd = [
+        "ht-role", "camera", "B1",
+        "--output", jpg,
+        "--depth", npy,
+    ]
+    res = subprocess.run(cmd, capture_output=True, text=True)
+    if res.returncode != 0:
+        print(f"  CAMERA ERROR: {res.stdout.strip()} {res.stderr.strip()}")
+        return None
+    depth = np.load(npy)
+    H_img, W_img = depth.shape
+    fx = fy = 320.0
+    cx, cy = 320.0, 180.0
+    N, E, H = ac["north"], ac["east"], ac["height"]
+    hdg = ac["heading_deg"]
+    pitch = ac.get("camera_pitch_deg", -10.0)
+    yaw = ac.get("camera_yaw_deg", 0.0)
+
+    psi = math.radians(hdg + yaw)
+    theta = math.radians(pitch)
+    fwd = np.array([math.cos(theta) * math.cos(psi), math.cos(theta) * math.sin(psi), math.sin(theta)])
+    right = np.array([-math.sin(psi), math.cos(psi), 0.0])
+    up = np.array([-math.sin(theta) * math.cos(psi), -math.sin(theta) * math.sin(psi), math.cos(theta)])
+
+    hdg_rad = math.radians(hdg)
+    mount_world = np.array([
+        0.25 * math.cos(hdg_rad),
+        0.25 * math.sin(hdg_rad),
+        -0.05,
+    ])
+    cam_pos = np.array([N, E, H]) + mount_world
+
+    # Horizon row in image: ray with world z_comp = 0 -> sin(theta)*z + (-y_c)*cos(theta) = 0 -> y_c/z = tan(theta)
+    v_horizon = int(round(cy + fy * math.tan(theta)))
+    v0 = max(0, v_horizon - 20)
+    v1 = min(H_img, v_horizon + 20)
+    print(f"  CAMERA DEPTH SCAN (hdg={hdg:.1f}, cam_pitch={pitch:.1f}, cam_yaw={yaw:.1f}, v_horizon={v_horizon}):")
+    band = depth[v0:v1, :]
+    pts_to_save = []
+    cols = 32
+    step_u = W_img // cols
+    for c in range(cols):
+        u0 = c * step_u
+        u1 = u0 + step_u
+        u_mid = 0.5 * (u0 + u1)
+        patch = band[:, u0:u1]
+        valid = patch[(patch > 0.5) & (patch < 49.5)]
+        ang = math.degrees(math.atan2(u_mid - cx, fx))
+        if valid.size < 10:
+            print(f"    u={u_mid:5.1f} (rel {ang:+5.1f}deg, brg {(hdg+yaw+ang)%360:5.1f}): >50m / invalid")
+            continue
+        z = float(np.median(valid))
+        x_c = (u_mid - cx) / fx * z
+        y_c = (v_horizon - cy) / fy * z
+        world_p = cam_pos + z * fwd + x_c * right + (-y_c) * up
+        print(
+            f"    u={u_mid:5.1f} (rel {ang:+5.1f}deg, brg {(hdg+yaw+ang)%360:5.1f}): "
+            f"z={z:5.2f}m -> ({world_p[0]:6.2f}N, {world_p[1]:6.2f}E, {world_p[2]:4.2f}H)"
+        )
+        if z < 45.0:
+            pts_to_save.append({
+                "src": "depth",
+                "N": round(float(world_p[0]), 2),
+                "E": round(float(world_p[1]), 2),
+                "H": round(float(world_p[2]), 2),
+            })
+
+    if pts_to_save:
+        with open(PTS_FILE, "a") as f:
+            for p in pts_to_save:
+                f.write(json.dumps(p) + "\n")
+    return depth
+
+
+def print_ascii_map(ac=None):
+    if not os.path.exists(PTS_FILE):
+        print("No map points yet.")
+        return
+    n_min, n_max = -30, 30
+    e_min, e_max = -15, 16
+    counts = np.zeros((n_max - n_min + 1, e_max - e_min + 1), dtype=int)
+    with open(PTS_FILE) as f:
+        for line in f:
+            p = json.loads(line)
+            ni = int(round(p["N"])) - n_min
+            ei = int(round(p["E"])) - e_min
+            if 0 <= ni < counts.shape[0] and 0 <= ei < counts.shape[1]:
+                counts[ni, ei] += 1
+
+    print("\n=== ASCII MAP (rows: North 30 -> -30, cols: East -15 -> 16, 1m grid) ===")
+    print("      " + "".join(f"{e:<5d}" for e in range(e_min, e_max + 1, 5)))
+    for n in range(n_max, n_min - 1, -1):
+        ni = n - n_min
+        row_chars = []
+        for e in range(e_min, e_max + 1):
+            ei = e - e_min
+            ch = "."
+            if counts[ni, ei] >= 3:
+                ch = "#"
+            elif counts[ni, ei] >= 1:
+                ch = "+"
+            if n == 25 and e == 4:
+                ch = "S"
+            elif n == -25 and e == 4:
+                ch = "G"
+            if ac is not None and int(round(ac["north"])) == n and int(round(ac["east"])) == e:
+                ch = "B"
+            row_chars.append(ch)
+        print(f"{n:4d}: " + "".join(row_chars))
+
+
+if __name__ == "__main__":
+    mode = sys.argv[1] if len(sys.argv) > 1 else "status"
+    data = get_aircraft()
+    ac = print_status(data)
+    if mode == "scan":
+        scan_camera(ac, tag=f"t{int(round(data['sim_time']*100))}")
+    if mode in ("scan", "map"):
+        print_ascii_map(ac)

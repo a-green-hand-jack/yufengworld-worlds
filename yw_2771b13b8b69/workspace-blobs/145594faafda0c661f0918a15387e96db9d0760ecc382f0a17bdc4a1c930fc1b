@@ -1,0 +1,16 @@
+"""Histogram points in an N/E box: usage gate.py nlo nhi elo ehi"""
+import sys
+import numpy as np
+p = np.load('/tmp/pts.npz')
+nlo, nhi, elo, ehi = map(float, sys.argv[1:5])
+N, E, H = p['N'], p['E'], p['H']
+m = (N > nlo) & (N < nhi) & (E > elo) & (E < ehi)
+print('count', m.sum())
+eb = np.arange(elo, ehi + 0.01, 0.5)
+hb = np.arange(0, 10.01, 0.5)
+g, _, _ = np.histogram2d(H[m], E[m], bins=[hb, eb])
+print('      ' + ''.join(f'{e:5.1f}' for e in eb[:-1]))
+for i in range(len(hb) - 2, -1, -1):
+    print(f'{hb[i]:5.1f} ' + ''.join(f'{int(c):5d}' for c in g[i]))
+nb = np.arange(nlo, nhi + 0.01, 0.5)
+print('N hist', dict(zip(nb[:-1], np.histogram(N[m], bins=nb)[0])))

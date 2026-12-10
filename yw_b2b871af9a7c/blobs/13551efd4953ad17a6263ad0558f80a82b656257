@@ -1,0 +1,21 @@
+# `pilot-a` — Two-Stage 3D Gate Traversal & Moving-Deck Pursuit Landing (`A1`)
+
+Closed-loop guidance, crosswind compensation, and online moving-deck kinematics identification for quadrotor `A1` in scene `s3-gated-chase-platform`.
+
+## Architecture
+
+- [`gated_chase_controller.py`](./gated_chase_controller.py):
+  - `OnlineDeckEstimator`: Online least-squares identification of the moving landing deck's northward translation $N(t) = N_0 + v_N t$ and lateral harmonic oscillation $E(t) = E_0 + A_s \sin(\omega t) + A_c \cos(\omega t)$ over an angular frequency grid.
+  - `TwoStageFlightController`:
+    - **Stage 1 (Crosswind-Compensated 3D Gate Alignment & Traversal)**: Outer-loop PID + wind-feedforward world-frame velocity guidance aligning `A1` to the partition aperture center (`east = -4.5 m`, `height = 4.0 m`) within `east ∈ [-7.0, -2.0] m`, `height ∈ [1.8, 6.2] m` across `north ∈ [13.1, 14.9] m`, with a pre-gate alignment interlock (`north ∈ [10.5, 13.0] m`).
+    - **Stage 2 (Lead-Pursuit Intercept, Velocity Synchronization & Windowed Soft Touchdown)**: Uses online deck kinematic predictions for lead-pursuit catch-up, feedforward + PID horizontal accompaniment, altitude step-down tied to horizontal error, and soft landing trigger during low-lateral-speed windows well within `goal_radius_m = 2.2 m`.
+- [`test_controller.py`](./test_controller.py): Unit test suite validating online deck parameter recovery, pre-gate interlock, 3D speed ceiling (`< 8.5 m/s`), and landing window gating.
+
+## Live Onboard Observations (`t = 0.0 s` to `9.0 s`)
+
+- **3D Gate Verification**: Onboard depth map (`640x360`, `fov = 90°`) and obstacle geometry confirmed the partition wall at `north ∈ [13.1, 14.9] m` with open 3D portal `east ∈ [-7.0, -2.0] m` and `height ∈ [1.8, 6.2] m`.
+- **Stage 1 Execution**: `A1` crossed `north = 13.2 -> 15.2 m` (`t = 4.4 -> 4.8 s`) at `east = -4.90 m`, `height = 4.00 m` (`> 2.1 m` clearance to all four inner portal faces, zero contacts, 3D speed `4.9 m/s < 8.5 m/s`).
+- **Online Moving-Deck Identification**: From live `goal` samples (`t = 0.0 -> 9.0 s`), the estimator identified:
+  - $N_{\text{deck}}(t) = 28.00 + 0.52\,t\text{ m}$ ($v_N = 0.520\text{ m/s}$)
+  - $E_{\text{deck}}(t) = -1.10 + 3.60 \cos(0.31416\,t)\text{ m}$ ($T = 20.0\text{ s}$, lateral turnaround extrema at $t = 10.0\text{ s}, 20.0\text{ s}$, `RMSE < 0.0003 m`).
+- **Deck Surface Elevation**: Downward clearance (`height - clearance_down_m = 0.10 m` over deck at `t = 8.2 -> 9.0 s`) confirmed a `0.10 m` deck pad thickness.

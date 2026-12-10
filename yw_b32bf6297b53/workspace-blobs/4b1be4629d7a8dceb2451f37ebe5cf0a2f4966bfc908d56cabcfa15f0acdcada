@@ -1,0 +1,43 @@
+import fl, numpy as np, json, sys, math
+
+def walls(a, d):
+    """Barrier lines (constant north) seen ahead: list of (north, [east segments])."""
+    band = d[150:181:5, :]; band = np.where(band > 0.3, band, np.nan)
+    z = np.nanmedian(band, axis=0); u = (np.arange(640) - 320.0) / 320.0
+    ok = np.isfinite(z)
+    b = np.radians(a['heading_deg']) + np.arctan(u[ok]); r = z[ok] * np.sqrt(1 + u[ok] ** 2)
+    N = a['north'] + r * np.cos(b); E = a['east'] + r * np.sin(b)
+    out = []
+    h, edges = np.histogram(N, bins=np.arange(a['north'], a['north'] + 45, 0.75))
+    for i in np.argsort(-h)[:4]:
+        if h[i] < 25: continue
+        sel = (N >= edges[i] - 0.4) & (N < edges[i + 1] + 0.4)
+        e = np.sort(E[sel]); cuts = np.where(np.diff(e) > 0.8)[0]
+        segs = [(s[0], s[-1]) for s in np.split(e, cuts + 1) if len(s) > 5]
+        out.append((float(np.median(N[sel])), segs))
+    out.sort()
+    return 'walls: ' + ' ; '.join('N%.1f %s' % (n, ' '.join('[%.1f,%.1f]' % s for s in segs)) for n, segs in out) + \
+        ' | fov E[%.1f,%.1f]' % (E.min(), E.max())
+
+def run(stop, max_s=8.0, dt=0.2, every=1):
+    k = 0
+    while k * dt < max_s:
+        fl.step(dt); k += 1
+        a = fl.status()
+        mind = min(o['distance'] for o in a['obstacles']) if a['obstacles'] else 99
+        done = stop(a) or a['verdict'] or a['state'] not in ('flying',) or mind < 1.0
+        if k % every == 0 or done:
+            print(fl.brief(a)); print('   ', walls(a, fl.depth(0.0, 0.0)))
+        if done:
+            if mind < 1.0: print('TOO CLOSE', mind)
+            if a['verdict']: print('VERDICT', a['verdict'])
+            break
+    return a
+
+if __name__ == '__main__':
+    spec = json.loads(sys.argv[1])
+    fl.ask('/member/gimbal', {'aircraft': 'A1', 'pitch_deg': 0.0, 'yaw_deg': 0.0})
+    if 'cmd' in spec:
+        print(json.dumps(fl.cmd(spec['cmd'], **spec.get('kw', {})))[:200])
+    nstop = spec.get('nstop', 1e9)
+    run(lambda a: a['north'] > nstop, max_s=spec.get('max_s', 6.0), every=spec.get('every', 1))

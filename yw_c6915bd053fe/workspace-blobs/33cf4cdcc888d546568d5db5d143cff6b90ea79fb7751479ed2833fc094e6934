@@ -1,0 +1,36 @@
+import sys, math, numpy as np
+sys.path.insert(0,'/hutian/repo/tools')
+from fly import *
+H=float(sys.argv[2]) if len(sys.argv)>2 else 5.0
+steps=int(sys.argv[1])
+def free(d,theta):
+    d=np.where(d<=0.1,60,d)
+    out=[]
+    for off in (-10,0,10):
+        a=math.radians(theta+off)
+        if abs(a)>math.radians(42): out.append(0); continue
+        c=int(320+320*math.tan(a)); c0=max(0,c-25); c1=min(640,c+25)
+        out.append(float(np.percentile(d[110:250,c0:c1],10)))
+    return min(out)
+for i in range(steps):
+    st=state(); d=depth()
+    if st['state']!='flying': print('state',st['state']); break
+    hd=st['heading_deg']
+    best=None
+    for th in range(-40,41,5):
+        f=free(d,th)
+        sc=min(f,20)-0.12*abs(th)
+        if best is None or sc>best[0]: best=(sc,th,f)
+    _,th,f=best
+    ring={o['bearing_deg']:o['distance'] for o in st['obstacles']}
+    # lateral centering from lidar when walls close
+    lat=0
+    e_,w_=ring[90.0],ring[270.0]
+    if min(e_,w_)<8: lat=0.25*(e_-w_)/2
+    v=max(1.0,min(5.0,0.4*f))
+    vn=v*math.cos(math.radians(th)); ve=v*math.sin(math.radians(th))+lat
+    hgt=st['height']; vu=max(-1,min(1,(H-hgt)*0.8))
+    print(f"t pos=({st['north']:.1f},{st['east']:.1f},{hgt:.1f}) hd={hd:.0f} v=({st['velocity_north']:.1f},{st['velocity_east']:.1f}) th={th} free={f:.1f} cmd=({vn:.1f},{ve:.1f}) ring E{e_} W{w_} N{ring[0.0]}",flush=True)
+    vel(vn,ve,vu,0.5)
+    st=state()
+    if st.get('arrived') or st['distance_to_goal']<4: print('near goal'); break

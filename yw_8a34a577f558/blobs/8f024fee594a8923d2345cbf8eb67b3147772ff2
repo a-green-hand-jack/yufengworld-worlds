@@ -1,0 +1,16 @@
+# A1 flight observations
+
+Objective: pilot-a#1; commitment: pilot-a#2.
+Privileged lockstep PX4 flight; all recorded aircraft snapshots are direct environment responses, not inferred trajectories.
+
+Commands, by simulation time (seconds):
+- 0: takeoff to height 4.
+- 2: set MPC_THR_HOVER=0.4545, MPC_XY_VEL_MAX=4.0.
+- 8: goto (N=8,E=4.5,H=4), speed 3.
+- 13: goto (20,4.5,4), speed 3.
+- 18: goto (25,-4.5,4), speed 3.
+- 23: goto (38,-4.5,4), speed 3.
+- 28: goto (46,0,4), speed 3.
+- 33: land.
+
+Observed during flight: first baffle crossing at t=16, N=14.5,E=4.8,H=4.1; second at t=26, N=32.2,E=-4.8,H=4.0. At t=36, N=46.2,E=0.2,H=0.8, horizontal speed approximately 0.1 m/s, vertical speed -0.5 m/s; no reported contacts, final verdict still null. These snapshots do not establish continuous extrema; the environment owns the final constraints assessment and verdict.

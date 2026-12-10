@@ -1,0 +1,3 @@
+#!/bin/sh
+# Local compute receives resource access itself; pass only flight domain and role selection.
+exec ht-resource run local-compute --cpus 1 --memory 1024 --note 'Online RGB stereo and near lidar closed-loop flight' -- env HT_WORLD_ID="$HT_WORLD_ID" HT_ROLE="$HT_ROLE" HT_ROLE_CONTEXT="$HT_ROLE_CONTEXT" python3 -u /hutian/repo/controller.py "$@"

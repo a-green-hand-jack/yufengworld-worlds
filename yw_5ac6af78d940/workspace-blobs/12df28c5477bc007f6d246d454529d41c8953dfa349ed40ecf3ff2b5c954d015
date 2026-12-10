@@ -1,0 +1,130 @@
+"""Online depth mapping and PX4 waypoint guidance. No scene map is used."""
+import os, json, time, math, heapq, urllib.request, subprocess
+import numpy as np
+from pathlib import Path
+ROOT=Path('/hutian/repo'); OUT=ROOT/'flight-log';OUT.mkdir(exist_ok=True)
+BASE=subprocess.check_output(['ht-resource','url','airspace'],text=True).strip()
+HTTP=urllib.request.build_opener(urllib.request.ProxyHandler({}))
+TOKEN=os.environ.get('HT_RESOURCE_TOKEN','')
+def req(path,body=None,raw=False):
+ r=urllib.request.Request(BASE+path,data=None if body is None else json.dumps(body).encode(),headers={'Authorization':'Bearer '+TOKEN,'Content-Type':'application/json'})
+ with HTTP.open(r,timeout=3) as q:
+  b=q.read();return (b,dict(q.headers)) if raw else json.loads(b)
+def command(action,**kw):return req('/member/command',dict(aircraft='A1',action=action,**kw))
+log=open(OUT/'telemetry.jsonl','a',buffering=1)
+def record(x):log.write(json.dumps(x)+'\n')
+def rotation(a):
+ y,p,r=np.radians([a['heading_deg'],a['pitch_deg'],a['roll_deg']]);cy,sy,cp,sp,cr,sr=math.cos(y),math.sin(y),math.cos(p),math.sin(p),math.cos(r),math.sin(r)
+ return np.array([[cp*cy,sr*sp*cy-cr*sy,cr*sp*cy+sr*sy],[cp*sy,sr*sp*sy+cr*cy,cr*sp*sy-sr*cy],[-sp,sr*cp,cr*cp]])
+RES=.35;N0=-3.;E0=-9.;SH=(145,52);occ=np.zeros(SH,float)
+v,u=np.mgrid[8:350:5,5:635:5];cu=(u-320)/320;cv=(v-180)/320
+# Initial side boundaries are fitted from the observed initial depth image below.
+side_lo=-7.1;side_hi=7.2
+frames=0
+
+def map_depth(a,save=False):
+ global frames,occ,side_lo,side_hi
+ b,headers=req('/member/camera/A1.depth',raw=True);d=np.frombuffer(b,dtype='<f4').reshape(360,640);ds=d[v,u]
+ rays=np.stack([ds,cu*ds,cv*ds],axis=-1)
+ points=(rays+np.array([.25,0,.05]))@rotation(a).T
+ north=points[:,:,0]+a['north'];east=points[:,:,1]+a['east'];height=a['height']-points[:,:,2]
+ good=(ds>.4)&(ds<49)&(height>1.25)&(height<10.5)
+ ni=np.floor((north[good]-N0)/RES).astype(int);ei=np.floor((east[good]-E0)/RES).astype(int)
+ valid=(ni>=0)&(ni<SH[0])&(ei>=0)&(ei<SH[1]);counts=np.zeros(SH,int);np.add.at(counts,(ni[valid],ei[valid]),1)
+ occ*=.985;occ[counts>=2]=1.
+ if frames==0:
+  eh=np.histogram(east[good],bins=np.arange(-9,9.1,.1))[0];edges=np.arange(-9,9.1,.1)
+  left=np.where((edges[:-1]<-4)&(edges[:-1]>-8.5))[0];right=np.where((edges[:-1]>4)&(edges[:-1]<8.5))[0]
+  side_lo=float(edges[left[np.argmax(eh[left])]]+.05);side_hi=float(edges[right[np.argmax(eh[right])]]+.05)
+  record({'sidewalls_observed':[side_lo,side_hi]})
+ frames+=1
+ if save or frames%12==0:np.savez_compressed(OUT/f'depth-{frames:04d}.npz',depth=d,pose=json.dumps(a))
+ return d
+
+def plan(a):
+ # Inflate occupied cells and apply a wider soft clearance penalty.
+ blocked=occ>.62
+ east=E0+(np.arange(SH[1])+.5)*RES
+ blocked[:,(east<side_lo+.45)|(east>side_hi-.45)]=True
+ blocked[:3,:]=True;blocked[-2:,:]=True
+ distance=np.full(SH,30.);distance[blocked]=0
+ frontier=[(0.,int(i),int(j)) for i,j in np.argwhere(blocked)];heapq.heapify(frontier)
+ moves=[(-1,0,1),(1,0,1),(0,-1,1),(0,1,1),(-1,-1,1.414),(1,1,1.414),(-1,1,1.414),(1,-1,1.414)]
+ while frontier:
+  d,i,j=heapq.heappop(frontier)
+  if d>distance[i,j]+1e-6 or d>3.4:continue
+  for di,dj,w in moves:
+   ii,jj=i+di,j+dj;dd=d+w*RES
+   if 0<=ii<SH[0] and 0<=jj<SH[1] and dd<distance[ii,jj]:distance[ii,jj]=dd;heapq.heappush(frontier,(dd,ii,jj))
+ start=(int((a['north']-N0)/RES),int((a['east']-E0)/RES));goal=(int((44-N0)/RES),int((0-E0)/RES))
+ safe=distance>1.05
+ # The observed pose may be within the margin; permit its own cell to escape.
+ safe[start]=True
+ q=[(0.,0.,start)];g={start:0.};parent={};found=False
+ while q:
+  _,cost,node=heapq.heappop(q)
+  if cost>g.get(node,1e9)+1e-6:continue
+  if node==goal:found=True;break
+  for di,dj,w in moves:
+   z=(node[0]+di,node[1]+dj)
+   if not(0<=z[0]<SH[0] and 0<=z[1]<SH[1]) or not safe[z]:continue
+   if di and dj and (not safe[node[0]+di,node[1]] or not safe[node[0],node[1]+dj]):continue
+   cc=cost+w*RES*(1+3*math.exp(-max(0,distance[z]-1.05)/.8))
+   if cc<g.get(z,1e9):g[z]=cc;parent[z]=node;heapq.heappush(q,(cc+math.hypot(z[0]-goal[0],z[1]-goal[1])*RES,cc,z))
+ if not found:return None,distance
+ path=[goal]
+ while path[-1]!=start:path.append(parent[path[-1]])
+ path.reverse()
+ target=path[min(1,len(path)-1)];walked=0
+ for z in path[1:]:
+  n=N0+(z[0]+.5)*RES;e=E0+(z[1]+.5)*RES
+  if math.hypot(n-a['north'],e-a['east'])>3.2:break
+  line=np.linspace(start,z,30).astype(int)
+  if not np.all(safe[line[:,0],line[:,1]]):break
+  target=z
+ return (N0+(target[0]+.5)*RES,E0+(target[1]+.5)*RES,len(path),float(distance[start])),distance
+
+def main():
+ # Use published nominal hover feed-forward and stronger integral rejection of sustained wind.
+ params={'MPC_THR_HOVER':.4545,'MPC_XY_VEL_MAX':3.,'MPC_XY_VEL_P_ACC':2.6,'MPC_XY_VEL_I_ACC':1.0,'MPC_XY_P':1.15,'MPC_Z_VEL_MAX_DN':.8}
+ record({'params':req('/member/params',{'aircraft':'A1','params':params})})
+ req('/member/gimbal',{'aircraft':'A1','pitch_deg':0.,'yaw_deg':0.})
+ st=req('/member/status');a=st['aircraft'][0];map_depth(a,True)
+ print('HUTIAN_WAKE: controller ready; taking off with initial depth map',flush=True)
+ record({'command':command('takeoff',height=4.5),'stage':'takeoff'})
+ start_wall=time.monotonic();stage='takeoff';last_print=-10;last_map=-10;last_plan=-10;failures=0
+ while time.monotonic()-start_wall<160:
+  tic=time.monotonic();st=req('/member/status');a=st['aircraft'][0];t=st['sim_time'];record({'status':st,'stage':stage})
+  if st.get('verdict') is not None or st.get('phase') in ['ended','episode_ended']:
+   (OUT/'verdict.json').write_text(json.dumps(st,ensure_ascii=False,indent=2));print('HUTIAN_WAKE: flight verdict '+json.dumps(st),flush=True);return
+  if t-last_print>2:
+   print(json.dumps({'t':t,'stage':stage,'n':a['north'],'e':a['east'],'h':a['height'],'vn':a['velocity_north'],'ve':a['velocity_east'],'state':a['state']}),flush=True);last_print=t
+  if a.get('state')=='crashed':return
+  if stage=='takeoff' and a['height']>3.7:stage='cruise'
+  if stage=='cruise':
+   if t-last_map>.35:map_depth(a);last_map=t
+   if t-last_plan>.35:
+    target,dist=plan(a);last_plan=t
+    if target is None:
+     failures+=1;command('hover');record({'no_path':t})
+     if failures==3:print('HUTIAN_WAKE: no safe path; holding for review',flush=True)
+    else:
+     failures=0;n,e,count,clear=target
+     if a['distance_to_goal']<1.0 and math.hypot(a['velocity_north'],a['velocity_east'])<.65:
+      command('goto',north=44.,east=0.,height=3.,speed=1.0);stage='settle';record({'stage':stage,'time':t})
+     else:
+      speed=2.2 if clear>1.7 else 1.4
+      record({'target':[n,e,4.5],'estimated_clearance':clear,'command':command('goto',north=n,east=e,height=4.5,speed=speed)})
+  elif stage=='settle':
+   if a['distance_to_goal']<1.0 and a['height']<3.5 and abs(a['velocity_up'])<.6:
+    record({'command':command('land'),'time':t});stage='landing'
+  # Sensor/control cadence belongs to the persistent resource job.
+  time.sleep(max(0,.16-(time.monotonic()-tic)))
+ record({'error':'controller wall time exhausted'});command('hover')
+if __name__=='__main__':
+ try:main()
+ except Exception as e:
+  record({'exception':repr(e)});print('HUTIAN_WAKE: controller exception '+repr(e),flush=True)
+  try:command('hover')
+  except Exception:pass
+  raise

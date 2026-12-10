@@ -1,0 +1,44 @@
+import json, subprocess, math, sys
+def sh(args):
+    r = subprocess.run(args, capture_output=True, text=True)
+    try: return json.loads(r.stdout)
+    except Exception: print(r.stdout, r.stderr); raise
+def state():
+    s = sh(["ht-role","aircraft"]); a = s["aircraft"][0]; a["sim_time"]=s["sim_time"]; a["verdict"]=s["verdict"]; return a
+prev=None; vg=[0.0,0.0]; dt_step=0.5
+land=False
+while True:
+    a = state()
+    if a["verdict"]: print("verdict", a["verdict"]); break
+    t=a["sim_time"]; gn,ge=a["goal"]
+    if prev:
+        dt=t-prev[0]
+        if dt>0:
+            m=[(gn-prev[1])/dt,(ge-prev[2])/dt]
+            vg=[0.7*vg[0]+0.3*m[0],0.7*vg[1]+0.3*m[1]]
+    prev=(t,gn,ge)
+    en=gn-a["north"]; ee=ge-a["east"]; d=math.hypot(en,ee)
+    vn,ve=a["velocity_north"],a["velocity_east"]
+    # aim at predicted platform point
+    lead=min(d/4.0,4.0)
+    pn,pe=en+vg[0]*lead, ee+vg[1]*lead
+    k=0.8
+    cn=vg[0]+k*pn; ce=vg[1]+k*pe
+    sp=math.hypot(cn,ce); lim=5.0 if d>8 else (3.0 if d>3 else 2.0)
+    if sp>lim: cn*=lim/sp; ce*=lim/sp
+    # height
+    if d>6: ht=5.0
+    elif d>2.0: ht=max(2.0,0.6+d*0.6)
+    else: ht=1.5
+    up=max(-1.0,min(1.5,0.8*(ht-a["height"])))
+    rel=math.hypot(vn-vg[0],ve-vg[1])
+    print(f"t={t:.1f} d={d:.1f} h={a['height']:.1f} vg=({vg[0]:.2f},{vg[1]:.2f}) rel={rel:.2f} cmd=({cn:.1f},{ce:.1f},{up:.1f})",flush=True)
+    if d<1.6 and rel<1.2 and a["height"]<2.2:
+        r=sh(["ht-role","fly","A1","land","--step-seconds","0.5"]); print(r); break
+    r=sh(["ht-role","fly","A1","velocity","--north",f"{cn:.2f}","--east",f"{ce:.2f}","--up",f"{up:.2f}","--seconds","1","--step-seconds",str(dt_step)])
+    if t>85: break
+# keep stepping after land
+for _ in range(20):
+    a=state(); print(a["sim_time"],a["state"],a["height"],a["verdict"],flush=True)
+    if a["verdict"]: break
+    sh(["ht-role","step","--seconds","0.5"])

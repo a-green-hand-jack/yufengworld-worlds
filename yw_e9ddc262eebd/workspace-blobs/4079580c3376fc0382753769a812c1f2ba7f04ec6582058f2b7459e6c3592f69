@@ -1,0 +1,16 @@
+import json
+from api import *
+s, a = status()
+print('before', s['sim_time'], a['state'], [a['north'], a['east'], a['height']], [a['velocity_north'], a['velocity_east'], a['velocity_up']], a['goal'], a['distance_to_goal'])
+r = command('land', step=0.1); print(json.dumps(r))
+out = open('land_log.jsonl', 'a')
+for i in range(40):
+    s, a = status()
+    row = {'t': s['sim_time'], 'state': a['state'], 'p': [a['north'], a['east'], a['height']], 'v': [a['velocity_north'], a['velocity_east'], a['velocity_up']],
+           'g': a['goal'], 'd': a['distance_to_goal'], 'arrived': a['arrived'], 'phase': s['phase'], 'verdict': s['verdict'], 'cmd': a['command']}
+    out.write(json.dumps(row) + '\n'); print(json.dumps(row))
+    if s['verdict'] or s['phase'] != 'flying' or a['arrived']:
+        break
+    r = step(0.1)
+    if r.get('events') or 'http_error' in r: print('step ->', json.dumps(r))
+    if 'http_error' in r: break

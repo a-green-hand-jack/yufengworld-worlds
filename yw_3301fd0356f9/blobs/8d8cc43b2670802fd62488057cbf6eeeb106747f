@@ -1,0 +1,115 @@
+#!/usr/bin/env python3
+"""Lockstep waypoint feedback over the authorized ht-role flight interface."""
+import argparse,json,math,pathlib,subprocess,time,os,urllib.request
+import numpy as np
+ROOT=pathlib.Path('/hutian/repo')
+REC=ROOT/'records'; REC.mkdir(exist_ok=True)
+DT=.20
+WPS=[(8.8,8.1,3.0),(18.8,8.1,3.0),(21.4,-8.1,3.0),(31.6,-8.1,3.0),(41.,0.,3.0)]
+
+BASE=subprocess.check_output(['ht-resource','url','airspace'],text=True).strip().rstrip('/')
+OPENER=urllib.request.build_opener(urllib.request.ProxyHandler({}))
+def request(path,body=None,raw=False):
+    req=urllib.request.Request(BASE+path,data=None if body is None else json.dumps(body).encode(),headers={'Authorization':'Bearer '+os.environ.get('HT_RESOURCE_TOKEN',''),'Content-Type':'application/json'})
+    with OPENER.open(req,timeout=60) as ans:
+        data=ans.read()
+        if raw:return data,ans.headers
+        parsed=json.loads(data)
+        if isinstance(parsed,dict) and parsed.get('phase') not in (None,'flying'):
+            (REC/'environment_terminal_response.json').write_text(json.dumps(parsed,indent=2))
+            if 'aircraft' in parsed:(REC/'final_state.json').write_text(json.dumps(parsed,indent=2))
+        return parsed
+
+def cli(*args):
+    args=list(map(str,args));kind=args[0]
+    if kind=='aircraft':return request('/member/status')
+    if kind=='step':return request('/member/step',{'seconds':float(args[2])})
+    if kind=='fly':
+        body={'aircraft':args[1],'action':args[2]}
+        for i in range(3,len(args),2):body[args[i][2:].replace('-','_')]=float(args[i+1])
+        return request('/member/command',body)
+    if kind=='camera':
+        opts={args[i]:args[i+1] for i in range(2,len(args),2)}
+        ans=request('/member/gimbal',{'aircraft':args[1],'pitch_deg':float(opts['--pitch'])})
+        raw,headers=request('/member/camera/'+args[1]+'.jpg',raw=True)
+        pathlib.Path(opts['--output']).write_bytes(raw)
+        raw,headers=request('/member/camera/'+args[1]+'.depth',raw=True)
+        width=int(headers['X-Depth-Width']);height=int(headers['X-Depth-Height'])
+        np.save(opts['--depth'],np.frombuffer(raw,dtype='<f4').reshape(height,width))
+        return dict(ans,file=opts['--output'],depth_file=opts['--depth'],sim_time=headers.get('X-Sim-Time'))
+    raise ValueError(kind)
+
+def log(f,kind,value):
+    f.write(json.dumps({'kind':kind,'value':value})+'\n');f.flush()
+
+def camera(tag,logfile):
+    ans=cli('camera','A1','--pitch',0,'--output',REC/f'{tag}.jpg','--depth',REC/f'{tag}_depth.npy')
+    dep=np.load(REC/f'{tag}_depth.npy')
+    ans['center_depth_m']=float(dep[180,320]);ans['median_valid_depth_m']=float(np.median(dep[dep>0]))
+    log(logfile,'camera',ans)
+
+def main():
+    ap=argparse.ArgumentParser();ap.add_argument('--until-waypoint',type=int,default=5);ap.add_argument('--start-waypoint',type=int,default=0);ap.add_argument('--land',action='store_true');a=ap.parse_args()
+    f=open(REC/'trajectory.jsonl','a',buffering=1)
+    idx=a.start_waypoint
+    state=cli('aircraft');log(f,'state',state)
+    pos=np.array([state['aircraft'][0][k] for k in ('north','east','height')])
+    start=pos.copy() if idx==0 else np.array(WPS[idx-1])
+    integ=np.zeros(3);velinteg=np.zeros(3);lastcmd=None;last_print=-99
+    while idx<a.until_waypoint:
+        if state['phase']!='flying': print('HUTIAN_WAKE: '+json.dumps(state),flush=True);return
+        ac=state['aircraft'][0]; t=state['sim_time']
+        p=np.array([ac[k] for k in ('north','east','height')],float)
+        v=np.array([ac[k] for k in ('velocity_north','velocity_east','velocity_up')],float)
+        goal=np.array(WPS[idx]);delta=goal-p;d=np.linalg.norm(delta[:2])
+        if d < (.30 if a.land and idx==4 else .55) and abs(delta[2])<.35 and (not (a.land and idx==4) or np.linalg.norm(v)<.30):
+            log(f,'waypoint',{'index':idx,'sim_time':t,'position':p.tolist(),'velocity':v.tolist()})
+            print(f'waypoint {idx} t={t:.2f} p={p.round(2)} v={v.round(2)}',flush=True)
+            camera(f'waypoint_{idx}',f)
+            start=goal.copy();idx+=1;integ*=.5
+            if idx>=a.until_waypoint:break
+            continue
+        line=goal-start;u=line[:2]/max(1e-6,np.linalg.norm(line[:2]))
+        # Integral of perpendicular trajectory error counters persistent crosswind.
+        cross=delta[:2]-np.dot(delta[:2],u)*u
+        integ[:2]=np.clip(integ[:2]+.16*cross*DT,-.45,.45)
+        integ[2]=np.clip(integ[2]+.10*delta[2]*DT,-.25,.25)
+        # A second integral rejects residual velocity-tracking disturbance.
+        if lastcmd is not None:velinteg=np.clip(velinteg+.16*(lastcmd-v)*DT,-.35,.35)
+        cmd=1.25*delta+integ+velinteg
+        hs=np.linalg.norm(cmd[:2]);cmd[:2]*=min(1.,3.2/max(1e-9,hs));cmd[2]=np.clip(cmd[2],-1.2,1.2)
+        # Approach closed ends of partition walls only after aligning with their gaps.
+        if p[0]<12 and p[1]<6.5:cmd[0]=min(cmd[0],max(0.,1.4*(10.6-p[0])))
+        if p[0]<25 and p[0]>17 and p[1]>-6.5:cmd[0]=min(cmd[0],max(0.,1.4*(23.6-p[0])))
+        # Outer-wall barrier, including braking space.
+        cmd[1]=np.clip(cmd[1],-max(0.,1.5*(p[1]+9.7)),max(0.,1.5*(9.7-p[1])))
+        cmd[0]=np.clip(cmd[0],-max(0.,1.5*(p[0]+3.5)),max(0.,1.5*(44.5-p[0])))
+        if t>49.:raise RuntimeError('Navigation did not leave the required landing reserve')
+        log(f,'control',{'sim_time':t,'waypoint':idx,'target':goal.tolist(),'velocity_command':cmd.tolist(),'cross_track_error':cross.tolist(),'cross_integral':integ.tolist(),'velocity_integral':velinteg.tolist()})
+        result=cli('fly','A1','velocity','--north',cmd[0],'--east',cmd[1],'--up',cmd[2],'--seconds',1.,'--step-seconds',DT)
+        log(f,'step',result);lastcmd=cmd
+        state=cli('aircraft');log(f,'state',state)
+        if t-last_print>=1.9:
+            print(f't={t:.1f} wp={idx} p={p.round(2)} v={v.round(2)} distance={d:.2f}',flush=True);last_print=t
+    if a.land:
+        camera('prelanding',f)
+        result=cli('fly','A1','land');log(f,'land_command',result)
+        while state['phase']=='flying' and state['sim_time']<54.8:
+            log(f,'step',cli('step','--seconds',DT))
+            state=cli('aircraft');log(f,'state',state)
+            print(f'landing t={state["sim_time"]:.2f} '+json.dumps({k:state['aircraft'][0].get(k) for k in ('north','east','height','velocity_up','state','arrived')}),flush=True)
+        (REC/'final_state.json').write_text(json.dumps(state,indent=2))
+        subprocess.run(['python3',str(ROOT/'summarize_record.py')],check=False)
+        print('HUTIAN_WAKE: FLIGHT_RESULT '+json.dumps(state),flush=True)
+    else:
+        log(f,'hold',cli('fly','A1','hover'))
+        (REC/'checkpoint.json').write_text(json.dumps({'next_waypoint':idx,'state':state},indent=2))
+        print(f'HUTIAN_WAKE: checkpoint reached; next_waypoint={idx}',flush=True)
+
+if __name__=='__main__':
+    try:main()
+    except Exception as exc:
+        try:cli('fly','A1','hover')
+        except Exception:pass
+        print('HUTIAN_WAKE: controller stopped: '+repr(exc),flush=True)
+        raise

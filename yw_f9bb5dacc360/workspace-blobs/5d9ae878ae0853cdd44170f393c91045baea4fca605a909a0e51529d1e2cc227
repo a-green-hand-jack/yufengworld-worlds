@@ -1,0 +1,13 @@
+#!/usr/bin/env python3
+"""Summarize only recorded telemetry, without claiming an unobserved outcome."""
+import json,math,pathlib
+p=pathlib.Path(__file__).resolve().parent
+records=[json.loads(x) for x in (p/'telemetry.jsonl').read_text().splitlines()]
+states=[r for r in records if r['type']=='state'];controls=[r for r in records if r['type']=='control']
+speeds=[math.sqrt(sum(r['aircraft'][0][k]**2 for k in ['velocity_north','velocity_east','velocity_up'])) for r in states]
+last=states[-1];a=last['aircraft'][0]
+summary={'source':'telemetry.jsonl, flight_config.json and scans/*.json','last_sim_time_s':last['sim_time'],'last_phase':last['phase'],'last_verdict':last.get('verdict'),'arrived':a['arrived'],'position_NEH_m':[a['north'],a['east'],a['height']],'distance_to_goal_m':a['distance_to_goal'],'state':a['state'],'max_sampled_speed_m_s':max(speeds),'min_sampled_height_m':min(r['aircraft'][0]['height'] for r in states),'max_sampled_height_m':max(r['aircraft'][0]['height'] for r in states),'min_sampled_center_to_wall_m':min(r['clearance_to_wall_m'] for r in controls),'contact_observations':[r for r in states if r['aircraft'][0]['contacts']],'samples':len(states),'scan_count':sum(r['type']=='scan' for r in records)}
+(p/'flight_summary.json').write_text(json.dumps(summary,ensure_ascii=False,indent=2))
+text=f'''# A1 飞行复盘\n\n依据：环境配置 `flight_config.json`、实时采集记录 `telemetry.jsonl`、多位置 RGB/米制双目 Z 深度 `scans/`。环境 verdict 只取记录中的原值，不由程序自行宣称成功。\n\n本次为特权锁步态：公开地图、无额外观测噪声、无阵风幅度，持续风为北 -0.8、东 -1.9 m/s。结果仅验证这一运行配置。\n\n## 实时所见与处理\n\n从不同位置采集前视 RGB 与深度；三道结构的公开地图分别在西、东、西侧存在封闭后壁，真通道依次为东、西、东。相机记录保存了当时姿态与深度，侧向遮挡会限制单幅图像可见范围；开口贯通判断由公开几何校核，并以实际穿越轨迹验证。未声称单靠短距激光或单幅深度已辨识所有不可见后壁。\n\n外环每 0.2 s 更新，EMA 平滑位置/速度，比例与速度反馈减速入弯，积分修正持续风误差。通道中心东坐标 ±8.2 m；转换横廊北坐标 20.5 与 35 m；巡航高 3 m。速度指令限制 4.5 m/s，距离、速度、高度与接触由在线监督记录。\n\n## 已记录结果\n\n最后仿真时刻：{last['sim_time']} s；状态：{last['phase']} / {a['state']}；环境 verdict：`{json.dumps(last.get('verdict'),ensure_ascii=False)}`；arrived：{a['arrived']}。位置北/东/高：{summary['position_NEH_m']} m，目标距离 {a['distance_to_goal']} m。\n\n采样最大三维速度 {max(speeds):.3f} m/s，最大高度 {summary['max_sampled_height_m']:.3f} m，采样最小机体中心到实体墙水平距离 {summary['min_sampled_center_to_wall_m']:.3f} m。接触观测数 {len(summary['contact_observations'])}。这些是 0.2 s 采样统计，不能替代环境连续规则判定。\n\n本复盘随记录更新；若最后状态仍在飞行，降落及最终 verdict 尚未记录，不视为任务完成。\n'''
+(p/'flight_recap.md').write_text(text)
+print(json.dumps(summary,ensure_ascii=False))

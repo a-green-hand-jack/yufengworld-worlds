@@ -1,0 +1,19 @@
+import json,subprocess,time,sys
+def sh(*a):
+    return subprocess.run(a,capture_output=True,text=True).stdout
+landed=False; dodged=False
+t0=time.time()
+while time.time()-t0<40:
+    try:
+        d=json.loads(sh('ht-role','aircraft')); a=d['aircraft'][0]
+    except Exception as e:
+        print('err',e); continue
+    c=a['contacts'][0] if a['contacts'] else None
+    print(d['sim_time'],round(a['north'],1),round(a['east'],2),round(a['height'],2),a['state'],a['distance_to_goal'],(a['command'] or {}).get('action'),(a['command'] or {}).get('status'),
+          c and (c['north'],c['east'],c['height'],c['velocity']),d.get('verdict'),flush=True)
+    if d.get('verdict') or a['state']=='landed' and landed: break
+    if not landed and a['distance_to_goal']<1.3:
+        print(sh('ht-role','fly','A1','land'),flush=True); landed=True; continue
+    if not landed and not dodged and c and c['north']-a['north']<16 and c['north']>a['north'] and abs(c['height']-a['height'])<2.0 and abs(c['east']-a['east'])<1.6:
+        e=1.9 if c['east']<=a['east'] else -1.9
+        print('DODGE',e,sh('ht-role','fly','A1','path','--point',str(a['north']+6),str(e),'1.8','--point','18',str(e),'1.8','--point','23','0','2.0','--speed','5.8'),flush=True); dodged=True

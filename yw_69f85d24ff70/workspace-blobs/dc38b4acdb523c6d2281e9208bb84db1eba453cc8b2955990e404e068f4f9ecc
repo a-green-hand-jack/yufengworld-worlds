@@ -1,0 +1,26 @@
+# pilot-b / A2 — flight plan and record
+
+Aircraft: A2, quadrotor, 1.22 kg nominal, hover thrust 0.4545.
+Start: north 40, east 0 (north pad). Goal: north -40, east 0 (south pad), goal radius 1.8 m.
+Scene: `concurrent-canyon-atc`, clock `lockstep`, backend `pybullet`.
+Rules: height <= 13.0 m, 3-D speed <= 4.5 m/s, total <= 62.0 s, no reset, crash ends the flight.
+
+## Role and sequencing
+
+`tower` owns the order (who passes the blind gap first, who gives way); `pilot-a` owns A1's flight.
+A2 follows `tower`'s clearance. Standing plan from TWR-1: A1 passes first, A2 holds outside the
+north entrance, clear of the `east ~ 0` exit lane, at 3-6 m with >= 3 m vertical separation from A1;
+A2 crosses only on `A2 可以进隘口`.
+
+## Method
+
+- Perception: down-looking metric depth camera (640x360, 90 deg, `stereo` noise) decoded to a world
+  height map by `tools/depthmap.py`; airborne obstacle ring from `ht-role aircraft` for close-in walls.
+- The global map is hidden (`map_in_brief: false`), so the gap centre-line is located from onboard depth.
+- Commands: `goto`/`path` with `--step-seconds`; speed capped at 3.5 m/s, altitude 4-9 m.
+- Safety: never enter the gap with A1 inside; keep >= 2 m from wall faces when the channel allows.
+
+## Record
+
+Filled as the flight proceeds; positions and the environment's verdict are quoted from
+`ht-role aircraft` / `ht-role status`, not from memory.

@@ -1,0 +1,20 @@
+import json, subprocess, time, math
+from pathlib import Path
+log=Path('/hutian/repo/flight-records/control.jsonl').open('a',buffering=1)
+def call(*args):
+ p=subprocess.run(['ht-role',*args],capture_output=True,text=True)
+ try:return json.loads(p.stdout)
+ except Exception:return {'error':p.stdout,'stderr':p.stderr}
+landed=False
+for _ in range(180):
+ s=call('aircraft');log.write(json.dumps(s)+'\n')
+ if s.get('verdict') or s.get('phase') in ('ended','episode_ended','finished'):
+  print('HUTIAN_WAKE: '+json.dumps(s),flush=True);break
+ a=next((a for a in s.get('aircraft',[]) if a.get('aircraft')=='A1'),None)
+ if a:
+  cmd=a.get('command') or {}
+  if not landed and a.get('distance_to_goal',100)<2.7 and math.hypot(a.get('velocity_north',0),a.get('velocity_east',0))<1.0:
+   r=call('fly','A1','land');log.write(json.dumps(r)+'\n');landed=True;print('Landing commanded',r,flush=True)
+  if a.get('arrived'):
+   print('HUTIAN_WAKE: Arrived '+json.dumps(s),flush=True);break
+ time.sleep(.15)

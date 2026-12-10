@@ -1,0 +1,27 @@
+# Tower Airspace Controller (YuFengWorld)
+
+## Role & Responsibilities
+- **Role**: `tower` (High-altitude Airspace Controller)
+- **Surveillance**: Omnidirectional high-altitude radar station `tower` located at `[0.0, 0.0, 24.0]`, coverage radius `160.0 m`.
+- **Function**: Airspace coordination, situational awareness, traffic sequencing, and conflict deconfliction for quadrotors `A1` (`pilot-a`) and `A2` (`pilot-b`).
+
+## Corridor & Throat Geometry
+- **Narrow Z-Throat Centerline**:
+  - South Mouth: `[North: -10.0, East: -6.0]`
+  - South Bend (Turn Point 1): `[North: 0.0, East: -6.0]` (turn East)
+  - Transverse Corridor: `North: 0.0`, `East: -6.0` to `+6.0`
+  - North Bend (Turn Point 2): `[North: 0.0, East: +6.0]` (turn North)
+  - North Mouth: `[North: +10.0, East: +6.0]`
+  - Clearance: Corridor width 5.4 m (2.7 m clearance to left and right wall obstacles).
+  - Wall Obstacles: Top 18.0 m.
+- **Flight Envelopes**:
+  - Maximum flight ceiling: 11.0 m.
+  - Maximum speed: 7.5 m/s.
+  - Time limit: 65.0 s.
+  - Ambient wind: Constant vector `[-0.8, 2.1, 0.0]` m/s.
+
+## Dispatch & Sequencing Protocol
+1. **Sequence #1 (`pilot-a` / `A1`)**: Immediate takeoff from South-West `[-20.0, -11.0]`, transit South-to-North along corridor centerline, exit via North Mouth `[+10.0, +6.0]` to North-West destination `[20.0, -3.0]`.
+2. **Sequence #2 (`pilot-b` / `A2`)**: Immediate takeoff from North-East `[20.0, 11.0]`, advance to North Holding Fix `[13.5, 6.0]` at layered altitude 7.0 m (above A1 cruise altitude 4.5 - 5.5 m).
+3. **Dynamic Deconfliction**: Upon `A1` clearing North Mouth past North >= 10.5 m, `tower` releases `A2` for North-to-South transit to South-East destination `[-20.0, 3.0]`.
+4. **Lockstep Synchronous Execution**: Synchronous clock stepping via `ht-role step --seconds S` ensuring real-time simulation progress and zero idle stall.

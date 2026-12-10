@@ -1,0 +1,656 @@
+"""
+corridor_nav.py — Depth-localized 6-DOF state estimator, 3D yawed-gate detector,
+and closed-loop wind-rejecting controller for five_gate_corkscrew (A1).
+"""
+import json
+import os
+import subprocess
+import time
+import urllib.request
+import numpy as np
+
+# Camera intrinsics & mount (FRD body frame: +0.25 fwd, 0 right, -0.05 down = +0.05 up)
+FX = FY = 320.0
+CX, CY = 320.0, 180.0
+IMG_H, IMG_W = 360, 640
+V_GRID, U_GRID = np.mgrid[0:IMG_H, 0:IMG_W]
+MOUNT_FRD = np.array([0.25, 0.0, -0.05], dtype=float)
+R_GIMBAL_FROM_CAM = np.array([[0.0, 0.0, 1.0],
+                              [1.0, 0.0, 0.0],
+                              [0.0, 1.0, 0.0]], dtype=float)
+
+CORRIDOR_HALF_W = 7.200  # Verified exact: left wall E=-7.200, right wall E=+7.200
+
+
+class AirspaceClient:
+    def __init__(self, aircraft="A1"):
+        self.aircraft = aircraft
+        self.base_url = subprocess.check_output(
+            ["ht-resource", "url", "airspace"], text=True
+        ).strip()
+        self.token = os.environ["HT_RESOURCE_TOKEN"]
+        self.cam_pitch = None
+        self.cam_yaw = None
+
+    def get_status(self):
+        req = urllib.request.Request(
+            self.base_url + "/member/status",
+            headers={"Authorization": "Bearer " + self.token},
+        )
+        with urllib.request.urlopen(req, timeout=15) as r:
+            data = json.loads(r.read())
+        ac = data["aircraft"][0]
+        self.cam_pitch = ac.get("camera_pitch_deg", self.cam_pitch)
+        self.cam_yaw = ac.get("camera_yaw_deg", self.cam_yaw)
+        return data, ac
+
+    def get_depth(self):
+        req = urllib.request.Request(
+            f"{self.base_url}/member/camera/{self.aircraft}.depth",
+            headers={"Authorization": "Bearer " + self.token},
+        )
+        with urllib.request.urlopen(req, timeout=15) as r:
+            raw = r.read()
+            w = int(r.headers["X-Depth-Width"])
+            h = int(r.headers["X-Depth-Height"])
+        return np.frombuffer(raw, dtype="<f4").reshape((h, w)).copy()
+
+    def aim(self, pitch_deg, yaw_deg):
+        p = float(np.clip(pitch_deg, -90.0, 20.0))
+        y = float(np.clip(yaw_deg, -90.0, 90.0))
+        if (
+            self.cam_pitch is not None
+            and self.cam_yaw is not None
+            and abs(self.cam_pitch - p) < 0.05
+            and abs(self.cam_yaw - y) < 0.05
+        ):
+            return
+        subprocess.check_call(
+            [
+                "ht-role", "camera", self.aircraft,
+                "--pitch", f"{p:.1f}", "--yaw", f"{y:.1f}",
+            ],
+            stdout=subprocess.DEVNULL,
+        )
+        self.cam_pitch = p
+        self.cam_yaw = y
+
+    def fly_stick(self, fwd, right, up, yaw_rate_deg, seconds=1.0, step_seconds=None):
+        cmd = [
+            "ht-role", "fly", self.aircraft, "stick",
+            "--forward", f"{fwd:.4f}",
+            "--right", f"{right:.4f}",
+            "--up", f"{up:.4f}",
+            "--yaw-rate", f"{yaw_rate_deg:.3f}",
+            "--seconds", f"{seconds:.3f}",
+        ]
+        if step_seconds is not None:
+            cmd += ["--step-seconds", f"{step_seconds:.4f}"]
+        out = subprocess.check_output(cmd, text=True)
+        return json.loads(out)
+
+    def fly_velocity(self, vn, ve, vu, seconds=1.0, step_seconds=None):
+        cmd = [
+            "ht-role", "fly", self.aircraft, "velocity",
+            "--north", f"{vn:.4f}",
+            "--east", f"{ve:.4f}",
+            "--up", f"{vu:.4f}",
+            "--seconds", f"{seconds:.3f}",
+        ]
+        if step_seconds is not None:
+            cmd += ["--step-seconds", f"{step_seconds:.4f}"]
+        out = subprocess.check_output(cmd, text=True)
+        return json.loads(out)
+
+    def fly_land(self, step_seconds=None):
+        cmd = ["ht-role", "fly", self.aircraft, "land"]
+        if step_seconds is not None:
+            cmd += ["--step-seconds", f"{step_seconds:.4f}"]
+        out = subprocess.check_output(cmd, text=True)
+        return json.loads(out)
+
+    def step(self, seconds):
+        out = subprocess.check_output(
+            ["ht-role", "step", "--seconds", f"{seconds:.4f}"], text=True
+        )
+        return json.loads(out)
+
+
+def R_ned_from_euler(roll_deg, pitch_deg, yaw_deg):
+    r, p, y = np.radians([roll_deg, pitch_deg, yaw_deg])
+    cr, sr = np.cos(r), np.sin(r)
+    cp, sp = np.cos(p), np.sin(p)
+    cy, sy = np.cos(y), np.sin(y)
+    Rz = np.array([[cy, -sy, 0.0], [sy, cy, 0.0], [0.0, 0.0, 1.0]])
+    Ry = np.array([[cp, 0.0, sp], [0.0, 1.0, 0.0], [-sp, 0.0, cp]])
+    Rx = np.array([[1.0, 0.0, 0.0], [0.0, cr, -sr], [0.0, sr, cr]])
+    return Rz @ Ry @ Rx
+
+
+def R_body_from_gimbal(cam_pitch_deg, cam_yaw_deg):
+    cp, sp = np.cos(np.radians(cam_pitch_deg)), np.sin(np.radians(cam_pitch_deg))
+    cy, sy = np.cos(np.radians(cam_yaw_deg)), np.sin(np.radians(cam_yaw_deg))
+    Rz = np.array([[cy, -sy, 0.0], [sy, cy, 0.0], [0.0, 0.0, 1.0]])
+    Ry = np.array([[cp, 0.0, sp], [0.0, 1.0, 0.0], [-sp, 0.0, cp]])
+    return Rz @ Ry
+
+
+def euler_from_R_ned(R):
+    pitch = np.degrees(np.arcsin(-np.clip(R[2, 0], -1.0, 1.0)))
+    yaw = np.degrees(np.arctan2(R[1, 0], R[0, 0]))
+    roll = np.degrees(np.arctan2(R[2, 1], R[2, 2]))
+    return roll, pitch, yaw
+
+
+def depth_to_cam_pts(d, stride=2, z_min=0.25, z_max=45.0):
+    ds = d[::stride, ::stride]
+    vs = V_GRID[::stride, ::stride]
+    us = U_GRID[::stride, ::stride]
+    m = (ds > z_min) & (ds < z_max)
+    zc = ds[m]
+    xc = (us[m] - CX) / FX * zc
+    yc = (vs[m] - CY) / FY * zc
+    return np.column_stack([xc, yc, zc])
+
+
+def ransac_plane(pts, n_prior=None, cos_thresh=0.75, dist_thresh=0.10, iters=250, seed=42):
+    N = len(pts)
+    if N < 40:
+        return None, None, 0
+    rng = np.random.default_rng(seed)
+    idx = rng.integers(0, N, size=(iters, 3))
+    p0, p1, p2 = pts[idx[:, 0]], pts[idx[:, 1]], pts[idx[:, 2]]
+    normals = np.cross(p1 - p0, p2 - p0)
+    norms = np.linalg.norm(normals, axis=1)
+    good = norms > 1e-3
+    normals = normals[good] / norms[good, None]
+    p0 = p0[good]
+    if n_prior is not None:
+        dots = normals @ n_prior
+        flip = dots < 0
+        normals[flip] *= -1.0
+        dots = np.abs(dots)
+        ok = dots > cos_thresh
+        normals = normals[ok]
+        p0 = p0[ok]
+    if len(normals) == 0:
+        return None, None, 0
+    sub = pts[::max(1, N // 1800)]
+    best_cnt = 0
+    best_n = None
+    best_d = None
+    for k in range(len(normals)):
+        n = normals[k]
+        d = -float(np.dot(n, p0[k]))
+        cnt = int(np.sum(np.abs(sub @ n + d) < dist_thresh))
+        if cnt > best_cnt:
+            best_cnt = cnt
+            best_n = n
+            best_d = d
+    if best_cnt < 25:
+        return None, None, 0
+    inl = np.abs(pts @ best_n + best_d) < dist_thresh
+    sel = pts[inl]
+    if len(sel) < 40:
+        return None, None, 0
+    mean = sel.mean(axis=0)
+    _, _, vt = np.linalg.svd(sel - mean, full_matrices=False)
+    n = vt[-1]
+    if n_prior is not None and np.dot(n, n_prior) < 0:
+        n = -n
+    d = -float(np.dot(n, mean))
+    # Re-count tight inliers
+    cnt = int(np.sum(np.abs(pts @ n + d) < dist_thresh))
+    return n, d, cnt
+
+
+def _fit_floor_in_frame(pts, n_down_p, z_approx_hint=None):
+    # Filter points near bottom of world Z (largest dot with n_down_p)
+    z_proj = pts @ n_down_p
+    if z_approx_hint is not None:
+        cand = pts[np.abs(z_proj - z_approx_hint) < 1.8]
+        if len(cand) < 100:
+            cand = pts
+    else:
+        cand = pts[z_proj > np.percentile(z_proj, 40)]
+    n_down, d_floor, cnt = ransac_plane(
+        cand, n_prior=n_down_p, cos_thresh=0.80, dist_thresh=0.07, iters=250
+    )
+    if n_down is None or cnt < 200:
+        return None, None, 0
+    # Verify floor is below camera (d_floor < 0 -> Z_cam = -d_floor > 0)
+    z_cam = -d_floor
+    if z_cam < 0.01 or z_cam > 12.0:
+        return None, None, 0
+    return n_down, z_cam, cnt
+
+
+def localize(client, ac=None, front_wall_N=None, prev_N=None, prefer_pitch=None):
+    """
+    6-DOF rotation-invariant depth-plane localization inside the E in [-7.2, +7.2] corridor.
+    Uses a single forward depth image when floor + side walls are visible,
+    and automatically captures a downward/side fallback frame (0 sim time!) if needed.
+    """
+    if ac is None:
+        _, ac = client.get_status()
+
+    roll_p = float(ac["roll_deg"])
+    pitch_p = float(ac["pitch_deg"])
+    yaw_p = float(ac["heading_deg"])
+    z_hint = float(ac.get("agl_m") or ac["height"]) + 0.05
+    e_hint = float(ac["east"])
+    n_hint = float(ac["north"]) if prev_N is None else prev_N
+
+    # Choose optimal forward camera pitch so camera points slightly downward (~ -5 to -10 deg world pitch)
+    if prefer_pitch is None:
+        cam_p = float(np.clip(-pitch_p - 8.0, -35.0, 20.0))
+    else:
+        cam_p = float(prefer_pitch)
+    cam_y = 0.0
+
+    client.aim(cam_p, cam_y)
+    d_fwd = client.get_depth()
+    pts_fwd = depth_to_cam_pts(d_fwd, stride=2)
+
+    R_nb_p = R_ned_from_euler(roll_p, pitch_p, yaw_p)
+    R_bg = R_body_from_gimbal(cam_p, cam_y)
+    R_nc_p = R_nb_p @ R_bg @ R_GIMBAL_FROM_CAM
+
+    n_down_p = R_nc_p.T @ np.array([0.0, 0.0, 1.0])
+    n_east_p = R_nc_p.T @ np.array([0.0, 1.0, 0.0])
+    n_north_p = R_nc_p.T @ np.array([1.0, 0.0, 0.0])
+
+    # 1. Floor plane -> n_down (in body frame!) and Z_body
+    n_down_c, z_cam, cnt_f = _fit_floor_in_frame(pts_fwd, n_down_p, z_hint)
+    if n_down_c is not None:
+        # Express n_down in BODY frame so we can fuse with any other gimbal angle!
+        R_bc_fwd = R_bg @ R_GIMBAL_FROM_CAM
+        n_down_b = R_bc_fwd @ n_down_c
+        # Z_body = Z_cam + n_down_b . MOUNT_FRD
+        z_body = z_cam + float(np.dot(n_down_b, MOUNT_FRD))
+    else:
+        # Fallback: look down at pitch = -60 deg!
+        cam_p_dn = float(np.clip(-pitch_p - 60.0, -90.0, -20.0))
+        client.aim(cam_p_dn, 0.0)
+        d_dn = client.get_depth()
+        pts_dn = depth_to_cam_pts(d_dn, stride=3)
+        R_bg_dn = R_body_from_gimbal(cam_p_dn, 0.0)
+        R_bc_dn = R_bg_dn @ R_GIMBAL_FROM_CAM
+        n_down_p_dn = (R_nb_p @ R_bc_dn).T @ np.array([0.0, 0.0, 1.0])
+        n_down_c_dn, z_cam_dn, cnt_f = _fit_floor_in_frame(pts_dn, n_down_p_dn, z_hint)
+        if n_down_c_dn is None:
+            # Ultimate fallback: telemetry
+            n_down_b = R_nb_p.T @ np.array([0.0, 0.0, 1.0])
+            z_body = float(ac.get("agl_m") or ac["height"])
+        else:
+            n_down_b = R_bc_dn @ n_down_c_dn
+            z_body = z_cam_dn + float(np.dot(n_down_b, MOUNT_FRD))
+        # Transform n_down_b back into fwd cam frame
+        R_bc_fwd = R_bg @ R_GIMBAL_FROM_CAM
+        n_down_c = R_bc_fwd.T @ n_down_b
+        z_cam = z_body - float(np.dot(n_down_b, MOUNT_FRD))
+
+    # 2. Remove floor points from pts_fwd for wall fitting
+    z_world_fwd = z_cam - (pts_fwd @ n_down_c)
+    pts_w = pts_fwd[z_world_fwd > 0.35]
+
+    # Fit left & right walls in pts_w (E = -7.2 and E = +7.2)
+    e_proj = pts_w @ n_east_p
+    # Use approximate E_cam from telemetry to isolate outer 2m near each wall
+    left_cand = pts_w[e_proj < (-CORRIDOR_HALF_W - e_hint + 2.5)]
+    if len(left_cand) < 120:
+        left_cand = pts_w[e_proj < np.percentile(e_proj, 25)] if len(pts_w) > 100 else pts_w
+    right_cand = pts_w[e_proj > (CORRIDOR_HALF_W - e_hint - 2.5)]
+    if len(right_cand) < 120:
+        right_cand = pts_w[e_proj > np.percentile(e_proj, 75)] if len(pts_w) > 100 else pts_w
+
+    nl, dl, cnt_l = ransac_plane(left_cand, n_prior=n_east_p, cos_thresh=0.80, dist_thresh=0.10, iters=200)
+    nr, dr, cnt_r = ransac_plane(right_cand, n_prior=n_east_p, cos_thresh=0.80, dist_thresh=0.10, iters=200)
+
+    # Validate each wall plane against approximate corridor bounds
+    valid_l = nl is not None and cnt_l >= 150
+    valid_r = nr is not None and cnt_r >= 150
+
+    # If neither wall is clean in forward view, look sideways (+/- 65 deg)
+    if not valid_l and not valid_r:
+        R_bc_fwd = R_bg @ R_GIMBAL_FROM_CAM
+        n_east_b_list = []
+        e_body_list = []
+        for s_yaw, sign_w in [(-70.0, -1.0), (70.0, +1.0)]:
+            client.aim(float(np.clip(-pitch_p, -30.0, 20.0)), s_yaw)
+            ds = client.get_depth()
+            ps = depth_to_cam_pts(ds, stride=3)
+            R_bc_s = R_body_from_gimbal(client.cam_pitch, s_yaw) @ R_GIMBAL_FROM_CAM
+            n_e_ps = (R_nb_p @ R_bc_s).T @ np.array([0.0, 1.0, 0.0])
+            ns, d_s, cnt_s = ransac_plane(ps, n_prior=n_e_ps, cos_thresh=0.80, dist_thresh=0.12, iters=200)
+            if ns is not None and cnt_s >= 150:
+                nb = R_bc_s @ ns
+                # Wall is at E = sign_w * 7.2; p_cam . ns = -d_s = E_wall - E_cam
+                e_cam_s = sign_w * CORRIDOR_HALF_W + d_s
+                e_body_s = e_cam_s - float(np.dot(nb, MOUNT_FRD))
+                n_east_b_list.append((cnt_s, nb))
+                e_body_list.append(e_body_s)
+        if n_east_b_list:
+            n_east_b = sum(c * v for c, v in n_east_b_list)
+            n_east_b = n_east_b - np.dot(n_east_b, n_down_b) * n_down_b
+            n_east_b /= np.linalg.norm(n_east_b)
+            n_east_c = R_bc_fwd.T @ n_east_b
+            e_body = float(np.mean(e_body_list))
+            e_cam = e_body + float(np.dot(n_east_b, MOUNT_FRD))
+            wall_width = -1.0
+        else:
+            n_east_c = n_east_p - np.dot(n_east_p, n_down_c) * n_down_c
+            n_east_c /= np.linalg.norm(n_east_c)
+            e_cam = e_hint
+            R_bc_fwd = R_bg @ R_GIMBAL_FROM_CAM
+            n_east_b = R_bc_fwd @ n_east_c
+            e_body = e_cam - float(np.dot(n_east_b, MOUNT_FRD))
+            wall_width = -1.0
+    else:
+        if valid_l and valid_r:
+            n_east_raw = cnt_l * nl + cnt_r * nr
+        elif valid_l:
+            n_east_raw = nl
+        else:
+            n_east_raw = nr
+        n_east_c = n_east_raw - np.dot(n_east_raw, n_down_c) * n_down_c
+        n_east_c /= np.linalg.norm(n_east_c)
+
+        # Measure wall distances cleanly along orthonormal n_east_c
+        el_med = er_med = None
+        if valid_l:
+            vals = left_cand @ n_east_c
+            med0 = np.median(vals)
+            inl = vals[np.abs(vals - med0) < 0.25]
+            if len(inl) >= 80:
+                el_med = float(np.median(inl))
+        if valid_r:
+            vals = right_cand @ n_east_c
+            med0 = np.median(vals)
+            inl = vals[np.abs(vals - med0) < 0.25]
+            if len(inl) >= 80:
+                er_med = float(np.median(inl))
+
+        if el_med is not None and er_med is not None:
+            wall_width = er_med - el_med
+            if abs(wall_width - 2.0 * CORRIDOR_HALF_W) < 0.45:
+                e_cam = -0.5 * (el_med + er_med)
+            else:
+                # One of them hit a partition edge! Pick the one closest to telemetry e_hint
+                e_from_l = -CORRIDOR_HALF_W - el_med
+                e_from_r = +CORRIDOR_HALF_W - er_med
+                e_cam = e_from_l if abs(e_from_l - e_hint) < abs(e_from_r - e_hint) else e_from_r
+        elif el_med is not None:
+            wall_width = -1.0
+            e_cam = -CORRIDOR_HALF_W - el_med
+        elif er_med is not None:
+            wall_width = -1.0
+            e_cam = +CORRIDOR_HALF_W - er_med
+        else:
+            wall_width = -1.0
+            e_cam = e_hint
+
+        R_bc_fwd = R_bg @ R_GIMBAL_FROM_CAM
+        n_east_b = R_bc_fwd @ n_east_c
+        e_body = e_cam - float(np.dot(n_east_b, MOUNT_FRD))
+
+    # Build exact orthonormal R_ned_from_cam and R_ned_from_body
+    n_north_c = np.cross(n_east_c, n_down_c)
+    n_north_c /= np.linalg.norm(n_north_c)
+    R_ned_from_cam = np.vstack([n_north_c, n_east_c, n_down_c])
+    R_bc_fwd = R_bg @ R_GIMBAL_FROM_CAM
+    R_ned_from_body = R_ned_from_cam @ R_bc_fwd.T
+    roll_t, pitch_t, yaw_t = euler_from_R_ned(R_ned_from_body)
+
+    # 3. Estimate North position from front partition wall (if known & visible)
+    n_body = None
+    d_front = None
+    if front_wall_N is not None and len(pts_w) > 100:
+        e_world = e_cam + (pts_w @ n_east_c)
+        n_rel = pts_w @ n_north_c
+        z_world = z_cam - (pts_w @ n_down_c)
+        expected_d = front_wall_N - (n_hint + float((R_ned_from_body @ MOUNT_FRD)[0]))
+        if expected_d > 1.2:
+            # Look for the partition wall slab within +/- 2.5m of expected_d, away from side walls
+            fw = (
+                (np.abs(e_world) < 6.4)
+                & (z_world > 0.4)
+                & (n_rel > max(0.8, expected_d - 2.5))
+                & (n_rel < expected_d + 2.5)
+            )
+            if np.sum(fw) > 120:
+                # Find sharp histogram peak (partition wall is flat perpendicular to N)
+                vals = n_rel[fw]
+                lo, hi = vals.min(), vals.max()
+                if hi - lo > 0.2:
+                    hist, edges = np.histogram(vals, bins=np.arange(lo, hi + 0.15, 0.15))
+                    pk = edges[np.argmax(hist)] + 0.075
+                    tight = vals[np.abs(vals - pk) < 0.25]
+                    if len(tight) >= 80:
+                        d_front = float(np.median(tight))
+                        n_cam = front_wall_N - d_front
+                        n_body = n_cam - float((R_ned_from_body @ MOUNT_FRD)[0])
+
+    # Fallback for N if partition wall not in front (e.g., passing right through gate)
+    n_cam_offset = float((R_ned_from_body @ MOUNT_FRD)[0])
+    if n_body is None:
+        n_body = n_hint
+
+    return {
+        "N": float(n_body),
+        "E": float(e_body),
+        "Z": float(z_body),
+        "roll": float(roll_t),
+        "pitch": float(pitch_t),
+        "yaw": float(yaw_t),
+        "R_ned_from_body": R_ned_from_body,
+        "R_ned_from_cam": R_ned_from_cam,
+        "cam_pos_ned": np.array([n_body, e_body, -z_body]) + R_ned_from_body @ MOUNT_FRD,
+        "d_front": d_front,
+        "wall_width": float(wall_width),
+        "cnt_floor": int(cnt_f),
+        "cnt_left": int(cnt_l),
+        "cnt_right": int(cnt_r),
+        "n_from_wall": d_front is not None,
+        "fwd_depth": d_fwd,
+        "cam_pitch": cam_p,
+        "cam_yaw": cam_y,
+    }
+
+
+def scan_next_gate(client, pose, min_dN=3.0, max_dN=22.0):
+    """
+    Zero-sim-time panoramic depth scan from current localized 6-DOF pose!
+    Collects world-frame (N, E, Z) points from multiple yaw/pitch angles,
+    detects the next partition wall N_wall, finds the slot opening and the
+    yawed rectangular gate frame inside it, and fits exact (N_c, E_c, Z_c,
+    yaw_deg, inner_width, inner_height).
+    """
+    R_nb = pose["R_ned_from_body"]
+    p_body_ned = np.array([pose["N"], pose["E"], -pose["Z"]])
+    pitch_b = pose["pitch"]
+
+    # Choose 3 yaw angles and 2 pitch angles to cover entire corridor cross-section
+    p_lo = float(np.clip(-pitch_b - 8.0, -35.0, 15.0))
+    p_hi = float(np.clip(-pitch_b + 14.0, -15.0, 20.0))
+    scans = [(p_lo, 0.0), (p_hi, 0.0), (p_lo, -28.0), (p_lo, 28.0), (p_hi, -28.0), (p_hi, 28.0)]
+
+    all_pts = []
+    for cp, cy in scans:
+        client.aim(cp, cy)
+        d = client.get_depth()
+        pc = depth_to_cam_pts(d, stride=2, z_min=1.0, z_max=32.0)
+        if len(pc) == 0:
+            continue
+        R_bg = R_body_from_gimbal(cp, cy)
+        R_nc = R_nb @ R_bg @ R_GIMBAL_FROM_CAM
+        cam_ned = p_body_ned + R_nb @ MOUNT_FRD
+        pw_ned = (pc @ R_nc.T) + cam_ned
+        # Convert to (N, E, Z_up)
+        pw = np.column_stack([pw_ned[:, 0], pw_ned[:, 1], -pw_ned[:, 2]])
+        all_pts.append(pw)
+
+    pts = np.vstack(all_pts)
+    # Keep corridor interior ahead of aircraft
+    N_cur = pose["N"]
+    m = (
+        (pts[:, 0] > N_cur + min_dN)
+        & (pts[:, 0] < N_cur + max_dN)
+        & (np.abs(pts[:, 1]) < 6.7)
+        & (pts[:, 2] > 0.25)
+        & (pts[:, 2] < 9.5)
+    )
+    sub = pts[m]
+    if len(sub) < 500:
+        return None
+
+    # 1. Find the NEXT partition wall front face N_wall (nearest strong histogram peak in N!)
+    bins = np.arange(N_cur + min_dN, N_cur + max_dN, 0.20)
+    hist, edges = np.histogram(sub[:, 0], bins=bins)
+    # Find nearest peak that has at least 25% of max bin count (and >= 400 pts)
+    thresh = max(400, 0.25 * hist.max())
+    peak_idx = None
+    for i in range(len(hist)):
+        if hist[i] >= thresh:
+            # Find local maximum around first crossing
+            j_end = min(len(hist), i + 8)
+            peak_idx = i + int(np.argmax(hist[i:j_end]))
+            break
+    if peak_idx is None:
+        return None
+    n_wall_est = float(edges[peak_idx] + 0.10)
+    wall_pts = sub[np.abs(sub[:, 0] - n_wall_est) < 0.35]
+    n_wall_front = float(np.median(wall_pts[:, 0]))
+
+    # 2. Find the horizontal slot in the partition wall!
+    # Bin E from -6.6 to +6.6 in 0.2m bins for points right on the front partition wall
+    e_edges = np.arange(-6.6, 6.61, 0.20)
+    e_centers = 0.5 * (e_edges[:-1] + e_edges[1:])
+    # Count partition-wall points (high Z or low Z across full height, within ±0.35m of n_wall_front)
+    # Partition wall goes from Z=0.3 to Z>8, so full-wall E bins have high Z span (>5.0 m)
+    is_wall = np.zeros(len(e_centers), dtype=bool)
+    for k in range(len(e_centers)):
+        sel = wall_pts[(wall_pts[:, 1] >= e_edges[k]) & (wall_pts[:, 1] < e_edges[k + 1])]
+        if len(sel) >= 25:
+            z_span = float(sel[:, 2].max() - sel[:, 2].min())
+            if z_span > 4.5:
+                is_wall[k] = True
+
+    # Find largest contiguous NON-wall slot in is_wall
+    best_slot = None
+    i = 0
+    while i < len(is_wall):
+        if not is_wall[i]:
+            j = i
+            while j < len(is_wall) and not is_wall[j]:
+                j += 1
+            if best_slot is None or (j - i) > (best_slot[1] - best_slot[0]):
+                best_slot = (i, j)
+            i = j
+        else:
+            i += 1
+    if best_slot is None:
+        return None
+    slot_e_lo = float(e_edges[best_slot[0]])
+    slot_e_hi = float(e_edges[best_slot[1]])
+
+    # 3. Extract the GATE FRAME points inside the slot:
+    # Margin 0.25m inside the partition wall slot edges, N within [n_wall_front - 2.0, n_wall_front + 3.0]
+    gate_pts = sub[
+        (sub[:, 1] > slot_e_lo + 0.25)
+        & (sub[:, 1] < slot_e_hi - 0.25)
+        & (sub[:, 0] > n_wall_front - 2.0)
+        & (sub[:, 0] < n_wall_front + 3.2)
+    ]
+    if len(gate_pts) < 100:
+        return None
+
+    # Build a 2D occupancy grid in (E, Z) with 0.15m cells to cleanly locate top bar, bottom bar, left post, right post!
+    e_lo_g = float(np.percentile(gate_pts[:, 1], 1))
+    e_hi_g = float(np.percentile(gate_pts[:, 1], 99))
+    z_lo_g = float(np.percentile(gate_pts[:, 2], 1))
+    z_hi_g = float(np.percentile(gate_pts[:, 2], 99))
+
+    # Refine Z bounds using 0.1m Z-histogram of gate_pts:
+    # Top and bottom bars have HUGE horizontal density across E; vertical posts have smaller constant density!
+    z_bins = np.arange(max(0.2, z_lo_g - 0.2), min(9.5, z_hi_g + 0.3), 0.10)
+    z_hist, _ = np.histogram(gate_pts[:, 2], bins=z_bins)
+    z_c = 0.5 * (z_bins[:-1] + z_bins[1:])
+    # Find bottom bar peak (lowest Z with high count) and top bar peak (highest Z with high count)
+    z_thresh = max(15, 0.35 * z_hist.max())
+    high_z_idx = np.where(z_hist >= z_thresh)[0]
+    if len(high_z_idx) < 2:
+        z_bot = z_lo_g
+        z_top = z_hi_g
+    else:
+        # Bottom cluster: contiguous around first high_z_idx; Top cluster: around last
+        # Actually take median Z of lowest 25% of high_z_idx? Better: split at midpoint!
+        z_mid_rough = 0.5 * (z_c[high_z_idx[0]] + z_c[high_z_idx[-1]])
+        bot_idx = high_z_idx[z_c[high_z_idx] < z_mid_rough]
+        top_idx = high_z_idx[z_c[high_z_idx] > z_mid_rough]
+        z_bot = float(np.sum(z_c[bot_idx] * z_hist[bot_idx]) / np.sum(z_hist[bot_idx])) if len(bot_idx) else z_lo_g
+        z_top = float(np.sum(z_c[top_idx] * z_hist[top_idx]) / np.sum(z_hist[top_idx])) if len(top_idx) else z_hi_g
+
+    z_center = 0.5 * (z_bot + z_top)
+    gate_height = z_top - z_bot  # bar-center to bar-center
+
+    # Now isolate the TWO VERTICAL POSTS in the middle vertical band [z_bot + 0.4, z_top - 0.4]
+    mid_pts = gate_pts[(gate_pts[:, 2] > z_bot + 0.40) & (gate_pts[:, 2] < z_top - 0.40)]
+    e_mid_rough = 0.5 * (e_lo_g + e_hi_g)
+    left_post = mid_pts[mid_pts[:, 1] < e_mid_rough]
+    right_post = mid_pts[mid_pts[:, 1] > e_mid_rough]
+    if len(left_post) < 15 or len(right_post) < 15:
+        return None
+
+    e_left = float(np.median(left_post[:, 1]))
+    n_left = float(np.median(left_post[:, 0]))
+    e_right = float(np.median(right_post[:, 1]))
+    n_right = float(np.median(right_post[:, 0]))
+
+    # Also fit line N = a * E + b on top + bottom bar points for ultra-accurate gate yaw!
+    bar_pts = gate_pts[
+        (np.abs(gate_pts[:, 2] - z_bot) < 0.25) | (np.abs(gate_pts[:, 2] - z_top) < 0.25)
+    ]
+    # Robustly trim outliers in N
+    if len(bar_pts) >= 40:
+        # Fit initial line from posts, filter bar_pts within 0.35m of that line, then refit!
+        a0 = (n_right - n_left) / max(0.3, (e_right - e_left))
+        b0 = n_left - a0 * e_left
+        res = np.abs(bar_pts[:, 0] - (a0 * bar_pts[:, 1] + b0))
+        inl = bar_pts[res < 0.35]
+        if len(inl) >= 30:
+            a, b = np.polyfit(inl[:, 1], inl[:, 0], 1)
+        else:
+            a, b = a0, b0
+    else:
+        a = (n_right - n_left) / max(0.3, (e_right - e_left))
+        b = n_left - a * e_left
+
+    e_center = 0.5 * (e_left + e_right)
+    n_center = float(a * e_center + b)
+    # Gate normal vector pointing roughly +North:
+    # Gate right-tangent is along (dN=a, dE=1) -> normal perpendicular (dN=+1, dE=-a) normalized!
+    # Wait: check sign! If right post is more North (a > 0), normal points NNW (dE < 0, yaw < 0)!
+    # atan2(dE, dN) = atan2(-a, 1) = -atan(a)!
+    normal_ne = np.array([1.0, -a], dtype=float)
+    normal_ne /= np.linalg.norm(normal_ne)
+    gate_yaw_deg = float(np.degrees(np.arctan2(normal_ne[1], normal_ne[0])))
+    gate_width = float(np.hypot(e_right - e_left, n_right - n_left))
+
+    return {
+        "N": n_center,
+        "E": e_center,
+        "Z": z_center,
+        "yaw_deg": gate_yaw_deg,
+        "normal_N": float(normal_ne[0]),
+        "normal_E": float(normal_ne[1]),
+        "width": gate_width,
+        "height": gate_height,
+        "n_wall_front": n_wall_front,
+        "slot_E": [slot_e_lo, slot_e_hi],
+        "left_post": [n_left, e_left],
+        "right_post": [n_right, e_right],
+        "z_bot": z_bot,
+        "z_top": z_top,
+        "n_gate_pts": int(len(gate_pts)),
+    }

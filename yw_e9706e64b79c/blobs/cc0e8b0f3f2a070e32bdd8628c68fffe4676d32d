@@ -1,0 +1,9 @@
+# Flight record — pilot-a / A1 (scene s1-quad-baffle-storm-run)
+
+Verdict (environment): **crashed**, sim_time 62.0 s, hit `obs_2` at height 3.0 m, speed 5.9 m/s, 36.0 m from goal. Not arrived, not landed.
+
+What happened:
+- The clock ran continuously (time_limit 64 s) while I read the flight setup; sim time was already ~57 s when I reached the controller step.
+- I issued `takeoff`, then one open-loop `goto` to the goal at 6 m/s, 3 m height. No closed-loop controller, no use of lidar/radar/depth, no gap search.
+- A1 flew into a baffle about 8 m from the start. The closed-loop, wind-compensating gap-seeking program the objective asks for was never written or run.
+- No landing was attempted.

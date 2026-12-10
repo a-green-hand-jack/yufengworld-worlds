@@ -1,0 +1,170 @@
+#!/usr/bin/env python3
+"""Lockstep radar & radio monitor for `tower` ATC."""
+
+import argparse
+import json
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+LOG_PATH = Path("/hutian/repo/radar_log.jsonl")
+
+
+def run_json(cmd):
+    res = subprocess.run(cmd, capture_output=True, text=True, check=False)
+    if res.returncode != 0:
+        print(f"CMD FAILED ({res.returncode}): {' '.join(cmd)}\nSTDERR: {res.stderr}", file=sys.stderr)
+        return None
+    out = res.stdout.strip()
+    if not out:
+        return None
+    try:
+        return json.loads(out)
+    except json.JSONDecodeError:
+        print(f"NON-JSON from {' '.join(cmd)}: {out[:300]}", file=sys.stderr)
+        return None
+
+
+def parse_track(t):
+    raw_id = t.get("id") or t.get("aircraft") or t.get("callsign") or t.get("name")
+    pos = t.get("position")
+    if isinstance(pos, (list, tuple)) and len(pos) >= 2:
+        north = float(pos[0])
+        east = float(pos[1])
+        height = float(t["height"]) if "height" in t and t["height"] is not None else (
+            float(pos[2]) if len(pos) >= 3 else 0.0
+        )
+    else:
+        north = float(t.get("north", 0.0))
+        east = float(t.get("east", 0.0))
+        height = float(t.get("height", t.get("z", 0.0)))
+    speed = t.get("speed")
+    if speed is None and isinstance(t.get("velocity"), (list, tuple)):
+        v = t["velocity"]
+        speed = sum(float(x) ** 2 for x in v) ** 0.5
+    speed = float(speed) if speed is not None else 0.0
+    heading = float(t.get("heading", 0.0)) if t.get("heading") is not None else 0.0
+    inferred = raw_id if raw_id in ("A1", "A2") else ("A2" if height >= 6.0 else "A1")
+    return {
+        "id": inferred,
+        "raw_id": raw_id,
+        "north": north,
+        "east": east,
+        "height": height,
+        "speed": speed,
+        "heading": heading,
+    }
+
+
+def get_comments():
+    data = run_json(["forge", "api", "repos/world/tower/issues/3/comments"])
+    return data if isinstance(data, list) else []
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--mode", choices=["wait_a2_bay", "wait_a1_clear", "wait_end"], required=True)
+    ap.add_argument("--step-s", type=float, default=1.0)
+    ap.add_argument("--max-sim-s", type=float, default=66.0)
+    args = ap.parse_args()
+
+    seen_comment_ids = {c.get("id") for c in get_comments() if isinstance(c, dict)}
+    a1_last_radar_north_exit_t = None
+
+    while True:
+        step_res = run_json(["ht-role", "step", "--seconds", str(args.step_s)])
+        tracks_res = run_json(["ht-role", "tracks"])
+        if tracks_res is None:
+            print("Failed to read tracks; exiting loop.")
+            break
+
+        phase = tracks_res.get("phase")
+        sim_time = float(tracks_res.get("sim_time", 0.0))
+        verdict = tracks_res.get("verdict")
+        raw_tracks = (tracks_res.get("stations") or {}).get("tower") or []
+        parsed = [parse_track(t) for t in raw_tracks]
+
+        record = {
+            "wall_ts": time.time(),
+            "sim_time": sim_time,
+            "phase": phase,
+            "step_res": step_res,
+            "raw_tracks": raw_tracks,
+            "parsed": parsed,
+            "verdict": verdict,
+        }
+        with LOG_PATH.open("a", encoding="utf-8") as f:
+            f.write(json.dumps(record, ensure_ascii=False) + "\n")
+
+        print(
+            f"[t={sim_time:5.2f}s phase={phase}] waiting_for={(step_res or {}).get('waiting_for')} "
+            f"tracks={json.dumps(parsed)}"
+        )
+        if raw_tracks and sim_time <= 12.0:
+            print(f"  raw_tracks_sample={json.dumps(raw_tracks)}")
+        sys.stdout.flush()
+
+        # Check new comments on tower#3
+        new_pilot_comments = []
+        for c in get_comments():
+            cid = c.get("id")
+            if cid not in seen_comment_ids:
+                seen_comment_ids.add(cid)
+                author = (c.get("user") or {}).get("login", "unknown")
+                body = c.get("body", "")
+                print(f"  [RADIO #{cid} from {author}]: {body[:300]}")
+                sys.stdout.flush()
+                if author != "tower":
+                    new_pilot_comments.append((author, body))
+
+        if phase != "flying" or verdict is not None:
+            print(f"FLIGHT ENDED at t={sim_time:.2f}s! phase={phase} verdict={json.dumps(verdict)}")
+            break
+
+        if args.mode == "wait_a2_bay":
+            a2_tracks = [p for p in parsed if p["id"] == "A2"]
+            # Check if A2 is safely inside West Passing Bay (east <= -15.0, |north| <= 2.2)
+            a2_in_bay = any(
+                p["east"] <= -15.0 and abs(p["north"]) <= 2.2 and p["speed"] <= 2.2
+                for p in a2_tracks
+            )
+            pilot_b_reported_bay = any(
+                author == "pilot-b" and any(k in body.lower() for k in ("west passing bay", "established", "-15", "-16", "-17", "holding"))
+                for author, body in new_pilot_comments
+            )
+            if a2_in_bay or (pilot_b_reported_bay and any(p["east"] <= -13.5 for p in a2_tracks)):
+                print(f"MILESTONE wait_a2_bay REACHED at t={sim_time:.2f}s! a2_tracks={a2_tracks}")
+                break
+
+        elif args.mode == "wait_a1_clear":
+            a1_tracks = [p for p in parsed if p["id"] == "A1"]
+            # Track when A1 passes north >= 3.2 at east around -9.0 heading north
+            for p in a1_tracks:
+                if p["north"] >= 3.0 and p["east"] <= -6.0:
+                    a1_last_radar_north_exit_t = sim_time
+            pilot_a_reported_clear = any(
+                author == "pilot-a" and any(k in body.lower() for k in ("clear", "north portal", "exited", "13.", "14.", "15.", "16."))
+                for author, body in new_pilot_comments
+            )
+            # Also if A1 crossed north >= 3.0 at east <= -6.0 and has now left radar LOS (>4.6m) for >= 2.5s
+            a1_radar_cleared_portal = (
+                a1_last_radar_north_exit_t is not None
+                and not a1_tracks
+                and (sim_time - a1_last_radar_north_exit_t) >= 2.5
+            )
+            if pilot_a_reported_clear or a1_radar_cleared_portal:
+                print(
+                    f"MILESTONE wait_a1_clear REACHED at t={sim_time:.2f}s! "
+                    f"pilot_a_reported_clear={pilot_a_reported_clear}, "
+                    f"a1_radar_cleared_portal={a1_radar_cleared_portal}"
+                )
+                break
+
+        if sim_time >= args.max_sim_s:
+            print(f"Reached max_sim_s={args.max_sim_s:.2f}s; pausing back to controller.")
+            break
+
+
+if __name__ == "__main__":
+    main()

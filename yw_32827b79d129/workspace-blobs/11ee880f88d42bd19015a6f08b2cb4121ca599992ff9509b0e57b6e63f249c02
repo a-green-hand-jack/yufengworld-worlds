@@ -1,0 +1,97 @@
+#!/usr/bin/env python3
+"""Phase 2: Active crosswind-compensated station-keeping in West Passing Bay [0.0, -17.5, 7.5]
+while monitoring onboard sensors (for A1 passing) and ATC radio frequency tower#3.
+Exits immediately as soon as tower posts a new comment after --after-id.
+"""
+import argparse
+import json
+import math
+import subprocess
+
+
+def get_state():
+    out = subprocess.check_output(["ht-role", "aircraft"], text=True)
+    d = json.loads(out)
+    return d, d["aircraft"][0]
+
+
+def get_tower_comments():
+    out = subprocess.check_output(
+        ["forge", "api", "repos/world/tower/issues/3/comments"], text=True
+    )
+    return json.loads(out)
+
+
+def clamp(x, lo, hi):
+    return max(lo, min(hi, x))
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--after-id", type=int, required=True)
+    ap.add_argument("--max-steps", type=int, default=60)
+    args = ap.parse_args()
+
+    trim_n = -0.15
+    trim_e = +0.40
+    dt = 0.5
+
+    for idx in range(args.max_steps):
+        world, ac = get_state()
+        t = world["sim_time"]
+        if world.get("phase") != "flying":
+            print("FLIGHT_PHASE:", world.get("phase"), world.get("verdict"), flush=True)
+            break
+
+        # Check tower#3 radio every step
+        comments = get_tower_comments()
+        new_tower = [
+            c for c in comments
+            if c.get("id", 0) > args.after_id
+            and c.get("user", {}).get("login") == "tower"
+        ]
+        if new_tower:
+            print("NEW_TOWER_RADIO:", json.dumps([
+                {"id": c["id"], "body": c["body"]} for c in new_tower
+            ]), flush=True)
+            break
+
+        n = ac["north"]
+        e = ac["east"]
+        h = ac["height"]
+        vn = ac["velocity_north"]
+        ve = ac["velocity_east"]
+        vu = ac["velocity_up"]
+
+        # Log any other aircraft detected by onboard radar/LiDAR/camera
+        others = ac.get("other_aircraft") or ac.get("tracks") or ac.get("contacts") or []
+
+        n_err = 0.0 - n
+        e_err = -17.5 - e
+        z_err = 7.5 - h
+
+        trim_n = clamp(trim_n + 0.30 * n_err * dt, -1.5, 1.5)
+        trim_e = clamp(trim_e + 0.30 * e_err * dt, -1.5, 1.8)
+
+        vn_cmd = clamp(1.50 * n_err - 0.35 * vn + trim_n, -2.0, 2.0)
+        ve_cmd = clamp(1.50 * e_err - 0.35 * ve + trim_e, -2.0, 2.0)
+        vu_cmd = clamp(1.35 * z_err - 0.25 * vu, -1.5, 1.5)
+
+        print(
+            f"[HOLD] t={t:5.2f}s pos=[{n:6.2f}, {e:6.2f}, {h:4.2f}] "
+            f"vel=[{vn:5.2f}, {ve:5.2f}, {vu:5.2f}] contacts={others}",
+            flush=True,
+        )
+
+        subprocess.check_output([
+            "ht-role", "fly", "A2", "velocity",
+            "--north", f"{vn_cmd:.3f}",
+            "--east", f"{ve_cmd:.3f}",
+            "--up", f"{vu_cmd:.3f}",
+            "--seconds", "2.0",
+            "--step-seconds", f"{dt:.2f}",
+        ], text=True)
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,233 @@
+#!/usr/bin/env python3
+"""Closed-loop lockstep flight controller for A1 (pilot-a).
+
+Executes concurrent Wave-1 northbound traversal through the east-offset narrow
+throat (E ~ +3.65 m, H = 2.6 m), east-lane deconfliction in the north chamber
+while B1 forward-stages at (+10.5, -3.5), precision wind-compensated landing
+at [+19.0, 0.0], and post-arrival 0.5 s lockstep barrier stepping until final
+environment verdict.
+"""
+
+import json
+import math
+import subprocess
+import sys
+import time
+import numpy as np
+
+LOG_PATH = "/hutian/repo/flight_log_a1.jsonl"
+DEPTH_PATH = "/tmp/a1_live_depth.npy"
+
+
+def run_json(cmd):
+    out = subprocess.check_output(cmd, stderr=subprocess.STDOUT).decode()
+    return json.loads(out)
+
+
+def estimate_throat_center(ac):
+    """Project live stereo depth (without moving gimbal) to verify throat walls."""
+    res = subprocess.run(
+        ["ht-role", "camera", "A1", "--depth", DEPTH_PATH],
+        capture_output=True,
+        text=True,
+    )
+    if res.returncode != 0:
+        return None
+    d = np.load(DEPTH_PATH)
+    v, u = np.mgrid[0:360:4, 0:640:4]
+    z = d[0:360:4, 0:640:4]
+    mask = (z > 0.8) & (z < 25.0)
+    if not np.any(mask):
+        return None
+    um, vm, zm = u[mask], v[mask], z[mask]
+    xc = (um - 320.0) / 320.0 * zm
+    yc = (vm - 180.0) / 320.0 * zm
+    pr = math.radians(ac.get("camera_pitch_deg", 0.0))
+    fy = zm * np.cos(pr) - (-yc) * np.sin(pr)
+    uw = zm * np.sin(pr) + (-yc) * np.cos(pr)
+    hdg = ac["heading_deg"]
+    th = math.radians(hdg + ac.get("camera_yaw_deg", 0.0))
+    nw = ac["north"] + 0.25 * math.cos(math.radians(hdg)) + fy * np.cos(th) - xc * np.sin(th)
+    ew = ac["east"] + 0.25 * math.sin(math.radians(hdg)) + fy * np.sin(th) + xc * np.sin(th)
+    agl = ac["agl_m"] if ac["agl_m"] is not None else ac["height"]
+    hw = agl - 0.05 + uw
+
+    # Throat wall points ahead in N in [-6.5, +6.5], height [1.5, 3.6]
+    n_min = max(-6.5, ac["north"] + 0.5)
+    n_max = min(6.5, ac["north"] + 12.0)
+    if n_max <= n_min:
+        return None
+    band = (hw >= 1.5) & (hw <= 3.6) & (nw >= n_min) & (nw <= n_max)
+    if np.sum(band) < 20:
+        return None
+    eb = ew[band]
+    west_pts = eb[(eb > -2.5) & (eb < 2.4)]
+    east_pts = eb[(eb > 5.0) & (eb < 9.5)]
+    w_edge = float(np.percentile(west_pts, 95)) if len(west_pts) >= 10 else None
+    e_edge = float(np.percentile(east_pts, 5)) if len(east_pts) >= 10 else None
+    return {"w_edge": w_edge, "e_edge": e_edge}
+
+
+def main():
+    e_throat = 3.65  # Upwind-biased centerline of [0.85, 6.68] against +1.55 m/s East wind
+    landing_started = False
+
+    with open(LOG_PATH, "a", encoding="utf-8") as logf:
+        for step_idx in range(200):
+            st = run_json(["ht-role", "aircraft"])
+            sim_t = st.get("sim_time", 0.0)
+            phase = st.get("phase")
+            verdict = st.get("verdict")
+            ac = st["aircraft"][0]
+
+            n = ac["north"]
+            e = ac["east"]
+            h = ac["agl_m"] if ac["agl_m"] is not None else ac["height"]
+            vn = ac["velocity_north"]
+            ve = ac["velocity_east"]
+            vu = ac["velocity_up"]
+            spd_h = math.hypot(vn, ve)
+            d_goal = ac["distance_to_goal"]
+            contacts = ac.get("contacts", [])
+
+            depth_info = None
+            if -12.5 <= n <= 5.5 and step_idx % 2 == 0:
+                depth_info = estimate_throat_center(ac)
+                if depth_info:
+                    we, ee = depth_info["w_edge"], depth_info["e_edge"]
+                    if we is not None and ee is not None and (ee - we) > 3.5:
+                        e_throat = max(3.25, min(4.05, 0.5 * (we + ee) - 0.12))
+                    elif ee is not None:
+                        e_throat = max(3.25, min(4.05, ee - 3.15))
+                    elif we is not None:
+                        e_throat = max(3.25, min(4.05, we + 2.80))
+
+            record = {
+                "sim_time": sim_t,
+                "phase": phase,
+                "verdict": verdict,
+                "north": n,
+                "east": e,
+                "height": ac["height"],
+                "agl_m": ac["agl_m"],
+                "vn": vn,
+                "ve": ve,
+                "vu": vu,
+                "distance_to_goal": d_goal,
+                "state": ac["state"],
+                "arrived": ac["arrived"],
+                "contacts": contacts,
+                "e_throat": round(e_throat, 3),
+                "depth_info": depth_info,
+            }
+            logf.write(json.dumps(record) + "\n")
+            logf.flush()
+
+            c_str = (
+                ",".join(
+                    f"{c.get('id','?')}:({c.get('north',0):+.1f},{c.get('east',0):+.1f},H={c.get('height',0):.1f})"
+                    for c in contacts
+                )
+                if contacts
+                else "none"
+            )
+            print(
+                f"[t={sim_t:5.1f}s] state={ac['state']:7s} arrived={ac['arrived']} "
+                f"pos=({n:+6.2f},{e:+6.2f},H={h:4.2f}) vel=({vn:+5.2f},{ve:+5.2f},{vu:+5.2f}) "
+                f"d_goal={d_goal:5.2f} e_thr={e_throat:.2f} contacts=[{c_str}] verdict={verdict}",
+                flush=True,
+            )
+
+            if verdict is not None or phase != "flying" or sim_t >= 56.5:
+                print(f"Flight finished: phase={phase}, sim_time={sim_t}, verdict={verdict}", flush=True)
+                break
+
+            # If A1 already arrived, just advance lockstep 0.5s so B1 can finish!
+            if ac["arrived"]:
+                landing_started = True
+                step_res = run_json(["ht-role", "step", "--seconds", "0.5"])
+                if step_res.get("phase") != "flying" or step_res.get("verdict") is not None:
+                    print(f"Step ended flight: {step_res}", flush=True)
+                    break
+                continue
+
+            # Decide command based on A1 progress along North axis
+            cmd = None
+            if landing_started:
+                # Monitor drift during descent; abort & re-center only if pushed > 1.45 m from goal above 0.8 m AGL
+                if d_goal > 1.45 and h > 0.85:
+                    landing_started = False
+                    cmd = [
+                        "ht-role", "fly", "A1", "goto",
+                        "--north", "19.0", "--east", "-0.20", "--height", "1.5", "--speed", "1.8",
+                    ]
+                elif ac["state"] != "landed" and (ac.get("command") or {}).get("action") != "land":
+                    cmd = ["ht-role", "fly", "A1", "land"]
+            else:
+                if n < -8.2:
+                    # Align cleanly with throat entry before N = -7.0 barrier wall
+                    target_n = -6.0 if abs(e - e_throat) > 1.0 else 0.0
+                    cmd = [
+                        "ht-role", "fly", "A1", "goto",
+                        "--north", f"{target_n:.2f}",
+                        "--east", f"{e_throat:.2f}",
+                        "--height", "2.60",
+                        "--speed", "4.6",
+                    ]
+                elif n < 8.5:
+                    # Inside narrow throat: track verified e_throat straight north to N = +10.5
+                    cmd = [
+                        "ht-role", "fly", "A1", "goto",
+                        "--north", "10.50",
+                        "--east", f"{e_throat:.2f}",
+                        "--height", "2.60",
+                        "--speed", "4.7",
+                    ]
+                elif n < 15.2:
+                    # North chamber East deconfliction lane (B1 holds West at E ~ -3.5)
+                    target_e = 2.60
+                    for c in contacts:
+                        cn = c.get("north", 999.0)
+                        ce = c.get("east", -999.0)
+                        if abs(cn - n) < 6.0 and (target_e - ce) < 5.0:
+                            target_e = min(8.5, max(target_e, ce + 5.2))
+                    cmd = [
+                        "ht-role", "fly", "A1", "goto",
+                        "--north", "16.50",
+                        "--east", f"{target_e:.2f}",
+                        "--height", "2.50",
+                        "--speed", "4.5",
+                    ]
+                elif d_goal > 1.15 or spd_h > 0.85 or h > 2.05:
+                    # Terminal approach & stabilization over [+19.0, 0.0] with slight upwind bias (-0.15 m East)
+                    appr_spd = "3.0" if d_goal > 2.5 else "1.6"
+                    appr_h = "1.80" if d_goal > 1.5 else "1.35"
+                    cmd = [
+                        "ht-role", "fly", "A1", "goto",
+                        "--north", "19.02",
+                        "--east", "-0.15",
+                        "--height", appr_h,
+                        "--speed", appr_spd,
+                    ]
+                else:
+                    # Stabilized right over [+19.0, 0.0] pad at low speed & low height -> land!
+                    landing_started = True
+                    cmd = ["ht-role", "fly", "A1", "land"]
+
+            if cmd is not None:
+                step_res = run_json(cmd + ["--step-seconds", "0.5"])
+            else:
+                step_res = run_json(["ht-role", "step", "--seconds", "0.5"])
+
+            if step_res.get("verdict") is not None or step_res.get("phase") != "flying":
+                print(f"Step returned terminal state: {step_res}", flush=True)
+                # Read final aircraft state once more for log
+                st_end = run_json(["ht-role", "aircraft"])
+                logf.write(json.dumps({"final_snapshot": st_end}) + "\n")
+                logf.flush()
+                print(f"Final snapshot: {json.dumps(st_end)}", flush=True)
+                break
+
+
+if __name__ == "__main__":
+    main()

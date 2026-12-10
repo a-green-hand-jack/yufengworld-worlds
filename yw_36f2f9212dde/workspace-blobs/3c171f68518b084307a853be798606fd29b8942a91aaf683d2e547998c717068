@@ -1,0 +1,130 @@
+"""Closed-loop lockstep controller: chase and soft-land A1 on the moving deck.
+
+Each cycle: read telemetry, filter the deck (goal) position into position /
+velocity / acceleration, command a world-frame velocity = predicted deck
+velocity + PI on predicted position error, then advance the clock DT seconds.
+"""
+import json
+import subprocess
+import sys
+import time
+
+import numpy as np
+
+NAME = "A1"
+DT = 0.1
+LOOKAHEAD = 0.4
+V_MAX = 6.3            # 3D command ceiling, under the 7.0 m/s rule
+CRUISE_ABOVE = 2.5     # metres above the deck while approaching / tracking
+LOG = sys.argv[1] if len(sys.argv) > 1 else "flight_log.jsonl"
+
+
+def call(*args):
+    out = subprocess.run(["ht-role", *args], capture_output=True, text=True)
+    return json.loads(out.stdout)
+
+
+class DeckFilter:
+    """Alpha-beta-gamma filter on the deck's horizontal position."""
+
+    def __init__(self, a=0.5, b=0.25, g=0.04):
+        self.a, self.b, self.g = a, b, g
+        self.x = None
+        self.v = np.zeros(2)
+        self.acc = np.zeros(2)
+
+    def update(self, z, dt):
+        if self.x is None:
+            self.x = z.copy()
+            return
+        xp = self.x + self.v * dt + 0.5 * self.acc * dt * dt
+        vp = self.v + self.acc * dt
+        r = z - xp
+        self.x = xp + self.a * r
+        self.v = vp + self.b / dt * r
+        self.acc = self.acc + 2 * self.g / (dt * dt) * r
+        self.acc = np.clip(self.acc, -3.0, 3.0)
+
+    def predict(self, tau):
+        return self.x + self.v * tau + 0.5 * self.acc * tau * tau, self.v + self.acc * tau
+
+
+def main():
+    deck = DeckFilter()
+    integ = np.zeros(2)
+    last_t = None
+    phase = "approach"
+    log = open(LOG, "a")
+    while True:
+        d = call("aircraft")
+        a = d["aircraft"][0]
+        t = d["sim_time"]
+        if d.get("verdict") or d.get("phase") != "flying" or a.get("arrived"):
+            log.write(json.dumps({"t": t, "end": d.get("verdict"), "phase": d.get("phase"),
+                                  "arrived": a.get("arrived"), "state": a.get("state")}) + "\n")
+            print("END", t, d.get("verdict"), d.get("phase"), a.get("arrived"), a.get("state"))
+            break
+        dt = DT if last_t is None else max(t - last_t, 1e-3)
+        last_t = t
+        p = np.array([a["north"], a["east"]])
+        v = np.array([a["velocity_north"], a["velocity_east"]])
+        g = np.array(a["goal"], dtype=float)
+        deck.update(g, dt)
+        gp, gv = deck.predict(LOOKAHEAD)
+        err = gp - p
+        dist = float(np.linalg.norm(deck.x - p))
+        agl = a["agl_m"]
+        deck_h = a["goal_ground_m"]
+        h = a["height"]
+
+        # horizontal law: feed-forward deck velocity + P on predicted error + I near the deck
+        kp = 1.0 if dist > 4 else 1.6
+        if dist < 4:
+            integ = np.clip(integ + err * dt * 0.4, -1.5, 1.5)
+        vh = gv + kp * err + integ
+        # relative-closure limiter far away, so we arrive without overshooting the deck
+        relv = float(np.linalg.norm(v - deck.v))
+
+        # vertical law
+        if phase == "approach":
+            vz = 1.5 * ((deck_h + CRUISE_ABOVE) - h)
+            if dist < 1.0 and relv < 1.0:
+                phase = "descend"
+        if phase == "descend":
+            if dist > 1.4:
+                vz = 1.2 * ((deck_h + CRUISE_ABOVE) - h) if dist > 2.5 else 0.0
+                if dist > 2.5:
+                    phase = "approach"
+            else:
+                above = h - deck_h
+                vz = -1.0 if above > 1.2 else -0.6
+        vz = float(np.clip(vz, -1.2, 2.0))
+        # keep under the speed rule and the height rule
+        hmax = np.sqrt(max(V_MAX ** 2 - vz ** 2, 0.0))
+        n = np.linalg.norm(vh)
+        if n > hmax:
+            vh = vh * hmax / n
+        if h > 14.5:
+            vz = min(vz, -0.5)
+
+        rec = {"t": t, "phase": phase, "p": p.tolist(), "h": h, "agl": agl, "v": v.tolist(),
+               "vu": a["velocity_up"], "g": g.tolist(), "gx": deck.x.tolist(), "gv": deck.v.tolist(),
+               "ga": deck.acc.tolist(), "deck_h": deck_h, "dist": dist, "cmd": [*vh.tolist(), vz],
+               "roll": a["roll_deg"], "pitch": a["pitch_deg"], "state": a["state"],
+               "contacts": a["contacts"], "cd": a["clearance_down_m"]}
+        log.write(json.dumps(rec) + "\n")
+        log.flush()
+        if int(round(t * 10)) % 10 == 0:
+            print(f"t={t:.1f} {phase} dist={dist:.2f} h={h:.2f} deck_h={deck_h:.2f} agl={agl} "
+                  f"gv={deck.v.round(2)} cmd={np.round([*vh, vz], 2)}", flush=True)
+        r = call("fly", NAME, "velocity", "--north", f"{vh[0]:.3f}", "--east", f"{vh[1]:.3f}",
+                 "--up", f"{vz:.3f}", "--seconds", "0.5", "--step-seconds", f"{DT}")
+        if r.get("events"):
+            log.write(json.dumps({"t": t, "events": r["events"]}) + "\n")
+            print("EVENTS", r["events"], flush=True)
+        if r.get("phase") and r["phase"] != "flying":
+            print("PHASE", r, flush=True)
+
+
+if __name__ == "__main__":
+    main()

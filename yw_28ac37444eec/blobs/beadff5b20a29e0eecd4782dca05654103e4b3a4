@@ -1,0 +1,6 @@
+# 接口适配记录
+
+- 首次托管任务因未提供世界标识，调用 ht-role 失败，未推进仿真。
+- 改为调用 ht-role 客户端中公开的 /member/status、/member/command、/member/step 路由，使用资源分配的认证环境，不记录认证值。
+- 首次 velocity 请求被拒绝：seconds 必须介于 0.5 与 60.0。控制保持时长改为 0.5 s；控制更新和锁步推进仍采用 0.1–0.2 s，新命令覆盖旧命令。
+- 被拒绝的请求不代表执行。actions.jsonl 中命令后对应的 result 记录才说明是否接受；缺少 result 的初始请求均在 t=2.0 s 被拒绝。

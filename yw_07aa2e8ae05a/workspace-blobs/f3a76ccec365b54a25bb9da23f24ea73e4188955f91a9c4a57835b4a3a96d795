@@ -1,0 +1,56 @@
+#!/usr/bin/env python3
+"""Step the lockstep clock and log radar tracks; stop on a new radio comment or a flight event."""
+import json, subprocess, sys, time, os
+
+LOG = "/hutian/repo/log/tracks.jsonl"
+SEEN = "/hutian/repo/log/seen_comments.json"
+max_steps = int(sys.argv[1]) if len(sys.argv) > 1 else 10
+step_s = float(sys.argv[2]) if len(sys.argv) > 2 else 1.0
+stop_on_track = len(sys.argv) > 3 and sys.argv[3] == "track"
+
+def run(cmd):
+    return subprocess.run(cmd, capture_output=True, text=True).stdout
+
+def comments():
+    out = []
+    try:
+        issues = json.loads(run(["forge", "api", "repos/world/tower/issues?state=all"]))
+    except Exception:
+        return out
+    for i in issues:
+        if i["user"]["login"] not in ("tower", "ht-admin"):
+            out.append((f"i{i['number']}", i["user"]["login"], i["number"], i["title"] + "\n" + i["body"]))
+        if i["comments"]:
+            try:
+                cs = json.loads(run(["forge", "api", f"repos/world/tower/issues/{i['number']}/comments"]))
+            except Exception:
+                continue
+            for c in cs:
+                if c["user"]["login"] != "tower":
+                    out.append((f"c{c['id']}", c["user"]["login"], i["number"], c["body"]))
+    return out
+
+seen = set(json.load(open(SEEN))) if os.path.exists(SEEN) else set()
+had_track = False
+for n in range(max_steps):
+    new = [c for c in comments() if c[0] not in seen]
+    if new:
+        for k, who, num, body in new:
+            seen.add(k)
+            print(f"RADIO #{num} {who}: {body}\n")
+        json.dump(sorted(seen), open(SEEN, "w"))
+        break
+    s = run(["ht-role", "step", "--seconds", str(step_s)])
+    t = run(["ht-role", "tracks"])
+    try:
+        sj = json.loads(s); tj = json.loads(t)
+    except Exception:
+        print("RAW", s, t); break
+    with open(LOG, "a") as f:
+        f.write(json.dumps({"step": sj, "tracks": tj}) + "\n")
+    tr = tj["stations"]["tower"]
+    print(f"t={tj['sim_time']:.1f} {tj['phase']} tracks={json.dumps(tr)}")
+    if sj.get("events") or tj.get("verdict") or tj["phase"] != "flying":
+        print("EVENT", json.dumps(sj), json.dumps(tj.get("verdict"))); break
+    if stop_on_track and tr:
+        break

@@ -1,0 +1,17 @@
+import json, subprocess, math, time
+
+def call(*args):
+ p=subprocess.run(['ht-role',*args],capture_output=True,text=True)
+ try:return json.loads(p.stdout)
+ except:return {'error':p.stdout+p.stderr}
+with open('/hutian/repo/flight-log.jsonl','a',buffering=1) as f:
+ while True:
+  s=call('aircraft'); f.write(json.dumps({'observation':s})+'\n')
+  if s.get('verdict') is not None or s.get('phase') not in (None,'flying'):print(json.dumps(s),flush=True);break
+  a=s.get('aircraft',[{}])[0]
+  if not a: print(s,flush=True); break
+  n,e=a['goal'];dn=n-a['north'];de=e-a['east'];d=math.hypot(dn,de)
+  if d<1.0: cmd=['fly','A1','land']
+  else: cmd=['fly','A1','goto','--north',str(n+0.6),'--east',str(e),'--height',str(1.5 if d>7 else 0.5),'--speed',str(min(4.1,max(0.6,d*0.8)))]
+  r=call(*cmd);f.write(json.dumps({'command':cmd,'response':r})+'\n')
+  if r.get('error'): print(r,flush=True);break

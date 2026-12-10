@@ -1,0 +1,30 @@
+"""Tower-only lockstep radar observation. Never controls an aircraft."""
+import argparse, json, os, pathlib, urllib.request
+p = argparse.ArgumentParser()
+p.add_argument('--base', required=True)
+p.add_argument('--until', type=float, required=True)
+p.add_argument('--stop-on-track', action='store_true')
+p.add_argument('--event', choices=['bay','north-clear','completion'])
+a = p.parse_args()
+log = pathlib.Path('/hutian/repo/coordination/radar.jsonl')
+def request(path, body=None):
+    data = None if body is None else json.dumps(body).encode()
+    req = urllib.request.Request(a.base+path, data=data, headers={
+        'Authorization':'Bearer '+os.environ['HT_RESOURCE_TOKEN'],
+        'Content-Type':'application/json'})
+    with urllib.request.urlopen(req, timeout=1200) as response:
+        return json.load(response)
+while True:
+    view = request('/member/tracks')
+    with log.open('a') as f: f.write(json.dumps(view)+'\n')
+    print(json.dumps(view), flush=True)
+    tracks = [t for station in view.get('stations',{}).values() for t in station]
+    if view.get('verdict') is not None or view.get('phase') != 'flying': break
+    by_id = {t.get('aircraft'):t for t in tracks if t.get('seen_seconds_ago',99)<=0.2}
+    bay = by_id.get('A2', {})
+    north = by_id.get('A1', {})
+    reached = (a.event == 'bay' and abs(bay.get('north',999)) < 1.0 and bay.get('east',999) < -15.5 and bay.get('speed',999) < 1.2 and abs(bay.get('height',999)-4.5)<0.7) or (a.event == 'north-clear' and north.get('north',-999) >= 14.5)
+    if reached or view['sim_time'] >= a.until or (a.stop_on_track and tracks): break
+    result = request('/member/step', {'seconds':1.0})
+    print('STEP '+json.dumps(result), flush=True)
+print('HUTIAN_WAKE: Tower radar observation horizon reached.', flush=True)

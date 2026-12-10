@@ -1,0 +1,193 @@
+#!/usr/bin/env python3
+"""Closed-loop lockstep flight controller & corridor scanner for A1."""
+import argparse
+import json
+import math
+import os
+import subprocess
+import sys
+import numpy as np
+
+LOG_DIR = "/hutian/repo/flight_logs"
+os.makedirs(LOG_DIR, exist_ok=True)
+TELEM_LOG = os.path.join(LOG_DIR, "telemetry.jsonl")
+
+
+def run_json(cmd):
+    out = subprocess.check_output(cmd, text=True)
+    return json.loads(out)
+
+
+def get_state():
+    data = run_json(["ht-role", "aircraft"])
+    return data, data["aircraft"][0]
+
+
+def log_state(data, extra=None):
+    rec = {"sim_time": data["sim_time"], "step": data["step"], "phase": data["phase"],
+           "verdict": data.get("verdict"), "ac": data["aircraft"][0]}
+    if extra:
+        rec["extra"] = extra
+    with open(TELEM_LOG, "a") as f:
+        f.write(json.dumps(rec) + "\n")
+
+
+def min_obstacle(ac):
+    obs = ac.get("obstacles") or []
+    if not obs:
+        return 999.0, None
+    best = min(obs, key=lambda o: o["distance"])
+    return float(best["distance"]), float(best["bearing_deg"])
+
+
+def sector_dist(ac, bearing_deg):
+    for o in ac.get("obstacles") or []:
+        if abs(((o["bearing_deg"] - bearing_deg + 180) % 360) - 180) < 15:
+            return float(o["distance"])
+    return None
+
+
+def print_status(data, ac, tag=""):
+    spd = math.hypot(ac["velocity_north"], ac["velocity_east"])
+    md, mb = min_obstacle(ac)
+    d0 = sector_dist(ac, 0)
+    d90 = sector_dist(ac, 90)
+    d180 = sector_dist(ac, 180)
+    d270 = sector_dist(ac, 270)
+    print(
+        f"[{tag} t={data['sim_time']:5.1f}s] "
+        f"pos=({ac['north']:+6.2f}, {ac['east']:+6.2f}, h={ac['height']:4.2f}) "
+        f"vel=({ac['velocity_north']:+5.2f}, {ac['velocity_east']:+5.2f}, {ac['velocity_up']:+4.2f}) |v|={spd:4.2f} "
+        f"hdg={ac['heading_deg']:5.1f} r/p=({ac['roll_deg']:+4.1f},{ac['pitch_deg']:+4.1f}) "
+        f"obs[N/E/S/W]=({d0},{d90},{d180},{d270}) min={md:.1f}@{mb:.0f} "
+        f"bat={ac['battery_percent']:.1f}% contacts={len(ac['contacts'])} cmd={ac.get('command')}"
+    )
+
+
+def goto_leg(target_n, target_e, target_h, speed=2.5, tol_xy=0.8, tol_z=0.5,
+             step_s=0.5, max_time_s=20.0, min_clear_m=1.6, stop_on_arrive=False):
+    """Fly to (target_n, target_e, target_h) with lockstep safety monitoring."""
+    data, ac = get_state()
+    t_start = data["sim_time"]
+    cmd = [
+        "ht-role", "fly", "A1", "goto",
+        "--north", f"{target_n:.2f}",
+        "--east", f"{target_e:.2f}",
+        "--height", f"{target_h:.2f}",
+        "--speed", f"{speed:.2f}",
+    ]
+    res = run_json(cmd)
+    print(f"Sent goto ({target_n:.2f}, {target_e:.2f}, h={target_h:.2f}) @ {speed:.2f} m/s -> accepted={res.get('accepted')}")
+
+    while True:
+        step_res = run_json(["ht-role", "step", "--seconds", f"{step_s:.2f}"])
+        data, ac = get_state()
+        log_state(data, {"target": [target_n, target_e, target_h], "speed": speed})
+        print_status(data, ac, tag="GOTO")
+
+        if data.get("verdict") is not None or data["phase"] != "flying":
+            print("FLIGHT ENDED:", data["phase"], data.get("verdict"))
+            return False, data
+
+        if ac["contacts"]:
+            print("WARNING: CONTACT DETECTED! Braking/hovering immediately!")
+            run_json(["ht-role", "fly", "A1", "hover"])
+            return False, data
+
+        md, mb = min_obstacle(ac)
+        if md < min_clear_m:
+            print(f"SAFETY ABORT: min obstacle {md:.2f}m at bearing {mb:.0f} deg < {min_clear_m}m! Commanding hover.")
+            run_json(["ht-role", "fly", "A1", "hover"])
+            return False, data
+
+        if ac["height"] > 9.5:
+            print(f"SAFETY ABORT: height {ac['height']:.2f}m too close to 11m limit!")
+            run_json(["ht-role", "fly", "A1", "hover"])
+            return False, data
+
+        dn = target_n - ac["north"]
+        de = target_e - ac["east"]
+        dh = target_h - ac["height"]
+        dist_xy = math.hypot(dn, de)
+        spd = math.hypot(ac["velocity_north"], ac["velocity_east"])
+
+        if dist_xy <= tol_xy and abs(dh) <= tol_z:
+            if not stop_on_arrive or spd < 0.6:
+                print(f"Reached waypoint ({target_n:.2f}, {target_e:.2f}, {target_h:.2f}): dist_xy={dist_xy:.2f}m, dh={dh:.2f}m, spd={spd:.2f}m/s")
+                return True, data
+
+        if data["sim_time"] - t_start >= max_time_s:
+            print(f"Leg timeout after {max_time_s}s (dist_xy={dist_xy:.2f}m)")
+            return False, data
+
+
+def scan_corridor(pitch=0.0, yaw=0.0, tag="scan"):
+    """Capture depth frame and project upper wall band into world [N, E] bins."""
+    data, ac = get_state()
+    t = data["sim_time"]
+    dpath = os.path.join(LOG_DIR, f"depth_{tag}_t{t:.1f}.npy")
+    rpath = os.path.join(LOG_DIR, f"rgb_{tag}_t{t:.1f}.jpg")
+    meta = run_json([
+        "ht-role", "camera", "A1",
+        "--pitch", f"{pitch:.1f}", "--yaw", f"{yaw:.1f}",
+        "--depth", dpath, "--output", rpath
+    ])
+    d = np.load(dpath)
+    # Use upper-middle band (rows 60..140) to avoid ground completely when pitch=0
+    # Account for drone heading + gimbal yaw (note: actual camera_yaw_deg in ac is what rendered this frame!)
+    cam_yaw = float(ac.get("camera_yaw_deg", 0.0))
+    cam_pitch = float(ac.get("camera_pitch_deg", 0.0))
+    hdg = math.radians(float(ac["heading_deg"]) + cam_yaw)
+    fx, cx = 320.0, 320.0
+    n0, e0 = float(ac["north"]), float(ac["east"])
+    band = d[60:140, :]
+    pts_n = []
+    pts_e = []
+    # Also report per-column (every 32 px -> 20 columns)
+    print(f"=== SCAN {tag} t={t:.1f}s pos=({n0:+.2f},{e0:+.2f},h={ac['height']:.2f}) hdg={ac['heading_deg']:.1f} cam_y/p=({cam_yaw:.1f},{cam_pitch:.1f}) ===")
+    for u in range(0, 640, 32):
+        sub = band[:, u:u+32]
+        valid = sub[(sub > 0.5) & (sub < 48.0)]
+        if len(valid) < 20:
+            continue
+        z = float(np.median(valid))
+        x = (u + 16 - cx) / fx * z
+        # camera forward = z + 0.25, right = x
+        f_dist = z + 0.25
+        r_dist = x
+        wn = n0 + f_dist * math.cos(hdg) - r_dist * math.sin(hdg)
+        we = e0 + f_dist * math.sin(hdg) + r_dist * math.cos(hdg)
+        pts_n.append(wn)
+        pts_e.append(we)
+        print(f"  u={u:3d}: z={z:5.2f}m -> world (N={wn:+6.2f}, E={we:+6.2f})")
+    return d, ac
+
+
+if __name__ == "__main__":
+    p = argparse.ArgumentParser()
+    sub = p.add_subparsers(dest="cmd", required=True)
+    g = sub.add_parser("goto")
+    g.add_argument("n", type=float)
+    g.add_argument("e", type=float)
+    g.add_argument("h", type=float)
+    g.add_argument("--speed", type=float, default=2.5)
+    g.add_argument("--tol-xy", type=float, default=0.8)
+    g.add_argument("--tol-z", type=float, default=0.5)
+    g.add_argument("--step", type=float, default=0.5)
+    g.add_argument("--max-t", type=float, default=20.0)
+    g.add_argument("--min-clear", type=float, default=1.6)
+    g.add_argument("--stop", action="store_true")
+
+    s = sub.add_parser("scan")
+    s.add_argument("--pitch", type=float, default=0.0)
+    s.add_argument("--yaw", type=float, default=0.0)
+    s.add_argument("--tag", default="scan")
+
+    args = p.parse_args()
+    if args.cmd == "goto":
+        ok, _ = goto_leg(args.n, args.e, args.h, speed=args.speed, tol_xy=args.tol_xy,
+                         tol_z=args.tol_z, step_s=args.step, max_time_s=args.max_t,
+                         min_clear_m=args.min_clear, stop_on_arrive=args.stop)
+        sys.exit(0 if ok else 1)
+    elif args.cmd == "scan":
+        scan_corridor(pitch=args.pitch, yaw=args.yaw, tag=args.tag)

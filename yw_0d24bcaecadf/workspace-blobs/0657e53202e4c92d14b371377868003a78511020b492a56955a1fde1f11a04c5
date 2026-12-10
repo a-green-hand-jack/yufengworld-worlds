@@ -1,0 +1,45 @@
+import json, math, subprocess, time, traceback
+from collections import deque
+log=open('/hutian/repo/flight.jsonl','a',buffering=1)
+def call(*args):
+ p=subprocess.run(['ht-role',*args],capture_output=True,text=True,timeout=4)
+ if p.returncode: raise RuntimeError(p.stdout+p.stderr)
+ return json.loads(p.stdout)
+def command(action,**kw):
+ args=['fly','A1',action]
+ for k,v in kw.items(): args += ['--'+k.replace('_','-'),str(round(v,4))]
+ r=call(*args); log.write(json.dumps({'wall':time.time(),'command':args,'reply':r})+'\n');return r
+hist=deque(); start=time.monotonic(); stage='takeoff'; landed=False
+try:
+ command('takeoff')
+ while time.monotonic()-start<85:
+  tick=time.monotonic(); s=call('aircraft');log.write(json.dumps(s)+'\n')
+  a=s['aircraft'][0];t=s['sim_time'];g=a['goal'];h=a['height'];d=a['distance_to_goal']
+  if s.get('verdict') or s.get('phase') not in ('flying',None) or a.get('arrived'):
+   print('HUTIAN_WAKE: flight ended '+json.dumps(s),flush=True);break
+  hist.append((t,g[0],g[1]));
+  while len(hist)>2 and t-hist[0][0]>1.6:hist.popleft()
+  gv=[0.6,-0.15]
+  if len(hist)>1 and t-hist[0][0]>.2:
+   dt=t-hist[0][0];gv=[(g[i]-hist[0][i+1])/dt for i in range(2)]
+   gv=[max(-1.5,min(1.5,x)) for x in gv]
+  v=[a['velocity_north'],a['velocity_east']]; pos=[a['north'],a['east']]
+  if stage=='takeoff':
+   if h>1.3:stage='track'
+  if stage=='track':
+   rel=math.hypot(v[0]-gv[0],v[1]-gv[1]);target_h=3.0 if d>7 else (1.0 if d<3 and rel<1.5 else 2.0)
+   lead=.65 if d<3 else .2
+   err=[g[i]+lead*gv[i]-pos[i] for i in range(2)]
+   vc=[gv[i]+.85*err[i]-.2*(v[i]-gv[i]) for i in range(2)]
+   norm=math.hypot(*vc);cap=4.3 if d>5 else 2.1
+   if norm>cap:vc=[x*cap/norm for x in vc]
+   up=max(-.65,min(.9,.9*(target_h-h)-.2*a['velocity_up']))
+   if d<1.3 and h<1.35 and math.hypot(*v)<1.8 and abs(a['velocity_up'])<.8:
+    command('land');stage='land';landed=True
+    print('HUTIAN_WAKE: land issued '+json.dumps({'t':t,'distance':d,'height':h,'velocity':v,'up':a['velocity_up'],'goal_velocity':gv}),flush=True)
+   else:command('velocity',north=vc[0],east=vc[1],up=up,seconds=1.5)
+  if int(t*2)%4==0: print(json.dumps({'t':t,'stage':stage,'d':d,'h':h,'v':v,'gv':gv}),flush=True)
+  time.sleep(max(0,.35-(time.monotonic()-tick)))
+ else: print('HUTIAN_WAKE: controller deadline',flush=True)
+except Exception:
+ traceback.print_exc();print('HUTIAN_WAKE: controller error',flush=True)

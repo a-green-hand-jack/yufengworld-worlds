@@ -1,0 +1,23 @@
+import json, math, pathlib
+p=pathlib.Path(__file__).resolve().parent
+rows=[json.loads(s) for s in (p/'telemetry.jsonl').read_text().splitlines() if s.strip()]
+states=[r['observation'] for r in rows if 'observation' in r]
+config=json.loads((p/'flight-config.json').read_text())
+nearest=[]
+for state in states:
+ a=state['aircraft'][0]
+ for o in config['obstacles']:
+  dn=max(o['north'][0]-a['north'],0,a['north']-o['north'][1]); de=max(o['east'][0]-a['east'],0,a['east']-o['east'][1])
+  nearest.append(math.hypot(dn,de))
+report={
+ 'samples':len(states),
+ 'first_sim_time':states[0]['sim_time'] if states else None,
+ 'last_sim_time':states[-1]['sim_time'] if states else None,
+ 'max_reported_height_m':max((s['aircraft'][0]['height'] for s in states),default=0),
+ 'max_sampled_speed_m_s':max((math.sqrt(sum(s['aircraft'][0][k]**2 for k in ['velocity_north','velocity_east','velocity_up'])) for s in states),default=0),
+ 'minimum_sampled_map_center_distance_m':min(nearest,default=None),
+ 'contact_samples':sum(bool(s['aircraft'][0].get('contacts')) for s in states),
+ 'last_state':states[-1] if states else None,
+ 'measurement_limit':'Status positions and velocities are rounded; distances are sampled center-to-map distances, not continuous body-clearance certification.'}
+(p/'flight-summary.json').write_text(json.dumps(report,indent=2)+'\n')
+print(json.dumps(report,ensure_ascii=False))

@@ -1,0 +1,225 @@
+#!/usr/bin/env python3
+"""Closed-loop lane follower for A2 and H2 (pilot-b), lockstep clock.
+
+Each iteration: read `ht-role aircraft`, send one world-frame `velocity`
+command per aircraft (pure pursuit on its lane, speed profile slowed into
+corners), then advance the clock by DT. State survives between invocations
+in STATE so the flight can be flown in segments: `fly.py --until T`.
+"""
+import argparse
+import json
+import math
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+STATE = HERE / "logs" / "state.json"
+LOG = HERE / "logs" / "flight.jsonl"
+
+LAYER = 9.5          # m, directed by tower-north for southbound
+V_CRUISE = 8.0       # m/s on straights
+A_DEC = 2.0          # m/s^2 assumed braking for the speed profile
+T_LAG = 0.6          # s assumed response lag of the velocity loop
+DT = 0.25            # s per step
+CMD_SECONDS = 1.0    # velocity command lifetime (refreshed every DT)
+DESCEND_AT = 24.0    # m of path left when the descent starts
+FINAL_H = 1.8        # m, height held over the goal before `land`
+
+# (north, east, speed cap at this vertex)
+ROUTES = {
+    "A2": [(200.0, -26.0, 0), (194.0, -29.0, 6.0), (137.0, -29.0, 3.5),
+           (137.0, -77.0, 4.5), (133.0, -81.0, 4.5), (67.0, -81.0, 4.5),
+           (63.0, -77.0, 4.5), (63.0, -29.0, 3.5), (12.0, -29.0, 6.0),
+           (0.0, -26.0, 0.0)],
+    "H2": [(200.0, 26.0, 0), (194.0, 23.0, 6.0), (137.0, 23.0, 4.5),
+           (133.0, 27.0, 4.5), (137.0, 31.0, 9.0), (137.0, 75.0, 3.5),
+           (63.0, 75.0, 3.5), (63.0, 31.0, 9.0), (63.0, 27.0, 4.5),
+           (59.0, 23.0, 4.5), (12.0, 23.0, 6.0), (0.0, 26.0, 0.0)],
+}
+# H2 turns left out of its street (south -> east) and right under the bridge
+# lane; the simple lanes are rebuilt below, this table is replaced in main().
+
+
+def lanes():
+    """Lanes 3 m right of the street centre; outside (left) turns chamfered 4 m."""
+    a2 = [(200.0, -26.0, 0), (194.0, -29.0, 6.0),
+          (137.0, -29.0, 3.5),                        # right turn, south -> west
+          (137.0, -77.0, 4.5), (133.0, -81.0, 4.5),   # left turn, west -> south
+          (67.0, -81.0, 4.5), (63.0, -77.0, 4.5),     # left turn, south -> east
+          (63.0, -29.0, 3.5),                         # right turn, east -> south
+          (12.0, -29.0, 6.0), (0.0, -26.0, 0.0)]
+    h2 = [(200.0, 26.0, 0), (194.0, 23.0, 6.0),
+          (141.0, 23.0, 4.5), (137.0, 27.0, 4.5),     # left turn, south -> east
+          (137.0, 75.0, 3.5),                         # right turn, east -> south
+          (63.0, 75.0, 3.5),                          # right turn, south -> west
+          (63.0, 27.0, 4.5), (59.0, 23.0, 4.5),       # left turn, west -> south
+          (12.0, 23.0, 6.0), (0.0, 26.0, 0.0)]
+    return {"A2": a2, "H2": h2}
+
+
+def run(*args, timeout=900):
+    out = subprocess.run(["ht-role", *map(str, args)], capture_output=True, text=True, timeout=timeout)
+    text = out.stdout.strip() or out.stderr.strip()
+    try:
+        return json.loads(text)
+    except ValueError:
+        return {"error": text[:500]}
+
+
+class Lane:
+    def __init__(self, pts):
+        self.p = [(n, e) for n, e, _ in pts]
+        self.cap = [c for _, _, c in pts]
+        self.cum = [0.0]
+        for a, b in zip(self.p, self.p[1:]):
+            self.cum.append(self.cum[-1] + math.dist(a, b))
+        self.length = self.cum[-1]
+
+    def at(self, s):
+        s = min(max(s, 0.0), self.length)
+        for i in range(len(self.p) - 1):
+            if s <= self.cum[i + 1] or i == len(self.p) - 2:
+                a, b = self.p[i], self.p[i + 1]
+                t = (s - self.cum[i]) / max(self.cum[i + 1] - self.cum[i], 1e-9)
+                return (a[0] + t * (b[0] - a[0]), a[1] + t * (b[1] - a[1]))
+
+    def project(self, pos, s0):
+        """Arc length of the closest lane point, searched in [s0 - 1, s0 + 12]; never backwards."""
+        best, best_d = s0, float("inf")
+        for i in range(len(self.p) - 1):
+            lo, hi = self.cum[i], self.cum[i + 1]
+            if hi < s0 - 1.0 or lo > s0 + 12.0:
+                continue
+            a, b = self.p[i], self.p[i + 1]
+            ab = (b[0] - a[0], b[1] - a[1])
+            t = ((pos[0] - a[0]) * ab[0] + (pos[1] - a[1]) * ab[1]) / max(ab[0] ** 2 + ab[1] ** 2, 1e-9)
+            t = min(max(t, 0.0), 1.0)
+            s = lo + t * (hi - lo)
+            s = min(max(s, s0), s0 + 12.0)
+            q = self.at(s)
+            d = math.dist(pos, q)
+            if d < best_d:
+                best, best_d = s, d
+        return best, best_d
+
+    def speed_cap(self, s, v_now, lookahead):
+        v = V_CRUISE
+        for i in range(1, len(self.p)):
+            if self.cum[i] < s - 0.5:
+                continue
+            last = i == len(self.p) - 1
+            d = self.cum[i] - s - (0.0 if last else lookahead) - v_now * T_LAG
+            v = min(v, math.sqrt(self.cap[i] ** 2 + 2.0 * A_DEC * max(d, 0.0)))
+        return v
+
+
+def guide(name, ac, lane, st):
+    """One aircraft's command for this iteration: a list of ht-role fly arguments, or None."""
+    pos = (ac["north"], ac["east"])
+    h = ac["height"]
+    vn, ve, vu = ac["velocity_north"], ac["velocity_east"], ac["velocity_up"]
+    speed = math.hypot(vn, ve)
+    phase = st.get("phase", "ground")
+    if ac.get("arrived") or phase == "done":
+        st["phase"] = "done"
+        return None
+    if phase == "ground":
+        st["phase"] = "takeoff"
+        return ["takeoff"]
+    if phase == "landing":
+        if ac.get("state") == "landed":
+            st["phase"] = "done"
+        return None
+    if phase == "takeoff":
+        if ac["agl_m"] < 0.8 and ac.get("state") != "flying":
+            return None
+        st["phase"] = "route"
+    s, xtrack = lane.project(pos, st.get("s", 0.0))
+    st["s"], st["xtrack"] = s, xtrack
+    left = lane.length - s
+    goal = lane.p[-1]
+    d_goal = math.dist(pos, goal)
+    h_target = LAYER if left > DESCEND_AT else FINAL_H
+    up = min(max(1.2 * (h_target - h), -2.0), 2.5)
+    if h < 2.0 and left > DESCEND_AT:
+        return ["velocity", "--north", 0, "--east", 0, "--up", round(up, 2), "--seconds", CMD_SECONDS]
+    if d_goal < 0.7 and speed < 0.6 and h < FINAL_H + 0.8:
+        st["phase"] = "landing"
+        return ["land"]
+    look = min(max(0.5 * speed + 1.5, 2.0), 5.0)
+    v_des = min(lane.speed_cap(s, speed, look), speed + 2.0)
+    if left < look + 0.5:
+        tgt = goal
+        v_des = min(v_des, 0.9 * d_goal + 0.1)
+    else:
+        tgt = lane.at(s + look)
+    dn, de = tgt[0] - pos[0], tgt[1] - pos[1]
+    norm = max(math.hypot(dn, de), 1e-6)
+    v_des = max(v_des, 0.0)
+    return ["velocity", "--north", round(v_des * dn / norm, 2), "--east", round(v_des * de / norm, 2),
+            "--up", round(up, 2), "--seconds", CMD_SECONDS]
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--until", type=float, default=1e9, help="stop once sim time reaches this")
+    ap.add_argument("--dt", type=float, default=DT)
+    args = ap.parse_args()
+    STATE.parent.mkdir(exist_ok=True)
+    state = json.loads(STATE.read_text()) if STATE.exists() else {"A2": {}, "H2": {}}
+    lane = {k: Lane(v) for k, v in lanes().items()}
+    log = LOG.open("a")
+    while True:
+        view = run("aircraft")
+        if "aircraft" not in view:
+            print("aircraft view failed:", view, flush=True)
+            time.sleep(2)
+            continue
+        t = view.get("sim_time")
+        row = {"t": t, "step": view.get("step"), "phase": view.get("phase"), "verdict": view.get("verdict"), "ac": {}}
+        cmds = {}
+        for ac in view["aircraft"]:
+            name = ac["aircraft"]
+            st = state[name]
+            cmd = guide(name, ac, lane[name], st)
+            cmds[name] = cmd
+            row["ac"][name] = {
+                "n": ac["north"], "e": ac["east"], "h": ac["height"], "agl": ac["agl_m"],
+                "v": [ac["velocity_north"], ac["velocity_east"], ac["velocity_up"]],
+                "bat": ac["battery_percent"], "state": ac["state"], "ph": st.get("phase"),
+                "s": round(st.get("s", 0.0), 2), "x": round(st.get("xtrack", 0.0), 2),
+                "cmd": cmd, "contacts": ac.get("contacts"), "up": ac.get("clearance_up_m"),
+                "roll": ac.get("roll_deg"), "pitch": ac.get("pitch_deg")}
+        if view.get("verdict") is not None or view.get("phase") not in ("flying", None):
+            log.write(json.dumps(row) + "\n")
+            print("flight over:", json.dumps({k: view.get(k) for k in ("phase", "verdict", "sim_time")}), flush=True)
+            break
+        if all(state[n].get("phase") == "done" for n in state):
+            log.write(json.dumps(row) + "\n")
+            print("both done at", t, flush=True)
+            break
+        if t is not None and t >= args.until - 1e-6:
+            log.write(json.dumps(row) + "\n")
+            print("segment end at", t, flush=True)
+            break
+        for name, cmd in cmds.items():
+            if cmd:
+                res = run("fly", name, *cmd)
+                if "error" in res or res.get("status") in ("failed", "rejected"):
+                    row["ac"][name]["cmd_result"] = res
+                    print(t, name, "command problem:", json.dumps(res)[:300], flush=True)
+        STATE.write_text(json.dumps(state))
+        res = run("step", "--seconds", args.dt)
+        row["step_result"] = {k: v for k, v in res.items() if k not in ("aircraft",)} if isinstance(res, dict) else res
+        log.write(json.dumps(row) + "\n")
+        log.flush()
+        a, b = row["ac"].get("A2", {}), row["ac"].get("H2", {})
+        print(f"t={t} A2 n={a.get('n')} e={a.get('e')} h={a.get('h')} v={a.get('v')} bat={a.get('bat')} {a.get('ph')} | "
+              f"H2 n={b.get('n')} e={b.get('e')} h={b.get('h')} v={b.get('v')} bat={b.get('bat')} {b.get('ph')}", flush=True)
+    STATE.write_text(json.dumps(state))
+
+
+if __name__ == "__main__":
+    sys.exit(main())

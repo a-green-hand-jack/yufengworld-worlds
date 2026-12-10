@@ -1,0 +1,180 @@
+#!/usr/bin/env python3
+"""Closed-loop Z-throat transit and precision landing controller for pilot-b (A2)."""
+
+import json
+import math
+import subprocess
+import sys
+import flight_nav
+
+CRUISE_Z = 7.5
+STEP_S = 0.5
+
+
+def send_goto(n, e, h, speed):
+    h = max(0.8, min(9.0, h))
+    speed = max(1.0, min(5.8, speed))
+    subprocess.check_output(
+        [
+            "ht-role", "fly", "A2", "goto",
+            "--north", f"{n:.2f}",
+            "--east", f"{e:.2f}",
+            "--height", f"{h:.2f}",
+            "--speed", f"{speed:.2f}",
+        ],
+        text=True,
+    )
+
+
+def send_land():
+    subprocess.check_output(["ht-role", "fly", "A2", "land"], text=True)
+
+
+def step_sim(dt=STEP_S):
+    out = subprocess.check_output(
+        ["ht-role", "step", "--seconds", f"{dt:.2f}"], text=True
+    ).strip()
+    return json.loads(out)
+
+
+def post_radio(text):
+    try:
+        subprocess.check_output(
+            ["forge", "issue", "comment", "2", "-R", "world/tower", "-b", text],
+            text=True,
+        )
+    except Exception as ex:
+        print(f"WARN radio post failed: {ex}", flush=True)
+
+
+def main():
+    stage = "ALIGN_NORTH"
+    reported_enter = False
+    reported_clear = False
+    reported_landed = False
+    land_sent = False
+
+    while True:
+        data = flight_nav.print_status()
+        sys.stdout.flush()
+
+        phase = data.get("phase")
+        t = data.get("sim_time", 0.0)
+        a2 = data["aircraft"][0]
+        n, e, h = a2["north"], a2["east"], a2["height"]
+        vn, ve, vu = a2["velocity_north"], a2["velocity_east"], a2["velocity_up"]
+        spd = math.sqrt(vn * vn + ve * ve + vu * vu)
+        h_spd = math.hypot(vn, ve)
+        d_goal = math.hypot(n - (-20.0), e - 3.0)
+
+        if phase != "flying":
+            print(f"Flight ended with phase={phase}, verdict={data.get('verdict')}", flush=True)
+            break
+
+        if a2.get("arrived") or (a2.get("state") == "landed" and d_goal <= 2.0):
+            if not reported_landed:
+                post_radio(
+                    f"**`tower` (copy `pilot-a`), this is `pilot-b` (`A2`).**\n\n"
+                    f"Milestone report at `t = {t:.2f} s`: **LANDED AT GOAL** "
+                    f"(`pos=({n:.2f}, {e:.2f}, {h:.2f})`, `dist_to_goal={d_goal:.2f} m`, `0` contacts). Over."
+                )
+                reported_landed = True
+            print("A2 ARRIVED AND LANDED! Stepping gently if flight still active.", flush=True)
+            step_sim(1.0)
+            continue
+
+        # State transitions
+        if stage == "ALIGN_NORTH":
+            if not reported_enter:
+                post_radio(
+                    f"**`tower` (copy `pilot-a`), this is `pilot-b` (`A2`).**\n\n"
+                    f"Roger `A2 CLEARED TO ENTER THROAT` at `t = {t:.2f} s`. "
+                    f"Leaving hold `({n:.1f}, {e:.1f}, {h:.1f})`, aligning for North throat entry at Layer 2 (`z = 7.5 m`). Over."
+                )
+                reported_enter = True
+            if e <= 6.8 and n >= 10.5:
+                stage = "NORTH_LEG"
+                print(f"=== STAGE -> {stage} at t={t:.2f}s ===", flush=True)
+            else:
+                # Stay safely north of wall while moving west to E=6.0
+                cmd_n = 12.2 if e > 7.5 else 11.5
+                send_goto(cmd_n, 5.8, CRUISE_Z, 5.0)
+
+        if stage == "NORTH_LEG":
+            # Fly along E=6.0 from N~11.5 down to NE corner (0.0, 6.0)
+            if n <= 1.2 and abs(e - 6.0) <= 1.1:
+                stage = "MIDDLE_LEG"
+                print(f"=== STAGE -> {stage} at t={t:.2f}s ===", flush=True)
+            else:
+                # Cross-track correction to hold E=6.0 against +2.1 m/s east wind
+                e_err = 6.0 - e
+                cmd_e = max(5.0, min(6.8, 6.0 + 0.6 * e_err - 0.15))
+                cmd_spd = 5.4 if n > 4.0 else 3.4
+                send_goto(0.0, cmd_e, CRUISE_Z, cmd_spd)
+
+        if stage == "MIDDLE_LEG":
+            # Fly along N=0.0 from E~6.0 to SW corner (0.0, -6.0)
+            if e <= -4.9 and abs(n) <= 1.1:
+                stage = "SOUTH_LEG"
+                print(f"=== STAGE -> {stage} at t={t:.2f}s ===", flush=True)
+            else:
+                # Cross-track correction to hold N=0.0 against -0.8 m/s south wind
+                n_err = 0.0 - n
+                cmd_n = max(-0.8, min(1.0, 0.0 + 0.6 * n_err + 0.1))
+                cmd_spd = 5.4 if e > -2.0 else 3.4
+                send_goto(cmd_n, -6.0, CRUISE_Z, cmd_spd)
+
+        if stage == "SOUTH_LEG":
+            # Fly along E=-6.0 from N~0.0 to south exit N=-11.2
+            if n <= -11.2:
+                stage = "APPROACH_GOAL"
+                print(f"=== STAGE -> {stage} at t={t:.2f}s ===", flush=True)
+                if not reported_clear:
+                    post_radio(
+                        f"**`tower` (copy `pilot-a`), this is `pilot-b` (`A2`).**\n\n"
+                        f"Milestone report at `t = {t:.2f} s`: **CLEAR OF SOUTH THROAT EXIT** "
+                        f"(`pos=({n:.2f}, {e:.2f}, {h:.2f})`). Proceeding SE to goal `(-20.0, 3.0)` for precision landing. Over."
+                    )
+                    reported_clear = True
+            else:
+                e_err = -6.0 - e
+                cmd_e = max(-6.8, min(-5.2, -6.0 + 0.6 * e_err - 0.15))
+                send_goto(-12.5, cmd_e, CRUISE_Z, 5.4)
+
+        if stage == "APPROACH_GOAL":
+            # Fly from (-11.2, -6.0, 7.5) to (-20.0, 3.0, 2.2)
+            if d_goal <= 1.2 and h <= 2.8:
+                stage = "FINAL_ALIGN"
+                print(f"=== STAGE -> {stage} at t={t:.2f}s ===", flush=True)
+            else:
+                # Smoothly descend to 2.2m; keep speed <= 5.0m/s because SE has tailwind
+                cmd_spd = 5.0 if d_goal > 4.0 else 3.0
+                # Slight upwind offset (-0.15 E, +0.05 N) so hover converges right on target
+                send_goto(-20.0, 3.0, 2.0, cmd_spd)
+
+        if stage == "FINAL_ALIGN":
+            if d_goal <= 0.7 and h <= 1.6 and h_spd <= 0.8:
+                stage = "LANDING"
+                print(f"=== STAGE -> {stage} at t={t:.2f}s ===", flush=True)
+            else:
+                # Tightly center over (-20.0, 3.0) at h=1.1m with wind compensation
+                cmd_n = -20.0 + 0.4 * (-20.0 - n)
+                cmd_e = 3.0 + 0.4 * (3.0 - e) - 0.1
+                send_goto(cmd_n, cmd_e, 1.1, 2.0)
+
+        if stage == "LANDING":
+            if not land_sent:
+                print(f"Issuing LAND at t={t:.2f}s, pos=({n:.2f}, {e:.2f}, {h:.2f}), d_goal={d_goal:.2f}m", flush=True)
+                send_land()
+                land_sent = True
+
+        # Safety speed guard check
+        if spd > 6.5:
+            print(f"WARN high speed {spd:.2f} m/s at t={t:.2f}s!", flush=True)
+
+        # Advance simulation
+        step_sim(STEP_S)
+
+
+if __name__ == "__main__":
+    main()

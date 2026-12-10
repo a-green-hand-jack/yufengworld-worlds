@@ -1,0 +1,80 @@
+import numpy as np
+import pilot_lib as pl
+
+data, ac = pl.get_aircraft()
+d = np.load("/hutian/repo/data/depth_p1_end.npy")
+H, W = d.shape
+fx, fy, cx, cy = 320.0, 320.0, 320.0, 180.0
+u, v = np.meshgrid(np.arange(W), np.arange(H))
+
+# 1. Fit ground plane from bottom left/center (v >= 325, u in [40, 440])
+mg = (v >= 325) & (u >= 40) & (u <= 440) & (d > 1.0) & (d < 15.0)
+Zg = d[mg]; Xg = (u[mg]-cx)*Zg/fx; Yg = (v[mg]-cy)*Zg/fy
+Ag = np.column_stack([Xg, Yg, Zg])
+cg, _, _, _ = np.linalg.lstsq(Ag, np.ones_like(Zg), rcond=None)
+ng = cg / np.linalg.norm(cg)
+if ng[1] < 0: ng = -ng
+cam_h = 1.0 / np.linalg.norm(cg)
+print(f"Ground normal in cam: {np.round(ng,4)}, cam_h={cam_h:.3f}m (telem h={ac['height']:.2f}, agl={ac['agl_m']:.2f})")
+
+# 2. Fit East wall plane from right side (u >= 520, v in [40, 300], d < 7.0)
+me = (u >= 520) & (v >= 40) & (v <= 300) & (d > 1.0) & (d < 7.0)
+Ze = d[me]; Xe = (u[me]-cx)*Ze/fx; Ye = (v[me]-cy)*Ze/fy
+Ae = np.column_stack([Xe, Ye, Ze])
+ce, _, _, _ = np.linalg.lstsq(Ae, np.ones_like(Ze), rcond=None)
+ne = ce / np.linalg.norm(ce)
+if ne[0] < 0: ne = -ne
+dist_to_east_wall = 1.0 / np.linalg.norm(ce)
+cam_E = 7.5 - dist_to_east_wall
+cam_U = cam_h
+print(f"East wall normal in cam: {np.round(ne,4)}, dist_to_east_wall={dist_to_east_wall:.3f}m -> true cam E={cam_E:+.3f}m (telem E={ac['east']:+.2f}m)")
+
+# 3. Exact world basis (N_hat, E_hat, U_hat) in camera coordinates
+U_hat = -ng
+E_hat = ne - np.dot(ne, U_hat) * U_hat
+E_hat /= np.linalg.norm(E_hat)
+N_hat = np.cross(U_hat, E_hat)
+N_hat /= np.linalg.norm(N_hat)
+print("World axes in cam frame:")
+print("  N_hat:", np.round(N_hat, 4))
+print("  E_hat:", np.round(E_hat, 4))
+print("  U_hat:", np.round(U_hat, 4))
+
+# 4. Fit Transverse Wall plane around the gate
+mtw = (u >= 240) & (u <= 480) & (v >= 40) & (v <= 280) & (d > 7.5) & (d < 11.5)
+Ztw = d[mtw]; Xtw = (u[mtw]-cx)*Ztw/fx; Ytw = (v[mtw]-cy)*Ztw/fy
+Pts_tw = np.column_stack([Xtw, Ytw, Ztw])
+dN_tw = Pts_tw @ N_hat
+dN_wall = np.median(dN_tw)
+print(f"Transverse wall delta-N ahead of cam: {dN_wall:.3f}m (std={np.std(dN_tw):.3f}m) -> wall N approx {ac['north'] + 0.25 + dN_wall:.2f}m")
+
+# 5. Find ALL pixels inside Gate G1 (d > 15.0 in u in [280, 480], v in [80, 260])
+mgate = (u >= 280) & (u <= 480) & (v >= 80) & (v <= 260) & (d > 15.0) & (d < 49.0)
+print(f"Gate pixels count: {mgate.sum()}")
+vs, us = np.where(mgate)
+print(f"Gate pixel bbox: u=[{us.min()}, {us.max()}], v=[{vs.min()}, {vs.max()}]")
+
+rays = np.column_stack([(us - cx)/fx, (vs - cy)/fy, np.ones_like(us, dtype=float)])
+t_hit = dN_wall / (rays @ N_hat)
+P_hit = rays * t_hit[:, None]
+E_hit = cam_E + P_hit @ E_hat
+U_hit = cam_U + P_hit @ U_hat
+
+print(f"\n=== EXACT GATE G1 APERTURE ON WALL PLANE (dN={dN_wall:.2f}m ahead) ===")
+print(f"  E range: [{E_hit.min():+.3f}, {E_hit.max():+.3f}]  -> width = {E_hit.max()-E_hit.min():.3f} m, CENTER E = {0.5*(E_hit.min()+E_hit.max()):+.3f} m")
+print(f"  U range: [{U_hit.min():.3f}, {U_hit.max():.3f}]  -> height = {U_hit.max()-U_hit.min():.3f} m, CENTER U = {0.5*(U_hit.min()+U_hit.max()):.3f} m")
+print(f"  Relative to drone now: delta_E = {0.5*(E_hit.min()+E_hit.max()) - cam_E:+.3f} m, delta_U = {0.5*(U_hit.min()+U_hit.max()) - cam_U:+.3f} m")
+
+# Check also the edges (p1, p99) to avoid stereo border artifacts
+print(f"  Robust p1..p99 E: [{np.percentile(E_hit,1):+.3f}, {np.percentile(E_hit,99):+.3f}]")
+print(f"  Robust p1..p99 U: [{np.percentile(U_hit,1):.3f}, {np.percentile(U_hit,99):.3f}]")
+
+# Check what is behind the gate
+Zbg = d[mgate]; Xbg = (us-cx)*Zbg/fx; Ybg = (vs-cy)*Zbg/fy
+Pbg = np.column_stack([Xbg, Ybg, Zbg])
+dN_bg = Pbg @ N_hat
+E_bg = cam_E + Pbg @ E_hat
+U_bg = cam_U + Pbg @ U_hat
+print(f"\n=== OBJECT SEEN THROUGH G1 ===")
+print(f"  dN ahead of cam: median={np.median(dN_bg):.2f}m (p5..p95=[{np.percentile(dN_bg,5):.2f}, {np.percentile(dN_bg,95):.2f}]) -> world N approx {ac['north']+0.25+np.median(dN_bg):.2f}m")
+print(f"  E range: [{E_bg.min():+.2f}, {E_bg.max():+.2f}], U range: [{U_bg.min():.2f}, {U_bg.max():.2f}]")

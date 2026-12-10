@@ -1,0 +1,111 @@
+import json
+import math
+import subprocess
+import numpy as np
+
+
+def get_aircraft():
+    out = subprocess.check_output(["ht-role", "aircraft"], text=True)
+    data = json.loads(out)
+    return data, data["aircraft"][0]
+
+
+def capture_depth(name, pitch_deg=0.0, yaw_deg=0.0, out_npy="/tmp/depth.npy", out_jpg=None):
+    cmd = ["ht-role", "camera", name, "--pitch", str(pitch_deg), "--yaw", str(yaw_deg), "--depth", out_npy]
+    if out_jpg:
+        cmd += ["--output", out_jpg]
+    res = subprocess.run(cmd, capture_output=True, text=True)
+    if res.returncode != 0 or '"error"' in res.stdout:
+        return None, res.stdout + res.stderr
+    arr = np.load(out_npy)
+    return arr, None
+
+
+def depth_to_world_points(depth, ac, cam_pitch_deg=0.0, cam_yaw_deg=0.0, stride=4, max_range=48.0):
+    """Project 640x360 depth image to world (North, East, Height) points.
+    Camera intrinsics: fx=320, fy=320, cx=320, cy=180.
+    Mount xyz in body frame (forward, right, up? or forward, right, down): [0.25, 0.0, -0.05].
+    Note: units says body frame is forward, right, up; camera mount z=-0.05 is 5cm below body.
+    """
+    H, W = depth.shape
+    fx, fy, cx, cy = 320.0, 320.0, 320.0, 180.0
+    v_idx, u_idx = np.mgrid[0:H:stride, 0:W:stride]
+    z = depth[0:H:stride, 0:W:stride]
+    valid = (z > 0.3) & (z < max_range) & np.isfinite(z)
+    z = z[valid]
+    u = u_idx[valid].astype(np.float64)
+    v = v_idx[valid].astype(np.float64)
+
+    # Camera frame: forward = z, right = (u - cx)/fx * z, up = -(v - cy)/fy * z
+    x_cam = z
+    y_cam = (u - cx) / fx * z
+    z_cam = -(v - cy) / fy * z
+
+    # Rotate by camera gimbal pitch (+up) and yaw (+right/clockwise)
+    cp = math.radians(cam_pitch_deg)
+    cyaw = math.radians(cam_yaw_deg)
+    # Pitch around right axis (+pitch tilts nose up: forward -> forward*cos - up*sin? Wait:
+    # if camera pitches up by +p, a ray straight ahead in cam frame (1,0,0) points (cos p, 0, +sin p)
+    # and cam-up (0,0,1) points (-sin p, 0, cos p).
+    x1 = x_cam * math.cos(cp) - z_cam * math.sin(cp)
+    y1 = y_cam
+    z1 = x_cam * math.sin(cp) + z_cam * math.cos(cp)
+
+    # Yaw clockwise (+yaw turns right: cam-forward (1,0,0) -> (cos y, sin y, 0), cam-right (0,1,0) -> (-sin y, cos y, 0))
+    x_b = x1 * math.cos(cyaw) - y1 * math.sin(cyaw) + 0.25
+    y_b = x1 * math.sin(cyaw) + y1 * math.cos(cyaw)
+    z_b = z1 - 0.05
+
+    # Rotate body frame by aircraft pitch, roll, heading (approximate small roll/pitch, exact heading)
+    ap = math.radians(ac.get("pitch_deg", 0.0))
+    ar = math.radians(ac.get("roll_deg", 0.0))
+    ah = math.radians(ac.get("heading_deg", 0.0))
+
+    # Roll (+right wing down: body-right (0,1,0) -> (0, cos r, -sin r), body-up (0,0,1) -> (0, sin r, cos r))
+    xr = x_b
+    yr = y_b * math.cos(ar) + z_b * math.sin(ar)
+    zr = -y_b * math.sin(ar) + z_b * math.cos(ar)
+
+    # Pitch (+nose up: body-fwd -> (cos p, 0, sin p), body-up -> (-sin p, 0, cos p))
+    xp = xr * math.cos(ap) - zr * math.sin(ap)
+    yp = yr
+    zp = xr * math.sin(ap) + zr * math.cos(ap)
+
+    # Heading clockwise from north:
+    # forward = (cos h, sin h) in (N, E)
+    # right = (-sin h, cos h) in (N, E)
+    north = ac["north"] + xp * math.cos(ah) - yp * math.sin(ah)
+    east = ac["east"] + xp * math.sin(ah) + yp * math.cos(ah)
+    height = ac["height"] + zp
+    return np.stack([north, east, height], axis=-1)
+
+
+def print_ascii_map(pts, ac, n_range=(-25, 25), e_range=(-25, 25), res=1.0, z_min=1.5, z_max=10.5):
+    mask = (pts[:, 2] >= z_min) & (pts[:, 2] <= z_max)
+    wpts = pts[mask]
+    n_bins = int((n_range[1] - n_range[0]) / res)
+    e_bins = int((e_range[1] - e_range[0]) / res)
+    grid = np.zeros((n_bins, e_bins), dtype=int)
+    for n, e, h in wpts:
+        ni = int((n - n_range[0]) / res)
+        ei = int((e - e_range[0]) / res)
+        if 0 <= ni < n_bins and 0 <= ei < e_bins:
+            grid[ni, ei] += 1
+    # Print North at top (high ni -> low ni), West on left (low ei -> high ei)
+    ac_ni = int((ac["north"] - n_range[0]) / res)
+    ac_ei = int((ac["east"] - e_range[0]) / res)
+    print(f"Map N=[{n_range[0]},{n_range[1]}] E=[{e_range[0]},{e_range[1]}] res={res}m (A2 at N={ac['north']:.1f}, E={ac['east']:.1f})")
+    header = "     " + "".join(f"{int(e_range[0] + ei * res):+3d}"[0:3] if ei % 3 == 0 else " " for ei in range(e_bins))
+    for ni in range(n_bins - 1, -1, -1):
+        n_val = n_range[0] + ni * res
+        row = []
+        for ei in range(e_bins):
+            if ni == ac_ni and ei == ac_ei:
+                row.append("A")
+            elif grid[ni, ei] >= 3:
+                row.append("#")
+            elif grid[ni, ei] >= 1:
+                row.append(".")
+            else:
+                row.append(" ")
+        print(f"N{n_val:+5.1f}|{''.join(row)}|")

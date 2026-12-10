@@ -1,0 +1,418 @@
+#!/usr/bin/env python3
+"""Closed-loop corridor navigation controller for quadrotor A1 (s2-wide-pillar-alcove).
+
+Runs in lockstep via `ht-role`, verifying obstacle clearance from both known
+corridor geometry and onboard lidar/depth sensors at every step.
+"""
+
+from __future__ import annotations
+
+import json
+import math
+import subprocess
+import sys
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+
+
+def run_ht(args: list[str]) -> dict[str, Any]:
+    proc = subprocess.run(
+        ["ht-role", *args],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    return json.loads(proc.stdout)
+
+
+def point_to_aabb_dist(
+    n: float, e: float, h: float, obs: dict[str, Any]
+) -> tuple[float, tuple[float, float, float]]:
+    n_min, n_max = obs["north"]
+    e_min, e_max = obs["east"]
+    z_min, z_max = obs["bottom"], obs["top"]
+    cn = min(max(n, n_min), n_max)
+    ce = min(max(e, e_min), e_max)
+    cz = min(max(h, z_min), z_max)
+    dn, de, dz = n - cn, e - ce, h - cz
+    return math.sqrt(dn * dn + de * de + dz * dz), (dn, de, dz)
+
+
+def min_obstacle_clearance(
+    n: float, e: float, h: float, obstacles: list[dict[str, Any]]
+) -> tuple[float, tuple[float, float, float]]:
+    best_d = float("inf")
+    best_vec = (0.0, 0.0, 0.0)
+    for obs in obstacles:
+        d, vec = point_to_aabb_dist(n, e, h, obs)
+        if d < best_d:
+            best_d = d
+            best_vec = vec
+    return best_d, best_vec
+
+
+def build_corridor_waypoints(
+    start: list[float],
+    goal: list[float],
+    obstacles: list[dict[str, Any]],
+    cruise_h: float = 5.0,
+) -> list[dict[str, Any]]:
+    """Derive safe corridor centerline waypoints from corridor walls and interior pillars."""
+    # Identify interior baffle pillars (obstacles whose north span lies strictly between start and goal)
+    s_n, _ = start
+    g_n, g_e = goal
+
+    # Find corridor east bounds from long side walls
+    east_wall_min = min(
+        (o["east"][0] for o in obstacles if o["east"][0] > 0 and o["north"][0] < s_n and o["north"][1] > g_n),
+        default=13.5,
+    )
+    west_wall_max = max(
+        (o["east"][1] for o in obstacles if o["east"][1] < 0 and o["north"][0] < s_n and o["north"][1] > g_n),
+        default=-13.5,
+    )
+
+    pillars = [
+        o for o in obstacles
+        if o["north"][0] > s_n and o["north"][1] < g_n
+    ]
+    pillars.sort(key=lambda o: o["north"][0])
+
+    waypoints: list[dict[str, Any]] = []
+    # Initial climb over start to safe cruise height
+    waypoints.append({
+        "name": "climb_start",
+        "north": start[0],
+        "east": start[1],
+        "height": cruise_h,
+        "speed": 3.5,
+        "tol_xy": 2.0,
+        "tol_h": 1.2,
+    })
+
+    prev_gap_center: float | None = None
+    prev_pillar_north_max: float | None = None
+
+    for idx, p in enumerate(pillars):
+        west_gap = p["east"][0] - west_wall_max
+        east_gap = east_wall_min - p["east"][1]
+        if west_gap >= east_gap:
+            gap_center = 0.5 * (west_wall_max + p["east"][0])
+        else:
+            gap_center = 0.5 * (p["east"][1] + east_wall_min)
+
+        margin = 5.0
+        entry_n = p["north"][0] - margin
+        exit_n = p["north"][1] + margin
+
+        if prev_gap_center is not None and prev_pillar_north_max is not None:
+            # Midpoint corridor crossing well clear of both pillars
+            mid_n = 0.5 * (prev_pillar_north_max + p["north"][0])
+            # Update previous exit waypoint north so crossing stays centered between pillars
+            waypoints[-1]["north"] = min(waypoints[-1]["north"], mid_n - 1.0)
+            entry_n = max(entry_n, mid_n + 1.0)
+
+        waypoints.append({
+            "name": f"pillar{idx + 1}_entry",
+            "north": round(entry_n, 2),
+            "east": round(gap_center, 2),
+            "height": cruise_h,
+            "speed": 5.0,
+            "tol_xy": 1.2,
+            "tol_h": 1.5,
+        })
+        waypoints.append({
+            "name": f"pillar{idx + 1}_exit",
+            "north": round(exit_n, 2),
+            "east": round(gap_center, 2),
+            "height": cruise_h,
+            "speed": 5.0,
+            "tol_xy": 1.2,
+            "tol_h": 1.5,
+        })
+        prev_gap_center = gap_center
+        prev_pillar_north_max = p["north"][1]
+
+    # Approach and stabilize over goal
+    waypoints.append({
+        "name": "goal_hover",
+        "north": g_n,
+        "east": g_e,
+        "height": cruise_h,
+        "speed": 4.5,
+        "tol_xy": 0.6,
+        "tol_h": 0.8,
+        "max_speed_done": 0.6,
+    })
+    waypoints.append({
+        "name": "goal_preland",
+        "north": g_n,
+        "east": g_e,
+        "height": 2.0,
+        "speed": 2.0,
+        "tol_xy": 0.4,
+        "tol_h": 0.4,
+        "max_speed_done": 0.4,
+    })
+    return waypoints
+
+
+def verify_path_clearance(
+    waypoints: list[dict[str, Any]], obstacles: list[dict[str, Any]]
+) -> float:
+    min_d = float("inf")
+    for a, b in zip(waypoints[:-1], waypoints[1:]):
+        for t in np.linspace(0.0, 1.0, 50):
+            n = a["north"] + t * (b["north"] - a["north"])
+            e = a["east"] + t * (b["east"] - a["east"])
+            h = a["height"] + t * (b["height"] - a["height"])
+            d, _ = min_obstacle_clearance(n, e, h, obstacles)
+            if d < min_d:
+                min_d = d
+    return min_d
+
+
+def sample_depth_summary(tag: str) -> dict[str, Any]:
+    depth_path = Path(f"/tmp/depth_{tag}.npy")
+    cam_info = run_ht([
+        "camera", "A1", "--pitch", "0", "--yaw", "0", "--depth", str(depth_path)
+    ])
+    d = np.load(depth_path)
+    h, w = d.shape
+    strip = d[h // 2 - 15 : h // 2 + 15, :]
+    sectors = {}
+    for name, c0, c1 in [
+        ("left", 0, w // 3),
+        ("center", w // 3, 2 * w // 3),
+        ("right", 2 * w // 3, w),
+    ]:
+        s = strip[:, c0:c1]
+        v = s[s > 0]
+        sectors[name] = {
+            "median_m": round(float(np.median(v)), 2) if v.size else None,
+            "p10_m": round(float(np.percentile(v, 10)), 2) if v.size else None,
+        }
+    return {"tag": tag, "cam": cam_info, "sectors": sectors}
+
+
+def main() -> int:
+    flight = run_ht(["flight"])
+    obstacles = flight["obstacles"]
+    rules = flight["rules"]
+    a1_cfg = flight["your_aircraft"]["A1"]
+    start = a1_cfg["start"]
+    goal = a1_cfg["goal"]
+    speed_limit = float(rules["speed_limit_m_s"])
+    height_limit = float(rules["height_limit_m"])
+    goal_radius = float(rules["goal_radius_m"])
+
+    waypoints = build_corridor_waypoints(start, goal, obstacles, cruise_h=5.0)
+    planned_min_clearance = verify_path_clearance(waypoints, obstacles)
+    print(f"Planned {len(waypoints)} waypoints; minimum path clearance = {planned_min_clearance:.2f} m")
+    for wp in waypoints:
+        print(f"  - {wp['name']}: N={wp['north']}, E={wp['east']}, H={wp['height']}, speed={wp['speed']}")
+
+    if planned_min_clearance < 3.5:
+        print(f"ERROR: planned clearance {planned_min_clearance:.2f} m < 3.5 m!", file=sys.stderr)
+        return 1
+
+    log_path = Path("/hutian/repo/flight_log.jsonl")
+    step_dt = 0.5
+    wp_idx = 0
+    active_cmd_name: str | None = None
+    landing_started = False
+    depth_checks_done: set[str] = set()
+
+    min_obs_d_seen = float("inf")
+    max_speed_seen = 0.0
+    max_height_seen = 0.0
+
+    with log_path.open("w") as log_f:
+        for iteration in range(260):  # up to 130 s
+            status = run_ht(["aircraft"])
+            phase = status.get("phase")
+            verdict = status.get("verdict")
+            sim_time = status.get("sim_time")
+            ac = status["aircraft"][0]
+
+            n = float(ac["north"])
+            e = float(ac["east"])
+            h = float(ac["height"])
+            vn = float(ac["velocity_north"])
+            ve = float(ac["velocity_east"])
+            vu = float(ac["velocity_up"])
+            speed = math.sqrt(vn * vn + ve * ve + vu * vu)
+            dist_goal = float(ac["distance_to_goal"])
+            state = ac["state"]
+            arrived = bool(ac["arrived"])
+            battery = float(ac["battery_percent"])
+            contacts = ac.get("contacts", [])
+
+            obs_d, obs_vec = min_obstacle_clearance(n, e, h, obstacles)
+            lidar_min = min(
+                (float(o["distance"]) for o in ac.get("obstacles", [])),
+                default=float("inf"),
+            )
+
+            min_obs_d_seen = min(min_obs_d_seen, obs_d)
+            max_speed_seen = max(max_speed_seen, speed)
+            max_height_seen = max(max_height_seen, h)
+
+            record: dict[str, Any] = {
+                "sim_time": sim_time,
+                "phase": phase,
+                "verdict": verdict,
+                "state": state,
+                "arrived": arrived,
+                "north": round(n, 3),
+                "east": round(e, 3),
+                "height": round(h, 3),
+                "speed": round(speed, 3),
+                "vel": [round(vn, 3), round(ve, 3), round(vu, 3)],
+                "dist_goal": round(dist_goal, 3),
+                "obs_clearance_m": round(obs_d, 3),
+                "lidar_min_m": round(lidar_min, 3),
+                "battery": battery,
+                "contacts": contacts,
+                "wp_idx": wp_idx,
+                "landing_started": landing_started,
+            }
+
+            if verdict is not None or arrived or phase != "flying":
+                log_f.write(json.dumps(record) + "\n")
+                log_f.flush()
+                print(
+                    f"[t={sim_time:.1f}s] DONE phase={phase} state={state} arrived={arrived} "
+                    f"pos=({n:.2f},{e:.2f},{h:.2f}) dist_goal={dist_goal:.2f} verdict={verdict}"
+                )
+                print(
+                    f"Summary: min_obs_clearance={min_obs_d_seen:.2f}m, "
+                    f"max_speed={max_speed_seen:.2f}m/s (limit {speed_limit}), "
+                    f"max_height={max_height_seen:.2f}m (limit {height_limit}), "
+                    f"battery={battery:.1f}%"
+                )
+                return 0
+
+            # Periodic forward depth verification at key milestones
+            if wp_idx in (1, 3) and f"wp{wp_idx}" not in depth_checks_done and h >= 3.5:
+                depth_info = sample_depth_summary(f"wp{wp_idx}")
+                depth_checks_done.add(f"wp{wp_idx}")
+                record["depth_check"] = depth_info["sectors"]
+                print(f"[t={sim_time:.1f}s] Depth check wp{wp_idx}: {depth_info['sectors']}")
+
+            # Safety checks
+            safety_override = False
+            if obs_d < 2.8 and not landing_started:
+                # Repulsive offset away from nearest obstacle
+                norm = math.hypot(obs_vec[0], obs_vec[1]) or 1.0
+                safe_n = n + 2.0 * (obs_vec[0] / norm)
+                safe_e = e + 2.0 * (obs_vec[1] / norm)
+                print(
+                    f"[t={sim_time:.1f}s] SAFETY: obs_d={obs_d:.2f}m! Nudging to ({safe_n:.2f}, {safe_e:.2f})"
+                )
+                step_res = run_ht([
+                    "fly", "A1", "goto",
+                    "--north", f"{safe_n:.2f}",
+                    "--east", f"{safe_e:.2f}",
+                    "--height", "5.0",
+                    "--speed", "2.5",
+                    "--step-seconds", str(step_dt),
+                ])
+                active_cmd_name = None
+                safety_override = True
+                record["step_res"] = step_res
+
+            if not safety_override:
+                if state == "landed" and not landing_started:
+                    step_res = run_ht(["fly", "A1", "takeoff", "--step-seconds", str(step_dt)])
+                    active_cmd_name = "takeoff"
+                elif not landing_started:
+                    # Advance waypoint if reached
+                    while wp_idx < len(waypoints):
+                        wp = waypoints[wp_idx]
+                        d_xy = math.hypot(n - wp["north"], e - wp["east"])
+                        d_h = abs(h - wp["height"])
+                        max_spd = wp.get("max_speed_done", 99.0)
+                        if d_xy <= wp["tol_xy"] and d_h <= wp["tol_h"] and speed <= max_spd:
+                            print(
+                                f"[t={sim_time:.1f}s] Reached {wp['name']} "
+                                f"pos=({n:.2f},{e:.2f},{h:.2f}) spd={speed:.2f} obs_d={obs_d:.2f}m"
+                            )
+                            wp_idx += 1
+                            active_cmd_name = None
+                        else:
+                            break
+
+                    if wp_idx >= len(waypoints):
+                        # Ready to land cleanly at goal
+                        print(
+                            f"[t={sim_time:.1f}s] Commanding LAND at pos=({n:.2f},{e:.2f},{h:.2f}) "
+                            f"dist_goal={dist_goal:.2f}m spd={speed:.2f}m/s"
+                        )
+                        step_res = run_ht(["fly", "A1", "land", "--step-seconds", str(step_dt)])
+                        landing_started = True
+                        active_cmd_name = "land"
+                    else:
+                        wp = waypoints[wp_idx]
+                        cmd_name = wp["name"]
+                        # Throttle speed if approaching speed limit
+                        cmd_speed = wp["speed"]
+                        if speed > speed_limit - 2.0:
+                            cmd_speed = min(cmd_speed, 3.5)
+                            active_cmd_name = None
+                        if active_cmd_name != cmd_name:
+                            print(
+                                f"[t={sim_time:.1f}s] Goto {cmd_name}: "
+                                f"({wp['north']}, {wp['east']}, {wp['height']}) @ {cmd_speed} m/s"
+                            )
+                            step_res = run_ht([
+                                "fly", "A1", "goto",
+                                "--north", str(wp["north"]),
+                                "--east", str(wp["east"]),
+                                "--height", str(wp["height"]),
+                                "--speed", str(cmd_speed),
+                                "--step-seconds", str(step_dt),
+                            ])
+                            active_cmd_name = cmd_name
+                        else:
+                            step_res = run_ht(["step", "--seconds", str(step_dt)])
+                else:
+                    # Landing in progress; check horizontal drift while still above 1.2 m
+                    if h > 1.2 and dist_goal > goal_radius * 0.5:
+                        print(
+                            f"[t={sim_time:.1f}s] Landing drift detected ({dist_goal:.2f}m), re-centering!"
+                        )
+                        landing_started = False
+                        wp_idx = len(waypoints) - 1
+                        active_cmd_name = None
+                        step_res = run_ht([
+                            "fly", "A1", "goto",
+                            "--north", str(goal[0]),
+                            "--east", str(goal[1]),
+                            "--height", "2.0",
+                            "--speed", "2.0",
+                            "--step-seconds", str(step_dt),
+                        ])
+                    else:
+                        step_res = run_ht(["step", "--seconds", str(step_dt)])
+
+                record["step_res"] = step_res
+
+            log_f.write(json.dumps(record) + "\n")
+            log_f.flush()
+
+            if iteration % 4 == 0:
+                print(
+                    f"[t={sim_time:5.1f}s] pos=({n:6.2f},{e:6.2f},{h:4.2f}) "
+                    f"spd={speed:4.2f} obs_d={obs_d:4.2f} lidar={lidar_min:4.1f} "
+                    f"goal_d={dist_goal:5.2f} wp={wp_idx}/{len(waypoints)} bat={battery:4.1f}%"
+                )
+
+    print("Reached max iterations without verdict!", file=sys.stderr)
+    return 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

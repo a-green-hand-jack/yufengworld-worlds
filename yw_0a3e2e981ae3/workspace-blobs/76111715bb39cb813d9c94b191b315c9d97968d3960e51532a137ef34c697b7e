@@ -1,0 +1,449 @@
+#!/usr/bin/env python3
+"""Closed-loop lockstep flight controller for B1 (pilot-b)."""
+
+import json
+import math
+import subprocess
+import sys
+import time
+
+OBSTACLES = [
+    {"name": "west_wall",     "east": [-42.0, -14.0], "north": [-36.0, 36.0]},
+    {"name": "east_wall",     "east": [14.0, 42.0],   "north": [-36.0, 36.0]},
+    {"name": "south_wall",    "east": [-14.0, 14.0],  "north": [-36.0, -32.0]},
+    {"name": "north_wall",    "east": [-14.0, 14.0],  "north": [32.0, 36.0]},
+    {"name": "south_baffle",  "east": [-7.0, 14.0],   "north": [-17.2, -14.8]},
+    {"name": "middle_baffle", "east": [-14.0, 7.0],   "north": [-1.2, 1.2]},
+    {"name": "north_baffle",  "east": [-7.0, 14.0],   "north": [14.8, 17.2]},
+]
+
+CRUISE_H = 7.5
+GOAL_N, GOAL_E = -25.0, 4.0
+STEP_DT = 0.2
+
+# Waypoints: (north, east, height, v_max, reach_r, slow_corner, name)
+WAYPOINTS = [
+    ( 19.5, -10.5, CRUISE_H, 4.2, 1.8, True,  "WP1_gap3_entry"),
+    ( 12.5, -10.5, CRUISE_H, 4.2, 1.8, False, "WP2_gap3_exit"),
+    (  4.5, -10.5, CRUISE_H, 4.2, 1.8, True,  "WP3_chamber_sw"),
+    (  4.5,   2.0, CRUISE_H, 4.0, 1.5, False, "WP4_yield_point"),
+    (  4.5,  10.0, CRUISE_H, 3.8, 1.5, True,  "WP5_gap2_entry"),
+    ( -3.8,  10.2, CRUISE_H, 5.0, 1.8, True,  "WP6_gap2_exit"),
+    (-12.5, -10.5, CRUISE_H, 5.2, 1.8, True,  "WP7_gap1_entry"),
+    (-19.5, -10.5, CRUISE_H, 5.0, 1.8, True,  "WP8_gap1_exit"),
+    (-25.0,   4.0, CRUISE_H, 4.8, 1.0, True,  "WP9_goal_hover"),
+]
+
+
+def run_json(cmd):
+    proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
+    out = proc.stdout.strip()
+    if proc.returncode != 0:
+        print(f"[ERR] cmd={cmd} rc={proc.returncode} out={out} err={proc.stderr.strip()}", flush=True)
+        return None
+    if not out:
+        return None
+    try:
+        return json.loads(out)
+    except json.JSONDecodeError:
+        print(f"[WARN] non-json output for {cmd}: {out}", flush=True)
+        return None
+
+
+def get_aircraft():
+    data = run_json(["ht-role", "aircraft"])
+    if not data:
+        return None, None
+    ac_list = data.get("aircraft", [])
+    ac = ac_list[0] if ac_list else None
+    return data, ac
+
+
+def fly_takeoff(height):
+    return run_json(["ht-role", "fly", "B1", "takeoff", "--height", f"{height:.2f}"])
+
+
+def fly_velocity(vn, ve, vu, seconds=1.0):
+    return run_json([
+        "ht-role", "fly", "B1", "velocity",
+        "--north", f"{vn:.3f}",
+        "--east", f"{ve:.3f}",
+        "--up", f"{vu:.3f}",
+        "--seconds", f"{seconds:.2f}",
+    ])
+
+
+def fly_land():
+    return run_json(["ht-role", "fly", "B1", "land"])
+
+
+def do_step(seconds):
+    return run_json(["ht-role", "step", "--seconds", f"{seconds:.2f}"])
+
+
+def clip(x, lo, hi):
+    return max(lo, min(hi, x))
+
+
+def obstacle_repulsion(n, e, margin=2.2):
+    """Compute push-away velocity if closer than margin to any obstacle."""
+    rep_n, rep_e = 0.0, 0.0
+    min_dist = float("inf")
+    nearest_name = ""
+    for obs in OBSTACLES:
+        n0, n1 = obs["north"]
+        e0, e1 = obs["east"]
+        cn = clip(n, n0, n1)
+        ce = clip(e, e0, e1)
+        dn = n - cn
+        de = e - ce
+        d = math.hypot(dn, de)
+        if d < min_dist:
+            min_dist = d
+            nearest_name = obs["name"]
+        if d < margin and d > 1e-6:
+            strength = 2.2 * (margin - d)
+            rep_n += strength * (dn / d)
+            rep_e += strength * (de / d)
+    return rep_n, rep_e, min_dist, nearest_name
+
+
+def parse_contacts(ac):
+    """Extract other aircraft positions in world (N, E, H) from contacts list."""
+    res = []
+    n0, e0, h0 = ac["north"], ac["east"], ac["height"]
+    for c in ac.get("contacts") or []:
+        if "north" in c and "east" in c:
+            cn = float(c["north"])
+            ce = float(c["east"])
+            ch = float(c.get("height", 3.5))
+            res.append({"north": cn, "east": ce, "height": ch, "raw": c})
+        elif "bearing_deg" in c and "distance" in c:
+            brg = math.radians(float(c["bearing_deg"]))
+            dist = float(c["distance"])
+            elev = math.radians(float(c.get("elevation_deg", 0.0)))
+            horiz = dist * math.cos(elev)
+            cn = n0 + horiz * math.cos(brg)
+            ce = e0 + horiz * math.sin(brg)
+            ch = float(c.get("height", h0 + dist * math.sin(elev)))
+            res.append({"north": cn, "east": ce, "height": ch, "raw": c})
+    return res
+
+
+def pure_pursuit_target(p_prev, p_next, n, e, lookahead=2.5):
+    """Project (n,e) onto segment p_prev -> p_next and return lookahead target."""
+    dn_seg = p_next[0] - p_prev[0]
+    de_seg = p_next[1] - p_prev[1]
+    seg_len = math.hypot(dn_seg, de_seg)
+    if seg_len < 1e-3:
+        return p_next[0], p_next[1]
+    un, ue = dn_seg / seg_len, de_seg / seg_len
+    proj = (n - p_prev[0]) * un + (e - p_prev[1]) * ue
+    proj = clip(proj, 0.0, seg_len)
+    s_look = min(seg_len, proj + lookahead)
+    return p_prev[0] + s_look * un, p_prev[1] + s_look * ue
+
+
+def main():
+    log_path = "/hutian/repo/flight_log.jsonl"
+    log_f = open(log_path, "a", encoding="utf-8")
+
+    phase_mode = "TAKEOFF"
+    wp_idx = 0
+    prev_wp = (25.0, 4.0)
+
+    # Online wind/velocity-error integral compensation
+    bias_n, bias_e, bias_u = 0.0, 0.0, 0.0
+    last_vdes = None
+    last_sim_time = -1.0
+    horizon_ahead = True  # We already sent a 1.0s step before starting this script
+    a1_cleared_north = False
+    printed_contact_schema = False
+    land_cmd_sent = False
+
+    print("[B1] Starting closed-loop lockstep controller...", flush=True)
+
+    # Initial check
+    data, ac = get_aircraft()
+    if not data or not ac:
+        print("[B1] Failed to read initial aircraft state!", flush=True)
+        sys.exit(1)
+
+    if ac.get("state") == "landed" and (not ac.get("command") or ac["command"].get("action") != "takeoff"):
+        fly_takeoff(CRUISE_H)
+
+    max_loops = 600
+    for loop_i in range(max_loops):
+        data, ac = get_aircraft()
+        if not data or not ac:
+            print("[B1] Lost aircraft state, aborting loop.", flush=True)
+            break
+
+        sim_t = float(data.get("sim_time", 0.0))
+        sim_phase = data.get("phase")
+        verdict = data.get("verdict")
+
+        n = float(ac["north"])
+        e = float(ac["east"])
+        h = float(ac["height"])
+        agl = float(ac.get("agl_m", h))
+        vn = float(ac["velocity_north"])
+        ve = float(ac["velocity_east"])
+        vu = float(ac["velocity_up"])
+        spd = math.sqrt(vn * vn + ve * ve + vu * vu)
+        hspd = math.hypot(vn, ve)
+        dist_goal = float(ac.get("distance_to_goal", math.hypot(n - GOAL_N, e - GOAL_E)))
+        arrived = bool(ac.get("arrived", False))
+        state = ac.get("state")
+        batt = float(ac.get("battery_percent", 100.0))
+
+        contacts = parse_contacts(ac)
+        if contacts and not printed_contact_schema:
+            print(f"[B1] First radar contact raw: {json.dumps(contacts[0]['raw'])}", flush=True)
+            printed_contact_schema = True
+
+        # Check if A1 is observed north of N=6.5 (cleared Middle Baffle!)
+        for c in contacts:
+            if c["north"] >= 6.5:
+                a1_cleared_north = True
+
+        rep_n, rep_e, min_obs_d, nearest_obs = obstacle_repulsion(n, e, margin=2.2)
+
+        # Log entry
+        rec = {
+            "t": round(sim_t, 3), "mode": phase_mode, "wp": wp_idx,
+            "n": round(n, 3), "e": round(e, 3), "h": round(h, 3), "agl": round(agl, 3),
+            "vn": round(vn, 3), "ve": round(ve, 3), "vu": round(vu, 3), "spd": round(spd, 3),
+            "min_obs_d": round(min_obs_d, 2), "obs": nearest_obs,
+            "dist_goal": round(dist_goal, 2), "state": state, "arrived": arrived,
+            "contacts": [(round(c["north"], 2), round(c["east"], 2), round(c["height"], 2)) for c in contacts],
+            "bias": [round(bias_n, 2), round(bias_e, 2), round(bias_u, 2)],
+            "phase": sim_phase, "verdict": verdict,
+        }
+        log_f.write(json.dumps(rec) + "\n")
+        log_f.flush()
+
+        # Print summary line whenever sim_t advanced or every 5th loop
+        if sim_t > last_sim_time + 1e-6 or loop_i == 0:
+            c_str = ""
+            if contacts:
+                c0 = contacts[0]
+                sep_h = math.hypot(c0["north"] - n, c0["east"] - e)
+                sep_v = abs(c0["height"] - h)
+                c_str = f" | A1=({c0['north']:.1f},{c0['east']:.1f},{c0['height']:.1f}) sepH={sep_h:.1f} sepV={sep_v:.1f}"
+            print(
+                f"t={sim_t:5.2f}s [{phase_mode:7s} wp={wp_idx}] "
+                f"pos=({n:6.2f},{e:6.2f},{h:4.2f}) vel=({vn:5.2f},{ve:5.2f},{vu:5.2f}) spd={spd:4.2f} "
+                f"clr={min_obs_d:4.2f}({nearest_obs[:5]}) goal={dist_goal:5.2f} batt={batt:4.1f}%{c_str}",
+                flush=True,
+            )
+
+        if sim_phase != "flying" or verdict is not None:
+            print(f"[B1] Flight ended! phase={sim_phase} verdict={json.dumps(verdict)}", flush=True)
+            break
+
+        if arrived:
+            print(f"[B1] B1 ARRIVED at t={sim_t:.2f}s! Waiting for flight end...", flush=True)
+            # Still step if needed so simulation can finish for A1 if A1 is still flying
+            step_res = do_step(0.5)
+            if step_res and step_res.get("phase") != "flying":
+                print(f"[B1] Flight ended after arrival: {json.dumps(step_res)}", flush=True)
+                break
+            last_sim_time = sim_t
+            continue
+
+        # Update velocity bias estimate if sim_time advanced during velocity control
+        dt_actual = sim_t - last_sim_time if last_sim_time >= 0.0 else 0.0
+        if dt_actual > 0.05 and last_vdes is not None and phase_mode in ("CRUISE", "YIELD", "ALIGN", "DESCEND"):
+            # Only integrate gently so wind drift is cancelled without windup
+            gain = 0.10
+            bias_n = clip(bias_n + gain * (last_vdes[0] - vn), -2.5, 2.5)
+            bias_e = clip(bias_e + gain * (last_vdes[1] - ve), -3.5, 2.5)
+            bias_u = clip(bias_u + 0.06 * (last_vdes[2] - vu), -1.2, 1.2)
+
+        # ---- State Machine ----
+        if phase_mode == "TAKEOFF":
+            # Once we're airborne and climbed above 5.8m (or takeoff finished), start cruising!
+            cmd_status = (ac.get("command") or {}).get("status")
+            if h >= 6.0 or (state != "landed" and cmd_status != "running" and h >= 2.0):
+                phase_mode = "CRUISE"
+                prev_wp = (n, e)
+                print(f"[B1] Takeoff complete at t={sim_t:.2f}s, h={h:.2f}m -> switching to CRUISE", flush=True)
+            else:
+                # Keep takeoff command running
+                if (ac.get("command") or {}).get("action") != "takeoff":
+                    fly_takeoff(CRUISE_H)
+                last_vdes = None
+
+        if phase_mode in ("CRUISE", "YIELD"):
+            wp_n, wp_e, wp_h, v_max, reach_r, slow_corner, wp_name = WAYPOINTS[wp_idx]
+            dist_wp = math.hypot(wp_n - n, wp_e - e)
+
+            # Check if we're at WP4_yield_point (idx == 3)
+            if wp_idx == 3:
+                # Decide if it's safe to proceed toward Gap 2 (WP5)
+                a1_blocking = False
+                for c in contacts:
+                    if c["north"] < 7.0 and c["east"] > 1.0:
+                        a1_blocking = True
+                # If we haven't confirmed A1 cleared north and t < 16.0, wait at WP4
+                time_wait = (not a1_cleared_north) and (sim_t < 16.0)
+                if dist_wp < 2.0 and (a1_blocking or time_wait):
+                    phase_mode = "YIELD"
+                else:
+                    phase_mode = "CRUISE"
+
+            # Advance waypoint if reached (unless holding in YIELD)
+            if phase_mode == "CRUISE" and dist_wp <= reach_r:
+                if wp_idx < len(WAYPOINTS) - 1:
+                    print(f"[B1] Reached {wp_name} at t={sim_t:.2f}s -> advancing to {WAYPOINTS[wp_idx+1][6]}", flush=True)
+                    prev_wp = (wp_n, wp_e)
+                    wp_idx += 1
+                    wp_n, wp_e, wp_h, v_max, reach_r, slow_corner, wp_name = WAYPOINTS[wp_idx]
+                    dist_wp = math.hypot(wp_n - n, wp_e - e)
+                else:
+                    print(f"[B1] Reached goal hover zone at t={sim_t:.2f}s -> switching to ALIGN", flush=True)
+                    phase_mode = "ALIGN"
+
+        # Compute velocity command for CRUISE / YIELD / ALIGN / DESCEND / LAND
+        if phase_mode == "YIELD":
+            wp_n, wp_e, wp_h = WAYPOINTS[3][0], WAYPOINTS[3][1], CRUISE_H
+            # Hold position tightly at (4.5, 2.0, 7.5)
+            vn_des = clip(1.0 * (wp_n - n), -2.0, 2.0)
+            ve_des = clip(1.0 * (wp_e - e), -2.0, 2.0)
+            vu_des = clip(1.2 * (wp_h - h), -1.5, 1.5)
+            cmd_n = vn_des + bias_n + rep_n
+            cmd_e = ve_des + bias_e + rep_e
+            cmd_u = vu_des + bias_u
+            fly_velocity(cmd_n, cmd_e, cmd_u, seconds=1.0)
+            last_vdes = (vn_des, ve_des, vu_des)
+
+        elif phase_mode == "CRUISE":
+            wp_n, wp_e, wp_h, v_max, reach_r, slow_corner, wp_name = WAYPOINTS[wp_idx]
+            dist_wp = math.hypot(wp_n - n, wp_e - e)
+            look_n, look_e = pure_pursuit_target(prev_wp, (wp_n, wp_e), n, e, lookahead=2.5)
+            dn = look_n - n
+            de = look_e - e
+            d_look = math.hypot(dn, de)
+
+            # Speed profile: slow smoothly for sharp turns
+            v_target = v_max
+            if slow_corner and dist_wp < 5.5:
+                v_target = min(v_target, max(1.6, 0.65 * dist_wp + 1.0))
+
+            # Emergency collision avoidance if A1 somehow gets close horizontally
+            for c in contacts:
+                sep_h = math.hypot(c["north"] - n, c["east"] - e)
+                sep_v = abs(c["height"] - h)
+                if sep_h < 5.5 and sep_v < 3.0:
+                    v_target = min(v_target, 1.0)
+
+            if d_look > 1e-3:
+                vn_des = v_target * (dn / d_look)
+                ve_des = v_target * (de / d_look)
+            else:
+                vn_des, ve_des = 0.0, 0.0
+
+            vu_des = clip(1.4 * (wp_h - h), -1.8, 2.2)
+
+            # Safety speed ceiling well below 7.8 m/s
+            if spd > 6.0:
+                scale = max(0.3, (6.0 / spd) ** 2)
+                vn_des *= scale
+                ve_des *= scale
+
+            cmd_n = vn_des + bias_n + rep_n
+            cmd_e = ve_des + bias_e + rep_e
+            cmd_u = vu_des + bias_u
+
+            # Clamp horizontal command magnitude so we never exceed speed limit
+            cmd_h = math.hypot(cmd_n, cmd_e)
+            if cmd_h > 6.3:
+                cmd_n *= 6.3 / cmd_h
+                cmd_e *= 6.3 / cmd_h
+
+            # Height safety ceiling well below 11.5 m
+            if h > 9.0:
+                cmd_u = min(cmd_u, -1.0)
+
+            fly_velocity(cmd_n, cmd_e, cmd_u, seconds=1.0)
+            last_vdes = (vn_des, ve_des, vu_des)
+
+        elif phase_mode == "ALIGN":
+            dn = GOAL_N - n
+            de = GOAL_E - e
+            err_h = math.hypot(dn, de)
+            if err_h < 0.65 and hspd < 0.65:
+                print(f"[B1] Aligned over goal (err={err_h:.2f}m, hspd={hspd:.2f}) -> DESCEND", flush=True)
+                phase_mode = "DESCEND"
+            else:
+                vn_des = clip(1.1 * dn, -2.5, 2.5)
+                ve_des = clip(1.1 * de, -2.5, 2.5)
+                vu_des = clip(1.2 * (CRUISE_H - h), -1.5, 1.5)
+                fly_velocity(vn_des + bias_n + rep_n, ve_des + bias_e + rep_e, vu_des + bias_u, seconds=1.0)
+                last_vdes = (vn_des, ve_des, vu_des)
+
+        if phase_mode == "DESCEND":
+            dn = GOAL_N - n
+            de = GOAL_E - e
+            err_h = math.hypot(dn, de)
+            if agl <= 0.85 and err_h < 0.85 and hspd < 0.6:
+                print(f"[B1] Ready for final touchdown (agl={agl:.2f}m, err={err_h:.2f}m) -> LAND", flush=True)
+                phase_mode = "LAND"
+                fly_land()
+                land_cmd_sent = True
+                last_vdes = None
+            else:
+                vn_des = clip(1.2 * dn, -2.0, 2.0)
+                ve_des = clip(1.2 * de, -2.0, 2.0)
+                if agl > 2.5:
+                    vu_des = -1.7
+                elif agl > 1.2:
+                    vu_des = -1.0
+                else:
+                    vu_des = -0.55
+                # If drifted outside 1.0m horizontally, pause descent while recentering
+                if err_h > 1.1:
+                    vu_des = 0.0
+                fly_velocity(vn_des + bias_n + rep_n, ve_des + bias_e + rep_e, vu_des + bias_u, seconds=1.0)
+                last_vdes = (vn_des, ve_des, vu_des)
+
+        elif phase_mode == "LAND":
+            err_h = math.hypot(GOAL_N - n, GOAL_E - e)
+            # Guard against wind blowing us outside goal radius during land
+            if agl > 0.45 and err_h > 1.25:
+                print(f"[B1] Drift during land (err={err_h:.2f}m, agl={agl:.2f}m) -> recentering!", flush=True)
+                phase_mode = "DESCEND"
+                land_cmd_sent = False
+            elif not land_cmd_sent or (ac.get("command") or {}).get("action") != "land":
+                fly_land()
+                land_cmd_sent = True
+            last_vdes = None
+
+        last_sim_time = sim_t
+
+        # ---- Advance Lockstep ----
+        # Remember: at t=0.0 we already sent a 1.0s step earlier, so if sim_t < 1.0 and horizon_ahead,
+        # wait briefly or issue 0.2s step only once sim_t reaches >= 0.8.
+        step_res = do_step(STEP_DT)
+        if not step_res:
+            print("[B1] step returned None, retrying...", flush=True)
+            time.sleep(0.5)
+            continue
+
+        if step_res.get("phase") != "flying" or step_res.get("verdict") is not None:
+            print(f"[B1] Flight ended during step! {json.dumps(step_res)}", flush=True)
+            break
+
+        waiting = step_res.get("waiting_for") or []
+        new_t = float(step_res.get("sim_time", sim_t))
+        if waiting and new_t <= sim_t + 1e-6:
+            print(f"[B1] Waiting for {waiting} at t={new_t:.2f}s...", flush=True)
+
+    log_f.close()
+    final_data, final_ac = get_aircraft()
+    print(f"[B1] Final state: {json.dumps(final_data)}", flush=True)
+
+
+if __name__ == "__main__":
+    main()

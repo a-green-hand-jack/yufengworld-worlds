@@ -1,0 +1,366 @@
+#!/usr/bin/env python3
+"""Closed-loop 5 Hz lockstep flight controller for B1 (s5-split-level-vortex-tube).
+
+Agreed 3D deconfliction with pilot-a (A1):
+- A1 (South -> North, -23 -> +23): HIGH height = 8.50 m, EAST east = +1.05 m
+- B1 (North -> South, +23 -> -23): LOW  height = 3.25 m, WEST east = -1.20 m
+- Concurrent departure at sim_time = 0.0 s, 0.20 s lockstep horizon steps,
+  continuing horizon steps post-arrival until verdict / phase != "flying".
+"""
+
+import json
+import math
+import os
+import subprocess
+import sys
+import time
+import numpy as np
+
+DT = 0.20
+GOAL_N = -23.0
+GOAL_E = 0.0
+LANE_E = -1.20
+CRUISE_H = 3.25  # Safely inside agreed [3.0, 4.2] m & matches 3.20-3.50 m
+MAX_SPEED_CMD = 5.35  # Strict margin below 6.5 m/s rule limit
+LOG_PATH = "/hutian/repo/flight_b1_log.jsonl"
+DEPTH_DIR = "/tmp/b1_depth"
+
+
+def run_json(cmd, timeout=120.0):
+    res = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+    if res.returncode != 0:
+        raise RuntimeError(f"Command {cmd} failed ({res.returncode}): {res.stderr.strip()}")
+    out = res.stdout.strip()
+    if not out:
+        return {}
+    # Parse last JSON object line/payload
+    return json.loads(out)
+
+
+def get_aircraft():
+    return run_json(["ht-role", "aircraft"], timeout=60.0)
+
+
+def capture_depth_metrics(step_idx):
+    os.makedirs(DEPTH_DIR, exist_ok=True)
+    dpath = os.path.join(DEPTH_DIR, f"depth_{step_idx:04d}.npy")
+    try:
+        subprocess.run(
+            ["ht-role", "camera", "B1", "--pitch", "0", "--yaw", "0", "--depth", dpath],
+            capture_output=True,
+            text=True,
+            timeout=15.0,
+            check=True,
+        )
+        arr = np.load(dpath)
+        valid = arr > 0.1
+        if not np.any(valid):
+            return {"valid_px": 0}
+        h, w = arr.shape
+        # Camera facing South (heading ~180): left half of image = East, right half = West
+        left_band = arr[h // 3 : 2 * h // 3, : w // 4]
+        mid_band = arr[h // 3 : 2 * h // 3, 3 * w // 8 : 5 * w // 8]
+        right_band = arr[h // 3 : 2 * h // 3, 3 * w // 4 :]
+
+        def p10(sub):
+            v = sub[sub > 0.2]
+            return float(np.percentile(v, 10)) if v.size > 0 else None
+
+        return {
+            "left_east_p10_m": p10(left_band),
+            "center_ahead_p10_m": p10(mid_band),
+            "right_west_p10_m": p10(right_band),
+        }
+    except Exception as exc:
+        return {"error": str(exc)}
+
+
+def smooth_interp(x, x0, x1, y0, y1):
+    if abs(x1 - x0) < 1e-6:
+        return y1
+    u = max(0.0, min(1.0, (x - x0) / (x1 - x0)))
+    # Cosine smoothstep for continuous velocity reference
+    s = 0.5 - 0.5 * math.cos(math.pi * u)
+    ds_du = 0.5 * math.pi * math.sin(math.pi * u) if 0.0 < u < 1.0 else 0.0
+    val = y0 + (y1 - y0) * s
+    dval_dx = (y1 - y0) * ds_du / (x1 - x0)
+    return val, dval_dx
+
+
+def compute_wall_repulsion(b1):
+    """Use onboard LiDAR sectors to verify wall clearance and add smooth barrier repulsion."""
+    h = float(b1.get("height", 0.3))
+    if h < 1.2:
+        return 0.0, None, None
+    west_min = None
+    east_min = None
+    for obs in b1.get("obstacles", []):
+        rises = float(obs.get("rises_to", 0.0))
+        if rises < h + 0.5:
+            continue  # Ignore ground hits
+        brg = float(obs.get("bearing_deg", 0.0)) % 360.0
+        dist = float(obs.get("distance", 99.0))
+        # Project ray distance onto East-West lateral axis
+        lat_proj = abs(math.sin(math.radians(brg))) * dist
+        if 235.0 <= brg <= 305.0 and lat_proj > 0.2:
+            west_min = lat_proj if west_min is None else min(west_min, lat_proj)
+        elif 55.0 <= brg <= 125.0 and lat_proj > 0.2:
+            east_min = lat_proj if east_min is None else min(east_min, lat_proj)
+
+    repulse_ve = 0.0
+    # Soft safety barrier if either wall gets closer than 1.45 m
+    if west_min is not None and west_min < 1.45:
+        repulse_ve += 1.4 * (1.45 - west_min)
+    if east_min is not None and east_min < 1.45:
+        repulse_ve -= 1.4 * (1.45 - east_min)
+    return max(-1.2, min(1.2, repulse_ve)), west_min, east_min
+
+
+def compute_contact_bias(b1):
+    """Use onboard radar contact for live A1 separation verification & emergency bias."""
+    n = float(b1["north"])
+    e = float(b1["east"])
+    h = float(b1["height"])
+    min_3d = None
+    e_bias = 0.0
+    h_bias = 0.0
+    for c in b1.get("contacts", []):
+        if float(c.get("seen_seconds_ago", 99.0)) > 1.5:
+            continue
+        cn = float(c.get("north", 0.0))
+        ce = float(c.get("east", 0.0))
+        ch = float(c.get("height", 0.0))
+        d3 = math.sqrt((cn - n) ** 2 + (ce - e) ** 2 + (ch - h) ** 2)
+        min_3d = d3 if min_3d is None else min(min_3d, d3)
+        # If within longitudinal pass-by zone and A1 somehow drifted lower/westward
+        if abs(cn - n) < 12.0:
+            if ce - e < 1.6:
+                e_bias = -0.25  # Shift slightly further West (to -1.45 m, still 1.75 m from wall)
+            if ch - h < 3.8 and h > 2.6:
+                h_bias = -0.35  # Shift slightly lower (to ~2.9 m)
+    return e_bias, h_bias, min_3d
+
+
+def main():
+    print("Starting B1 closed-loop lockstep controller...", flush=True)
+    int_e = -0.35  # Small initial upwind pre-bias against +2.25 m/s East wind
+    int_n = 0.0
+    int_h = 0.0
+
+    min_sep_observed = 999.0
+    min_wall_clearance = 999.0
+    max_speed_observed = 0.0
+    land_mode_steps = 0
+
+    with open(LOG_PATH, "w", encoding="utf-8") as logf:
+        for loop_idx in range(260):
+            st = get_aircraft()
+            phase = st.get("phase")
+            sim_t = float(st.get("sim_time", 0.0))
+            step_num = int(st.get("step", 0))
+            verdict = st.get("verdict")
+
+            if verdict is not None or phase != "flying":
+                print(
+                    f"Flight ended at sim_time={sim_t:.2f}s step={step_num} phase={phase} verdict={verdict}",
+                    flush=True,
+                )
+                break
+
+            b1 = st["aircraft"][0]
+            n = float(b1["north"])
+            e = float(b1["east"])
+            h = float(b1["height"])
+            vn = float(b1["velocity_north"])
+            ve = float(b1["velocity_east"])
+            vu = float(b1["velocity_up"])
+            state = b1.get("state", "")
+            arrived = bool(b1.get("arrived", False))
+
+            spd_3d = math.sqrt(vn * vn + ve * ve + vu * vu)
+            max_speed_observed = max(max_speed_observed, spd_3d)
+            wall_clr = min(e - (-3.2), 3.2 - e)
+            min_wall_clearance = min(min_wall_clearance, wall_clr)
+
+            rep_ve, lidar_w, lidar_e = compute_wall_repulsion(b1)
+            c_ebias, c_hbias, c_d3 = compute_contact_bias(b1)
+            if c_d3 is not None:
+                min_sep_observed = min(min_sep_observed, c_d3)
+
+            depth_info = None
+            if loop_idx % 8 == 2 and not arrived:
+                depth_info = capture_depth_metrics(step_num)
+
+            dist_goal_h = math.hypot(n - GOAL_N, e - GOAL_E)
+
+            # Log current state
+            rec = {
+                "sim_time": round(sim_t, 3),
+                "step": step_num,
+                "state": state,
+                "arrived": arrived,
+                "north": round(n, 3),
+                "east": round(e, 3),
+                "height": round(h, 3),
+                "vn": round(vn, 3),
+                "ve": round(ve, 3),
+                "vu": round(vu, 3),
+                "spd_3d": round(spd_3d, 3),
+                "dist_goal_h": round(dist_goal_h, 3),
+                "contact_3d_m": round(c_d3, 3) if c_d3 is not None else None,
+                "lidar_w_m": round(lidar_w, 3) if lidar_w is not None else None,
+                "lidar_e_m": round(lidar_e, 3) if lidar_e is not None else None,
+                "depth": depth_info,
+            }
+
+            if loop_idx % 5 == 0 or arrived or dist_goal_h < 2.0:
+                print(
+                    f"[t={sim_t:5.2f}s] state={state:9s} arrived={arrived} "
+                    f"pos=({n:6.2f}, {e:5.2f}, {h:4.2f}) vel=({vn:5.2f}, {ve:5.2f}, {vu:5.2f}) "
+                    f"|v|={spd_3d:4.2f} d_goal={dist_goal_h:5.2f} sep={c_d3 if c_d3 else -1:5.2f}",
+                    flush=True,
+                )
+
+            # 1. If already arrived, keep advancing lockstep horizon for A1!
+            if arrived:
+                rec["cmd"] = "step_only_post_arrival"
+                logf.write(json.dumps(rec) + "\n")
+                logf.flush()
+                run_json(["ht-role", "step", "--seconds", f"{DT:.2f}"], timeout=120.0)
+                continue
+
+            # 2. Immediate takeoff at step 0 if landed near start pad
+            if state == "landed" and n > 0.0:
+                rec["cmd"] = "takeoff_init"
+                logf.write(json.dumps(rec) + "\n")
+                logf.flush()
+                run_json(
+                    ["ht-role", "fly", "B1", "takeoff", "--step-seconds", f"{DT:.2f}"],
+                    timeout=120.0,
+                )
+                continue
+
+            # 3. Compute 3D Reference Trajectory (Northbound -> Southbound: +23 -> -23)
+            if n > 16.5:
+                # Phase 1: Departure climb & shift into West lane (-1.20 m, 3.25 m)
+                e_ref, de_dn = smooth_interp(n, 23.0, 16.5, 0.0, LANE_E)
+                h_ref, dh_dn = smooth_interp(n, 23.0, 16.5, 1.30, CRUISE_H)
+                # Ramp southward speed smoothly right from t=0.2s
+                vn_ref = -min(4.85, 2.40 + 1.35 * sim_t)
+            elif n >= -15.8:
+                # Phase 2: Deconflicted Corridor Cruise (hold -1.20 m, 3.25 m)
+                e_ref, de_dn = LANE_E + c_ebias, 0.0
+                h_ref, dh_dn = CRUISE_H + c_hbias, 0.0
+                vn_ref = -4.85
+            else:
+                # Phase 3 & 4: Post-pass-by re-centering & descent toward (-23.0, 0.0)
+                # Slight -0.08 m upwind bias until very low, so touchdown lands dead-center
+                e_ref, de_dn = smooth_interp(n, -15.8, -22.2, LANE_E, -0.08)
+                if dist_goal_h > 0.85:
+                    h_ref, dh_dn = smooth_interp(n, -15.8, -22.8, CRUISE_H, 0.90)
+                else:
+                    # Over the goal pad: controlled descent
+                    h_ref, dh_dn = 0.40, 0.0
+
+                # Smooth proportional deceleration onto GOAL_N = -23.0
+                err_n = GOAL_N - n
+                if abs(err_n) > 1.2:
+                    vn_ref = max(-4.85, min(1.5, 0.85 * err_n))
+                else:
+                    vn_ref = max(-1.4, min(1.4, 1.15 * err_n))
+
+            # Check terminal landing trigger: well inside 1.8 m goal radius and low & slow
+            if (
+                dist_goal_h < 0.72
+                and h <= 0.52
+                and math.hypot(vn, ve) < 0.75
+                and abs(vu) < 0.85
+            ) or (sim_t > 29.5 and dist_goal_h < 1.45 and h <= 1.2):
+                land_mode_steps += 1
+                rec["cmd"] = "land"
+                logf.write(json.dumps(rec) + "\n")
+                logf.flush()
+                run_json(
+                    ["ht-role", "fly", "B1", "land", "--step-seconds", f"{DT:.2f}"],
+                    timeout=120.0,
+                )
+                continue
+
+            # Feedforward lateral & vertical velocities along spatial path
+            ve_ff = de_dn * vn
+            vu_ff = dh_dn * vn
+
+            # Update anti-windup integrals (active once airborne)
+            err_e = e_ref - e
+            err_h = h_ref - h
+            if h > 0.45:
+                int_e = max(-2.4, min(2.4, int_e + 0.55 * err_e * DT))
+                int_h = max(-1.2, min(1.2, int_h + 0.30 * err_h * DT))
+                if dist_goal_h < 2.5:
+                    int_n = max(-1.2, min(1.2, int_n + 0.40 * (GOAL_N - n) * DT))
+
+            # Closed-loop velocity commands
+            ve_cmd = ve_ff + 1.35 * err_e - 0.12 * (ve - ve_ff) + int_e + rep_ve
+            ve_cmd = max(-2.6, min(2.6, ve_cmd))
+
+            if dist_goal_h <= 0.85 and n < -21.5:
+                # Controlled soft sink rate over goal pad
+                vu_cmd = max(-0.48, min(0.60, 1.10 * (0.38 - h) + 0.25 * int_h))
+                vn_cmd = max(-1.2, min(1.2, 1.25 * (GOAL_N - n) - 0.15 * vn + int_n))
+            else:
+                vu_cmd = vu_ff + 1.35 * err_h - 0.12 * (vu - vu_ff) + int_h
+                vu_cmd = max(-1.35, min(1.90, vu_cmd))
+                if n < -16.0:
+                    vn_cmd = vn_ref + int_n
+                else:
+                    # Compensate +0.35 m/s Northward headwind during cruise
+                    vn_cmd = vn_ref - 0.20
+
+            # Enforce strict 3D speed ceiling (< 5.35 m/s << 6.5 m/s limit)
+            cmd_norm = math.sqrt(vn_cmd * vn_cmd + ve_cmd * ve_cmd + vu_cmd * vu_cmd)
+            if cmd_norm > MAX_SPEED_CMD:
+                scale = MAX_SPEED_CMD / cmd_norm
+                vn_cmd *= scale
+                ve_cmd *= scale
+                vu_cmd *= scale
+
+            # Extra safety check if actual 3D speed approaches 5.7 m/s
+            if spd_3d > 5.65:
+                vn_cmd *= 0.85
+
+            rec["e_ref"] = round(e_ref, 3)
+            rec["h_ref"] = round(h_ref, 3)
+            rec["cmd_vel"] = [round(vn_cmd, 3), round(ve_cmd, 3), round(vu_cmd, 3)]
+            rec["int_e"] = round(int_e, 3)
+            logf.write(json.dumps(rec) + "\n")
+            logf.flush()
+
+            run_json(
+                [
+                    "ht-role",
+                    "fly",
+                    "B1",
+                    "velocity",
+                    "--north",
+                    f"{vn_cmd:.3f}",
+                    "--east",
+                    f"{ve_cmd:.3f}",
+                    "--up",
+                    f"{vu_cmd:.3f}",
+                    "--seconds",
+                    "0.80",
+                    "--step-seconds",
+                    f"{DT:.2f}",
+                ],
+                timeout=120.0,
+            )
+
+    print(
+        f"Summary: min_3d_sep={min_sep_observed:.2f}m, min_wall_clr={min_wall_clearance:.2f}m, "
+        f"max_3d_spd={max_speed_observed:.2f}m/s",
+        flush=True,
+    )
+
+
+if __name__ == "__main__":
+    main()

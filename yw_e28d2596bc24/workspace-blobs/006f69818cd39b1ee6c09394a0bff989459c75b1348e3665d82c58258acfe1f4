@@ -1,0 +1,140 @@
+#!/usr/bin/env python3
+"""3D narrow frame gate & pinch opening detector from multi-angle stereo depth scans."""
+
+from typing import Dict, Tuple
+import numpy as np
+
+
+def detect_gate_via_raycasting(
+    drone_pos: Tuple[float, float, float],
+    X: np.ndarray,
+    Y: np.ndarray,
+    Z: np.ndarray,
+    wall_x: float,
+    wall_half_thick: float = 1.1,
+    y_range: Tuple[float, float] = (-8.2, 8.2),
+    z_range: Tuple[float, float] = (0.2, 9.2),
+    bin_size: float = 0.20,
+) -> Dict:
+    """Projects every 3D point ray from drone_pos onto the plane X = wall_x."""
+    dN0, dE0, dH0 = drone_pos
+    H_cg0 = dH0 + 0.09
+
+    dx = X - dN0
+    valid_fwd = dx > 1.0
+    X_f, Y_f, Z_f, dx_f = X[valid_fwd], Y[valid_fwd], Z[valid_fwd], dx[valid_fwd]
+
+    t_plane = (wall_x - dN0) / dx_f
+    valid_t = t_plane > 0.2
+    X_f, Y_f, Z_f, t_p = X_f[valid_t], Y_f[valid_t], Z_f[valid_t], t_plane[valid_t]
+
+    Y_plane = dE0 + t_p * (Y_f - dE0)
+    Z_plane = H_cg0 + t_p * (Z_f - H_cg0)
+
+    is_hit = np.abs(X_f - wall_x) <= wall_half_thick
+    is_through = X_f > (wall_x + wall_half_thick + 0.6)
+
+    y_bins = np.arange(y_range[0], y_range[1] + 1e-6, bin_size)
+    z_bins = np.arange(z_range[0], z_range[1] + 1e-6, bin_size)
+
+    hit_grid, _, _ = np.histogram2d(Z_plane[is_hit], Y_plane[is_hit], bins=[z_bins, y_bins])
+    thru_grid, _, _ = np.histogram2d(Z_plane[is_through], Y_plane[is_through], bins=[z_bins, y_bins])
+
+    open_mask = (thru_grid >= 10) & (thru_grid > 2.0 * hit_grid)
+    nz_z, nz_y = np.where(open_mask)
+
+    if len(nz_y) == 0:
+        return {
+            "found": False,
+            "wall_x": wall_x,
+            "y_bins": y_bins,
+            "z_bins": z_bins,
+            "hit_grid": hit_grid,
+            "thru_grid": thru_grid,
+            "open_mask": open_mask,
+        }
+
+    col_open_counts = open_mask.sum(axis=0)
+    row_open_counts = open_mask.sum(axis=1)
+    valid_cols = np.where(col_open_counts >= max(2, int(0.35 * col_open_counts.max())))[0]
+    valid_rows = np.where(row_open_counts >= max(2, int(0.35 * row_open_counts.max())))[0]
+
+    e_min = float(y_bins[valid_cols.min()])
+    e_max = float(y_bins[valid_cols.max() + 1])
+    z_min = float(z_bins[valid_rows.min()])
+    z_max = float(z_bins[valid_rows.max() + 1])
+
+    return {
+        "found": True,
+        "wall_x": wall_x,
+        "e_min": e_min,
+        "e_max": e_max,
+        "e_center": 0.5 * (e_min + e_max),
+        "e_width": e_max - e_min,
+        "z_min": z_min,
+        "z_max": z_max,
+        "z_center": 0.5 * (z_min + z_max),
+        "z_height": z_max - z_min,
+        "y_bins": y_bins,
+        "z_bins": z_bins,
+        "hit_grid": hit_grid,
+        "thru_grid": thru_grid,
+        "open_mask": open_mask,
+    }
+
+
+def detect_headon_frame_inner_box(
+    dN: np.ndarray,
+    dE: np.ndarray,
+    dU: np.ndarray,
+    expected_dist_range: Tuple[float, float] = (2.5, 7.5),
+) -> Dict:
+    """Detects the 4 inner edges (left/right pillars, bottom sill, top lintel) of a head-on 3D gate frame."""
+    m_near = (
+        (dN >= expected_dist_range[0])
+        & (dN <= expected_dist_range[1])
+        & (np.abs(dE) < 2.3)
+        & (np.abs(dU) < 2.3)
+    )
+    if m_near.sum() < 500:
+        return {"found": False, "reason": "too_few_near_points"}
+
+    dN_frame = float(np.percentile(dN[m_near], 20))
+    m_frame = np.abs(dN - dN_frame) <= 0.65
+    if m_frame.sum() < 400:
+        return {"found": False, "reason": "too_few_frame_points", "dN_frame": dN_frame}
+
+    tp = dN_frame / dN[m_frame]
+    Ef = dE[m_frame] * tp
+    Uf = dU[m_frame] * tp
+
+    m_left = (Ef > -2.3) & (Ef < -0.25) & (np.abs(Uf) < 0.65)
+    m_right = (Ef > 0.25) & (Ef < 2.3) & (np.abs(Uf) < 0.65)
+    m_bot = (Uf > -2.3) & (Uf < -0.25) & (np.abs(Ef) < 0.65)
+    m_top = (Uf > 0.25) & (Uf < 2.3) & (np.abs(Ef) < 0.65)
+
+    if min(m_left.sum(), m_right.sum(), m_bot.sum(), m_top.sum()) < 50:
+        return {
+            "found": False,
+            "reason": "missing_bar",
+            "counts": (int(m_left.sum()), int(m_right.sum()), int(m_bot.sum()), int(m_top.sum())),
+            "dN_frame": dN_frame,
+        }
+
+    e_L = float(np.percentile(Ef[m_left], 90))
+    e_R = float(np.percentile(Ef[m_right], 10))
+    u_B = float(np.percentile(Uf[m_bot], 90))
+    u_T = float(np.percentile(Uf[m_top], 10))
+
+    return {
+        "found": True,
+        "dN_frame": dN_frame,
+        "e_min": e_L,
+        "e_max": e_R,
+        "e_width": e_R - e_L,
+        "e_center": 0.5 * (e_L + e_R),
+        "u_min": u_B,
+        "u_max": u_T,
+        "u_height": u_T - u_B,
+        "u_center": 0.5 * (u_B + u_T),
+    }

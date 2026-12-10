@@ -1,0 +1,29 @@
+"""
+Navigator for Pilot-A (Aircraft A1).
+Coordinates flight from South pad [-25.0, 0.0] through canyon corridor to North goal [25.0, 0.0].
+Follows Tower directives: holds in West Avoidance Bay at 6.0m altitude layer until released.
+"""
+import json
+import math
+import subprocess
+import time
+
+def run_role(cmd):
+    res = subprocess.run(["ht-role"] + cmd, capture_output=True, text=True)
+    try:
+        return json.loads(res.stdout)
+    except Exception:
+        return {"raw": res.stdout, "err": res.stderr}
+
+def get_aircraft():
+    data = run_role(["aircraft"])
+    if "aircraft" in data and len(data["aircraft"]) > 0:
+        return data["aircraft"][0]
+    return None
+
+def main():
+    ac = get_aircraft()
+    print("A1 status:", ac)
+
+if __name__ == "__main__":
+    main()

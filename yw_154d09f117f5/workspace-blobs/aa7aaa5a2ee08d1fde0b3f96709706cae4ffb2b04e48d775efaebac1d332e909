@@ -1,0 +1,56 @@
+import subprocess
+import json
+import time
+import sys
+
+def run_cmd(cmd):
+    p = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    if p.returncode != 0:
+        print(f"Command failed: {cmd}\nstderr: {p.stderr}")
+    return p.stdout
+
+def get_aircraft():
+    out = run_cmd(["ht-role", "aircraft"])
+    return json.loads(out)
+
+def step(seconds=1.0):
+    out = run_cmd(["ht-role", "step", "--seconds", str(seconds)])
+    try:
+        return json.loads(out)
+    except Exception as e:
+        print(f"Error parsing step output: {out}")
+        return {}
+
+def fly(name, action, *args):
+    cmd = ["ht-role", "fly", name, action] + list(args)
+    out = run_cmd(cmd)
+    return json.loads(out)
+
+# Main control loop
+landed = False
+land_commanded = False
+
+for i in range(30):
+    status = get_aircraft()
+    a1 = status["aircraft"][0]
+    sim_time = status.get("sim_time", 0.0)
+    print(f"[{sim_time:.1f}s] A1: pos=({a1['north']:.2f}, {a1['east']:.2f}, {a1['height']:.2f}), vel=({a1['velocity_north']:.2f}, {a1['velocity_east']:.2f}, {a1['velocity_up']:.2f}), dist_to_goal={a1['distance_to_goal']:.2f}, state={a1['state']}, arrived={a1['arrived']}")
+    
+    if a1['arrived']:
+        print("A1 arrived at goal!")
+        break
+        
+    if not land_commanded and a1['north'] >= 18.0 and a1['distance_to_goal'] <= 2.0:
+        print(f"Near goal! Commanding land at sim_time={sim_time}")
+        fly("A1", "land")
+        land_commanded = True
+        
+    step_res = step(0.5)
+    if "waiting_for" in step_res and len(step_res["waiting_for"]) > 0:
+        print(f"Step waiting for: {step_res['waiting_for']}")
+    
+    if status.get("verdict") is not None:
+        print(f"Verdict reached: {status.get('verdict')}")
+        break
+
+print("Flight loop completed.")

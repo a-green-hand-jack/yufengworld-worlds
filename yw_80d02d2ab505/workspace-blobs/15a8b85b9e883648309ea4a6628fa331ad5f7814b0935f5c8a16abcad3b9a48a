@@ -1,0 +1,45 @@
+"""Closed-loop deck chase for A1 in lockstep: track the live goal with
+velocity feedforward (fitted deck velocity) + P feedback, descend once
+aligned, and send `land` when low, aligned and in a slow lateral window."""
+import numpy as np
+from lib import state, fly, step
+
+DT = 0.2; VMAX = 7.5; KP = 1.2; LEAD = 0.4
+hist = []
+phase = 'approach'
+while True:
+    r, d = state()
+    if r['verdict'] or r['phase'] != 'flying' or r['arr']:
+        print('END', r, d.get('verdict')); break
+    hist.append((r['t'], r['gn'], r['ge']))
+    H = np.array([x for x in hist if x[0] >= r['t'] - 1.6])
+    if len(H) >= 4:
+        tt = H[:, 0] - r['t']
+        cn = np.polyfit(tt, H[:, 1], 1); ce = np.polyfit(tt, H[:, 2], 2)
+        vdn, vde = cn[0], ce[1]; ade = 2 * ce[0]
+    else:
+        vdn = vde = ade = 0.0
+    pn = r['gn'] + vdn * LEAD; pe = r['ge'] + vde * LEAD + 0.5 * ade * LEAD**2
+    en, ee = pn - r['n'], pe - r['e']
+    err = np.hypot(r['gn'] - r['n'], r['ge'] - r['e'])
+    vn, ve = vdn + KP * en, vde + KP * ee
+    s = np.hypot(vn, ve)
+    if s > VMAX: vn, ve = vn * VMAX / s, ve * VMAX / s
+    relv = np.hypot(r['vn'] - vdn, r['ve'] - vde)
+    if phase == 'approach':
+        up = np.clip(0.8 * (4.0 - r['h']), -1.5, 1.5)
+        if err < 1.0 and relv < 1.0: phase = 'descend'
+    elif phase == 'descend':
+        up = -0.8 if r['agl'] > 1.5 else -0.5
+        if err > 1.8: up = 0.3
+        if r['agl'] < 0.7 and err < 0.8 and abs(vde) < 1.2:
+            phase = 'land'
+    print(f"{r['t']:5.1f} {phase:8s} pos=({r['n']:.2f},{r['e']:.2f},{r['h']:.2f} agl {r['agl']:.2f}) "
+          f"deck=({r['gn']:.2f},{r['ge']:.2f}) vd=({vdn:.2f},{vde:.2f}) err={err:.2f} relv={relv:.2f} vu={r['vu']:.2f}", flush=True)
+    if phase == 'land':
+        print(fly('land', '--step-seconds', DT)); phase = 'landing'
+        continue
+    if phase == 'landing':
+        step(DT); continue
+    fly('velocity', '--north', round(vn, 3), '--east', round(ve, 3), '--up', round(up, 3),
+        '--seconds', 1.0, '--step-seconds', DT)

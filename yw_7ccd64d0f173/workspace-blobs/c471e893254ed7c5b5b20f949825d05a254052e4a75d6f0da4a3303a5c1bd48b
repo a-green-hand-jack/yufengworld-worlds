@@ -1,0 +1,73 @@
+"""Closed-loop chase and landing of A1 on the moving pontoon (lockstep clock)."""
+import json
+import subprocess
+import sys
+
+import numpy as np
+
+NAME = "A1"
+DT = 0.2
+VMAX = 4.0          # speed limit is 4.5 m/s; margin for noise and gusts
+CRUISE_H = 3.0
+LOG = open(sys.argv[1] if len(sys.argv) > 1 else "/tmp/flight_log.jsonl", "a")
+
+
+def sh(*args):
+    return json.loads(subprocess.run(["ht-role", *args], capture_output=True, text=True, check=True).stdout)
+
+
+def state():
+    s = sh("aircraft")
+    return s, s["aircraft"][0]
+
+
+goal_hist = []
+while True:
+    s, a = state()
+    if s.get("verdict") or a["arrived"] or s["phase"] != "flying":
+        print(json.dumps({"end": s.get("verdict"), "phase": s["phase"], "a": a}))
+        break
+    t = s["sim_time"]
+    pos = np.array([a["north"], a["east"]])
+    vel = np.array([a["velocity_north"], a["velocity_east"]])
+    g = np.array(a["goal"], dtype=float)
+    goal_hist.append((t, g))
+    goal_hist = [h for h in goal_hist if t - h[0] <= 3.0]
+    if len(goal_hist) >= 3 and goal_hist[-1][0] > goal_hist[0][0]:
+        ts = np.array([h[0] for h in goal_hist])
+        gs = np.array([h[1] for h in goal_hist])
+        gv = np.array([np.polyfit(ts, gs[:, i], 1)[0] for i in range(2)])
+    else:
+        gv = np.zeros(2)
+    err = g - pos
+    dist = float(np.linalg.norm(err))
+    # lead: aim where the pontoon will be when we close, bounded
+    t_close = min(dist / VMAX, 4.0)
+    aim = g + gv * t_close
+    e2 = aim - pos
+    cmd = gv + 1.2 * e2
+    sp = np.linalg.norm(cmd)
+    if sp > VMAX:
+        cmd *= VMAX / sp
+    agl = a["agl_m"] if a["agl_m"] is not None else a["height"]
+    h = a["height"]
+    if dist > 4.0:
+        up = float(np.clip(1.5 * (CRUISE_H - h), -1.5, 2.0))
+    elif dist > 1.2:
+        up = float(np.clip(1.5 * (max(1.5, CRUISE_H * dist / 4.0) - agl), -1.0, 1.5))
+    else:
+        up = -1.0 if agl > 1.0 else -0.5
+    rec = dict(t=t, pos=pos.tolist(), vel=vel.tolist(), h=h, agl=agl, goal=g.tolist(), gv=gv.tolist(),
+               dist=dist, cmd=cmd.tolist(), up=up, state=a["state"])
+    LOG.write(json.dumps(rec) + "\n"); LOG.flush()
+    print(f"t={t:5.1f} pos=({pos[0]:5.1f},{pos[1]:5.1f}) h={h:4.1f} agl={agl:4.2f} goal=({g[0]:5.1f},{g[1]:5.1f}) "
+          f"gv=({gv[0]:4.2f},{gv[1]:4.2f}) d={dist:4.1f} cmd=({cmd[0]:4.1f},{cmd[1]:4.1f},{up:4.1f}) {a['state']}", flush=True)
+    if agl < 0.3 and dist < 1.5 and t > 3.0:
+        r = sh("fly", NAME, "land", "--step-seconds", str(DT))
+        if r.get("events"):
+            print("events:", r["events"], flush=True)
+        continue
+    r = sh("fly", NAME, "velocity", "--north", f"{cmd[0]:.3f}", "--east", f"{cmd[1]:.3f}", "--up", f"{up:.3f}",
+           "--seconds", "1.0", "--step-seconds", str(DT))
+    if r.get("events"):
+        print("events:", r["events"], flush=True)

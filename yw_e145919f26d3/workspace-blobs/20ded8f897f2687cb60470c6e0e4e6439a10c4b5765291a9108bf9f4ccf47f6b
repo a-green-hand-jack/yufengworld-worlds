@@ -1,0 +1,54 @@
+import json, math, sys
+sys.path.insert(0, "/hutian/repo/flight")
+from geom import run, state, step, fly, clear, OBST
+
+WP = [(4.0, 1.0), (5.5, 4.0), (8.0, 4.0), (10.5, 3.5), (12.5, -0.5), (15.0, -3.5),
+      (16.0, -4.0), (18.5, -4.0), (20.5, -1.0), (22.5, 3.0), (24.0, 4.0), (26.5, 4.0),
+      (28.5, 1.0), (31.0, -3.5), (32.0, -4.0), (34.5, -4.0), (37.0, -1.0), (39.0, 0.0),
+      (40.0, 0.0)]
+H = 3.0
+SPEED = 2.8
+
+a, d = state()
+print("start", round(a["north"], 2), round(a["east"], 2), round(a["height"], 2), "t=", d["sim_time"])
+
+# polyline min clearance
+pts = [(a["north"], a["east"])] + WP
+mn = min(clear(n, e) for (n0, e0), (n1, e1) in zip(pts, pts[1:])
+         for i in range(21) for n, e in [(n0 + (n1 - n0) * i / 20, e0 + (e1 - e0) * i / 20)])
+print("planned min clearance %.2f m" % mn)
+if mn < 0.8:
+    raise SystemExit("path too tight")
+
+args = ["path"]
+for n, e in WP:
+    args += ["--point", n, e, H]
+args += ["--speed", SPEED]
+print("send", fly(*args))
+
+log = []
+abort = False
+last_t = d["sim_time"]
+while True:
+    r = step(0.5)
+    a, d = state()
+    c = clear(a["north"], a["east"])
+    rec = dict(t=round(d["sim_time"], 3), n=round(a["north"], 3), e=round(a["east"], 3),
+               h=round(a["height"], 3), vn=round(a["velocity_north"], 3),
+               ve=round(a["velocity_east"], 3), cl=round(c, 3),
+               roll=round(a["roll_deg"], 2), pitch=round(a["pitch_deg"], 2),
+               cmd=(a["command"] or {}).get("status"), state=a["state"],
+               contacts=len(a["contacts"] or []))
+    log.append(rec)
+    print(rec["t"], rec["n"], rec["e"], rec["h"], "v", rec["vn"], rec["ve"], "cl", rec["cl"], rec["cmd"], rec["contacts"])
+    if c < 0.8:
+        print("!! clearance low, hover"); print(fly("hover")); abort = True; break
+    if a["state"] == "crashed" or d.get("verdict"):
+        print("!! crashed/verdict", d.get("verdict")); abort = True; break
+    if rec["cmd"] == "done" and rec["t"] > last_t + 1.0:
+        break
+    if rec["t"] > 100:
+        print("time budget"); break
+
+json.dump(log, open("/hutian/repo/flight/track.json", "w"), indent=0)
+print("segments done, t=", rec["t"], "pos", rec["n"], rec["e"], "abort", abort)

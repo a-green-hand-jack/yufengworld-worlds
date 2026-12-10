@@ -1,0 +1,11 @@
+# A1 flight plan and recording scope
+
+Objective: pilot-a issue #1. Commitment: issue #2.
+
+The privileged flight configuration is saved in `configuration.json`. It reports no sensor noise, gust amplitude [0,0,0], mass scale 1, motor time constant 0.02 s, wind [-1.4,2.8,0] m/s, a 100 Hz onboard controller and 1000 Hz physics. The actual configuration takes precedence over the generic brief's disturbance description.
+
+Each gate has entry/exit points 3 m along its normal, at its exact center height. Fly at 2.5 m/s between gates, 2 m/s across each aperture. Switch to the next target within 0.4 m. Onboard position feedback remains active continuously; outer guidance reads feedback every 0.25 simulation seconds. No simulation time advances while planning or while the resource job is stopped. All aircraft and coordination are owned by the sole pilot-a role.
+
+The first commands were observed interactively: takeoff at t=0 to height 2.8 m; at t=1 state [-0.1,0.1,1.7], velocity [0,0.1,1.2] m/s; then goto G1 entry. At t=4 state [6,-1,2.8], velocity [2.3,-0.5,0] m/s, no contacts. `control.jsonl` begins at t=4; no earlier detailed telemetry is claimed.
+
+Environment events and verdict, not this plan or rounded telemetry alone, determine successful gate passage and flight outcome.

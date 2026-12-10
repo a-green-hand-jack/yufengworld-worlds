@@ -1,0 +1,11 @@
+import subprocess,json
+from pathlib import Path
+r=subprocess.run(['ht-role','step','--seconds','8'],capture_output=True,text=True)
+Path('flight/final-step.json').write_text(r.stdout)
+s=subprocess.run(['ht-role','aircraft'],capture_output=True,text=True)
+Path('flight/final-aircraft.json').write_text(s.stdout)
+with open('FLIGHT_SUMMARY.md','a') as f:
+ f.write('\n### 最终推进后收到的环境记录\n\n以下为环境返回原文，区别于上述飞行中观测。\n\n```json\n'+r.stdout.strip()+'\n```\n\n```json\n'+s.stdout.strip()+'\n```\n')
+for cmd in [['git','add','FLIGHT_SUMMARY.md','flight'],['git','commit','-m','Record A1 landing observation and environment verdict'],['git','push','origin','main']]:
+ p=subprocess.run(cmd,capture_output=True,text=True);print(p.stdout,p.stderr,flush=True)
+print(r.stdout,s.stdout,flush=True)

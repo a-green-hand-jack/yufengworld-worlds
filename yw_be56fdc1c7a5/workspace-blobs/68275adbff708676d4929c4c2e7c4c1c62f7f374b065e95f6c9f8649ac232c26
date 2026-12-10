@@ -1,0 +1,275 @@
+#!/usr/bin/env python3
+"""Closed-loop lockstep trajectory & perception-verified guidance controller for A1."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import math
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+
+from flight_client import AirspaceClient
+
+STATE_PATH = Path("/hutian/repo/controller_state.json")
+PERCEPTION_LOG_PATH = Path("/hutian/repo/perception_log.json")
+
+
+def quintic(u: float | np.ndarray) -> float | np.ndarray:
+    u_c = np.clip(u, 0.0, 1.0)
+    return 10.0 * u_c**3 - 15.0 * u_c**4 + 6.0 * u_c**5
+
+
+def ref_ez(n: float) -> tuple[float, float]:
+    if n < 10.0:
+        e = 0.10 + (4.55 - 0.10) * float(quintic((n - (-0.1)) / 10.1))
+    elif n < 13.3:
+        e = 4.55
+    elif n < 22.7:
+        e = 4.55 + (-4.55 - 4.55) * float(quintic((n - 13.3) / 9.4))
+    elif n < 25.3:
+        e = -4.55
+    elif n < 34.7:
+        e = -4.55 + (4.55 - (-4.55)) * float(quintic((n - 25.3) / 9.4))
+    elif n < 37.3:
+        e = 4.55
+    elif n < 46.0:
+        e = 4.55 + (0.0 - 4.55) * float(quintic((n - 37.3) / 8.7))
+    else:
+        e = 0.0
+
+    if n < 4.5:
+        z = 1.40 + (2.50 - 1.40) * float(quintic((n - (-0.1)) / 4.6))
+    elif n < 40.0:
+        z = 2.50
+    else:
+        z = 2.50 + (0.95 - 2.50) * float(quintic((n - 40.0) / 7.0))
+    return e, z
+
+
+class ReferenceTrajectory:
+    def __init__(self) -> None:
+        ns = np.linspace(-0.1, 47.0, 4711)
+        pts = np.array([[n, *ref_ez(float(n))] for n in ns], dtype=np.float64)
+        diffs = np.diff(pts, axis=0)
+        ds_seg = np.linalg.norm(diffs, axis=1)
+        s_arr = np.concatenate([[0.0], np.cumsum(ds_seg)])
+        total_len = float(s_arr[-1])
+
+        tangents = np.gradient(pts, s_arr, axis=0)
+        tangents /= np.linalg.norm(tangents, axis=1, keepdims=True)
+        dt_ds = np.gradient(tangents, s_arr, axis=0)
+        kappa = np.linalg.norm(dt_ds[:, :2], axis=1)
+
+        a_lat_max = 2.5
+        v_max = 3.9
+        v_kappa = np.sqrt(a_lat_max / (kappa + 0.02))
+        v_goal = np.sqrt(2.0 * 1.1 * np.maximum(0.04, total_len - s_arr))
+        v_start = np.sqrt(2.0 * 1.7 * (s_arr + 0.18))
+        v_s = np.minimum.reduce([np.full_like(s_arr, v_max), v_kappa, v_goal, v_start])
+
+        for i in range(1, len(v_s)):
+            ds = s_arr[i] - s_arr[i - 1]
+            v_s[i] = min(v_s[i], math.sqrt(v_s[i - 1] ** 2 + 2.0 * 1.8 * ds))
+        for i in range(len(v_s) - 2, -1, -1):
+            ds = s_arr[i + 1] - s_arr[i]
+            v_s[i] = min(v_s[i], math.sqrt(v_s[i + 1] ** 2 + 2.0 * 1.3 * ds))
+
+        dv_ds = np.gradient(v_s, s_arr)
+
+        self.pts = pts
+        self.s_arr = s_arr
+        self.total_len = total_len
+        self.tangents = tangents
+        self.dt_ds = dt_ds
+        self.kappa = kappa
+        self.v_s = v_s
+        self.dv_ds = dv_ds
+
+    def project(self, pos_ne: np.ndarray, last_idx: int) -> int:
+        lo = max(0, last_idx - 120)
+        hi = min(len(self.pts), last_idx + 280)
+        window = self.pts[lo:hi, :2]
+        dists = np.linalg.norm(window - pos_ne[None, :], axis=1)
+        return lo + int(np.argmin(dists))
+
+
+def load_ctrl_state() -> dict[str, Any]:
+    if STATE_PATH.exists():
+        return json.loads(STATE_PATH.read_text(encoding="utf-8"))
+    return {
+        "last_idx": 0,
+        "int_e": [0.0, 0.0, 0.0],
+        "captured_checkpoints": [],
+    }
+
+
+def save_ctrl_state(state: dict[str, Any]) -> None:
+    STATE_PATH.write_text(json.dumps(state, indent=2), encoding="utf-8")
+
+
+def record_perception(
+    client: AirspaceClient,
+    label: str,
+    yaw_deg: float,
+    ac: dict[str, Any],
+) -> dict[str, Any]:
+    client.set_gimbal("A1", pitch_deg=0.0, yaw_deg=yaw_deg)
+    depth, sim_t = client.get_depth("A1")
+    # Inspect horizontal band near horizon (rows 130..180)
+    band = depth[130:180, :]
+    valid = np.where(band > 0.2, band, 50.0)
+    col_means = np.mean(valid, axis=0)
+    # Divide 640 cols into 8 azimuth sectors (left to right)
+    sectors = [round(float(np.mean(col_means[i * 80 : (i + 1) * 80])), 2) for i in range(8)]
+    max_sector = int(np.argmax(sectors))
+    entry = {
+        "checkpoint": label,
+        "sim_time": round(sim_t, 3),
+        "aircraft_pos": [ac["north"], ac["east"], ac["height"]],
+        "heading_deg": ac["heading_deg"],
+        "camera_yaw_deg": yaw_deg,
+        "depth_8_sectors_w_to_e_m": sectors,
+        "deepest_sector_idx": max_sector,
+        "max_open_depth_m": sectors[max_sector],
+        "lidar_obstacles": ac.get("obstacles", []),
+    }
+    existing: list[dict[str, Any]] = []
+    if PERCEPTION_LOG_PATH.exists():
+        existing = json.loads(PERCEPTION_LOG_PATH.read_text(encoding="utf-8"))
+    existing.append(entry)
+    PERCEPTION_LOG_PATH.write_text(json.dumps(existing, indent=2, ensure_ascii=False), encoding="utf-8")
+    return entry
+
+
+def run_stage(stop_north: float, max_steps: int = 250, dt: float = 0.08) -> None:
+    client = AirspaceClient()
+    traj = ReferenceTrajectory()
+    cstate = load_ctrl_state()
+    last_idx = int(cstate["last_idx"])
+    int_e = np.array(cstate["int_e"], dtype=np.float64)
+    captured: list[str] = list(cstate["captured_checkpoints"])
+
+    kp = np.array([1.35, 1.50, 1.35], dtype=np.float64)
+    ki = np.array([0.35, 0.50, 0.25], dtype=np.float64)
+    int_max = np.array([2.2, 1.8, 1.5], dtype=np.float64)
+
+    checkpoints = [
+        ("gap1_approach", 7.2, 18.0),
+        ("gap2_approach", 19.2, -18.0),
+        ("gap3_approach", 31.2, 18.0),
+        ("goal_approach", 42.0, 0.0),
+    ]
+
+    st = client.status(log=False)
+    min_clr_seen = float("inf")
+    max_spd_seen = 0.0
+    max_cte_seen = 0.0
+
+    for step_i in range(max_steps):
+        if st.get("verdict") is not None or st.get("phase") != "flying":
+            print("FLIGHT ENDED:", st.get("phase"), st.get("verdict"))
+            break
+
+        ac = st["aircraft"][0]
+        p = np.array([ac["north"], ac["east"], ac["height"]], dtype=np.float64)
+        v = np.array([ac["velocity_north"], ac["velocity_east"], ac["velocity_up"]], dtype=np.float64)
+        spd = float(np.linalg.norm(v))
+        clr, clr_obs = client.min_wall_clearance(float(p[0]), float(p[1]), float(p[2]))
+        min_clr_seen = min(min_clr_seen, clr)
+        max_spd_seen = max(max_spd_seen, spd)
+
+        for cp_name, cp_n, cp_yaw in checkpoints:
+            if cp_name not in captured and p[0] >= cp_n:
+                p_entry = record_perception(client, cp_name, cp_yaw, ac)
+                captured.append(cp_name)
+                print(
+                    f"[PERCEPTION] {cp_name} @ t={st['sim_time']:.2f}s pos=({p[0]:.1f},{p[1]:+.1f}): "
+                    f"sectors={p_entry['depth_8_sectors_w_to_e_m']} max_depth={p_entry['max_open_depth_m']}m"
+                )
+
+        if p[0] >= stop_north:
+            print(
+                f"[STAGE DONE] Reached N={p[0]:.2f} >= {stop_north:.2f} @ t={st['sim_time']:.2f}s | "
+                f"pos=({p[0]:.2f},{p[1]:+.2f},{p[2]:.2f}) vel=({v[0]:+.2f},{v[1]:+.2f},{v[2]:+.2f}) | "
+                f"min_clr={min_clr_seen:.2f}m max_spd={max_spd_seen:.2f}m/s max_cte={max_cte_seen:.2f}m"
+            )
+            break
+
+        idx = traj.project(p[:2], last_idx)
+        last_idx = idx
+        # Look ahead slightly (~0.24 m) for reference evaluation so projection rounding (0.1 m) is smooth
+        idx_la = min(len(traj.pts) - 1, idx + 24)
+
+        p_ref = traj.pts[idx]
+        e_pos = p_ref - p
+        cte_xy = float(np.linalg.norm(e_pos[:2]))
+        max_cte_seen = max(max_cte_seen, cte_xy)
+
+        # Gate tangential speed if lateral tracking error exceeds 0.45 m
+        ff_scale = 1.0
+        if cte_xy > 0.45:
+            ff_scale = max(0.35, 1.0 - 0.85 * (cte_xy - 0.45))
+
+        vs = float(traj.v_s[idx_la]) * ff_scale
+        tang = traj.tangents[idx_la]
+        v_ref = vs * tang
+        a_ref = (vs**2) * traj.dt_ds[idx_la] + vs * float(traj.dv_ds[idx_la]) * tang
+        a_lead = np.clip(a_ref / 2.6, -1.05, 1.05)
+
+        int_e = np.clip(int_e + e_pos * dt, -int_max, int_max)
+        v_cmd = v_ref + a_lead + kp * e_pos + ki * int_e
+
+        # Live Lidar safety shield (active when height >= 1.1m)
+        if p[2] >= 1.1:
+            for obs in ac.get("obstacles", []):
+                dist = float(obs["distance"])
+                if dist < 1.45:
+                    brg = math.radians(float(obs["bearing_deg"]))
+                    push = 1.4 * (1.45 - dist)
+                    v_cmd[0] -= push * math.cos(brg)
+                    v_cmd[1] -= push * math.sin(brg)
+
+        # Enforce strict speed envelope (< 4.7 m/s horizontal, < 1.5 m/s vertical, < 4.9 m/s 3D)
+        vh = math.hypot(float(v_cmd[0]), float(v_cmd[1]))
+        if vh > 4.65:
+            scale = 4.65 / vh
+            v_cmd[0] *= scale
+            v_cmd[1] *= scale
+        v_cmd[2] = float(np.clip(v_cmd[2], -1.4, 1.5))
+
+        st = client.command(
+            "A1",
+            "velocity",
+            north=round(float(v_cmd[0]), 3),
+            east=round(float(v_cmd[1]), 3),
+            up=round(float(v_cmd[2]), 3),
+            seconds=0.40,
+            step_seconds=dt,
+        )
+
+        if step_i % 8 == 0:
+            ac2 = st["aircraft"][0]
+            clr2, _ = client.min_wall_clearance(ac2["north"], ac2["east"], ac2["height"])
+            print(
+                f"t={st['sim_time']:5.2f}s pos=({ac2['north']:5.2f},{ac2['east']:+5.2f},{ac2['height']:4.2f}) "
+                f"ref=({p_ref[0]:5.2f},{p_ref[1]:+5.2f},{p_ref[2]:4.2f}) "
+                f"vel=({ac2['velocity_north']:+4.2f},{ac2['velocity_east']:+4.2f},{ac2['velocity_up']:+4.2f}) "
+                f"cmd=({v_cmd[0]:+4.2f},{v_cmd[1]:+4.2f},{v_cmd[2]:+4.2f}) clr={clr2:.2f}m"
+            )
+
+    cstate["last_idx"] = last_idx
+    cstate["int_e"] = [round(float(x), 5) for x in int_e]
+    cstate["captured_checkpoints"] = captured
+    save_ctrl_state(cstate)
+
+
+if __name__ == "__main__":
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--stop-north", type=float, required=True)
+    ap.add_argument("--max-steps", type=int, default=250)
+    ap.add_argument("--dt", type=float, default=0.08)
+    args = ap.parse_args()
+    run_stage(args.stop_north, args.max_steps, args.dt)

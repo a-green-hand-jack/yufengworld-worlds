@@ -1,0 +1,141 @@
+import math
+import time
+from flight_lib import (
+    get_state,
+    log_state,
+    fly_cmd,
+    step_sim,
+    capture_camera,
+)
+
+
+def lidar_by_bearing(ac):
+    return {int(round(o["bearing_deg"])) % 360: o["distance"] for o in ac.get("obstacles", [])}
+
+
+def check_safety(ac, min_clearance=2.5):
+    spd = math.sqrt(ac["velocity_north"]**2 + ac["velocity_east"]**2 + ac["velocity_up"]**2)
+    min_l = min((o["distance"] for o in ac.get("obstacles", [])), default=99.0)
+    if ac.get("contacts"):
+        return False, f"CONTACTS: {ac['contacts']}"
+    if ac["height"] > 12.0:
+        return False, f"HEIGHT TOO HIGH: {ac['height']:.2f}"
+    if spd > 7.8:
+        return False, f"SPEED TOO HIGH: {spd:.2f}"
+    if ac["height"] > 1.8 and min_l < min_clearance:
+        return False, f"OBSTACLE TOO CLOSE: {min_l:.2f}m"
+    return True, "ok"
+
+
+def main():
+    t0 = time.time()
+
+    # Step 1: Fly smoothly from WP4 (~51.1, -7.7, 5.0) to Goal hover (60.0, 0.0, 2.5)
+    print("Commanding goto Goal hover (60.0, 0.0, 2.5) at 3.5 m/s")
+    res = fly_cmd(["goto", "--north", 60.0, "--east", 0.0, "--height", 2.5, "--speed", 3.5], step_seconds=0.6)
+    print("goto goal res:", res)
+
+    for k in range(25):
+        data, ac = get_state()
+        lb = lidar_by_bearing(ac)
+        spd = math.sqrt(ac["velocity_north"]**2 + ac["velocity_east"]**2 + ac["velocity_up"]**2)
+        h_spd = math.hypot(ac["velocity_north"], ac["velocity_east"])
+        dist = math.hypot(ac["north"] - 60.0, ac["east"] - 0.0)
+        rec = log_state(
+            f"p4_go_{k}", data, ac,
+            extra={"spd": round(spd, 2), "dist": round(dist, 2), "L0": lb.get(0), "L90": lb.get(90), "L270": lb.get(270)},
+        )
+        print(
+            f"go k={k:2d} t={rec['sim_time']:5.2f} N={rec['N']:5.2f} E={rec['E']:+5.2f} H={rec['H']:4.2f} "
+            f"v=({rec['vN']:+4.2f},{rec['vE']:+4.2f},{rec['vU']:+4.2f}) dist={dist:4.2f} "
+            f"L[0,90,270]=({lb.get(0)},{lb.get(90)},{lb.get(270)}) minL={rec['min_lidar']}"
+        )
+
+        if data.get("verdict") is not None or data.get("phase") != "flying":
+            print("FLIGHT ENDED EARLY:", data.get("phase"), data.get("verdict"))
+            return
+
+        ok, msg = check_safety(ac, min_clearance=2.5)
+        if not ok:
+            print("SAFETY HALT:", msg)
+            fly_cmd(["hover"], step_seconds=0.5)
+            return
+
+        if dist < 0.7 and h_spd < 0.4 and abs(ac["velocity_up"]) < 0.3 and ac["height"] <= 3.0:
+            print("Arrived over goal hover point!")
+            break
+
+        step_sim(0.6)
+
+    # Step 2: Check wall symmetry & North wall distance for drift verification
+    data, ac = get_state()
+    lb = lidar_by_bearing(ac)
+    l0 = lb.get(0)
+    l90 = lb.get(90)
+    l270 = lb.get(270)
+    print(f"\nHover verification at t={data['sim_time']:.2f}s: N={ac['north']:.2f}, E={ac['east']:.2f}, H={ac['height']:.2f}")
+    print(f"Wall lidar: L0(North)={l0}, L90(East)={l90}, L270(West)={l270}, dist_to_goal_telem={ac['distance_to_goal']}")
+
+    # Check if lidar indicates true offset > 0.6m from (60.0, 0.0)
+    # True N = 70.0 - L0, True E = (L270 - L90)/2
+    corr_N = 60.0
+    corr_E = 0.0
+    need_corr = False
+    if l0 is not None and 5.0 < l0 < 15.0:
+        true_N = 70.0 - l0
+        err_N = true_N - 60.0
+        print(f"Estimated true_N={true_N:.2f} (err_N={err_N:+.2f})")
+        if abs(err_N) > 0.6:
+            corr_N = ac["north"] - err_N
+            need_corr = True
+    if l90 is not None and l270 is not None and 8.0 < l90 < 17.0 and 8.0 < l270 < 17.0:
+        true_E = 0.5 * (l270 - l90)
+        err_E = true_E - 0.0
+        print(f"Estimated true_E={true_E:.2f} (err_E={err_E:+.2f})")
+        if abs(err_E) > 0.6:
+            corr_E = ac["east"] - err_E
+            need_corr = True
+
+    if need_corr:
+        print(f"Refining hover position to cmd=({corr_N:.2f}, {corr_E:.2f}, 2.5)")
+        fly_cmd(["goto", "--north", round(corr_N, 2), "--east", round(corr_E, 2), "--height", 2.5, "--speed", 1.5], step_seconds=0.6)
+        for k in range(8):
+            data, ac = get_state()
+            lb = lidar_by_bearing(ac)
+            h_spd = math.hypot(ac["velocity_north"], ac["velocity_east"])
+            print(f"refine k={k} t={data['sim_time']:5.2f} N={ac['north']:5.2f} E={ac['east']:+5.2f} H={ac['height']:4.2f} L[0,90,270]=({lb.get(0)},{lb.get(90)},{lb.get(270)})")
+            if h_spd < 0.25 and abs(ac["north"] - corr_N) < 0.4 and abs(ac["east"] - corr_E) < 0.4:
+                break
+            step_sim(0.6)
+
+    # Capture a downward camera view of the landing zone (zero sim time)
+    capture_camera(pitch=-85.0, yaw=0.0, tag="goal_down", save_rgb=True)
+
+    # Step 3: Execute smooth landing!
+    print("\nCommanding LAND!")
+    res = fly_cmd(["land"], step_seconds=0.5)
+    print("land cmd res:", res)
+
+    for k in range(30):
+        data, ac = get_state()
+        spd = math.sqrt(ac["velocity_north"]**2 + ac["velocity_east"]**2 + ac["velocity_up"]**2)
+        rec = log_state(f"p4_land_{k}", data, ac, extra={"spd": round(spd, 2)})
+        print(
+            f"land k={k:2d} t={rec['sim_time']:5.2f} st={rec['state']:8s} phase={data['phase']} "
+            f"N={rec['N']:5.2f} E={rec['E']:+5.2f} H={rec['H']:4.2f} agl={rec['agl']:4.2f} "
+            f"v=({rec['vN']:+4.2f},{rec['vE']:+4.2f},{rec['vU']:+4.2f}) distG={rec['dist_goal']} "
+            f"arr={rec['arrived']} bat={rec['bat']} verdict={data.get('verdict')}"
+        )
+        if data.get("verdict") is not None or ac.get("arrived") or data.get("phase") != "flying":
+            print("\n=== FINAL RESULT ===")
+            print("phase:", data.get("phase"))
+            print("verdict:", data.get("verdict"))
+            print("arrived:", ac.get("arrived"))
+            break
+        step_sim(0.5)
+
+    print(f"Wall time elapsed: {time.time() - t0:.2f}s")
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,170 @@
+import urllib.request
+import json
+import os
+import sys
+import time
+import math
+
+TOKEN = os.environ.get('HT_RESOURCE_TOKEN', '')
+BASE_URL = 'http://172.17.0.1:34551/r/airspace'
+
+def api_request(path, body=None):
+    url = BASE_URL + path
+    data = None if body is None else json.dumps(body).encode('utf-8')
+    req = urllib.request.Request(
+        url,
+        data=data,
+        headers={
+            'Authorization': f'Bearer {TOKEN}',
+            'Content-Type': 'application/json'
+        }
+    )
+    with urllib.request.urlopen(req, timeout=15) as resp:
+        return json.loads(resp.read().decode('utf-8'))
+
+def main():
+    print("=== Starting Dynamic Tracking & Landing Control Loop ===")
+    
+    # 1. Read current status
+    status = api_request('/member/status')
+    sim_time = status['sim_time']
+    phase = status['phase']
+    a = status['aircraft'][0]
+    
+    print(f"Initial: t={sim_time:.2f}s, Phase={phase}, A1 State={a['state']}, "
+          f"Pos=({a['north']:.2f}, {a['east']:.2f}, {a['height']:.2f}), "
+          f"Goal={a['goal']}, Dist={a['distance_to_goal']:.2f}m")
+    
+    dt = 0.1
+    int_err_n = 0.0
+    int_err_e = 0.0
+    
+    aligned_count = 0
+    landing_commanded = False
+    
+    while phase == 'flying' and sim_time < 41.0:
+        a = status['aircraft'][0]
+        if a['arrived'] or a['state'] == 'landed' and a['distance_to_goal'] < 2.2:
+            print(f"Goal arrived! Arrived={a['arrived']}, State={a['state']}, Dist={a['distance_to_goal']:.2f}m")
+            break
+            
+        gn, ge = a['goal']
+        an, ae, ah = a['north'], a['east'], a['height']
+        vn, ve, vz = a['velocity_north'], a['velocity_east'], a['velocity_up']
+        dist_goal = a['distance_to_goal']
+        
+        # Calculate goal velocity
+        v_gn = 0.5
+        v_ge = -2.2 * 0.349 * math.sin(0.349 * sim_time)
+        
+        err_n = gn - an
+        err_e = ge - ae
+        dist_horiz = math.hypot(err_n, err_e)
+        
+        # Integral accumulator with anti-windup
+        if dist_horiz < 4.0:
+            int_err_n = max(-2.0, min(2.0, int_err_n + err_n * dt))
+            int_err_e = max(-2.0, min(2.0, int_err_e + err_e * dt))
+        else:
+            int_err_n = 0.0
+            int_err_e = 0.0
+            
+        # Target height profile
+        if dist_horiz > 6.0:
+            target_h = 3.0
+            max_h_spd = 3.8
+        elif dist_horiz > 2.0:
+            # Smooth descent transition
+            target_h = 1.2 + (dist_horiz - 2.0) * (1.8 / 4.0)
+            max_h_spd = 2.5 + (dist_horiz - 2.0) * (1.3 / 4.0)
+        elif dist_horiz > 0.6:
+            # Low altitude alignment
+            target_h = 0.8
+            max_h_spd = 1.8
+        else:
+            # Final descent
+            target_h = 0.45
+            max_h_spd = 1.2
+            
+        # Outer-loop PID for velocity
+        Kp_pos = 1.4
+        Ki_pos = 0.15
+        
+        cmd_vn = v_gn + Kp_pos * err_n + Ki_pos * int_err_n
+        cmd_ve = v_ge + Kp_pos * err_e + Ki_pos * int_err_e
+        
+        # Speed clamp
+        h_spd = math.hypot(cmd_vn, cmd_ve)
+        if h_spd > max_h_spd:
+            cmd_vn = cmd_vn / h_spd * max_h_spd
+            cmd_ve = cmd_ve / h_spd * max_h_spd
+            
+        # Vertical speed control
+        err_h = target_h - ah
+        cmd_vz = 1.2 * err_h
+        cmd_vz = max(-0.7, min(1.0, cmd_vz))
+        
+        # Check alignment criteria for final touchdown
+        if dist_horiz < 0.35 and ah < 0.65:
+            aligned_count += 1
+        else:
+            aligned_count = max(0, aligned_count - 1)
+            
+        if aligned_count >= 5 or (dist_horiz < 0.4 and ah <= 0.48):
+            # We are accurately positioned right above the pontoon deck!
+            print(f"Aligned and ready to touch down at t={sim_time:.2f}s! Dist={dist_horiz:.2f}m, Height={ah:.2f}m")
+            cmd_res = api_request('/member/command', {'aircraft': 'A1', 'action': 'land'})
+            print("Commanded 'land':", cmd_res)
+            landing_commanded = True
+            
+            # Step through landing
+            for _ in range(30):
+                step_res = api_request('/member/step', {'seconds': 0.1})
+                status = api_request('/member/status')
+                sim_time = status['sim_time']
+                phase = status['phase']
+                a = status['aircraft'][0]
+                print(f"Landing progress: t={sim_time:.2f}s, State={a['state']}, "
+                      f"H={a['height']:.2f}m, AGL={a.get('agl_m')}, Dist={a['distance_to_goal']:.2f}m, Arrived={a['arrived']}")
+                if a['arrived'] or a['state'] == 'landed' or phase != 'flying':
+                    break
+            break
+            
+        # Command continuous velocity tracking
+        api_request('/member/command', {
+            'aircraft': 'A1',
+            'action': 'velocity',
+            'north': cmd_vn,
+            'east': cmd_ve,
+            'up': cmd_vz,
+            'seconds': 2.0
+        })
+        
+        # Advance simulation time
+        step_res = api_request('/member/step', {'seconds': dt})
+        status = api_request('/member/status')
+        sim_time = status['sim_time']
+        phase = status['phase']
+        
+        if int(sim_time / dt) % 10 == 0:
+            print(f"t={sim_time:.2f}s: Pos=({an:.2f}, {ae:.2f}, {ah:.2f}), "
+                  f"Spd={math.hypot(vn, ve):.2f}m/s, Dist={dist_horiz:.2f}m, "
+                  f"TgtH={target_h:.2f}m, Aligned={aligned_count}")
+                  
+    print("\n=== Final Flight Status ===")
+    status = api_request('/member/status')
+    print(json.dumps(status, indent=2))
+    
+    # If flight has arrived, we can check verdict
+    if status.get('verdict'):
+        print("Flight verdict:", status['verdict'])
+    elif status['aircraft'][0]['arrived']:
+        print("Aircraft has arrived! Calling finish-flight if needed...")
+        try:
+            fin = api_request('/member/finish', {})
+            print("Finish response:", fin)
+        except Exception as e:
+            print("Finish call error/info:", e)
+
+if __name__ == '__main__':
+    main()

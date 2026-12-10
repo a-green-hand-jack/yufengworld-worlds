@@ -1,0 +1,415 @@
+#!/usr/bin/env python3
+"""Closed-loop 3D corridor slalom & low-clearance portal flight controller for A1."""
+
+import json
+import math
+import os
+import subprocess
+import sys
+import numpy as np
+
+
+WAYPOINTS = [
+    (0.0, 0.0, 2.5),
+    (9.5, 6.0, 4.2),
+    (16.0, 6.0, 4.2),
+    (22.5, -3.5, 1.9),
+    (29.5, -3.5, 1.9),
+    (35.5, 6.0, 3.6),
+    (42.5, 6.0, 3.6),
+    (52.0, 0.0, 1.3),
+]
+
+
+def run_json(cmd):
+    out = subprocess.check_output(cmd, stderr=subprocess.STDOUT).decode()
+    return json.loads(out)
+
+
+def get_flight():
+    return run_json(["ht-role", "flight"])
+
+
+def get_aircraft():
+    return run_json(["ht-role", "aircraft"])
+
+
+def fly_velocity(vn, ve, vu, seconds=1.0, step_seconds=0.25):
+    cmd = [
+        "ht-role", "fly", "A1", "velocity",
+        "--north", f"{vn:.3f}",
+        "--east", f"{ve:.3f}",
+        "--up", f"{vu:.3f}",
+        "--seconds", f"{seconds:.2f}",
+        "--step-seconds", f"{step_seconds:.2f}",
+    ]
+    return run_json(cmd)
+
+
+def fly_hover(step_seconds=None):
+    cmd = ["ht-role", "fly", "A1", "hover"]
+    if step_seconds is not None:
+        cmd += ["--step-seconds", f"{step_seconds:.2f}"]
+    return run_json(cmd)
+
+
+def capture_depth_summary(tag, state, out_dir):
+    """Capture RGB + metric depth (0 sim-time in lockstep) and summarize forward 3D geometry."""
+    os.makedirs(out_dir, exist_ok=True)
+    jpg_path = os.path.join(out_dir, f"{tag}.jpg")
+    npy_path = os.path.join(out_dir, f"{tag}.npy")
+    res = run_json([
+        "ht-role", "camera", "A1",
+        "--pitch", "0",
+        "--yaw", "0",
+        "--output", jpg_path,
+        "--depth", npy_path,
+    ])
+    depth = np.load(npy_path)  # shape (360, 640), float32 metres, 0 = invalid
+    h, w = depth.shape
+    fx, fy, cx, cy = 320.0, 320.0, 320.0, 180.0
+
+    valid = depth > 0.2
+    summary = {
+        "tag": tag,
+        "sim_time": state["sim_time"],
+        "pos": [state["north"], state["east"], state["height"]],
+        "valid_ratio": round(float(np.mean(valid)), 4),
+        "min_depth_m": round(float(np.min(depth[valid])), 2) if np.any(valid) else None,
+        "median_depth_m": round(float(np.median(depth[valid])), 2) if np.any(valid) else None,
+    }
+
+    # Horizontal depth profile in middle vertical band (rows 140..220) across 5 sectors
+    band = depth[140:220, :]
+    sectors = {}
+    for i, name in enumerate(["far_left", "mid_left", "center", "mid_right", "far_right"]):
+        sub = band[:, i * (w // 5):(i + 1) * (w // 5)]
+        v = sub[sub > 0.2]
+        sectors[name] = round(float(np.percentile(v, 10)), 2) if v.size > 0 else None
+    summary["sector_p10_depth_m"] = sectors
+
+    # If near portal, estimate beam bottom height from upper-center depth returns
+    if tag == "pre_portal":
+        # Center columns covering portal opening (cx +- 100 px), rows above horizon
+        u_grid, v_grid = np.meshgrid(np.arange(w), np.arange(h))
+        # Camera mount offset in body frame (north=+0.25, east=0, up=-0.05) at heading=0, pitch=0
+        cam_n = state["north"] + 0.25
+        cam_e = state["east"]
+        cam_z = state["height"] - 0.05
+        mask = (depth > 1.0) & (depth < 12.0)
+        z_pts = cam_z - ((v_grid - cy) / fy) * depth
+        e_pts = cam_e + ((u_grid - cx) / fx) * depth
+        n_pts = cam_n + depth
+        beam_mask = mask & (n_pts > 24.5) & (n_pts < 27.5) & (e_pts > -5.5) & (e_pts < -1.5) & (z_pts > 2.5)
+        if np.any(beam_mask):
+            summary["detected_beam_bottom_z_m"] = round(float(np.percentile(z_pts[beam_mask], 2)), 2)
+            summary["detected_beam_north_m"] = round(float(np.median(n_pts[beam_mask])), 2)
+        west_pillar = mask & (n_pts > 24.5) & (n_pts < 27.5) & (e_pts < -5.5) & (z_pts > 0.8) & (z_pts < 3.0)
+        east_pillar = mask & (n_pts > 24.5) & (n_pts < 27.5) & (e_pts > -1.5) & (z_pts > 0.8) & (z_pts < 3.0)
+        if np.any(west_pillar):
+            summary["detected_west_pillar_edge_e_m"] = round(float(np.percentile(e_pts[west_pillar], 98)), 2)
+        if np.any(east_pillar):
+            summary["detected_east_pillar_edge_e_m"] = round(float(np.percentile(e_pts[east_pillar], 2)), 2)
+
+    return summary
+
+
+class PiecewisePath:
+    def __init__(self, waypoints):
+        self.pts = [np.array(p, dtype=float) for p in waypoints]
+        self.seg_lens = []
+        self.cum_s = [0.0]
+        for i in range(len(self.pts) - 1):
+            d = float(np.linalg.norm(self.pts[i + 1] - self.pts[i]))
+            self.seg_lens.append(d)
+            self.cum_s.append(self.cum_s[-1] + d)
+        self.total_len = self.cum_s[-1]
+
+    def sample(self, s):
+        s = max(0.0, min(self.total_len, s))
+        for i, seg_len in enumerate(self.seg_lens):
+            if s <= self.cum_s[i + 1] or i == len(self.seg_lens) - 1:
+                t = (s - self.cum_s[i]) / max(seg_len, 1e-9)
+                t = max(0.0, min(1.0, t))
+                return self.pts[i] + t * (self.pts[i + 1] - self.pts[i])
+        return self.pts[-1].copy()
+
+    def project(self, p, s_min, s_max):
+        s_min = max(0.0, s_min)
+        s_max = min(self.total_len, s_max)
+        best_s = s_min
+        best_d2 = float("inf")
+        best_pt = self.sample(s_min)
+        for i, seg_len in enumerate(self.seg_lens):
+            seg_s0, seg_s1 = self.cum_s[i], self.cum_s[i + 1]
+            if seg_s1 < s_min or seg_s0 > s_max:
+                continue
+            a, b = self.pts[i], self.pts[i + 1]
+            ab = b - a
+            t = float(np.dot(p - a, ab)) / max(seg_len * seg_len, 1e-9)
+            t0 = max(0.0, (s_min - seg_s0) / max(seg_len, 1e-9))
+            t1 = min(1.0, (s_max - seg_s0) / max(seg_len, 1e-9))
+            t = max(t0, min(t1, t))
+            q = a + t * ab
+            d2 = float(np.sum((p - q) ** 2))
+            if d2 < best_d2:
+                best_d2 = d2
+                best_s = seg_s0 + t * seg_len
+                best_pt = q
+        return best_s, best_pt, math.sqrt(best_d2)
+
+    def near_corner(self, p, radius=2.2):
+        for pt in self.pts[1:-1]:
+            if float(np.linalg.norm(p - pt)) < radius:
+                return True
+        return False
+
+
+def nearest_obstacle_info(p, obstacles):
+    """Returns (min_dist, unit_away_vec, nearest_idx)."""
+    n, e, z = float(p[0]), float(p[1]), float(p[2])
+    best_d = float("inf")
+    best_vec = np.zeros(3)
+    best_idx = -1
+    for idx, box in enumerate(obstacles):
+        cn = max(box["north"][0], min(n, box["north"][1]))
+        ce = max(box["east"][0], min(e, box["east"][1]))
+        cz = max(box["bottom"], min(z, box["top"]))
+        vec = np.array([n - cn, e - ce, z - cz], dtype=float)
+        d = float(np.linalg.norm(vec))
+        if d < best_d:
+            best_d = d
+            best_vec = vec / max(d, 1e-6)
+            best_idx = idx
+    return best_d, best_vec, best_idx
+
+
+def main():
+    flight = get_flight()
+    obstacles = flight["obstacles"]
+    goal = flight["your_aircraft"]["A1"]["goal"]
+    rules = flight["rules"]
+    path = PiecewisePath(WAYPOINTS)
+
+    telemetry = []
+    sensor_checks = []
+    captured = set()
+
+    s_progress = 0.0
+    v_bias = np.zeros(3, dtype=float)
+    prev_v_cmd = None
+
+    max_speed = 0.0
+    max_height = 0.0
+    min_clearance = float("inf")
+    min_portal_clearance = float("inf")
+    portal_cross_samples = []
+
+    print(f"Starting closed-loop corridor flight: path_len={path.total_len:.2f}m, wind={flight['wind']}")
+    sys.stdout.flush()
+
+    hover_settled = 0
+    for step_idx in range(320):
+        status = get_aircraft()
+        if status.get("verdict") is not None:
+            print(f"Verdict reached early: {status['verdict']}")
+            break
+        a1 = status["aircraft"][0]
+        sim_time = status["sim_time"]
+        p = np.array([a1["north"], a1["east"], a1["height"]], dtype=float)
+        v_act = np.array([a1["velocity_north"], a1["velocity_east"], a1["velocity_up"]], dtype=float)
+        speed = float(np.linalg.norm(v_act))
+
+        obs_d, obs_away, obs_idx = nearest_obstacle_info(p, obstacles)
+        max_speed = max(max_speed, speed)
+        max_height = max(max_height, float(p[2]))
+        min_clearance = min(min_clearance, obs_d)
+        if 25.0 <= p[0] <= 27.0:
+            min_portal_clearance = min(min_portal_clearance, obs_d)
+            portal_cross_samples.append({
+                "sim_time": sim_time,
+                "north": round(float(p[0]), 3),
+                "east": round(float(p[1]), 3),
+                "height": round(float(p[2]), 3),
+                "clearance_up_m": a1.get("clearance_up_m"),
+                "clearance_down_m": a1.get("clearance_down_m"),
+                "min_3d_clearance_m": round(obs_d, 3),
+                "speed_m_s": round(speed, 3),
+            })
+
+        # Onboard depth + RGB verification at key checkpoints (0 sim-time cost in lockstep)
+        state_snap = {
+            "sim_time": sim_time,
+            "north": float(p[0]),
+            "east": float(p[1]),
+            "height": float(p[2]),
+        }
+        if "pre_baffle1" not in captured and p[0] >= 5.0:
+            captured.add("pre_baffle1")
+            sc = capture_depth_summary("pre_baffle1", state_snap, "/tmp/cam_checks")
+            sensor_checks.append(sc)
+            print(f"[CAM pre_baffle1] {sc}")
+        elif "pre_portal" not in captured and p[0] >= 20.5:
+            captured.add("pre_portal")
+            sc = capture_depth_summary("pre_portal", state_snap, "/tmp/cam_checks")
+            sensor_checks.append(sc)
+            print(f"[CAM pre_portal] {sc}")
+        elif "pre_baffle3" not in captured and p[0] >= 32.0:
+            captured.add("pre_baffle3")
+            sc = capture_depth_summary("pre_baffle3", state_snap, "/tmp/cam_checks")
+            sensor_checks.append(sc)
+            print(f"[CAM pre_baffle3] {sc}")
+
+        if a1.get("contacts"):
+            print(f"WARNING: Contact detected at t={sim_time}: {a1['contacts']}")
+            fly_hover()
+            break
+
+        if sim_time >= rules["time_limit_s"] - 6.0:
+            print(f"Approaching time limit at t={sim_time:.2f}s, breaking for immediate landing.")
+            break
+
+        # Update online wind/velocity-lag bias estimator (gentle EMA)
+        if prev_v_cmd is not None:
+            dv = prev_v_cmd - v_act
+            if float(np.linalg.norm(dv)) < 2.2:
+                v_bias = np.clip(0.90 * v_bias + 0.10 * dv, -0.8, 0.8)
+
+        # Project onto path
+        s_closest, p_closest, ct_err = path.project(p, s_progress - 0.5, s_progress + 4.5)
+        s_progress = max(s_progress, s_closest)
+        rem = path.total_len - s_progress
+
+        # Check arrival at pre-landing hover point directly above goal
+        horiz_goal_err = math.hypot(p[0] - goal[0], p[1] - goal[1])
+        if rem < 1.2 and horiz_goal_err < 0.25 and abs(p[2] - 1.3) < 0.25 and speed < 0.35:
+            hover_settled += 1
+            if hover_settled >= 2:
+                print(
+                    f"Reached stable hover over goal at t={sim_time:.2f}s: "
+                    f"pos=({p[0]:.2f}, {p[1]:.2f}, {p[2]:.2f}), v={speed:.2f} m/s"
+                )
+                fly_hover()
+                break
+        else:
+            hover_settled = 0
+
+        # Choose lookahead & speed limit
+        in_portal_zone = (20.5 <= p[0] <= 29.5)
+        if rem < 2.5:
+            p_target = path.pts[-1]
+            v_max = min(2.4, max(0.4, 1.3 * float(np.linalg.norm(p_target - p))))
+            dt_step = 0.20
+        else:
+            lookahead = 1.25 if (in_portal_zone or path.near_corner(p)) else 1.75
+            p_target = path.sample(s_progress + lookahead)
+            if in_portal_zone:
+                v_max = 3.2
+                dt_step = 0.20
+            elif path.near_corner(p):
+                v_max = 3.3
+                dt_step = 0.20
+            else:
+                v_max = 4.2
+                dt_step = 0.25
+
+        # Guidance velocity: lookahead pull + cross-track damping
+        err_vec = p_target - p
+        err_norm = float(np.linalg.norm(err_vec))
+        if err_norm > 1e-6:
+            v_des = (err_vec / err_norm) * min(v_max, 1.8 * err_norm)
+        else:
+            v_des = np.zeros(3)
+
+        # Add cross-track restoration
+        v_des = v_des + 0.9 * (p_closest - p)
+
+        # Explicit vertical control for crisp altitude profile
+        if 21.5 <= p[0] <= 29.0:
+            v_des[2] = np.clip(2.0 * (1.9 - p[2]), -1.3, 1.3)
+        else:
+            v_des[2] = np.clip(1.6 * (p_target[2] - p[2]), -1.3, 1.3)
+
+        # Hard Gate Alignment Guards (guarantee centered passage)
+        if 9.0 <= p[0] <= 12.2 and not (4.4 <= p[1] <= 7.6):
+            v_des[0] = min(v_des[0], 0.4)
+            v_des[1] = np.clip(1.8 * (6.0 - p[1]), -2.5, 2.5)
+        if 21.5 <= p[0] <= 25.3 and (abs(p[1] - (-3.5)) > 0.70 or abs(p[2] - 1.9) > 0.35):
+            v_des[0] = min(v_des[0], 0.3)
+            v_des[1] = np.clip(1.8 * (-3.5 - p[1]), -2.5, 2.5)
+            v_des[2] = np.clip(2.0 * (1.9 - p[2]), -1.3, 1.3)
+        if 35.0 <= p[0] <= 38.2 and not (4.4 <= p[1] <= 7.6):
+            v_des[0] = min(v_des[0], 0.4)
+            v_des[1] = np.clip(1.8 * (6.0 - p[1]), -2.5, 2.5)
+
+        # 3D Obstacle Repulsion Guard
+        safe_margin = 1.15 if (24.5 <= p[0] <= 27.5) else 1.35
+        if obs_d < safe_margin:
+            push = 2.0 * (safe_margin - obs_d)
+            inward = float(np.dot(v_des, -obs_away))
+            if inward > 0:
+                v_des = v_des + inward * obs_away
+            v_des = v_des + push * obs_away
+
+        # Apply wind-drift bias compensation
+        v_cmd = v_des + v_bias
+
+        # Hard envelope clamps (strictly inside rules: speed < 7.0, height < 8.5)
+        if p[2] > 6.5:
+            v_cmd[2] = min(v_cmd[2], 0.0)
+        if p[2] < 1.0:
+            v_cmd[2] = max(v_cmd[2], 0.3)
+        v_cmd[2] = float(np.clip(v_cmd[2], -1.4, 1.4))
+
+        cmd_norm = float(np.linalg.norm(v_cmd))
+        max_cmd_speed = 4.6
+        if cmd_norm > max_cmd_speed:
+            v_cmd = v_cmd * (max_cmd_speed / cmd_norm)
+
+        telemetry.append({
+            "sim_time": round(sim_time, 3),
+            "pos": [round(float(x), 3) for x in p],
+            "vel": [round(float(x), 3) for x in v_act],
+            "v_cmd": [round(float(x), 3) for x in v_cmd],
+            "v_bias": [round(float(x), 3) for x in v_bias],
+            "speed_m_s": round(speed, 3),
+            "min_obs_dist_m": round(obs_d, 3),
+            "clearance_up_m": a1.get("clearance_up_m"),
+            "clearance_down_m": a1.get("clearance_down_m"),
+            "battery_percent": a1.get("battery_percent"),
+        })
+
+        if step_idx % 4 == 0 or in_portal_zone:
+            print(
+                f"t={sim_time:5.2f}s pos=({p[0]:5.2f},{p[1]:5.2f},{p[2]:4.2f}) "
+                f"v={speed:4.2f} cmd=({v_cmd[0]:5.2f},{v_cmd[1]:5.2f},{v_cmd[2]:5.2f}) "
+                f"obs_d={obs_d:4.2f}m cup={a1.get('clearance_up_m')} s={s_progress:5.1f}/{path.total_len:.1f}"
+            )
+            sys.stdout.flush()
+
+        prev_v_cmd = v_cmd.copy()
+        res = fly_velocity(v_cmd[0], v_cmd[1], v_cmd[2], seconds=1.0, step_seconds=dt_step)
+        if res.get("events"):
+            print(f"[EVENT t={res.get('sim_time')}] {res['events']}")
+        if res.get("phase") != "flying":
+            print(f"Phase changed to {res.get('phase')} at t={res.get('sim_time')}")
+            break
+
+    summary = {
+        "max_speed_m_s": round(max_speed, 3),
+        "max_height_m": round(max_height, 3),
+        "min_3d_clearance_m": round(min_clearance, 3),
+        "min_portal_3d_clearance_m": round(min_portal_clearance, 3) if min_portal_clearance < 1e8 else None,
+        "portal_cross_samples": portal_cross_samples,
+        "sensor_checks": sensor_checks,
+        "num_steps": len(telemetry),
+        "final_telemetry": telemetry[-1] if telemetry else None,
+    }
+    with open("/hutian/repo/flight_telemetry.json", "w") as f:
+        json.dump({"summary": summary, "telemetry": telemetry}, f, indent=2)
+    print("=== SUMMARY ===")
+    print(json.dumps(summary, indent=2))
+
+
+if __name__ == "__main__":
+    main()

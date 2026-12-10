@@ -1,0 +1,344 @@
+#!/usr/bin/env python3
+"""Closed-loop lockstep trajectory controller for pilot-a (A1) in rapid_gust_gates."""
+
+import argparse
+import json
+import math
+import subprocess
+import sys
+import time
+from typing import Any, Dict, List, Tuple
+
+import numpy as np
+
+
+def run_cmd(args: List[str]) -> Dict[str, Any]:
+    res = subprocess.run(args, capture_output=True, text=True, check=True)
+    out = res.stdout.strip()
+    if not out:
+        return {}
+    return json.loads(out)
+
+
+def get_aircraft_state() -> Tuple[Dict[str, Any], Dict[str, Any]]:
+    data = run_cmd(["ht-role", "aircraft"])
+    ac = data["aircraft"][0]
+    return data, ac
+
+
+def fly_velocity(vn: float, ve: float, vu: float, hold_s: float, step_s: float) -> Dict[str, Any]:
+    return run_cmd([
+        "ht-role", "fly", "A1", "velocity",
+        "--north", f"{vn:.3f}",
+        "--east", f"{ve:.3f}",
+        "--up", f"{vu:.3f}",
+        "--seconds", f"{hold_s:.2f}",
+        "--step-seconds", f"{step_s:.2f}",
+    ])
+
+
+def fly_land(step_s: float) -> Dict[str, Any]:
+    return run_cmd([
+        "ht-role", "fly", "A1", "land",
+        "--step-seconds", f"{step_s:.2f}",
+    ])
+
+
+def step_sim(step_s: float) -> Dict[str, Any]:
+    return run_cmd(["ht-role", "step", "--seconds", f"{step_s:.2f}"])
+
+
+def build_segments(flight: Dict[str, Any], start_pos: np.ndarray) -> List[Dict[str, Any]]:
+    """Build sequence of straight corridor segments with gate-aligned tubes."""
+    gates = flight["gates"]
+    goal_ne = flight["your_aircraft"]["A1"]["goal"]
+
+    gate_pts = []
+    for g in gates:
+        pos = np.array(g["position"], dtype=float)
+        hdg = math.radians(g["heading_deg"])
+        normal = np.array([math.cos(hdg), math.sin(hdg), 0.0], dtype=float)
+        pre = pos - 3.0 * normal
+        post = pos + 2.5 * normal
+        gate_pts.append({
+            "name": g["name"],
+            "pos": pos,
+            "normal": normal,
+            "pre": pre,
+            "post": post,
+            "width_m": g["width_m"],
+            "height_m": g["height_m"],
+        })
+
+    goal_hover = np.array([goal_ne[0], goal_ne[1], 2.0], dtype=float)
+
+    segments = [
+        {"name": "Approach-G1", "A": start_pos, "B": gate_pts[0]["pre"], "v_nom": 3.8, "is_gate": False, "switch_dist": 0.35},
+        {"name": "Gate-G1",     "A": gate_pts[0]["pre"], "B": gate_pts[0]["post"], "v_nom": 3.0, "is_gate": True, "gate": gate_pts[0], "switch_dist": 0.15},
+        {"name": "G1-to-G2",    "A": gate_pts[0]["post"], "B": gate_pts[1]["pre"], "v_nom": 3.8, "is_gate": False, "switch_dist": 0.35},
+        {"name": "Gate-G2",     "A": gate_pts[1]["pre"], "B": gate_pts[1]["post"], "v_nom": 3.0, "is_gate": True, "gate": gate_pts[1], "switch_dist": 0.15},
+        {"name": "G2-to-G3",    "A": gate_pts[1]["post"], "B": gate_pts[2]["pre"], "v_nom": 3.8, "is_gate": False, "switch_dist": 0.35},
+        {"name": "Gate-G3",     "A": gate_pts[2]["pre"], "B": gate_pts[2]["post"], "v_nom": 3.0, "is_gate": True, "gate": gate_pts[2], "switch_dist": 0.15},
+        {"name": "G3-to-Goal",  "A": gate_pts[2]["post"], "B": goal_hover, "v_nom": 3.8, "is_gate": False, "switch_dist": 0.0},
+    ]
+    return segments
+
+
+def dist_point_to_box(p: np.ndarray, obs: Dict[str, Any]) -> float:
+    dn = max(obs["north"][0] - p[0], 0.0, p[0] - obs["north"][1])
+    de = max(obs["east"][0] - p[1], 0.0, p[1] - obs["east"][1])
+    dz = max(obs["bottom"] - p[2], 0.0, p[2] - obs["top"])
+    return math.sqrt(dn * dn + de * de + dz * dz)
+
+
+def verify_geometry(flight: Dict[str, Any], segments: List[Dict[str, Any]]) -> None:
+    obstacles = flight["obstacles"]
+    min_obs_clear = 1e9
+    total_len = 0.0
+    for seg in segments:
+        A, B = seg["A"], seg["B"]
+        L = float(np.linalg.norm(B - A))
+        total_len += L
+        seg_min = 1e9
+        for alpha in np.linspace(0.0, 1.0, 50):
+            p = A + alpha * (B - A)
+            for obs in obstacles:
+                d = dist_point_to_box(p, obs)
+                if d < seg_min:
+                    seg_min = d
+            assert 1.5 <= p[2] <= 7.0, f"Height out of safe bounds at {p}"
+        if seg_min < min_obs_clear:
+            min_obs_clear = seg_min
+        print(f"Segment {seg['name']:12s}: len={L:5.2f}m, min_obs_clearance={seg_min:4.2f}m, "
+              f"A=({A[0]:5.2f},{A[1]:5.2f},{A[2]:4.2f}) -> B=({B[0]:5.2f},{B[1]:5.2f},{B[2]:4.2f})")
+    print(f"Total path length: {total_len:.2f}m, Global min obstacle clearance: {min_obs_clear:.2f}m")
+    assert min_obs_clear >= 1.5, f"Obstacle clearance too tight: {min_obs_clear:.2f}m"
+
+
+def fly_mission(dry_run: bool = False) -> None:
+    with open("/tmp/flight.json") as f:
+        flight = json.load(f)
+
+    data, ac = get_aircraft_state()
+    p0 = np.array([ac["north"], ac["east"], ac["height"]], dtype=float)
+    print(f"Initial state at t={data['sim_time']:.2f}s: pos={p0.tolist()}, "
+          f"vel=[{ac['velocity_north']}, {ac['velocity_east']}, {ac['velocity_up']}], "
+          f"state={ac['state']}")
+
+    segments = build_segments(flight, p0)
+    verify_geometry(flight, segments)
+    if dry_run:
+        print("Dry-run geometry verification PASSED.")
+        return
+
+    dt = 0.20
+    # Wind/velocity bias observer initialized from calibration probe; only updates in quasi-steady flight
+    v_bias = np.array([-0.10, 0.20, 0.00], dtype=float)
+    prev_v_cmd = None
+    prev2_v_cmd = None
+
+    # Cross-track integral state
+    int_e_perp = np.zeros(3, dtype=float)
+    Kp_perp = 1.6
+    Ki_perp = 0.35
+
+    seg_idx = 0
+    gate_crossed = set()
+    max_speed_seen = 0.0
+    max_height_seen = 0.0
+    t_wall_start = time.time()
+
+    # Phase 1: Track segments through G1 -> G2 -> G3 -> Goal hover
+    while seg_idx < len(segments):
+        data, ac = get_aircraft_state()
+        sim_t = float(data["sim_time"])
+        if data.get("verdict") is not None or data.get("phase") != "flying":
+            print(f"Flight ended early! phase={data.get('phase')} verdict={data.get('verdict')}")
+            return
+
+        p = np.array([ac["north"], ac["east"], ac["height"]], dtype=float)
+        v = np.array([ac["velocity_north"], ac["velocity_east"], ac["velocity_up"]], dtype=float)
+        spd = float(np.linalg.norm(v))
+        max_speed_seen = max(max_speed_seen, spd)
+        max_height_seen = max(max_height_seen, p[2])
+
+        # Update bias observer ONLY during quasi-steady velocity commands to avoid inertial lag
+        if prev_v_cmd is not None and prev2_v_cmd is not None:
+            if float(np.linalg.norm(prev_v_cmd - prev2_v_cmd)) < 0.25:
+                meas_bias = v - prev_v_cmd
+                if float(np.linalg.norm(meas_bias - v_bias)) < 0.8:
+                    v_bias = 0.92 * v_bias + 0.08 * meas_bias
+                    v_bias = np.clip(v_bias, [-0.6, -0.6, -0.3], [0.6, 0.6, 0.3])
+
+        seg = segments[seg_idx]
+        A, B = seg["A"], seg["B"]
+        vec = B - A
+        seg_len = float(np.linalg.norm(vec))
+        t_hat = vec / seg_len
+        proj = float(np.dot(p - A, t_hat))
+        proj_clamped = max(0.0, min(seg_len, proj))
+        p_closest = A + proj_clamped * t_hat
+        e_perp = p_closest - p
+        e_perp_norm = float(np.linalg.norm(e_perp))
+
+        # Check gate crossing telemetry
+        if seg["is_gate"]:
+            g = seg["gate"]
+            g_rel = p - g["pos"]
+            s_gate = float(np.dot(g_rel, g["normal"]))
+            if g["name"] not in gate_crossed and s_gate >= 0.0:
+                lat_err = float(np.linalg.norm(g_rel - s_gate * g["normal"]))
+                print(f"*** CROSSED {g['name']} at t={sim_t:.2f}s! pos=({p[0]:.2f},{p[1]:.2f},{p[2]:.2f}), "
+                      f"center=({g['pos'][0]:.2f},{g['pos'][1]:.2f},{g['pos'][2]:.2f}), "
+                      f"radial_err={lat_err:.3f}m, v_dot_n={float(np.dot(v, g['normal'])):.2f}m/s ***")
+                gate_crossed.add(g["name"])
+
+        # Segment completion check
+        if seg_idx < len(segments) - 1:
+            if proj >= seg_len - seg["switch_dist"]:
+                print(f"Advancing from {seg['name']} -> {segments[seg_idx+1]['name']} at t={sim_t:.2f}s "
+                      f"pos=({p[0]:.2f},{p[1]:.2f},{p[2]:.2f}) e_perp={e_perp_norm:.2f}m")
+                seg_idx += 1
+                int_e_perp *= 0.3
+                continue
+        else:
+            # Final segment to goal_hover: finish when within 0.25m horizontally & slow
+            horiz_err = float(np.linalg.norm(p[:2] - B[:2]))
+            vert_err = abs(p[2] - B[2])
+            if horiz_err <= 0.25 and vert_err <= 0.35 and spd <= 0.6:
+                print(f"Reached Goal Hover at t={sim_t:.2f}s! pos=({p[0]:.2f},{p[1]:.2f},{p[2]:.2f}), spd={spd:.2f}m/s")
+                break
+
+        # Compute along-track speed
+        dist_rem = max(0.0, seg_len - proj)
+        v_along = seg["v_nom"]
+
+        # Smooth deceleration into gate approach pre-point so turn onto gate normal is crisp
+        if not seg["is_gate"] and seg_idx < len(segments) - 1:
+            if dist_rem < 2.2:
+                v_along = max(2.0, min(v_along, 2.0 + 0.8 * dist_rem))
+        elif seg_idx == len(segments) - 1:
+            # Smooth braking to goal hover
+            v_along = min(v_along, max(0.0, 1.3 * dist_rem))
+
+        # Gate centering safety interlock: before passing gate center, slow down if off-center
+        if seg["is_gate"]:
+            g = seg["gate"]
+            s_gate = float(np.dot(p - g["pos"], g["normal"]))
+            if s_gate < 0.3:
+                if e_perp_norm > 0.45:
+                    v_along = 0.0
+                elif e_perp_norm > 0.25:
+                    v_along = min(v_along, 1.2)
+                elif e_perp_norm > 0.15:
+                    v_along = min(v_along, 2.2)
+
+        # Update cross-track integrator
+        int_e_perp = np.clip(int_e_perp + e_perp * dt, -1.5, 1.5)
+        v_perp = Kp_perp * e_perp + Ki_perp * int_e_perp
+        # Cap cross-track correction speed
+        vp_norm = float(np.linalg.norm(v_perp))
+        if vp_norm > 2.2:
+            v_perp = v_perp * (2.2 / vp_norm)
+
+        # On final segment close to goal hover, use direct 3D position P+I
+        if seg_idx == len(segments) - 1 and float(np.linalg.norm(B - p)) < 1.8:
+            e3 = B - p
+            v_des = 1.4 * e3 + Ki_perp * int_e_perp
+        else:
+            v_des = v_along * t_hat + v_perp
+
+        # Hard safety envelopes
+        if p[2] > 7.5:
+            v_des[2] = min(v_des[2], -0.5)
+        if p[2] < 1.3:
+            v_des[2] = max(v_des[2], 0.5)
+
+        # Cap total desired speed strictly well below 7.5 m/s limit
+        vd_norm = float(np.linalg.norm(v_des))
+        if vd_norm > 4.6:
+            v_des = v_des * (4.6 / vd_norm)
+
+        # Apply wind bias compensation
+        v_cmd = v_des - v_bias
+        vc_norm = float(np.linalg.norm(v_cmd))
+        if vc_norm > 5.4:
+            v_cmd = v_cmd * (5.4 / vc_norm)
+
+        res = fly_velocity(v_cmd[0], v_cmd[1], v_cmd[2], hold_s=1.0, step_s=dt)
+        prev2_v_cmd = prev_v_cmd
+        prev_v_cmd = v_cmd.copy()
+
+        print(f"t={res.get('sim_time', sim_t+dt):5.2f}s [{seg['name']:11s}] "
+              f"p=({p[0]:5.2f},{p[1]:5.2f},{p[2]:4.2f}) v=({v[0]:4.1f},{v[1]:4.1f},{v[2]:4.1f}) "
+              f"spd={spd:4.2f} e_perp={e_perp_norm:4.2f} cmd=({v_cmd[0]:4.2f},{v_cmd[1]:4.2f},{v_cmd[2]:4.2f}) "
+              f"bias=({v_bias[0]:4.2f},{v_bias[1]:4.2f},{v_bias[2]:4.2f})")
+        sys.stdout.flush()
+
+        if res.get("events"):
+            print(f"  EVENTS: {res['events']}")
+        if res.get("phase") != "flying":
+            print(f"  Phase changed to {res.get('phase')}")
+            break
+
+        if sim_t > 75.0:
+            print("Safety timeout approaching 85s!")
+            break
+
+    # Phase 2: Controlled descent over Goal (52.0, 0.0) to Z=0.45m, then land
+    goal_xy = np.array(flight["your_aircraft"]["A1"]["goal"], dtype=float)
+    print("\n=== Phase 2: Controlled Descent & Precision Landing ===")
+    for _ in range(40):
+        data, ac = get_aircraft_state()
+        sim_t = float(data["sim_time"])
+        if data.get("verdict") is not None or data.get("phase") != "flying":
+            print(f"Flight finished! phase={data.get('phase')} verdict={data.get('verdict')}")
+            break
+        p = np.array([ac["north"], ac["east"], ac["height"]], dtype=float)
+        v = np.array([ac["velocity_north"], ac["velocity_east"], ac["velocity_up"]], dtype=float)
+        horiz_err = float(np.linalg.norm(p[:2] - goal_xy))
+        if p[2] <= 0.45 and horiz_err <= 0.30:
+            print(f"Ready for final land at t={sim_t:.2f}s: p=({p[0]:.2f},{p[1]:.2f},{p[2]:.2f}), horiz_err={horiz_err:.2f}m")
+            break
+        # Hold XY over goal tightly while descending smoothly at -0.55 m/s
+        e_xy = goal_xy - p[:2]
+        vn_des = float(np.clip(1.6 * e_xy[0], -1.5, 1.5))
+        ve_des = float(np.clip(1.6 * e_xy[1], -1.5, 1.5))
+        vu_des = -0.55 if horiz_err < 0.45 else 0.0
+        v_cmd = np.array([vn_des, ve_des, vu_des]) - v_bias
+        res = fly_velocity(v_cmd[0], v_cmd[1], v_cmd[2], hold_s=1.0, step_s=dt)
+        print(f"t={res.get('sim_time', sim_t+dt):5.2f}s [Descent    ] "
+              f"p=({p[0]:5.2f},{p[1]:5.2f},{p[2]:4.2f}) v=({v[0]:4.1f},{v[1]:4.1f},{v[2]:4.1f}) "
+              f"horiz_err={horiz_err:.2f}m")
+        sys.stdout.flush()
+
+    # Issue built-in land command and step until landed / verdict
+    print("Issuing land command...")
+    res = fly_land(step_s=0.5)
+    print(f"Land response: {res}")
+    for _ in range(30):
+        data, ac = get_aircraft_state()
+        print(f"t={data['sim_time']:5.2f}s [Landing    ] state={ac['state']} arrived={ac['arrived']} "
+              f"p=({ac['north']:.2f},{ac['east']:.2f},{ac['height']:.2f}) "
+              f"v=({ac['velocity_north']:.1f},{ac['velocity_east']:.1f},{ac['velocity_up']:.1f}) "
+              f"dist_goal={ac['distance_to_goal']:.2f}m phase={data['phase']} verdict={data['verdict']}")
+        sys.stdout.flush()
+        if data.get("verdict") is not None or data.get("phase") != "flying" or ac.get("arrived"):
+            break
+        step_res = step_sim(0.5)
+        if step_res.get("events"):
+            print(f"  EVENTS: {step_res['events']}")
+        if step_res.get("phase") != "flying":
+            data, ac = get_aircraft_state()
+            print(f"FINAL: phase={data['phase']} verdict={data['verdict']} arrived={ac['arrived']} sim_time={data['sim_time']}")
+            break
+
+    print(f"\nSummary: wall_time={time.time()-t_wall_start:.1f}s, max_speed={max_speed_seen:.2f}m/s, "
+          f"max_height={max_height_seen:.2f}m, gates_crossed={sorted(gate_crossed)}")
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--dry-run", action="store_true")
+    args = parser.parse_args()
+    fly_mission(dry_run=args.dry_run)

@@ -1,0 +1,14 @@
+import json,numpy as np
+from pathlib import Path
+p=Path(__file__).parent
+obs=[json.loads((p/'initial.json').read_text())]+[json.loads(x) for x in (p/'observations.jsonl').read_text().splitlines()]
+t=np.array([x['step']*.02 for x in obs]); goals=np.array([x['aircraft'][0]['goal'] for x in obs])
+bn=np.linalg.lstsq(np.column_stack([np.ones(len(t)),t]),goals[:,0],rcond=None)[0]
+best=None
+for w in np.linspace(.1,1,9001):
+ X=np.column_stack([np.ones(len(t)),np.cos(w*t),np.sin(w*t)])
+ b=np.linalg.lstsq(X,goals[:,1],rcond=None)[0];err=float(np.mean((X@b-goals[:,1])**2))
+ if best is None or err<best[0]:best=(err,w,b)
+e,w,b=best
+r={'source':'observed goal positions versus control step * 0.02 s','samples':len(t),'north_intercept':bn[0],'north_velocity':bn[1],'east_frequency_rad_s':w,'east_offset_cos_sin':b.tolist(),'east_rmse_m':np.sqrt(e),'predictions':[{'time':u,'north':float(bn@[1,u]),'east':float(b@[1,np.cos(w*u),np.sin(w*u)]),'east_velocity':float(w*(-b[1]*np.sin(w*u)+b[2]*np.cos(w*u)))} for u in [9,10,11,12,13]]}
+(p/'estimate.json').write_text(json.dumps(r,indent=2));print(json.dumps(r))

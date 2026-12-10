@@ -1,0 +1,271 @@
+import argparse
+import heapq
+import json
+import math
+import os
+from pathlib import Path
+import subprocess
+import urllib.request
+
+import numpy as np
+
+
+CELL = 0.5
+CLEARANCE = 2.75
+CRUISE_HEIGHT = 4.0
+CRUISE_SPEED = 2.8
+HORIZON = 0.8
+NEIGHBORS = [(dn, de, math.hypot(dn, de) * CELL)
+             for dn in (-1, 0, 1) for de in (-1, 0, 1) if dn or de]
+
+
+class Flight:
+    def __init__(self, name):
+        self.name = name
+        self.url = subprocess.check_output(['ht-resource', 'url', 'airspace'], text=True).strip()
+        self.opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+    def raw(self, route, body=None):
+        data = None if body is None else json.dumps(body).encode()
+        request = urllib.request.Request(
+            f'{self.url}/member/{route}', data=data,
+            headers={'Authorization': 'Bearer ' + os.environ['HT_RESOURCE_TOKEN'],
+                     'Content-Type': 'application/json'},
+        )
+        with self.opener.open(request, timeout=45) as response:
+            return response.read(), response.headers
+
+    def call(self, route, body=None):
+        return json.loads(self.raw(route, body)[0])
+
+    def pose(self):
+        status = self.call('status')
+        return status, next(item for item in status['aircraft'] if item['aircraft'] == self.name)
+
+    def eyes(self, yaw, sim_time):
+        aimed = self.call('gimbal', {'aircraft': self.name, 'pitch_deg': 0.0, 'yaw_deg': yaw})
+        image = None
+        if yaw == 0:
+            image, rgb_headers = self.raw(f'camera/{self.name}.jpg')
+            if rgb_headers.get_content_type() != 'image/jpeg' or not image.startswith(b'\xff\xd8'):
+                raise ValueError('Missing forward RGB frame')
+        raw, headers = self.raw(f'camera/{self.name}.depth')
+        stamp = float(headers.get('X-Sim-Time', sim_time))
+        if abs(stamp - sim_time) > 0.25:
+            raise ValueError(f'Stale depth frame: {stamp} vs {sim_time}')
+        shape = int(headers['X-Depth-Height']), int(headers['X-Depth-Width'])
+        depth = np.frombuffer(raw, dtype='<f4').reshape(shape)
+        return aimed['camera_yaw_deg'], aimed['camera_pitch_deg'], depth, image
+
+    def command(self, action, **kwargs):
+        result = self.call('command', {'aircraft': self.name, 'action': action, **kwargs})
+        if not result.get('accepted', False):
+            raise RuntimeError(result)
+        return result
+
+
+def rotation(yaw, pitch, roll=0):
+    sy, sp, sr = np.sin(np.radians([yaw, pitch, roll]))
+    cy, cp, cr = np.cos(np.radians([yaw, pitch, roll]))
+    return np.array([[cy, -sy, 0], [sy, cy, 0], [0, 0, 1]]) @ np.array(
+        [[cp, 0, sp], [0, 1, 0], [-sp, 0, cp]]) @ np.array(
+        [[1, 0, 0], [0, cr, -sr], [0, sr, cr]])
+
+
+class LocalMap:
+    def __init__(self, start, goal, camera):
+        self.origin = np.minimum(start, goal) - 38.0
+        shape = tuple((np.abs(start - goal) / CELL).astype(int) + 153)
+        self.evidence = np.zeros(shape, dtype=np.int8)
+        self.north, self.east = np.indices(shape) * CELL + self.origin[:, None, None]
+        self.intrinsic = np.array(camera['intrinsic_cv'])
+        self.mount = np.array(camera['mount_xyz']) * [1, 1, -1]
+        self.goal = goal
+        self.goal_gap = np.hypot(self.north - goal[0], self.east - goal[1])
+
+    def xy(self, cell):
+        return self.origin + np.asarray(cell) * CELL
+
+    def cell(self, point):
+        return tuple(np.rint((point - self.origin) / CELL).astype(int))
+
+    def observe(self, pose, frames):
+        body = rotation(pose['heading_deg'], pose['pitch_deg'], pose['roll_deg'])
+        camera_origin = np.array([pose['north'], pose['east'], -pose['height']]) + body @ self.mount
+        offsets = np.stack((self.north - camera_origin[0], self.east - camera_origin[1],
+                            np.full_like(self.north, -CRUISE_HEIGHT - camera_origin[2])), axis=-1)
+        visible = np.zeros_like(self.evidence, dtype=bool)
+        hits = np.zeros_like(visible)
+        for yaw, pitch, depth in frames:
+            view = body @ rotation(yaw, pitch)
+            forward, right, down = np.moveaxis(offsets @ view, -1, 0)
+            scale = np.maximum(forward, 0.1)
+            columns = (self.intrinsic[0, 0] * right / scale + self.intrinsic[0, 2]).astype(int)
+            rows = (self.intrinsic[1, 1] * down / scale + self.intrinsic[1, 2]).astype(int)
+            seen = ((forward > 0.55) & (forward < 43.0) & (rows >= 1) & (rows < depth.shape[0] - 1)
+                    & (columns >= 2) & (columns < depth.shape[1] - 2))
+            ray_depth = np.min([depth[rows[seen], columns[seen] + shift] for shift in (-1, 0, 1)], axis=0)
+            valid = np.isfinite(ray_depth) & (ray_depth > 0.3)
+            gap = ray_depth - forward[seen]
+            sample_free = np.zeros_like(seen)
+            sample_hits = np.zeros_like(seen)
+            sample_free[seen] = valid & (gap > 0.55)
+            sample_hits[seen] = valid & (np.abs(gap) <= 0.55)
+            visible |= sample_free
+            hits |= sample_hits
+        closest = min((sector['distance'] for sector in pose['obstacles']), default=0.0)
+        radius = min(4.0, max(0.0, closest - 1.0))
+        visible |= np.hypot(self.north - pose['north'], self.east - pose['east']) < radius
+        self.evidence[visible & ~hits] = np.maximum(-8, self.evidence[visible & ~hits] - 1)
+        self.evidence[hits] = 8
+        blocked = self.evidence > 0
+        walls = np.pad(blocked, math.ceil(CLEARANCE / CELL))
+        inflated = np.zeros_like(blocked)
+        edge = math.ceil(CLEARANCE / CELL)
+        for dn in range(-edge, edge + 1):
+            for de in range(-edge, edge + 1):
+                if math.hypot(dn, de) * CELL <= CLEARANCE:
+                    rs, cs = edge + dn, edge + de
+                    inflated |= walls[rs:rs + blocked.shape[0], cs:cs + blocked.shape[1]]
+        return (self.evidence < 0) & ~inflated
+
+    def plan(self, position, safe):
+        start = self.cell(position)
+        if not safe[start]:
+            raise RuntimeError(f'No verified clearance at current cell {start}')
+        end = self.cell(self.goal)
+        queue = [(self.goal_gap[start], 0.0, start)]
+        costs = {start: 0.0}
+        parents = {}
+        best = start
+        best_score = self.goal_gap[start]
+        while queue:
+            _, length, node = heapq.heappop(queue)
+            if length > costs[node]:
+                continue
+            if node == end:
+                best = end
+                break
+            score = self.goal_gap[node] + 0.06 * length
+            if score < best_score:
+                best, best_score = node, score
+            for dn, de, travel in NEIGHBORS:
+                adjacent = node[0] + dn, node[1] + de
+                if not (0 <= adjacent[0] < safe.shape[0] and 0 <= adjacent[1] < safe.shape[1]):
+                    continue
+                if not safe[adjacent] or not (safe[adjacent[0], node[1]] and safe[node[0], adjacent[1]]):
+                    continue
+                new_cost = length + travel
+                if new_cost < costs.get(adjacent, math.inf):
+                    costs[adjacent] = new_cost
+                    parents[adjacent] = node
+                    heapq.heappush(queue, (new_cost + self.goal_gap[adjacent], new_cost, adjacent))
+        if best == start:
+            return position, self.xy(best)
+        cell = best
+        path = []
+        while cell != start:
+            path.append(cell)
+            cell = parents[cell]
+        target = self.xy(path[-1])
+        for cell in reversed(path):
+            candidate = self.xy(cell)
+            distance = np.linalg.norm(candidate - position)
+            if distance > 4.6:
+                break
+            sample_count = max(2, math.ceil(distance / 0.16))
+            if not all(safe[self.cell(sample)] for sample in np.linspace(position, candidate, sample_count)):
+                break
+            target = candidate
+        return target, self.xy(best)
+
+
+def lidar_speed(pose, direction, velocity):
+    bearing = math.degrees(math.atan2(direction[1], direction[0]))
+    stopping = float(np.linalg.norm(velocity)) ** 2 / (2 * 1.8)
+    limits = []
+    for sector in pose['obstacles']:
+        offset = abs((sector['bearing_deg'] - bearing + 180) % 360 - 180)
+        if offset <= 40:
+            room = sector['distance'] - 2.2 - stopping
+            limits.append(max(0.0, room) / HORIZON)
+    return min(limits, default=0.0)
+
+
+def log(path, **details):
+    line = json.dumps(details, separators=(',', ':'))
+    print(line, flush=True)
+    with (path / 'flight.jsonl').open('a') as output:
+        output.write(line + '\n')
+
+
+def run(args):
+    flight = Flight(args.aircraft)
+    brief = flight.call('brief')
+    spec = brief['your_aircraft'][args.aircraft]
+    if brief['clock'] != 'lockstep' or CRUISE_SPEED >= brief['rules']['speed_limit_m_s']:
+        raise ValueError('Unexpected flight clock or speed limit')
+    if CRUISE_HEIGHT + 1 >= brief['rules']['height_limit_m']:
+        raise ValueError('Insufficient altitude ceiling')
+    goal = np.array(spec['goal'])
+    mapping = LocalMap(np.array(spec['start']), goal, spec['sensors']['camera'])
+    args.record.mkdir(exist_ok=True, parents=True)
+    evidence_path = args.record / 'occupancy.npy'
+    if evidence_path.exists():
+        mapping.evidence = np.load(evidence_path)
+    for cycle in range(args.cycles):
+        status, pose = flight.pose()
+        sim_time = status['sim_time']
+        if status['phase'] != 'flying' or pose['arrived']:
+            log(args.record, event='environment', status=status)
+            return
+        if pose['state'] != 'flying' or pose['height'] < 3.0 or pose['contacts']:
+            raise RuntimeError(f'Expected cleared cruise flight, got {pose["state"]} at {pose["height"]} m')
+        position = np.array([pose['north'], pose['east']])
+        velocity = np.array([pose['velocity_north'], pose['velocity_east']])
+        frames = []
+        for yaw in (-65, 65, 0):
+            yaw_actual, pitch, depth, image = flight.eyes(yaw, sim_time)
+            frames.append((yaw_actual, pitch, depth))
+            if image is not None:
+                (args.record / f'rgb-{status["step"]:05d}.jpg').write_bytes(image)
+        safe = mapping.observe(pose, frames)
+        np.save(evidence_path, mapping.evidence)
+        target, destination = mapping.plan(position, safe)
+        distance = np.linalg.norm(goal - position)
+        speed = np.linalg.norm(velocity)
+        lidar_min = min(sector['distance'] for sector in pose['obstacles'])
+        log(args.record, time=sim_time, position=position.tolist(), height=pose['height'],
+            velocity=velocity.tolist(), speed=speed, lidar_min=lidar_min,
+            target=target.tolist(), destination=destination.tolist())
+        if args.observe:
+            return
+        if distance < 0.75 and speed < 0.35 and lidar_min > 3.0 and safe[mapping.cell(goal)]:
+            log(args.record, event='ready_to_land', distance=distance, time=sim_time)
+            flight.command('hover')
+            return
+        vector = target - position
+        norm = np.linalg.norm(vector)
+        if norm < 0.1 and distance > 0.85 and speed < 0.25:
+            flight.command('hover')
+            raise RuntimeError('No new reachable frontier; holding for inspection')
+        if norm > 0.01:
+            direction = vector / norm
+            cap = min(CRUISE_SPEED, norm * 0.95, lidar_speed(pose, direction, velocity))
+            desired = direction * cap
+        else:
+            desired = np.zeros(2)
+        result = flight.command('velocity', north=float(desired[0]), east=float(desired[1]),
+                                up=float(np.clip(0.65 * (CRUISE_HEIGHT - pose['height']), -0.7, 0.7)),
+                                seconds=1.4, step_seconds=HORIZON)
+        if result.get('events'):
+            log(args.record, event='flight_step', result=result)
+
+
+if __name__ == '__main__':
+    parser = argparse.ArgumentParser()
+    parser.add_argument('--aircraft', default='A1')
+    parser.add_argument('--record', type=Path, default=Path('/tmp/a1-flight'))
+    parser.add_argument('--cycles', type=int, default=1)
+    parser.add_argument('--observe', action='store_true')
+    run(parser.parse_args())

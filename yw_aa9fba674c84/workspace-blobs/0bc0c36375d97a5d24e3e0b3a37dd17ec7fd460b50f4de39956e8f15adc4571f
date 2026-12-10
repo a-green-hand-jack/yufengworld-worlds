@@ -1,0 +1,10 @@
+import json,subprocess,sys
+last=int(sys.argv[1]); n=int(sys.argv[2])
+for i in range(n):
+    c=json.loads(subprocess.check_output(["forge","api","-R","world/tower","repos/world/tower/issues/2/comments"]))
+    new=[x for x in c if x["id"]>last]
+    if new:
+        for x in new: print("[%s #%s] %s"%(x["user"]["login"],x["id"],x["body"][:700]))
+        break
+    print(subprocess.check_output(["ht-role","step","--seconds","0.5"]).decode().strip())
+    print(subprocess.check_output(["python3","st.py"]).decode().strip())

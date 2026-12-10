@@ -1,0 +1,7 @@
+#!/bin/bash
+# compact state line of A1, appended to the flight log
+ht-role aircraft | python3 -c '
+import json,sys
+d=json.load(sys.stdin); a=d["aircraft"][0]
+print("t=%.2f step=%d st=%s N=%.2f E=%.2f H=%.2f vN=%.2f vE=%.2f vU=%.2f roll=%.1f pitch=%.1f hdg=%.1f dgoal=%.2f cmd=%s arrived=%s verdict=%s phase=%s" % (d["sim_time"],d["step"],a["state"],a["north"],a["east"],a["height"],a["velocity_north"],a["velocity_east"],a["velocity_up"],a["roll_deg"],a["pitch_deg"],a["heading_deg"],a["distance_to_goal"],json.dumps(a["command"]),a["arrived"],d["verdict"],d["phase"]))
+' | tee -a /hutian/repo/log/flight.log

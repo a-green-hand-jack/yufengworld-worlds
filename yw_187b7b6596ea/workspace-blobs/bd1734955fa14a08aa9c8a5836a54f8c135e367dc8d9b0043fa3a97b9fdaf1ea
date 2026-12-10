@@ -1,0 +1,41 @@
+import subprocess, json, numpy as np, time, sys
+def sh(*a):
+    r = subprocess.run(['ht-role', *a], capture_output=True, text=True)
+    try: return json.loads(r.stdout)
+    except Exception: return {'raw': r.stdout[:200], 'err': r.stderr[:200]}
+def st():
+    d = sh('aircraft'); a = d['aircraft'][0]; return d, a
+committed = None; landing = False; t0 = time.time(); SP = 3.2
+while time.time() - t0 < 200:
+    d, a = st()
+    n, e, h = a['north'], a['east'], a['height']
+    print('T', d['sim_time'], 'pos', n, e, h, 'pitch', a['pitch_deg'], a['state'], d.get('verdict'), flush=True)
+    if d.get('verdict') or a['state'] == 'landed' and landing: break
+    if landing: continue
+    dg = ((54 - n) ** 2 + e ** 2) ** 0.5
+    if dg < 1.0:
+        print(sh('fly', 'A1', 'land'), flush=True); landing = True; continue
+    if committed and n < committed + 0.8: continue
+    committed = None
+    sh('camera', 'A1', '--pitch', '0', '--yaw', '0', '--depth', '/tmp/w/d.npy')
+    try: Z = np.load('/tmp/w/d.npy')
+    except Exception as x: print('nodepth', x); continue
+    H, W = Z.shape; fx = W / 2.0
+    v, u = np.mgrid[0:H, 0:W]
+    ok = Z > 0.8
+    hist, edges = np.histogram(Z[ok], bins=np.arange(0.8, 50, 0.3))
+    k = int(np.argmax(hist)); Zw = edges[k] + 0.15; wn = n + 0.25 + Zw
+    opening = ok & (Z > Zw + 1.2)
+    ee = e + (u - W / 2) / fx * Zw; uu = h - (v - H / 2) / fx * Zw
+    print(' wall Z', round(Zw, 2), 'wn', round(wn, 1), 'frac', hist[k] / ok.sum(), 'open', int(opening.sum()), flush=True)
+    if wn > 52.5 or opening.sum() < 150:
+        print(' ->goal', sh('fly', 'A1', 'goto', '--north', '54', '--east', '0', '--height', '1.5', '--speed', str(SP)), flush=True)
+        continue
+    ec = float(np.median(ee[opening])); hc = float(np.median(uu[opening]))
+    print('  gate e', round(ec, 2), 'h', round(hc, 2), 'e-range', np.percentile(ee[opening], [5, 95]).round(2), 'h-range', np.percentile(uu[opening], [5, 95]).round(2), flush=True)
+    hc = min(max(hc, 0.8), 8.5)
+    pts = []
+    if Zw > 2.5: pts += ['--point', str(wn - 1.5), str(ec), str(hc)]
+    pts += ['--point', str(wn + 1.5), str(ec), str(hc)]
+    print('  ', sh('fly', 'A1', 'path', *pts, '--speed', str(SP)), flush=True)
+    if Zw < 3.5: committed = wn

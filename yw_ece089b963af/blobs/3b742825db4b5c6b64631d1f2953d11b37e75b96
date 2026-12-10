@@ -1,0 +1,53 @@
+from percep import *
+import sys, math
+LOG=open('/hutian/work/flight.log','a')
+def log(*a):
+    s=' '.join(str(x) for x in a); print(s); LOG.write(s+'\n'); LOG.flush()
+def st(): 
+    f=full(); a=f['aircraft'][0]; a['_t']=f['sim_time']; a['_phase']=f['phase']; a['_verdict']=f['verdict']; return a
+def show(s):
+    log('t=%.1f N=%.2f E=%.2f H=%.2f v=(%.1f,%.1f,%.1f) hd=%.0f %s %s contacts=%s cmd=%s'%(s['_t'],s['north'],s['east'],s['height'],
+        s['velocity_north'],s['velocity_east'],s['velocity_up'],s['heading_deg'],s['state'],s['_phase'],s['contacts'],(s.get('command') or {}).get('status')))
+def path(pts, speed, dt=0.3, tmax=20, tol=0.6):
+    log('path', pts, speed)
+    log(cmd(action='path', points=[list(map(float,p)) for p in pts], speed=speed))
+    t0=None
+    while True:
+        step(dt); s=st(); show(s)
+        if t0 is None: t0=s['_t']
+        if s['_verdict'] or s['contacts']: return s
+        last=pts[-1]
+        if math.dist((s['north'],s['east'],s['height']),last)<tol or (s.get('command') or {}).get('status')=='done': return s
+        if s['_t']-t0>tmax: return s
+def perceive(n_lo,n_hi,k=2):
+    gs=[]
+    for i in range(k):
+        s=st(); D,h=depth(); P=cloud(D,s); g=find_gate(P,n_lo,n_hi)
+        log('gate', g); 
+        if g: gs.append(g)
+        if i<k-1: step(0.1)
+    if not gs: return None
+    return {key: float(np.median([g[key] for g in gs])) for key in gs[0]}
+def turn_to(hd):
+    cmd(action='turn',heading_deg=float(hd),yaw_rate=150.0)
+    for i in range(8):
+        step(0.2); s=st()
+        if abs(((s['heading_deg']-hd+180)%360)-180)<6: break
+    return s
+def look(lo,hi,k=3,pitch=None,save=None):
+    if pitch is not None: gimbal(pitch=pitch); step(0.1)
+    gs=[]
+    for i in range(k):
+        s=st(); D,h=depth(); P=cloud(D,s); g=find_gate(P,lo,hi)
+        log('look',round(s['north'],2),round(s['east'],2),round(s['height'],2), g)
+        if save and i==0: np.save(save,P)
+        if g: gs.append(g)
+        if i<k-1: step(0.2)
+    if not gs: return None
+    return {key: float(np.median([g[key] for g in gs])) for key in gs[0]}
+def slab(P,lo,hi,e0=-7,e1=7,h1=8):
+    Q=P[(P[:,0]>lo)&(P[:,0]<hi)]
+    Eb=np.arange(e0,e1+0.01,0.25); Hb=np.arange(0,h1,0.25)
+    Hst,_,_=np.histogram2d(Q[:,2],Q[:,1],[Hb,Eb])
+    for i in range(len(Hb)-2,-1,-1):
+        print('%4.2f'%Hb[i], ''.join('#' if c>10 else ('+' if c>0 else '.') for c in Hst[i]))

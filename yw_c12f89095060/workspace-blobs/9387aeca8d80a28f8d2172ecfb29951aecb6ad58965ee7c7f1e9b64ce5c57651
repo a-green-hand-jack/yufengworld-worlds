@@ -1,0 +1,439 @@
+#!/usr/bin/env python3
+"""Closed-loop perception, mapping, localization, and velocity control for A1 (lockstep)."""
+import argparse
+import json
+import math
+import os
+import subprocess
+import sys
+import tempfile
+import numpy as np
+
+DATA_DIR = "/hutian/repo/flight_data"
+STATE_FILE = os.path.join(DATA_DIR, "nav_state.json")
+GRID_FILE = os.path.join(DATA_DIR, "occ_grid.npy")
+LOG_FILE = os.path.join(DATA_DIR, "flight_log.jsonl")
+
+# Occupancy grid bounds: N in [-10, 58] (680 cells @ 0.1m), E in [-9, 9] (180 cells @ 0.1m)
+N_MIN, N_MAX, RES = -10.0, 58.0, 0.1
+E_MIN, E_MAX = -9.0, 9.0
+GRID_N = int(round((N_MAX - N_MIN) / RES))
+GRID_E = int(round((E_MAX - E_MIN) / RES))
+
+FX, FY, CX, CY = 320.0, 320.0, 320.0, 180.0
+MOUNT_NED = np.array([0.25, 0.0, -0.05], dtype=np.float64)
+
+
+def Rx(a):
+    c, s = math.cos(a), math.sin(a)
+    return np.array([[1.0, 0.0, 0.0], [0.0, c, -s], [0.0, s, c]])
+
+
+def Ry(a):
+    c, s = math.cos(a), math.sin(a)
+    return np.array([[c, 0.0, s], [0.0, 1.0, 0.0], [-s, 0.0, c]])
+
+
+def Rz(a):
+    c, s = math.cos(a), math.sin(a)
+    return np.array([[c, -s, 0.0], [s, c, 0.0], [0.0, 0.0, 1.0]])
+
+
+def run_json(cmd):
+    out = subprocess.check_output(cmd, stderr=subprocess.STDOUT)
+    return json.loads(out.decode("utf-8"))
+
+
+def get_aircraft():
+    data = run_json(["ht-role", "aircraft"])
+    ac = data["aircraft"][0]
+    return data, ac
+
+
+def capture_depth(yaw_deg=0.0, pitch_deg=0.0, save_jpg=None):
+    os.makedirs(DATA_DIR, exist_ok=True)
+    fd, path = tempfile.mkstemp(suffix=".npy", dir="/tmp")
+    os.close(fd)
+    cmd = ["ht-role", "camera", "A1", "--pitch", f"{pitch_deg:.1f}", "--yaw", f"{yaw_deg:.1f}", "--depth", path]
+    if save_jpg:
+        cmd += ["--output", save_jpg]
+    run_json(cmd)
+    arr = np.load(path)
+    os.remove(path)
+    return arr
+
+
+def project_depth(depth, ac, cam_yaw_deg, cam_pitch_deg=0.0, stride=4):
+    """Project depth image into world-relative NED offsets (dN, dE, dD) from aircraft center."""
+    yaw_b = math.radians(ac["heading_deg"])
+    pitch_b = math.radians(ac["pitch_deg"])
+    roll_b = math.radians(ac["roll_deg"])
+    R_body = Rz(yaw_b) @ Ry(pitch_b) @ Rx(roll_b)
+    R_cam = R_body @ Rz(math.radians(cam_yaw_deg)) @ Ry(math.radians(cam_pitch_deg))
+    mount_w = R_body @ MOUNT_NED
+
+    h, w = depth.shape
+    uu, vv = np.meshgrid(np.arange(0, w, stride), np.arange(0, h, stride))
+    z = depth[vv, uu]
+    mask = (z > 4.1) & (z < 48.0)
+    if not np.any(mask):
+        return np.zeros((3, 0), dtype=np.float64)
+    z = z[mask].astype(np.float64)
+    u = uu[mask].astype(np.float64)
+    v = vv[mask].astype(np.float64)
+    pts_cam = np.stack([z, (u - CX) / FX * z, (v - CY) / FY * z], axis=0)
+    pts_w = R_cam @ pts_cam + mount_w[:, None]
+    return pts_w  # rows: dN, dE, dD (down positive)
+
+
+def load_state():
+    os.makedirs(DATA_DIR, exist_ok=True)
+    if os.path.exists(STATE_FILE):
+        with open(STATE_FILE) as f:
+            st = json.load(f)
+    else:
+        st = {
+            "bias_n": 0.25,
+            "bias_e": -0.25,
+            "bias_h": 0.0,
+            "int_vn": 0.0,
+            "int_ve": 0.0,
+            "prev_t": None,
+            "prev_n": None,
+            "prev_e": None,
+        }
+    if os.path.exists(GRID_FILE):
+        grid = np.load(GRID_FILE)
+    else:
+        grid = np.zeros((GRID_N, GRID_E), dtype=np.int32)
+    return st, grid
+
+
+def save_state(st, grid):
+    os.makedirs(DATA_DIR, exist_ok=True)
+    with open(STATE_FILE, "w") as f:
+        json.dump(st, f, indent=2)
+    np.save(GRID_FILE, grid)
+
+
+def localize_east(ac, st, use_camera=True):
+    """Estimate true East coordinate using outer corridor walls at E = -8.0 and E = +8.0."""
+    e_est_approx = ac["east"] - st["bias_e"]
+    candidates = []
+
+    # 1. Lidar obstacles at bearing 90 (East) and 270 (West)
+    obs = {int(round(o["bearing_deg"])): o["distance"] for o in ac.get("obstacles", [])}
+    d_e_obs = obs.get(90)
+    d_w_obs = obs.get(270)
+    if d_e_obs is not None and d_w_obs is not None:
+        # If sum is close to 16.0, neither side is occluded by a pillar/baffle!
+        if abs((d_e_obs + d_w_obs) - 16.0) < 0.8:
+            e_lidar = 0.5 * ((8.0 - d_e_obs) + (-8.0 + d_w_obs))
+            candidates.append(("lidar_both", e_lidar, 1.0))
+
+    # 2. Depth camera looking at whichever outer wall is > 5.0 m away
+    if use_camera:
+        # Check West wall if approximate E > -3.0 (distance to E=-8 is > 5.0m)
+        # Check East wall if approximate E < +3.0 (distance to E=+8 is > 5.0m)
+        yaws_to_check = []
+        if e_est_approx > -2.5:
+            yaws_to_check.append((-90.0, -8.0))
+        if e_est_approx < 2.5:
+            yaws_to_check.append((90.0, 8.0))
+        if not yaws_to_check:
+            yaws_to_check.append((-90.0, -8.0) if e_est_approx >= 0 else (90.0, 8.0))
+
+        h_now = ac["agl_m"]
+        for cyaw, wall_e in yaws_to_check:
+            d = capture_depth(yaw_deg=cyaw, pitch_deg=0.0)
+            pts = project_depth(d, ac, cyaw, 0.0, stride=8)
+            if pts.shape[1] < 30:
+                continue
+            # Filter to wall height band: world height = h_now - dD in [1.0, 7.0]
+            h_pts = h_now - pts[2]
+            m = (h_pts > 1.0) & (h_pts < 7.0)
+            if np.sum(m) < 20:
+                continue
+            de_vals = pts[1, m]
+            # The outer wall is the FARTHEST vertical surface (in case a baffle/pillar partially blocks view!)
+            if wall_e < 0:
+                # West wall is most negative dE -> take 10th percentile (robust min)
+                de_wall = float(np.percentile(de_vals, 10))
+                # Verify there's a substantial cluster near de_wall (within 0.35m)
+                inliers = de_vals[np.abs(de_vals - de_wall) < 0.35]
+                if len(inliers) >= 25:
+                    e_cam = wall_e - float(np.median(inliers))
+                    candidates.append((f"cam_{int(cyaw)}", e_cam, 3.0))
+            else:
+                # East wall is most positive dE -> take 90th percentile (robust max)
+                de_wall = float(np.percentile(de_vals, 90))
+                inliers = de_vals[np.abs(de_vals - de_wall) < 0.35]
+                if len(inliers) >= 25:
+                    e_cam = wall_e - float(np.median(inliers))
+                    candidates.append((f"cam_{int(cyaw)}", e_cam, 3.0))
+
+    if candidates:
+        # Reject outliers far from telemetry-based estimate (> 2.5m off)
+        valid = [c for c in candidates if abs(c[1] - e_est_approx) < 2.5]
+        if valid:
+            wsum = sum(c[2] for c in valid)
+            e_true = sum(c[1] * c[2] for c in valid) / wsum
+            # Slowly update bias_e estimate
+            inst_bias_e = ac["east"] - e_true
+            st["bias_e"] = 0.8 * st["bias_e"] + 0.2 * inst_bias_e
+            return e_true, valid
+
+    return e_est_approx, [("telem_only", e_est_approx, 0.5)]
+
+
+def update_grid(grid, pts_rel, n_true, e_true, h_true):
+    """Add world-relative NED points into 2D occupancy grid (filtering ground/ceiling)."""
+    if pts_rel.shape[1] == 0:
+        return
+    h_pts = h_true - pts_rel[2]
+    # Keep obstacle points between 0.8 m and 7.5 m height (excludes floor & high noise)
+    m = (h_pts > 0.8) & (h_pts < 7.5)
+    if not np.any(m):
+        return
+    ns = n_true + pts_rel[0, m]
+    es = e_true + pts_rel[1, m]
+    # Ignore points beyond 26 m (stereo depth noise grows quadratically with z^2!)
+    r2 = pts_rel[0, m] ** 2 + pts_rel[1, m] ** 2
+    m2 = r2 < (26.0 ** 2)
+    ns = ns[m2]
+    es = es[m2]
+    in_b = (ns >= N_MIN) & (ns < N_MAX) & (es >= E_MIN) & (es < E_MAX)
+    ni = ((ns[in_b] - N_MIN) / RES).astype(np.int32)
+    ei = ((es[in_b] - E_MIN) / RES).astype(np.int32)
+    np.add.at(grid, (ni, ei), 1)
+
+
+def scan_forward(ac, st, grid, n_true, e_true, yaws=(-45.0, 0.0, 45.0), save_prefix=None):
+    """Capture forward depth sweeps and fuse into occupancy grid."""
+    h_true = ac["agl_m"]
+    for cyaw in yaws:
+        jpg = f"{save_prefix}_y{int(cyaw)}.jpg" if save_prefix else None
+        d = capture_depth(yaw_deg=cyaw, pitch_deg=0.0, save_jpg=jpg)
+        pts = project_depth(d, ac, cyaw, 0.0, stride=4)
+        update_grid(grid, pts, n_true, e_true, h_true)
+
+
+def print_ascii_map(grid, n_min_show, n_max_show, n_cur=None, e_cur=None, step_n=0.5, step_e=0.4):
+    """Render a crisp top-down ASCII map of the corridor (rows=N ascending, cols=E from -8 to +8)."""
+    es = np.arange(-8.0, 8.01, step_e)
+    ns = np.arange(n_min_show, n_max_show + 0.01, step_n)
+    # Header
+    hdr = "   N  |" + "".join(f"{int(round(e)):+d}"[-1] if abs(e - round(e)) < 0.21 and int(round(e)) % 2 == 0 else " " for e in es) + "|"
+    print(hdr)
+    print("      |" + "-" * len(es) + "|  (E: -8 left ... 0 mid ... +8 right)")
+    for n in ns:
+        ni0 = max(0, int((n - step_n / 2 - N_MIN) / RES))
+        ni1 = min(GRID_N, int((n + step_n / 2 - N_MIN) / RES))
+        row_chars = []
+        for e in es:
+            ei0 = max(0, int((e - step_e / 2 - E_MIN) / RES))
+            ei1 = min(GRID_E, int((e + step_e / 2 - E_MIN) / RES))
+            cnt = int(grid[ni0:ni1, ei0:ei1].sum())
+            if n_cur is not None and abs(n - n_cur) < step_n * 0.6 and abs(e - e_cur) < step_e * 0.6:
+                ch = "A"
+            elif cnt >= 25:
+                ch = "#"
+            elif cnt >= 8:
+                ch = "+"
+            elif cnt >= 3:
+                ch = "."
+            else:
+                ch = " "
+            row_chars.append(ch)
+        print(f"{n:5.1f} |" + "".join(row_chars) + "|")
+
+
+def log_step(entry):
+    os.makedirs(DATA_DIR, exist_ok=True)
+    with open(LOG_FILE, "a") as f:
+        f.write(json.dumps(entry) + "\n")
+
+
+def min_lidar_clearance(ac):
+    obs = ac.get("obstacles", [])
+    if not obs:
+        return 99.0, None
+    best = min(obs, key=lambda o: o["distance"])
+    return best["distance"], best["bearing_deg"]
+
+
+def fly_waypoints(waypoints, dt=0.4, max_steps=60, scan_every=2, scan_yaws=(-45.0, 0.0, 45.0),
+                  kp_pos=1.1, ki_pos=0.15, kp_h=1.2, stop_at_end=False):
+    """
+    Closed-loop waypoint follower with wall-locked East localization and online mapping.
+    waypoints: list of (n_tgt, e_tgt, h_tgt, v_max, reach_tol)
+    """
+    st, grid = load_state()
+    wp_idx = 0
+
+    for step_i in range(max_steps):
+        data, ac = get_aircraft()
+        t = data["sim_time"]
+        phase = data["phase"]
+        if phase != "flying" or data.get("verdict") is not None:
+            print(f"[END] t={t:.2f} phase={phase} verdict={data.get('verdict')}")
+            save_state(st, grid)
+            return data, ac
+
+        # Safety check: contacts
+        if ac.get("contacts"):
+            print(f"[WARN] CONTACT at t={t:.2f}: {ac['contacts']}")
+
+        # Localize E with wall-lock
+        e_true, e_src = localize_east(ac, st, use_camera=True)
+        n_true = ac["north"] - st["bias_n"]
+        h_true = ac["agl_m"]
+
+        # Estimate actual velocity from finite differences if prev exists
+        vn_fd, ve_fd = ac["velocity_north"], ac["velocity_east"]
+        if st["prev_t"] is not None and (t - st["prev_t"]) > 0.05:
+            dt_obs = t - st["prev_t"]
+            vn_fd = (n_true - st["prev_n"]) / dt_obs
+            ve_fd = (e_true - st["prev_e"]) / dt_obs
+
+        # Periodic forward depth mapping
+        if step_i % scan_every == 0:
+            scan_forward(ac, st, grid, n_true, e_true, yaws=scan_yaws)
+
+        # Advance waypoint if reached
+        while wp_idx < len(waypoints):
+            nt, et, ht, vmax, tol = waypoints[wp_idx]
+            dist = math.hypot(nt - n_true, et - e_true)
+            if dist <= tol and abs(ht - h_true) <= 0.8:
+                print(f"[WP {wp_idx} REACHED] t={t:.2f} pos=({n_true:.2f},{e_true:.2f},{h_true:.2f}) dist={dist:.2f}")
+                wp_idx += 1
+            else:
+                break
+
+        if wp_idx >= len(waypoints):
+            print(f"[ALL WAYPOINTS REACHED] t={t:.2f} pos=({n_true:.2f},{e_true:.2f},{h_true:.2f})")
+            if stop_at_end:
+                run_json(["ht-role", "fly", "A1", "velocity", "--north", "0", "--east", "0", "--up", "0",
+                          "--seconds", "1.0", "--step-seconds", f"{dt:.2f}"])
+            save_state(st, grid)
+            return data, ac
+
+        nt, et, ht, vmax, tol = waypoints[wp_idx]
+        dn = nt - n_true
+        de = et - e_true
+        dh = ht - h_true
+        dist = math.hypot(dn, de)
+
+        # Smooth proportional + braking speed profile
+        # Decelerate gently if final waypoint and stop_at_end, else keep momentum through intermediate waypoints
+        if wp_idx == len(waypoints) - 1 and stop_at_end:
+            v_des = min(vmax, kp_pos * dist)
+        else:
+            v_des = min(vmax, max(1.2, kp_pos * dist))
+
+        # Cap total horizontal speed safely below 6.0 m/s limit (use 4.5 max)
+        v_des = min(v_des, 4.5)
+
+        if dist > 1e-3:
+            vn_cmd = v_des * (dn / dist)
+            ve_cmd = v_des * (de / dist)
+        else:
+            vn_cmd, ve_cmd = 0.0, 0.0
+
+        # Wind/drift integral correction on East (primary crosswind axis)
+        # Update integral gently when we have a previous step
+        if st["prev_t"] is not None and (t - st["prev_t"]) > 0.05 and "last_cmd" in st:
+            err_vn = st["last_cmd"][0] - vn_fd
+            err_ve = st["last_cmd"][1] - ve_fd
+            st["int_vn"] = float(np.clip(st["int_vn"] + ki_pos * err_vn, -1.2, 1.2))
+            st["int_ve"] = float(np.clip(st["int_ve"] + ki_pos * err_ve, -1.8, 1.8))
+
+        vn_send = vn_cmd + st["int_vn"]
+        ve_send = ve_cmd + st["int_ve"]
+        # Re-clamp commanded vector magnitude to 4.8 m/s (safe under 6.0 m/s speed limit)
+        spd_send = math.hypot(vn_send, ve_send)
+        if spd_send > 4.8:
+            scale = 4.8 / spd_send
+            vn_send *= scale
+            ve_send *= scale
+
+        vu_send = float(np.clip(kp_h * dh, -1.5, 1.5))
+
+        # Lidar proximity check
+        min_d, min_b = min_lidar_clearance(ac)
+        if min_d < 1.35:
+            print(f"[SAFETY STOP] t={t:.2f} min_lidar={min_d:.2f}m at bearing {min_b} deg! Stopping loop for inspection.")
+            save_state(st, grid)
+            return data, ac
+
+        print(
+            f"t={t:5.2f} pos=({n_true:5.2f},{e_true:+5.2f},h={h_true:4.2f}) "
+            f"vel_fd=({vn_fd:+4.2f},{ve_fd:+4.2f}) wp{wp_idx}->({nt:.1f},{et:+.1f}) d={dist:4.2f} "
+            f"cmd=({vn_send:+4.2f},{ve_send:+4.2f},{vu_send:+4.2f}) int=({st['int_vn']:+.2f},{st['int_ve']:+.2f}) "
+            f"minObs={min_d:.1f}@{min_b} roll={ac['roll_deg']:+.1f}"
+        )
+
+        log_step({
+            "t": t, "n_true": n_true, "e_true": e_true, "h": h_true,
+            "n_rep": ac["north"], "e_rep": ac["east"], "vn_fd": vn_fd, "ve_fd": ve_fd,
+            "cmd": [vn_send, ve_send, vu_send], "min_obs": [min_d, min_b],
+            "e_src": [(s[0], round(s[1], 3)) for s in e_src],
+            "contacts": ac.get("contacts", []),
+        })
+
+        st["prev_t"] = t
+        st["prev_n"] = n_true
+        st["prev_e"] = e_true
+        st["last_cmd"] = [vn_cmd, ve_cmd]
+        save_state(st, grid)
+
+        res = run_json([
+            "ht-role", "fly", "A1", "velocity",
+            "--north", f"{vn_send:.3f}",
+            "--east", f"{ve_send:.3f}",
+            "--up", f"{vu_send:.3f}",
+            "--seconds", "2.0",
+            "--step-seconds", f"{dt:.2f}",
+        ])
+        if res.get("events"):
+            print(f"[EVENTS] t={res.get('sim_time')} events={res['events']}")
+        if res.get("phase") != "flying":
+            print(f"[PHASE CHANGE] {res}")
+            return res, ac
+
+    save_state(st, grid)
+    return get_aircraft()
+
+
+if __name__ == "__main__":
+    p = argparse.ArgumentParser()
+    sub = p.add_subparsers(dest="cmd")
+
+    s_map = sub.add_parser("map")
+    s_map.add_argument("--nmin", type=float, default=-2.0)
+    s_map.add_argument("--nmax", type=float, default=30.0)
+    s_map.add_argument("--scan", action="store_true")
+
+    s_fly = sub.add_parser("fly")
+    s_fly.add_argument("--wp", nargs=5, type=float, action="append", required=True,
+                       metavar=("N", "E", "H", "VMAX", "TOL"))
+    s_fly.add_argument("--dt", type=float, default=0.4)
+    s_fly.add_argument("--max-steps", type=int, default=40)
+    s_fly.add_argument("--scan-every", type=int, default=2)
+    s_fly.add_argument("--stop", action="store_true")
+
+    args = p.parse_args()
+    if args.cmd == "map":
+        st, grid = load_state()
+        data, ac = get_aircraft()
+        e_true, e_src = localize_east(ac, st, use_camera=True)
+        n_true = ac["north"] - st["bias_n"]
+        if args.scan:
+            scan_forward(ac, st, grid, n_true, e_true, yaws=(-60.0, -30.0, 0.0, 30.0, 60.0))
+            save_state(st, grid)
+        print(f"t={data['sim_time']:.2f} pos_est=({n_true:.2f}, {e_true:+.2f}, h={ac['agl_m']:.2f}) e_src={e_src}")
+        print_ascii_map(grid, args.nmin, args.nmax, n_cur=n_true, e_cur=e_true)
+    elif args.cmd == "fly":
+        wps = [tuple(w) for w in args.wp]
+        fly_waypoints(wps, dt=args.dt, max_steps=args.max_steps,
+                      scan_every=args.scan_every, stop_at_end=args.stop)

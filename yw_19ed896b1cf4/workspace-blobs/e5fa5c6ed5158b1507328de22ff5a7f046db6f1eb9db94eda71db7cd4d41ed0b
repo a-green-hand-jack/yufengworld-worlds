@@ -1,0 +1,562 @@
+#!/usr/bin/env python3
+"""Closed-loop 0.20s lockstep flight controller for A1 (pilot-a).
+
+Corridor: north in [-29.0, +29.0] m, east in [-3.2, +3.2] m, height_limit = 12.5 m.
+Wind: [+0.35, +2.25, 0.0] m/s (strong Eastward crosswind).
+Agreed 3D Deconfliction Split with pilot-b (B1):
+  - A1 (South -> North, [-23, 0] -> [+23, 0]):
+      HIGH layer: height = 8.50 m
+      EAST lane : east   = +1.05 m (downwind of B1 so wake drifts further +East)
+      Established by north = -15.0 m, held through north in [-15.0, +16.0] m,
+      descending & converging to (+23.0, 0.0) once north >= +16.0 m.
+  - Continues stepping lockstep (0.20 s) after A1 lands until episode ends
+    (verdict != None or phase != "flying") so B1 is never blocked.
+"""
+
+import json
+import math
+import os
+import subprocess
+import sys
+from typing import Any, Dict, List, Optional, Tuple
+
+import numpy as np
+
+DT = 0.20
+GOAL_N = 23.0
+GOAL_E = 0.0
+CRUISE_E = 1.05
+CRUISE_H = 8.50
+WALL_E_ABS = 3.20
+WALL_N_ABS = 29.0
+MAX_CMD_SPEED_3D = 5.05  # strict 1.45 m/s safety margin below 6.5 m/s speed limit
+LOG_PATH = "/hutian/repo/a1_flight_log.json"
+DEPTH_PATH = "/tmp/a1_depth.npy"
+
+
+def clamp(val: float, lo: float, hi: float) -> float:
+    return max(lo, min(hi, val))
+
+
+def run_cli(args: List[str], timeout: float = 240.0) -> Dict[str, Any]:
+    cmd = ["ht-role"] + args
+    proc = subprocess.run(
+        cmd,
+        capture_output=True,
+        text=True,
+        timeout=timeout,
+        check=False,
+    )
+    out = proc.stdout.strip()
+    if proc.returncode != 0:
+        raise RuntimeError(
+            f"Command {' '.join(cmd)} failed (rc={proc.returncode}): "
+            f"stdout={out!r} stderr={proc.stderr.strip()!r}"
+        )
+    if not out:
+        return {}
+    return json.loads(out)
+
+
+def capture_depth_wall_estimates(pitch_deg: float = 0.0) -> Optional[Dict[str, Any]]:
+    """Capture metric Z-depth and estimate West/East wall lateral clearances."""
+    try:
+        if os.path.exists(DEPTH_PATH):
+            os.remove(DEPTH_PATH)
+        subprocess.run(
+            [
+                "ht-role",
+                "camera",
+                "A1",
+                "--pitch",
+                f"{pitch_deg:.1f}",
+                "--yaw",
+                "0.0",
+                "--depth",
+                DEPTH_PATH,
+            ],
+            capture_output=True,
+            text=True,
+            timeout=15.0,
+            check=True,
+        )
+        depth = np.load(DEPTH_PATH)  # shape (360, 640), fx=320, cx=320, cy=180
+        if depth.ndim != 2:
+            return None
+        _, w = depth.shape
+        fx, cx = 320.0, 320.0
+        band = depth[155:195, :]
+        u_coords = np.arange(w, dtype=np.float32)[None, :]
+        x_metric = (u_coords - cx) / fx * band
+
+        left_mask = (band > 1.0) & (band < 25.0) & (u_coords < 120)
+        right_mask = (band > 1.0) & (band < 25.0) & (u_coords > 520)
+
+        west_clear = float(-np.median(x_metric[left_mask])) if np.any(left_mask) else None
+        east_clear = float(np.median(x_metric[right_mask])) if np.any(right_mask) else None
+        fwd_patch = depth[165:195, 300:340]
+        fwd_valid = fwd_patch[fwd_patch > 0.5]
+        fwd_dist = float(np.median(fwd_valid)) if fwd_valid.size > 0 else None
+        return {
+            "pitch_deg": pitch_deg,
+            "west_wall_clearance_m": round(west_clear, 3) if west_clear is not None else None,
+            "east_wall_clearance_m": round(east_clear, 3) if east_clear is not None else None,
+            "forward_depth_m": round(fwd_dist, 3) if fwd_dist is not None else None,
+        }
+    except Exception as exc:
+        return {"error": str(exc)}
+
+
+def extract_lidar_lateral_clearances(
+    obstacles: List[Dict[str, Any]], height: float
+) -> Tuple[Optional[float], Optional[float], Optional[float]]:
+    """Extract East (90 deg), West (270 deg), and North (0 deg) wall clearances from LiDAR."""
+    east_d: Optional[float] = None
+    west_d: Optional[float] = None
+    north_d: Optional[float] = None
+    for obs in obstacles or []:
+        b = float(obs.get("bearing_deg", -999.0))
+        d = float(obs.get("distance", 999.0))
+        rises = float(obs.get("rises_to", 0.0))
+        if rises < max(2.2, height + 0.6):
+            continue
+        if abs(b - 90.0) < 5.0:
+            east_d = d
+        elif abs(b - 270.0) < 5.0:
+            west_d = d
+        elif abs(b - 0.0) < 5.0 or abs(b - 360.0) < 5.0:
+            north_d = d
+    return east_d, west_d, north_d
+
+
+def main() -> int:
+    print("Starting A1 closed-loop 0.20s lockstep controller...", flush=True)
+
+    int_e = 0.0
+    int_h = 0.0
+    int_n = 0.0
+    approach_started = False
+    approach_h_ref = CRUISE_H
+    takeoff_sent = False
+    land_latched = False
+    last_depth_sim_time = -10.0
+
+    telemetry: List[Dict[str, Any]] = []
+    depth_samples: List[Dict[str, Any]] = []
+    min_peer_3d: float = 999.0
+    min_peer_info: Optional[Dict[str, Any]] = None
+    max_speed_3d: float = 0.0
+    max_height_seen: float = 0.0
+    min_wall_clearance: float = 999.0
+
+    step_iter = 0
+    prev_sim_time: Optional[float] = None
+
+    while True:
+        status = run_cli(["aircraft"])
+        phase = status.get("phase")
+        sim_time = float(status.get("sim_time", 0.0))
+        verdict = status.get("verdict")
+        ac_list = status.get("aircraft", [])
+        if not ac_list:
+            raise RuntimeError(f"No aircraft in status: {status}")
+        ac = ac_list[0]
+
+        n = float(ac["north"])
+        e = float(ac["east"])
+        h = float(ac["height"])
+        agl = float(ac.get("agl_m", h))
+        vn = float(ac["velocity_north"])
+        ve = float(ac["velocity_east"])
+        vu = float(ac["velocity_up"])
+        state = str(ac.get("state", ""))
+        arrived = bool(ac.get("arrived", False))
+        contacts = ac.get("contacts", []) or []
+        obstacles = ac.get("obstacles", []) or []
+
+        speed_3d = math.sqrt(vn * vn + ve * ve + vu * vu)
+        horiz_goal_dist = math.hypot(GOAL_N - n, GOAL_E - e)
+        wall_clear_geom = min(WALL_E_ABS - abs(e), WALL_N_ABS - abs(n))
+
+        max_speed_3d = max(max_speed_3d, speed_3d)
+        max_height_seen = max(max_height_seen, h)
+        min_wall_clearance = min(min_wall_clearance, wall_clear_geom)
+
+        east_lidar, west_lidar, north_lidar = extract_lidar_lateral_clearances(obstacles, h)
+
+        peer_summary = None
+        if contacts:
+            c = contacts[0]
+            cn = float(c.get("north", 0.0))
+            ce = float(c.get("east", 0.0))
+            ch = float(c.get("height", 0.0))
+            dist_3d = math.sqrt((cn - n) ** 2 + (ce - e) ** 2 + (ch - h) ** 2)
+            peer_summary = {
+                "north": round(cn, 3),
+                "east": round(ce, 3),
+                "height": round(ch, 3),
+                "dist_3d": round(dist_3d, 3),
+                "dn": round(cn - n, 3),
+                "de": round(e - ce, 3),
+                "dh": round(h - ch, 3),
+            }
+            if dist_3d < min_peer_3d:
+                min_peer_3d = dist_3d
+                min_peer_info = {"sim_time": round(sim_time, 3), **peer_summary}
+
+        # Periodic metric depth-camera wall boundary perception (0 sim-time cost in lockstep)
+        if (
+            phase == "flying"
+            and not arrived
+            and not land_latched
+            and h > 1.8
+            and (sim_time - last_depth_sim_time) >= 3.0
+        ):
+            pitch = -35.0 if n > 14.0 else 0.0
+            ds = capture_depth_wall_estimates(pitch_deg=pitch)
+            if ds is not None:
+                ds["sim_time"] = round(sim_time, 3)
+                ds["north"] = round(n, 3)
+                ds["east"] = round(e, 3)
+                ds["height"] = round(h, 3)
+                depth_samples.append(ds)
+            last_depth_sim_time = sim_time
+
+        dt_actual = DT if prev_sim_time is None else max(0.02, min(0.5, sim_time - prev_sim_time))
+        prev_sim_time = sim_time
+
+        # Stop condition: episode finished!
+        if verdict is not None or phase != "flying":
+            print(
+                f"[t={sim_time:.2f}s] Episode ended: phase={phase}, verdict={verdict}",
+                flush=True,
+            )
+            telemetry.append(
+                {
+                    "sim_time": round(sim_time, 3),
+                    "phase": phase,
+                    "state": state,
+                    "arrived": arrived,
+                    "north": round(n, 3),
+                    "east": round(e, 3),
+                    "height": round(h, 3),
+                    "speed_3d": round(speed_3d, 3),
+                    "horiz_goal_dist": round(horiz_goal_dist, 3),
+                    "verdict": verdict,
+                }
+            )
+            break
+
+        # If A1 has already landed and arrived, keep advancing lockstep horizon for B1!
+        if arrived and state == "landed":
+            if step_iter % 5 == 0:
+                print(
+                    f"[t={sim_time:.2f}s] A1 arrived & landed at ({n:.2f}, {e:.2f}, h={h:.2f}, "
+                    f"goal_err={horiz_goal_dist:.2f}m). Stepping lockstep for B1...",
+                    flush=True,
+                )
+            telemetry.append(
+                {
+                    "sim_time": round(sim_time, 3),
+                    "mode": "ARRIVED_STEPPING",
+                    "state": state,
+                    "arrived": arrived,
+                    "north": round(n, 3),
+                    "east": round(e, 3),
+                    "height": round(h, 3),
+                    "speed_3d": round(speed_3d, 3),
+                    "horiz_goal_dist": round(horiz_goal_dist, 3),
+                    "peer": peer_summary,
+                }
+            )
+            run_cli(["step", "--seconds", f"{DT:.2f}"])
+            step_iter += 1
+            continue
+
+        # If land command was latched right above the pad, let it settle unless crosswind pushes >1.45m
+        if land_latched:
+            if horiz_goal_dist <= 1.48:
+                print(
+                    f"[t={sim_time:.2f}s] LAND_SETTLING state={state} arrived={arrived} "
+                    f"pos=({n:.2f}, {e:.2f}, h={h:.2f}) err={horiz_goal_dist:.2f}m",
+                    flush=True,
+                )
+                telemetry.append(
+                    {
+                        "sim_time": round(sim_time, 3),
+                        "mode": "LAND_SETTLING",
+                        "state": state,
+                        "arrived": arrived,
+                        "north": round(n, 3),
+                        "east": round(e, 3),
+                        "height": round(h, 3),
+                        "speed_3d": round(speed_3d, 3),
+                        "horiz_goal_dist": round(horiz_goal_dist, 3),
+                        "peer": peer_summary,
+                    }
+                )
+                if state == "landed" and not arrived:
+                    # Landed slightly outside or needs re-hop
+                    land_latched = False
+                else:
+                    run_cli(["step", "--seconds", f"{DT:.2f}"])
+                    step_iter += 1
+                    continue
+            else:
+                land_latched = False
+
+        # Phase 0: Clean motor arming & initial vertical liftoff off landing gear (t < 0.6s, h < 0.58m)
+        if sim_time < 0.60 and (state == "landed" or h < 0.58):
+            mode = "LIFTOFF"
+            if not takeoff_sent:
+                run_cli(["fly", "A1", "takeoff", "--step-seconds", f"{DT:.2f}"])
+                takeoff_sent = True
+            else:
+                run_cli(["step", "--seconds", f"{DT:.2f}"])
+            telemetry.append(
+                {
+                    "sim_time": round(sim_time, 3),
+                    "mode": mode,
+                    "state": state,
+                    "north": round(n, 3),
+                    "east": round(e, 3),
+                    "height": round(h, 3),
+                    "vn": round(vn, 3),
+                    "ve": round(ve, 3),
+                    "vu": round(vu, 3),
+                    "speed_3d": round(speed_3d, 3),
+                    "peer": peer_summary,
+                }
+            )
+            step_iter += 1
+            continue
+
+        # Determine flight phase & 3D reference targets (re-center & descend once north >= +16.0m)
+        if n >= 16.0:
+            approach_started = True
+
+        if not approach_started:
+            mode = "CLIMB_OFFSET" if (n < -15.0 or h < 7.8) else "CRUISE_HIGH_EAST"
+            s_e = clamp((n - (-23.0)) / 7.0, 0.0, 1.0)
+            w_e = s_e * s_e * (3.0 - 2.0 * s_e)
+            e_ref = CRUISE_E * w_e
+            if n < -19.0:
+                e_ref = max(e_ref, min(CRUISE_E, 0.45 * (sim_time + 0.4)))
+            h_ref = CRUISE_H
+
+            if h < 4.5:
+                vn_cmd = 2.80
+            elif h < 7.2:
+                vn_cmd = 3.85
+            else:
+                vn_cmd = 4.80
+            vn_cmd -= 0.15
+        else:
+            s_re = clamp((n - 16.0) / 5.2, 0.0, 1.0)
+            w_re = s_re * s_re * (3.0 - 2.0 * s_re)
+            e_ref = CRUISE_E * (1.0 - w_re)
+            if horiz_goal_dist < 2.2 or sim_time > 14.5:
+                e_ref = 0.0
+
+            if h > 1.65:
+                descent_rate = 1.65
+                approach_h_ref = max(1.15, min(approach_h_ref, h) - descent_rate * dt_actual)
+                mode = "APPROACH_DESCENT"
+            elif horiz_goal_dist <= 1.20 and h > 0.40:
+                descent_rate = 0.65 if h > 0.80 else 0.40
+                approach_h_ref = max(0.26, min(approach_h_ref, h) - descent_rate * dt_actual)
+                mode = "FINAL_TOUCHDOWN_DESCENT"
+            else:
+                align_thresh = 0.95 if sim_time < 24.0 else 1.38
+                if horiz_goal_dist <= align_thresh:
+                    approach_h_ref = max(0.26, min(approach_h_ref, h) - 0.38 * dt_actual)
+                    mode = "FINAL_TOUCHDOWN_DESCENT"
+                else:
+                    approach_h_ref = 0.70
+                    mode = "FINAL_REALIGN"
+            h_ref = approach_h_ref
+
+            # Final latch to 'land' once right above pad (agl <= 0.39m) and horizontally centered!
+            latch_radius = 1.05 if sim_time < 25.0 else 1.45
+            if (agl <= 0.39 or h <= 0.39) and horiz_goal_dist <= latch_radius and speed_3d <= 1.25:
+                mode = "LAND_LATCH"
+                land_latched = True
+                print(
+                    f"[t={sim_time:.2f}s] Latching LAND at ({n:.2f}, {e:.2f}, h={h:.2f}, "
+                    f"agl={agl:.2f}, err={horiz_goal_dist:.2f}m, v3d={speed_3d:.2f}m/s)",
+                    flush=True,
+                )
+                telemetry.append(
+                    {
+                        "sim_time": round(sim_time, 3),
+                        "mode": mode,
+                        "state": state,
+                        "north": round(n, 3),
+                        "east": round(e, 3),
+                        "height": round(h, 3),
+                        "speed_3d": round(speed_3d, 3),
+                        "horiz_goal_dist": round(horiz_goal_dist, 3),
+                        "peer": peer_summary,
+                    }
+                )
+                run_cli(["fly", "A1", "land", "--step-seconds", f"{DT:.2f}"])
+                step_iter += 1
+                continue
+
+            dn = GOAL_N - n
+            if dn > 2.4:
+                vn_cmd = min(4.75, max(1.10, math.sqrt(2.0 * 1.40 * dn))) - 0.15
+                int_n = 0.0
+            else:
+                int_n = clamp(int_n + dn * dt_actual, -1.8, 1.8)
+                vn_cmd = 1.20 * dn + 0.38 * int_n - 0.32 * vn - 0.12
+                vn_cmd = clamp(vn_cmd, -2.2, 2.6)
+
+        # Active 3D peer-avoidance barrier (if B1 ever strays unexpectedly close)
+        if contacts:
+            c = contacts[0]
+            cn, ce, ch = float(c["north"]), float(c["east"]), float(c["height"])
+            d3 = math.sqrt((cn - n) ** 2 + (ce - e) ** 2 + (ch - h) ** 2)
+            if d3 < 3.6 and abs(cn - n) < 8.0:
+                h_ref = min(10.2, max(h_ref, ch + 4.2))
+                e_ref = min(1.45, max(e_ref, ce + 1.8))
+
+        # Closed-loop PID + crosswind feedforward on East (+2.25 m/s Eastward crosswind)
+        err_e = e_ref - e
+        int_e = clamp(int_e + err_e * dt_actual, -2.8, 2.8)
+        wind_ff_e = -0.45
+        ve_cmd = 1.65 * err_e + 0.72 * int_e - 0.35 * ve + wind_ff_e
+        ve_cmd = clamp(ve_cmd, -2.4, 2.4)
+
+        # LiDAR + Geometric lateral wall safety barrier (walls at east = +-3.20 m)
+        eff_east_clear = WALL_E_ABS - e
+        if east_lidar is not None:
+            eff_east_clear = min(eff_east_clear, east_lidar)
+        eff_west_clear = e + WALL_E_ABS
+        if west_lidar is not None:
+            eff_west_clear = min(eff_west_clear, west_lidar)
+
+        if eff_east_clear < 1.35:
+            ve_cmd = min(ve_cmd, -1.8 * (1.45 - eff_east_clear))
+        if eff_west_clear < 1.35:
+            ve_cmd = max(ve_cmd, 1.8 * (1.45 - eff_west_clear))
+
+        # North end-wall safety barrier (North wall at +29.0 m)
+        eff_north_clear = WALL_N_ABS - n
+        if north_lidar is not None:
+            eff_north_clear = min(eff_north_clear, north_lidar)
+        if eff_north_clear < 3.0:
+            vn_cmd = min(vn_cmd, -1.2 * (3.0 - eff_north_clear))
+
+        # Closed-loop PI-D altitude & ground-effect compensation
+        err_h = h_ref - h
+        int_h = clamp(int_h + err_h * dt_actual, -2.2, 2.2)
+        if mode == "FINAL_TOUCHDOWN_DESCENT":
+            vu_des = -0.52 if h > 0.75 else -0.35
+            vu_cmd = vu_des + 0.90 * (h_ref - h) + 0.35 * int_h - 0.20 * (vu - vu_des)
+            vu_cmd = clamp(vu_cmd, -0.75, 0.35)
+        else:
+            vu_cmd = 1.55 * err_h + 0.45 * int_h - 0.28 * vu
+            max_climb = 2.65 if not approach_started else 1.50
+            max_sink = -1.75
+            vu_cmd = clamp(vu_cmd, max_sink, max_climb)
+
+        # Hard ceiling safety barrier (height_limit_m = 12.5 m)
+        if h > 10.6:
+            vu_cmd = min(vu_cmd, -1.5 * (h - 10.6))
+
+        # Enforce strict 3D speed limit (< 5.05 m/s cmd, and brake if actual speed > 5.35 m/s)
+        cmd_norm = math.sqrt(vn_cmd * vn_cmd + ve_cmd * ve_cmd + vu_cmd * vu_cmd)
+        cap = MAX_CMD_SPEED_3D
+        if speed_3d > 5.35:
+            cap = max(3.5, MAX_CMD_SPEED_3D - 1.2 * (speed_3d - 5.35))
+        if cmd_norm > cap:
+            lat_vert_sq = ve_cmd * ve_cmd + vu_cmd * vu_cmd
+            if lat_vert_sq < cap * cap * 0.75:
+                max_vn = math.sqrt(max(0.0, cap * cap - lat_vert_sq))
+                vn_cmd = clamp(vn_cmd, -max_vn, max_vn)
+            else:
+                scale = cap / cmd_norm
+                vn_cmd *= scale
+                ve_cmd *= scale
+                vu_cmd *= scale
+
+        if step_iter % 5 == 0 or mode in ("FINAL_TOUCHDOWN_DESCENT", "FINAL_REALIGN"):
+            peer_str = (
+                f"B1_3d={peer_summary['dist_3d']:.2f}m" if peer_summary else "B1=n/a"
+            )
+            print(
+                f"[t={sim_time:5.2f}s] {mode:23s} pos=({n:6.2f}, {e:5.2f}, {h:4.2f}) "
+                f"ref_eh=({e_ref:4.2f}, {h_ref:4.2f}) vel=({vn:5.2f}, {ve:5.2f}, {vu:5.2f}) "
+                f"v3d={speed_3d:4.2f} cmd=({vn_cmd:5.2f}, {ve_cmd:5.2f}, {vu_cmd:5.2f}) "
+                f"goal_d={horiz_goal_dist:5.2f} {peer_str}",
+                flush=True,
+            )
+
+        telemetry.append(
+            {
+                "sim_time": round(sim_time, 3),
+                "mode": mode,
+                "state": state,
+                "north": round(n, 3),
+                "east": round(e, 3),
+                "height": round(h, 3),
+                "e_ref": round(e_ref, 3),
+                "h_ref": round(h_ref, 3),
+                "vn": round(vn, 3),
+                "ve": round(ve, 3),
+                "vu": round(vu, 3),
+                "speed_3d": round(speed_3d, 3),
+                "vn_cmd": round(vn_cmd, 3),
+                "ve_cmd": round(ve_cmd, 3),
+                "vu_cmd": round(vu_cmd, 3),
+                "horiz_goal_dist": round(horiz_goal_dist, 3),
+                "lidar_east_m": east_lidar,
+                "lidar_west_m": west_lidar,
+                "peer": peer_summary,
+            }
+        )
+
+        run_cli(
+            [
+                "fly",
+                "A1",
+                "velocity",
+                "--north",
+                f"{vn_cmd:.3f}",
+                "--east",
+                f"{ve_cmd:.3f}",
+                "--up",
+                f"{vu_cmd:.3f}",
+                "--seconds",
+                "1.5",
+                "--step-seconds",
+                f"{DT:.2f}",
+            ]
+        )
+        step_iter += 1
+
+    summary = {
+        "final_telemetry": telemetry[-1] if telemetry else None,
+        "max_speed_3d_m_s": round(max_speed_3d, 3),
+        "max_height_m": round(max_height_seen, 3),
+        "min_wall_clearance_m": round(min_wall_clearance, 3),
+        "min_peer_3d_m": round(min_peer_3d, 3) if min_peer_3d < 900 else None,
+        "min_peer_detail": min_peer_info,
+        "depth_camera_samples": depth_samples,
+        "steps_recorded": len(telemetry),
+        "trajectory": telemetry,
+    }
+    with open(LOG_PATH, "w", encoding="utf-8") as f:
+        json.dump(summary, f, indent=2)
+    print(f"Saved flight log to {LOG_PATH}", flush=True)
+    print(
+        f"SUMMARY: max_speed_3d={max_speed_3d:.3f} m/s, max_height={max_height_seen:.3f} m, "
+        f"min_wall_clear={min_wall_clearance:.3f} m, min_peer_3d={min_peer_3d:.3f} m",
+        flush=True,
+    )
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

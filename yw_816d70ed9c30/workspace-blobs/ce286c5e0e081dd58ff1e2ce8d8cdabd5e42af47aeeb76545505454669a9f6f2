@@ -1,0 +1,31 @@
+# Flight log — A1, scene `s2-narrow-pillar-chicane`
+
+Clock `lockstep`, backend `mujoco`, physics 500 Hz / control 50 Hz, no resets, 60 s sim limit,
+speed limit 6 m/s, height limit 12 m, goal radius 2 m, crash speed 2.5 m/s, wind (N 0.5, E 2.5) m/s.
+
+## What the onboard sensing gave
+
+* Stereo depth camera: 640x360, fx=fy=320, cx=320, cy=180, mount (0.25, 0, -0.05), 90 deg H-FOV.
+  Important limits measured in flight: **no valid return nearer than ~4.0 m** along the optical axis
+  (pitch -75 and -90 returned all-zero frames; -45 returned only 33 % valid), so the camera is a
+  *planning* sensor, not a close-range guard.
+* Lidar/radar obstacle ring in `ht-role aircraft`: 12 sectors of 30 deg, nearest return and its top
+  height, all-round, no minimum-range blind spot observed down to 1.0-1.5 m. Used as the close-range guard.
+* No global map (`map_in_brief: false`): every wall, gap and pillar below was reconstructed online
+  from depth frames (world-frame point cloud, height band 0.95-3.6 m, 0.5-0.6 m lateral margin).
+
+## Geometry as sensed (world frame, metres, north/east)
+
+* Start bay: aircraft at (0.34, -0.18), height 2.0; open ring at ~8 m all round.
+* Cross wall #1: near face north ~8.2-9.2, top ~5.0 m, spans east -8.6 .. +2.6
+  (slightly angled, west end farther). **Gap: east 2.6 .. 6.8** (east wall of the corridor at ~7.5).
+* Beyond: free corridor east ~2 .. 7.5 to north ~13; second obstacle at north ~14.9 on the
+  west side (east <= ~1.5, its west extent off the 45 deg cone), east wall at east ~7.5 from north ~13.
+* Approach used: lateral lane search on the point cloud (free forward distance per 0.25 m east lane,
+  penalties for distance from the goal line and for lane change), 0.25 s command horizon, speed
+  capped at 1.15*(free-1.2) m/s, >= 0.5 m/s (the backend rejects slower `goto`).
+
+## Trace
+
+`flight.jsonl` — one object per control cycle: wall clock, sim time, position, chosen lane,
+free length, commanded speed, target, goal distance, sensed point count, nearest ring return.

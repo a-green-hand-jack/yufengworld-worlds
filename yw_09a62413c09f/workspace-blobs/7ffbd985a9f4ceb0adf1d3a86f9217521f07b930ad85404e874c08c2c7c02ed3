@@ -1,0 +1,72 @@
+#!/usr/bin/env python3
+import json
+import math
+import time
+import numpy as np
+from flight_lib import get_aircraft, get_depth, depth_to_world_points, fly_cmd, step_sim, render_ascii_map
+
+def main():
+    ac = get_aircraft("A1")
+    print(f"START t={ac['_sim_time']:.2f} state={ac['state']} N={ac['north']:.2f} E={ac['east']:.2f} H={ac['height']:.2f} agl={ac['agl_m']:.2f} hdg={ac['heading_deg']:.1f}")
+    # Initial bias estimate from known start (-23.5, 0.0)
+    bias_n = ac["north"] - (-23.5)
+    bias_e = ac["east"] - 0.0
+    print(f"Initial bias estimate: dN={bias_n:+.2f}, dE={bias_e:+.2f}")
+
+    # Step 1: takeoff + 0.5s step
+    res = fly_cmd("A1", "takeoff", step_seconds=0.5)
+    print("takeoff res:", json.dumps(res))
+
+    # Steps 2..8 (up to t=4.0s): climb to H=4.5m and move toward South choke staging (-16.5, -5.3, 4.5)
+    # Using goto first, compensating initial estimated bias
+    for i in range(7):
+        ac = get_aircraft("A1")
+        t = ac["_sim_time"]
+        est_n = ac["north"] - bias_n
+        est_e = ac["east"] - bias_e
+        print(f"t={t:5.2f} state={ac['state']:7s} meas=({ac['north']:6.2f},{ac['east']:6.2f},{ac['height']:4.2f}) agl={ac['agl_m']:4.2f} "
+              f"est=({est_n:6.2f},{est_e:6.2f}) vel=({ac['velocity_north']:+5.2f},{ac['velocity_east']:+5.2f},{ac['velocity_up']:+5.2f}) "
+              f"rpy=({ac['roll_deg']:+5.1f},{ac['pitch_deg']:+5.1f},{ac['heading_deg']:5.1f}) contacts={len(ac['contacts'])}")
+        if ac["_phase"] != "flying":
+            print("PHASE CHANGED:", ac["_phase"], ac["_verdict"])
+            return
+        if i == 0:
+            # Let takeoff climb for 1 more step if still taking off, or immediately goto
+            pass
+        # Command goto toward (-17.5, -5.3, 4.5) with speed 3.0
+        # Wait: let's test whether goto uses TRUE frame or NOISY frame by commanding (-17.5, -5.3, 4.5) directly
+        if t >= 1.0:
+            fly_cmd("A1", "goto", ["--north", "-17.5", "--east", "-5.3", "--height", "4.5", "--speed", "3.2"], step_seconds=0.5)
+        else:
+            step_sim(0.5)
+
+    ac = get_aircraft("A1")
+    t = ac["_sim_time"]
+    est_n = ac["north"] - bias_n
+    est_e = ac["east"] - bias_e
+    print(f"END P1 t={t:5.2f} state={ac['state']:7s} meas=({ac['north']:6.2f},{ac['east']:6.2f},{ac['height']:4.2f}) agl={ac['agl_m']:4.2f} "
+          f"est=({est_n:6.2f},{est_e:6.2f}) vel=({ac['velocity_north']:+5.2f},{ac['velocity_east']:+5.2f},{ac['velocity_up']:+5.2f}) "
+          f"rpy=({ac['roll_deg']:+5.1f},{ac['pitch_deg']:+5.1f},{ac['heading_deg']:5.1f}) contacts={ac['contacts']}")
+
+    # Quick forward depth scan at t=4.0s (pitch=0, yaw=0) to verify wall distances & see through south choke!
+    d = get_depth("A1", pitch_deg=0.0, yaw_deg=0.0)
+    np.save("/tmp/p1_fwd.npy", d)
+    pts = depth_to_world_points(d, est_n, est_e, ac["agl_m"], ac["heading_deg"], 0.0, 0.0, stride=2)
+    print("\nForward depth map at t=4.0s (using initial est_n, est_e):")
+    print(render_ascii_map(pts, z_lo=1.5, z_hi=9.0, n_min=-22, n_max=18, n_step=1.0))
+
+    # Also check West/East walls (yaw=-90, +90) to get exact unbiased E_true!
+    dl = get_depth("A1", pitch_deg=0.0, yaw_deg=-90.0)
+    dr = get_depth("A1", pitch_deg=0.0, yaw_deg=90.0)
+    # Center strip of dl and dr (rows 140..220, cols 280..360)
+    cl = dl[140:220, 280:360]
+    cr = dr[140:220, 280:360]
+    vl = cl[(cl > 0.5) & (cl < 49.0)]
+    vr = cr[(cr > 0.5) & (cr < 49.0)]
+    if len(vl) and len(vr):
+        d_left = float(np.median(vl))
+        d_right = float(np.median(vr))
+        print(f"Side walls from depth: d_left={d_left:.2f}, d_right={d_right:.2f}, sum={d_left+d_right:.2f}, E_true_est={(d_left-d_right)/2:.2f}")
+
+if __name__ == "__main__":
+    main()

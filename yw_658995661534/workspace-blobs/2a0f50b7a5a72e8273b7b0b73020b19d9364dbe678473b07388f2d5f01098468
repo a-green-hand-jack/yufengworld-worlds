@@ -1,0 +1,24 @@
+import subprocess,json
+from pathlib import Path
+
+def run(args):
+    p=subprocess.run(['python3','flight/control.py',*args],capture_output=True,text=True)
+    print(p.stdout,end='',flush=True)
+    if p.stderr:print(p.stderr,flush=True)
+    return p
+
+p=run(['fly','A1','land','--step-seconds','2'])
+s=run(['aircraft'])
+with open('flight-summary.md','a') as f:
+    f.write('\n## 着舰指令的环境返回\n\n```json\n'+p.stdout+'```\n')
+    f.write('\n## 指令后的环境状态与判决\n\n```json\n'+s.stdout+'```\n')
+try:
+    d=json.loads(s.stdout)
+    a=d.get('aircraft',[{}])[0]
+    with open('flight-summary.md','a') as f:
+        f.write('\n事后依据环境记录：phase='+str(d.get('phase'))+'，verdict='+json.dumps(d.get('verdict'),ensure_ascii=False)+'，A1 arrived='+str(a.get('arrived'))+'，state='+str(a.get('state'))+'。\n')
+except Exception as e:
+    with open('flight-summary.md','a') as f:f.write('\n无法解析事后判决；保留原始返回。\n')
+subprocess.run(['git','add','flight','flight-summary.md','commitment.md'])
+subprocess.run(['git','commit','-m','Record A1 closed-loop approach and environment landing result'])
+subprocess.run(['git','push','origin','main'])

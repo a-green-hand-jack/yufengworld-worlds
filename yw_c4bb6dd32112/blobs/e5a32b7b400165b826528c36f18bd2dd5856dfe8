@@ -1,0 +1,125 @@
+{
+  "you_are": "pilot-a",
+  "scene": "s2-wide-pillar-alcove",
+  "backend": "mujoco",
+  "clock": "continuous",
+  "physics_hz": 500,
+  "control_hz": 50,
+  "control_dt": 0.02,
+  "max_chunk_s": 20.0,
+  "units": "metres, seconds, degrees; north and east are measured from the scene origin, height is above the lowest ground an aircraft starts from, bearings and headings are clockwise from north; body frame is forward, right, up, and body rates [roll_rate, pitch_rate, yaw_rate] are degrees/s around forward, right, down",
+  "wind": [
+    0.2,
+    -1.0,
+    0.0
+  ],
+  "your_aircraft": {
+    "A1": {
+      "airframe": "quadrotor",
+      "rotors": 4,
+      "nominal_mass_kg": 1.257,
+      "thrust_to_weight": 2.2,
+      "hover_thrust": 0.4545,
+      "start": [
+        0.0,
+        0.0
+      ],
+      "goal": [
+        52.0,
+        0.0
+      ],
+      "sensors": {
+        "lidar": {
+          "range_m": 60.0,
+          "channels": 16,
+          "points_per_second": 40000,
+          "rotations_per_second": 10.0,
+          "vertical_fov_deg": [
+            -25.0,
+            15.0
+          ]
+        },
+        "radar": {
+          "range_m": 120.0,
+          "azimuth_fov_deg": 120.0,
+          "elevation_fov_deg": 30.0,
+          "resolution_deg": 0.2,
+          "interval_s": 0.2
+        },
+        "camera": {
+          "width": 640,
+          "height": 360,
+          "fov_deg": 90.0,
+          "interval_s": 0.2,
+          "depth": {
+            "max_m": 50.0,
+            "noise": "stereo"
+          },
+          "intrinsic_cv": [
+            [
+              320.0,
+              0.0,
+              320.0
+            ],
+            [
+              0.0,
+              320.0,
+              180.0
+            ],
+            [
+              0.0,
+              0.0,
+              1.0
+            ]
+          ],
+          "mount_xyz": [
+            0.25,
+            0.0,
+            -0.05
+          ]
+        }
+      }
+    }
+  },
+  "your_radar_stations": {},
+  "rules": {
+    "time_limit_s": 120.0,
+    "goal_radius_m": 3.0,
+    "low_battery_percent": 20.0,
+    "speed_limit_m_s": 9.0,
+    "height_limit_m": 14.0,
+    "crash_speed_m_s": 2.5,
+    "crash_ends": true,
+    "contest": false,
+    "resets": 0
+  },
+  "resets_left": 0,
+  "time_scale": 1.0,
+  "actions": [
+    "takeoff",
+    "land",
+    "hover",
+    "return",
+    "goto",
+    "path",
+    "heading",
+    "velocity",
+    "stick",
+    "turn",
+    "attitude",
+    "ctbr",
+    "motor",
+    "chunk"
+  ],
+  "chunk_kinds": [
+    "velocity",
+    "stick",
+    "attitude",
+    "ctbr",
+    "motor"
+  ],
+  "params": false,
+  "sensor_noise": {
+    "noisy_telemetry": true
+  }
+}

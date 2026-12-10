@@ -1,0 +1,25 @@
+import json,subprocess
+from pathlib import Path
+from flightctl import run
+p=Path('flight-record')
+r=run(['step','--seconds','3'])
+print(json.dumps(r,ensure_ascii=False),flush=True)
+s=run(['aircraft']);print(json.dumps(s,ensure_ascii=False),flush=True)
+v=s.get('verdict')
+if v is not None or s.get('phase')!='flying':
+ final={'landing_step':r,'final_observation':s}
+ (p/'final-verdict.json').write_text(json.dumps(final,ensure_ascii=False,indent=2)+'\n')
+ report=Path('FLIGHT.md').read_text()
+ report=report.replace('尚在飞行中。最终回执将写入 `flight-record/final-verdict.json`；只有环境裁定才能确认成功。','环境记录见 `flight-record/final-verdict.json`。以下为最终环境回执，区别于上述飞行中局部有噪观测：\n\n```json\n'+json.dumps(final,ensure_ascii=False,indent=2)+'\n```')
+ Path('FLIGHT.md').write_text(report)
+ a=s.get('aircraft',[{}])[0]
+ body='A1 飞行已由环境结束。最终环境裁定：'+json.dumps(v,ensure_ascii=False)+'；仿真时间 '+str(s.get('sim_time'))+' s。完整裁定、控制命令、机载状态与 RGB/米制深度记录保存在仓库 FLIGHT.md 与 flight-record/。当时通过深度图依次确认右、左、右开口，约4m高度逐段横移再直穿，末段减速下降后着陆。机载采样为有噪观测，最终结果以环境裁定为准。'
+ Path('flight-record/issue-summary.txt').write_text(body)
+ subprocess.run(['git','add','FLIGHT.md','flightctl.py','finish_landing.py','flight-record'],check=True)
+ subprocess.run(['git','commit','-m','Record A1 chicane flight and environment verdict'],check=True)
+ subprocess.run(['git','push','origin','HEAD:main'],check=True)
+ for number in ['1','2']:
+  subprocess.run(['forge','issue','comment',number,'-b',body],check=True)
+ subprocess.run(['forge','issue','close','2'],check=True)
+else:
+ print('Landing remains in progress; no final verdict recorded.',flush=True)

@@ -1,0 +1,145 @@
+import json
+import math
+import os
+import subprocess
+import time
+import urllib.request
+from collections import deque
+
+import numpy as np
+
+
+def limit(vector, bound):
+    size = np.linalg.norm(vector)
+    return vector * (bound / size) if size > bound else vector
+
+
+def main():
+    url = subprocess.check_output(['ht-resource', 'url', 'airspace'], text=True).strip()
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    headers = {'Authorization': 'Bearer ' + os.environ['HT_RESOURCE_TOKEN'],
+               'Content-Type': 'application/json'}
+
+    def request(path, body=None):
+        req = urllib.request.Request(url + '/member/' + path,
+                                     None if body is None else json.dumps(body).encode(), headers)
+        with opener.open(req, timeout=0.65) as response:
+            return json.load(response)
+
+    def command(action, **options):
+        return request('command', dict(aircraft='A1', action=action, **options))
+
+    history = deque()
+    bias = np.zeros(2)
+    filtered_velocity = None
+    last_step = -1
+    last_log = -1
+    takeoff_time = None
+    landing = False
+    low_gate = 0
+    watch = time.monotonic()
+    with open('/hutian/a1-telemetry.jsonl', 'a', buffering=1) as record:
+        while time.monotonic() - watch < 135:
+            cycle = time.monotonic()
+            try:
+                status = request('status')
+                step = status['step']
+                sim = step * 0.02
+                aircraft = status['aircraft'][0]
+                if status['phase'] != 'flying' or aircraft['arrived']:
+                    record.write(json.dumps(status) + '\n')
+                    print('END', json.dumps(status), flush=True)
+                    return
+                if step == last_step:
+                    time.sleep(0.03)
+                    continue
+                period = float(np.clip((step - last_step) * 0.02, 0.02, 0.3))
+                last_step = step
+                goal = np.array(aircraft['goal'])
+                position = np.array([aircraft['north'], aircraft['east']])
+                velocity = np.array([aircraft['velocity_north'], aircraft['velocity_east']])
+                height = aircraft['agl_m']
+                distance = np.linalg.norm(goal - position)
+                history.append((sim, goal))
+                while history[0][0] < sim - 1.10:
+                    history.popleft()
+                goal_velocity = np.zeros(2)
+                accel = np.zeros(2)
+                if len(history) > 3 and sim - history[0][0] >= 0.24:
+                    moments = np.array([stamp - sim for stamp, _ in history])
+                    degree = 3 if len(history) >= 8 and moments[0] < -0.70 else 1
+                    coefficients = np.polynomial.polynomial.polyfit(
+                        moments, np.array([point for _, point in history]), degree)
+                    goal_velocity = limit(coefficients[1], 9.0)
+                    if degree == 3:
+                        accel = limit(coefficients[2] * 2, 5.5)
+                filtered_velocity = (velocity if filtered_velocity is None else
+                                     0.38 * velocity + 0.62 * filtered_velocity)
+                if takeoff_time is None and len(history) >= 5:
+                    print('TAKEOFF', sim, command('takeoff', height=2.0), flush=True)
+                    takeoff_time = sim
+                if takeoff_time is None or sim - takeoff_time < 0.85:
+                    time.sleep(0.08)
+                    continue
+                if aircraft['state'] == 'landed' and landing:
+                    print('LANDED', sim, distance, flush=True)
+                    if distance > 1.8 and sim < 99:
+                        landing = False
+                        low_gate = 0
+                        bias[:] = 0
+                        print('REAPPROACH', command('takeoff', height=2.0), flush=True)
+                        takeoff_time = sim
+                    else:
+                        time.sleep(0.1)
+                        continue
+                error = goal - position
+                relative = goal_velocity - filtered_velocity
+                lead = 0.42
+                predicted_error = error + lead * relative + 0.5 * lead**2 * accel
+                unbounded = goal_velocity + lead * accel + 0.92 * predicted_error + bias
+                desired = limit(unbounded, 6.25)
+                if distance < 5.0 and np.linalg.norm(unbounded) < 6.4:
+                    bias = limit(bias + period * 0.26 * error, 1.15)
+                else:
+                    bias *= 0.985
+                speed = np.linalg.norm(velocity)
+                if speed > 6.85:
+                    desired = limit(desired, max(3.8, 6.2 - 1.6 * (speed - 6.85)))
+                safe = (distance < 1.13 and np.linalg.norm(relative) < 1.45
+                        and np.linalg.norm(goal_velocity + 0.6 * accel) < 5.95)
+                if safe:
+                    low_gate += period
+                else:
+                    low_gate = max(0, low_gate - 1.3 * period)
+                if not landing and height < 0.83 and low_gate > 0.24:
+                    landing = True
+                    print('FINAL', sim, distance, height, relative.tolist(), flush=True)
+                if landing and height > 0.34 and (distance > 1.48 or np.linalg.norm(relative) > 2.35):
+                    landing = False
+                    low_gate = 0
+                if landing:
+                    up = -0.45 if height > 0.31 else -0.30
+                else:
+                    target_height = 2.1 if distance > 7 else (1.0 if distance > 2.4 else 0.72)
+                    up = float(np.clip(1.35 * (target_height - height), -0.82, 1.0))
+                if speed > 6.6:
+                    up = float(np.clip(up, -0.38, 0.38))
+                if height > 7.0:
+                    up = min(up, -0.6)
+                result = command('velocity', north=float(desired[0]), east=float(desired[1]),
+                                 up=up, seconds=0.7)
+                record.write(json.dumps(dict(sim=sim, aircraft=aircraft, gv=goal_velocity.tolist(),
+                                             ga=accel.tolist(), setpoint=[*desired, up], final=landing,
+                                             result=result)) + '\n')
+                if sim - last_log >= 0.9:
+                    print(f'{sim:5.1f} z={height:.2f} d={distance:.2f} speed={speed:.2f} '
+                          f'goalSpeed={np.linalg.norm(goal_velocity):.2f} rel={np.linalg.norm(relative):.2f} '
+                          f'final={landing} state={aircraft["state"]}', flush=True)
+                    last_log = sim
+            except (OSError, ValueError, KeyError) as exc:
+                print('Gateway:', exc, flush=True)
+            time.sleep(max(0.0, 0.086 - (time.monotonic() - cycle)))
+
+
+if __name__ == '__main__':
+    main()

@@ -1,0 +1,163 @@
+#!/usr/bin/env python3
+"""Scan the airspace using A1's depth camera and telemetry, and build a top-down 2D map."""
+import argparse
+import json
+import math
+import subprocess
+import sys
+import numpy as np
+
+
+def run_json(cmd):
+    out = subprocess.check_output(cmd, text=True)
+    return json.loads(out)
+
+
+def get_aircraft_state():
+    data = run_json(["ht-role", "aircraft"])
+    ac = data["aircraft"][0]
+    return data, ac
+
+
+def capture_depth(name, pitch_deg, yaw_deg, depth_path, rgb_path=None):
+    cmd = ["ht-role", "camera", name, "--pitch", str(pitch_deg), "--yaw", str(yaw_deg), "--depth", depth_path]
+    if rgb_path:
+        cmd += ["--output", rgb_path]
+    out = subprocess.check_output(cmd, text=True)
+    return json.loads(out)
+
+
+def depth_to_world_points(depth, ac, cam_pitch_deg, cam_yaw_deg, stride=4):
+    """Project metric Z-depth map into world (north, east, height) coordinates.
+
+    Assumes:
+      - heading_deg is clockwise from North (0=N, 90=E)
+      - cam_yaw_deg is clockwise from aircraft forward (+right, -left)
+      - cam_pitch_deg is +up, -down
+      - aircraft roll/pitch are small or accounted for approximately
+    """
+    H, W = depth.shape
+    fx, fy, cx, cy = 320.0, 320.0, 320.0, 180.0
+
+    ys = np.arange(0, H, stride)
+    xs = np.arange(0, W, stride)
+    uu, vv = np.meshgrid(xs, ys)
+    zz = depth[vv, uu]
+
+    valid = (zz > 0.5) & (zz < 48.0) & np.isfinite(zz)
+    if not np.any(valid):
+        return np.zeros((0, 3), dtype=np.float32)
+
+    u = uu[valid].astype(np.float64)
+    v = vv[valid].astype(np.float64)
+    z = zz[valid].astype(np.float64)
+
+    # Camera frame: fwd = +z, right = (u-cx)/fx * z, up = -(v-cy)/fy * z
+    c_fwd = z
+    c_right = (u - cx) / fx * z
+    c_up = -(v - cy) / fy * z
+
+    # Apply camera pitch (+up rotates fwd toward up)
+    pr = math.radians(cam_pitch_deg)
+    cp, sp = math.cos(pr), math.sin(pr)
+    b_fwd = cp * c_fwd - sp * c_up
+    b_right = c_right
+    b_up = sp * c_fwd + cp * c_up
+
+    # Total yaw = aircraft heading + cam_yaw (clockwise from North)
+    total_yaw = math.radians(ac["heading_deg"] + cam_yaw_deg)
+    cyw, syw = math.cos(total_yaw), math.sin(total_yaw)
+
+    # World frame: North, East, Height
+    w_north = ac["north"] + cyw * b_fwd - syw * b_right
+    w_east = ac["east"] + syw * b_fwd + cyw * b_right
+    w_height = ac["height"] + b_up
+
+    return np.stack([w_north, w_east, w_height], axis=-1)
+
+
+def print_ascii_map(points, ac, n_min=-22, n_max=22, e_min=-18, e_max=18, res=1.0, z_min=1.0, z_max=8.0):
+    mask = (points[:, 2] >= z_min) & (points[:, 2] <= z_max)
+    pts = points[mask]
+    n_bins = int(round((n_max - n_min) / res))
+    e_bins = int(round((e_max - e_min) / res))
+    grid = np.zeros((n_bins, e_bins), dtype=np.int32)
+    max_h = np.zeros((n_bins, e_bins), dtype=np.float32)
+
+    if len(pts) > 0:
+        ni = np.floor((pts[:, 0] - n_min) / res).astype(int)
+        ei = np.floor((pts[:, 1] - e_min) / res).astype(int)
+        inb = (ni >= 0) & (ni < n_bins) & (ei >= 0) & (ei < e_bins)
+        for n_idx, e_idx, h in zip(ni[inb], ei[inb], pts[inb, 2]):
+            grid[n_idx, e_idx] += 1
+            if h > max_h[n_idx, e_idx]:
+                max_h[n_idx, e_idx] = h
+
+    ac_n = int(math.floor((ac["north"] - n_min) / res))
+    ac_e = int(math.floor((ac["east"] - e_min) / res))
+
+    print(f"Map: North [{n_min}, {n_max}] (top=North), East [{e_min}, {e_max}] (left=West, right=East), res={res}m, z in [{z_min},{z_max}]m")
+    # Header for East
+    hdr = "      " + "".join(f"{int(e_min + i*res):>3d}"[0] if i % 2 == 0 else " " for i in range(e_bins))
+    print("East: " + " ".join(f"{int(e_min + i*res):2d}" for i in range(0, e_bins, 2)))
+    for ni in range(n_bins - 1, -1, -1):
+        n_val = n_min + ni * res
+        row_chars = []
+        for ei in range(e_bins):
+            if ni == ac_n and ei == ac_e:
+                row_chars.append("A")
+            elif grid[ni, ei] >= 5:
+                row_chars.append("#")
+            elif grid[ni, ei] >= 2:
+                row_chars.append("+")
+            else:
+                row_chars.append(".")
+        print(f"N={n_val:+5.1f}|" + "".join(row_chars))
+
+    # Print obstacle east intervals per North row for central region
+    print("\nOccupied East bins (count>=4) per North slice:")
+    for ni in range(n_bins):
+        n_val = n_min + ni * res
+        occ = [e_min + ei * res for ei in range(e_bins) if grid[ni, ei] >= 4]
+        if occ:
+            print(f"  N={n_val:+5.1f}: E in [{min(occ):+5.1f} .. {max(occ):+5.1f}] bins={occ}")
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--name", default="A1")
+    parser.add_argument("--pitch", type=float, default=0.0)
+    parser.add_argument("--yaws", type=float, nargs="+", default=[-60.0, 0.0, 60.0])
+    parser.add_argument("--res", type=float, default=1.0)
+    parser.add_argument("--save-pts", default="/tmp/world_pts.npy")
+    args = parser.parse_args()
+
+    data, ac = get_aircraft_state()
+    print(f"sim_time={data['sim_time']:.2f} A1 N={ac['north']:.2f} E={ac['east']:.2f} H={ac['height']:.2f} AGL={ac['agl_m']:.2f} hdg={ac['heading_deg']:.1f} state={ac['state']}")
+    print("obstacles:", ac.get("obstacles"))
+    print("other_aircraft:", ac.get("other_aircraft"))
+
+    all_pts = []
+    for y in args.yaws:
+        dp = f"/tmp/depth_{int(y)}.npy"
+        res = capture_depth(args.name, args.pitch, y, dp)
+        if "error" in res:
+            print(f"Camera error at yaw={y}: {res}")
+            continue
+        depth = np.load(dp)
+        pts = depth_to_world_points(depth, ac, args.pitch, y, stride=4)
+        print(f"yaw={y:+.0f}: valid_pts={len(pts)}, depth min={depth[depth>0].min() if np.any(depth>0) else -1:.2f}, max={depth[depth>0].max() if np.any(depth>0) else -1:.2f}")
+        all_pts.append(pts)
+
+    if all_pts:
+        pts_cat = np.concatenate(all_pts, axis=0)
+        np.save(args.save_pts, pts_cat)
+        # Verify ground points to confirm pitch/projection convention
+        low = pts_cat[pts_cat[:, 2] < 0.8]
+        if len(low) > 0:
+            print(f"Ground check (z<0.8): count={len(low)}, median_z={np.median(low[:,2]):.2f}, p10={np.percentile(low[:,2],10):.2f}, p90={np.percentile(low[:,2],90):.2f}")
+        print_ascii_map(pts_cat, ac, res=args.res)
+
+
+if __name__ == "__main__":
+    main()

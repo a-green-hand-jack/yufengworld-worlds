@@ -1,0 +1,15 @@
+# A1 flight observations
+
+Objective: pilot-a issue #1. Ownership/coordination: issues #2 and #3.
+
+The environment is the authority on flight outcome. These are in-flight observations, not a final verdict. Flight s5-offset-throat-relay, pybullet, lockstep, control 50 Hz, H limit10 m, speed limit5.5 m/s, deadline43.5 s, no resets.
+
+A1 takeoff at t0 to H3; concurrent with B1. Path at t1: (-7,7,3),(7,7,3),(11,2,3),(18,-7,3), speed4.5. N,E,H coordinates. Onboard path feedback corrects position; each step status checked against map and lidar/radar.
+
+At t6.9 A1 N=-0.2,E=6.9,H=3, lateral lidar ranges2.9/3.1 m. At t7.9 A1 N=4.2,E=7.0,H=3; fresh B1 lidar N=5.6,E=15.9,H=3, separation9.1 m. At t9.9 A1 N=10.2,E=3.2,H=3, velocity N=2.0,E=-2.5; B1 separation13.5 m. Released B1 based on actual northwest clearance. B1 reported executing southbound path at t10.34. A1 continued northwest to goal.
+
+Camera/depth requests failed HTTP503 RuntimeError KeyError B1 (initial request and retry); B1 reported corresponding KeyError A1. No depth data was available or invented. Exact obstacle map, lidar and radar remained available.
+
+flight-observations.jsonl stores actual ht-role aircraft outputs from t3.9 onward. Earlier observations and command timing are recorded in issue #2/#3 and the tool transcript. No final success is claimed until environment verdict.
+
+Environment event at t13.62: A1 finished path; N18.1,E-7.1,H3, velocity(0.1,-0.2,0), error0.1m. Land commanded t13.62. Environment events t16.88: "A1 finished land", "A1 has landed at its goal". Next snapshot N18.2,E-7.1,H0.3, arrived=true, state=landed, velocity0, error0.2m. Global phase still flying, verdict null pending B1; A1 did not itself observe B1 landing.

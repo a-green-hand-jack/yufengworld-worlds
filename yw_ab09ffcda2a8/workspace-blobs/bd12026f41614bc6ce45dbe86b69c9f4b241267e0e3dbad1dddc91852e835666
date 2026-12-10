@@ -1,0 +1,77 @@
+import urllib.request
+import os
+import json
+import time
+import numpy as np
+
+URL = 'http://172.17.0.1:42309/r/airspace'
+TOKEN = os.environ.get('HT_RESOURCE_TOKEN', '')
+HEADERS = {'Authorization': f'Bearer {TOKEN}', 'Content-Type': 'application/json'}
+OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+def api_call(path, body=None):
+    data = None if body is None else json.dumps(body).encode()
+    req = urllib.request.Request(URL + path, data=data, headers=HEADERS)
+    with OPENER.open(req) as resp:
+        return json.loads(resp.read().decode())
+
+def get_status():
+    return api_call('/member/status')
+
+def get_depth():
+    req = urllib.request.Request(URL + '/member/camera/A1.depth', headers={'Authorization': f'Bearer {TOKEN}'})
+    with OPENER.open(req) as resp:
+        w = int(resp.headers.get('X-Depth-Width', 0))
+        h = int(resp.headers.get('X-Depth-Height', 0))
+        raw = resp.read()
+        return np.frombuffer(raw, dtype=np.float32).reshape((h, w))
+
+def step_sim(seconds=0.5):
+    return api_call('/member/step', {'seconds': seconds})
+
+def command_fly(action, **kwargs):
+    body = {'aircraft': 'A1', 'action': action}
+    body.update(kwargs)
+    return api_call('/member/command', body)
+
+def set_gimbal(pitch_deg=0.0, yaw_deg=0.0):
+    return api_call('/member/gimbal', {'aircraft': 'A1', 'pitch_deg': pitch_deg, 'yaw_deg': yaw_deg})
+
+def goto_waypoint(n, e, h, speed=2.5, timeout_sim_s=20.0):
+    print(f"--> GOTO: N={n:.2f}, E={e:.2f}, H={h:.2f}, speed={speed:.2f}")
+    res = command_fly('goto', north=n, east=e, height=h, speed=speed)
+    start_sim_t = get_status()['sim_time']
+    
+    while True:
+        status_data = get_status()
+        a1 = status_data['aircraft'][0]
+        sim_t = status_data['sim_time']
+        
+        # Check contacts / crash
+        if a1['contacts']:
+            print(f"!!! CONTACT DETECTED at sim_time={sim_t:.2f}: {a1['contacts']}")
+            raise RuntimeError(f"Contact detected: {a1['contacts']}")
+            
+        cmd = a1.get('command')
+        if cmd and cmd.get('status') == 'done':
+            print(f"Arrived at waypoint! Pos: N={a1['north']:.2f}, E={a1['east']:.2f}, H={a1['height']:.2f}, sim_time={sim_t:.2f}")
+            break
+            
+        if (sim_t - start_sim_t) > timeout_sim_s:
+            print(f"Timeout reaching waypoint! Pos: N={a1['north']:.2f}, E={a1['east']:.2f}, H={a1['height']:.2f}")
+            break
+            
+        step_res = step_sim(0.2)
+        # Check if events contain finished goto
+        events = step_res.get('events', [])
+        finished = any(ev.get('kind') == 'command' and 'finished' in ev.get('text', '') for ev in events)
+        if finished:
+            final_a1 = get_status()['aircraft'][0]
+            print(f"Finished event! Pos: N={final_a1['north']:.2f}, E={final_a1['east']:.2f}, H={final_a1['height']:.2f}, sim_time={step_res.get('sim_time'):.2f}")
+            break
+
+if __name__ == '__main__':
+    st = get_status()
+    print("Initial status:", st['aircraft'][0]['north'], st['aircraft'][0]['east'], st['aircraft'][0]['height'])
+    # Fly to entry of Gap 1:
+    goto_waypoint(7.0, 6.0, 2.5, speed=2.5)

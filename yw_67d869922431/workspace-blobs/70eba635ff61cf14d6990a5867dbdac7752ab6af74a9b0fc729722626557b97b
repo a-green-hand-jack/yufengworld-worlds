@@ -1,0 +1,72 @@
+import json
+import os
+import subprocess
+import urllib.error
+import urllib.request
+import numpy as np
+
+
+class AirspaceClient:
+    def __init__(self):
+        url = subprocess.check_output(["ht-resource", "url", "airspace"], text=True).strip()
+        self.base_url = url.rstrip("/")
+        self.token = os.environ.get("HT_RESOURCE_TOKEN", "")
+        self.opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+    def _request_raw(self, path, body=None, timeout=60.0):
+        data = None if body is None else json.dumps(body).encode("utf-8")
+        req = urllib.request.Request(
+            self.base_url + path,
+            data=data,
+            headers={
+                "Authorization": "Bearer " + self.token,
+                "Content-Type": "application/json",
+            },
+        )
+        try:
+            with self.opener.open(req, timeout=timeout) as resp:
+                headers = {k.lower(): v for k, v in resp.headers.items()}
+                return resp.read(), resp.headers.get_content_type(), headers
+        except urllib.error.HTTPError as exc:
+            msg = exc.read().decode("utf-8", "replace")
+            raise RuntimeError(f"HTTP {exc.code} on {path}: {msg}") from None
+
+    def brief(self):
+        raw, _, _ = self._request_raw("/member/brief")
+        return json.loads(raw)
+
+    def status(self):
+        raw, _, _ = self._request_raw("/member/status")
+        return json.loads(raw)
+
+    def step(self, seconds):
+        raw, _, _ = self._request_raw("/member/step", {"seconds": float(seconds)})
+        return json.loads(raw)
+
+    def command(self, aircraft, action, **kwargs):
+        body = {"aircraft": aircraft, "action": action}
+        for k, v in kwargs.items():
+            if v is not None:
+                body[k] = v
+        raw, _, _ = self._request_raw("/member/command", body)
+        return json.loads(raw)
+
+    def gimbal(self, aircraft, pitch_deg=None, yaw_deg=None):
+        body = {"aircraft": aircraft}
+        if pitch_deg is not None:
+            body["pitch_deg"] = float(pitch_deg)
+        if yaw_deg is not None:
+            body["yaw_deg"] = float(yaw_deg)
+        raw, _, _ = self._request_raw("/member/gimbal", body)
+        return json.loads(raw)
+
+    def depth(self, aircraft="A1"):
+        raw, kind, headers = self._request_raw(f"/member/camera/{aircraft}.depth")
+        w = int(headers.get("x-depth-width", "640"))
+        h = int(headers.get("x-depth-height", "360"))
+        arr = np.frombuffer(raw, dtype="<f4").reshape((h, w))
+        return arr
+
+    def rgb_bytes(self, aircraft="A1"):
+        raw, kind, _ = self._request_raw(f"/member/camera/{aircraft}.jpg")
+        return raw

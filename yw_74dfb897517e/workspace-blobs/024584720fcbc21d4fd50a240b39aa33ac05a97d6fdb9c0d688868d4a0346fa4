@@ -1,0 +1,81 @@
+import numpy as np
+ZZ = [0,1,8,16,9,2,3,10,17,24,32,25,18,11,4,5,12,19,26,33,40,48,41,34,27,20,13,6,7,14,21,28,35,42,49,56,57,50,43,36,29,22,15,23,30,37,44,51,58,59,52,45,38,31,39,46,53,60,61,54,47,55,62,63]
+_C = np.array([[(np.sqrt(1/8) if u == 0 else np.sqrt(2/8)) * np.cos((2*x+1)*u*np.pi/16) for x in range(8)] for u in range(8)])
+
+def _lut(counts, syms):
+    lut = [(0, 0)] * 65536
+    code = 0; k = 0
+    for ln in range(1, 17):
+        for _ in range(counts[ln-1]):
+            lo = code << (16 - ln)
+            for j in range(lo, lo + (1 << (16 - ln))):
+                lut[j] = (ln, syms[k])
+            code += 1; k += 1
+        code <<= 1
+    return lut
+
+def decode(data):
+    """baseline 4:2:0 JPEG -> RGB uint8 array"""
+    i = 2; qt = {}; ht = {}
+    while True:
+        m = data[i+1]; L = int.from_bytes(data[i+2:i+4], 'big'); seg = data[i+4:i+2+L]
+        if m == 0xDB:
+            j = 0
+            while j < len(seg):
+                qt[seg[j] & 15] = np.array(list(seg[j+1:j+65]), float); j += 65
+        elif m == 0xC0:
+            H = int.from_bytes(seg[1:3], 'big'); W = int.from_bytes(seg[3:5], 'big')
+            assert seg[5] == 3 and seg[7] == 0x22 and seg[10] == 0x11, 'unexpected sampling'
+        elif m == 0xC4:
+            j = 0
+            while j < len(seg):
+                tc = seg[j]; counts = list(seg[j+1:j+17]); n = sum(counts)
+                ht[tc] = _lut(counts, list(seg[j+17:j+17+n])); j += 17 + n
+        elif m == 0xDA:
+            i += 2 + L; break
+        i += 2 + L
+    buf = data[i:].replace(b'\xff\x00', b'\xff') + b'\x00' * 8
+    my = (H + 15) // 16; mx = (W + 15) // 16
+    Yc = np.zeros((my*2, mx*2, 64)); Cb = np.zeros((my, mx, 64)); Cr = np.zeros((my, mx, 64))
+    pos = 0; pred = [0, 0, 0]
+    tabs = [(ht[0x00], ht[0x10]), (ht[0x01], ht[0x11])]
+    def block(out, dc, ac, ci):
+        nonlocal pos
+        b = pos >> 3; w = (buf[b] << 16) | (buf[b+1] << 8) | buf[b+2]
+        ln, t = dc[(w >> (8 - (pos & 7))) & 0xFFFF]; pos += ln
+        if t:
+            b = pos >> 3; w = (buf[b] << 16) | (buf[b+1] << 8) | buf[b+2]
+            v = (w >> (24 - (pos & 7) - t)) & ((1 << t) - 1); pos += t
+            if v < (1 << (t - 1)): v -= (1 << t) - 1
+            pred[ci] += v
+        out[0] = pred[ci]
+        k = 1
+        while k < 64:
+            b = pos >> 3; w = (buf[b] << 16) | (buf[b+1] << 8) | buf[b+2]
+            ln, rs = ac[(w >> (8 - (pos & 7))) & 0xFFFF]; pos += ln
+            s = rs & 15; r = rs >> 4
+            if s == 0:
+                if r == 15:
+                    k += 16; continue
+                break
+            k += r
+            b = pos >> 3; w = (buf[b] << 16) | (buf[b+1] << 8) | buf[b+2]
+            v = (w >> (24 - (pos & 7) - s)) & ((1 << s) - 1); pos += s
+            if v < (1 << (s - 1)): v -= (1 << s) - 1
+            out[k] = v
+            k += 1
+    for y in range(my):
+        for x in range(mx):
+            block(Yc[2*y, 2*x], *tabs[0], 0); block(Yc[2*y, 2*x+1], *tabs[0], 0)
+            block(Yc[2*y+1, 2*x], *tabs[0], 0); block(Yc[2*y+1, 2*x+1], *tabs[0], 0)
+            block(Cb[y, x], *tabs[1], 1); block(Cr[y, x], *tabs[1], 2)
+    def plane(co, q):
+        nat = np.zeros_like(co); nat[..., ZZ] = co * q
+        F = nat.reshape(co.shape[0], co.shape[1], 8, 8)
+        f = np.einsum('ux,abuv,vy->abxy', _C, F, _C) + 128
+        return f.transpose(0, 2, 1, 3).reshape(co.shape[0]*8, co.shape[1]*8)
+    Y = plane(Yc, qt[0])[:H, :W]
+    cb = plane(Cb, qt[1]).repeat(2, 0).repeat(2, 1)[:H, :W] - 128
+    cr = plane(Cr, qt[1]).repeat(2, 0).repeat(2, 1)[:H, :W] - 128
+    rgb = np.stack([Y + 1.402*cr, Y - 0.344136*cb - 0.714136*cr, Y + 1.772*cb], -1)
+    return np.clip(rgb, 0, 255).astype(np.uint8)

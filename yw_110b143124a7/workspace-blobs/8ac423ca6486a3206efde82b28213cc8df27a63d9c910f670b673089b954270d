@@ -1,0 +1,78 @@
+import json, subprocess, sys, pathlib, math
+import numpy as np
+import os, urllib.request
+BASE=subprocess.check_output(["ht-resource","url","airspace"],text=True).strip().rstrip("/")
+OPENER=urllib.request.build_opener(urllib.request.ProxyHandler({}))
+LOG=pathlib.Path('flight_record.jsonl')
+STATE=pathlib.Path('controller_state.json')
+def ask(path, body=None):
+    req=urllib.request.Request(BASE+path,data=None if body is None else json.dumps(body).encode(),headers={'Authorization':'Bearer '+os.environ.get('HT_RESOURCE_TOKEN',''),'Content-Type':'application/json'})
+    try:
+        with OPENER.open(req,timeout=120) as r: return json.load(r)
+    except urllib.error.HTTPError as e:
+        raise RuntimeError(str(e.code)+': '+e.read().decode()) from None
+
+def cli(args):
+    if args==['aircraft']: return ask('/member/status')
+    if args[0]=='fly':
+        body={'aircraft':args[1],'action':args[2]}
+        for i in range(3,len(args),2): body[args[i][2:].replace('-','_')]=float(args[i+1])
+        return ask('/member/command',body)
+    raise ValueError(args)
+def normcap(x,cap):
+    n=np.linalg.norm(x)
+    return x if n<=cap else x*cap/n
+
+def run(until):
+    saved=json.loads(STATE.read_text()) if STATE.exists() else {}
+    if not saved and LOG.exists():
+        rows=[json.loads(x) for x in LOG.read_text().splitlines()]
+        if rows:
+            r=rows[-1]
+            saved={'history':[[x['time'],*x['sensor']['goal']] for x in rows if r['time']-x['time']<=1.2], 'pf':r['filtered_position'], 'integral':r['integral'], 'previous':r['command'], 'last_time':r['time']}
+    hist=saved.get('history',[])
+    pf=np.array(saved['pf']) if 'pf' in saved else None
+    integ=np.array(saved.get('integral',[0.,0.]))
+    prev=np.array(saved.get('previous',[0.,0.,0.]))
+    last=saved.get('last_time',None)
+    with LOG.open('a',buffering=1) as f:
+      while True:
+        status=cli(['aircraft']); a=status['aircraft'][0]; t=status['sim_time']
+        if status['phase']!='flying' or status.get('verdict'):
+            print(json.dumps(status),flush=True); break
+        if t>=until-1e-6: break
+        p=np.array([a['north'],a['east'],a['height']]); v=np.array([a['velocity_north'],a['velocity_east'],a['velocity_up']])
+        g=np.array(a['goal']); dt=.1 if last is None else max(.02,t-last)
+        if pf is None: pf=p.copy()
+        else: pf=pf+v*dt+.18*(p-(pf+v*dt))
+        hist.append([t,*g.tolist()]); hist=[h for h in hist if t-h[0]<=1.2]
+        gv=np.array([1.5,0.]); ga=np.zeros(2)
+        if len(hist)>=4:
+            ts=np.array([h[0]-t for h in hist]); gs=np.array([h[1:] for h in hist])
+            co=np.polynomial.polynomial.polyfit(ts,gs,2)
+            gv=co[1]; ga=2*co[2]
+        pred=.65
+        err=g-pf[:2]
+        # Integrate only when the tracker is not in long-range saturation.
+        if np.linalg.norm(err)<5: integ=np.clip(integ+err*dt,-2.,2.)
+        else: integ*=.9
+        wantxy=gv+pred*ga+.85*err+.25*integ
+        if np.linalg.norm(err)<12: wantxy-=.45*(v[:2]-gv)
+        alt=2.5 if np.linalg.norm(err)>5 else 1.4
+        uz=np.clip(1.2*(alt-pf[2]),-.7,1.1)
+        command=normcap(np.r_[wantxy,uz],5.9)
+        # Keep room under the 7 m/s hard limit for disturbances and motor lag.
+        change=normcap(command-prev,2.8*dt)
+        command=prev+change
+        entry={'time':t,'sensor':a,'filtered_position':pf.tolist(),'goal_v':gv.tolist(),'goal_a':ga.tolist(),'integral':integ.tolist(),'command':command.tolist()}
+        f.write(json.dumps(entry)+'\n')
+        if round(t*10)%10==0:
+            print(json.dumps({'t':t,'p':p.round(2).tolist(),'g':g.tolist(),'gv':gv.round(2).tolist(),'dist':round(float(np.linalg.norm(err)),2),'speed':round(float(np.linalg.norm(v)),2),'cmd':command.round(2).tolist()}),flush=True)
+        STATE.write_text(json.dumps({'history':hist,'pf':pf.tolist(),'integral':integ.tolist(),'previous':command.tolist(),'last_time':t}))
+        result=cli(['fly','A1','velocity','--north',str(command[0]),'--east',str(command[1]),'--up',str(command[2]),'--seconds','.5','--step-seconds','.1'])
+        prev=command; last=t
+        if result.get('phase')!='flying':
+            print(json.dumps(result),flush=True); break
+    STATE.write_text(json.dumps({'history':hist,'pf':pf.tolist(),'integral':integ.tolist(),'previous':prev.tolist(),'last_time':last}))
+    print('CONTROL_SEGMENT_ENDED',flush=True)
+if __name__=='__main__': run(float(sys.argv[1]))

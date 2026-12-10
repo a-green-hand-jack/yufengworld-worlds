@@ -1,0 +1,79 @@
+import os,json,time,subprocess,urllib.request,math,heapq
+import numpy as np
+from pathlib import Path
+ROOT=Path('/hutian/repo'); (ROOT/'evidence').mkdir(exist_ok=True)
+base=subprocess.check_output(['ht-resource','url','airspace'],text=True).strip()
+opener=urllib.request.build_opener(urllib.request.ProxyHandler({}))
+def req(path,body=None):
+ r=urllib.request.Request(base+path,data=None if body is None else json.dumps(body).encode(),headers={'Authorization':'Bearer '+os.environ.get('HT_RESOURCE_TOKEN',''),'Content-Type':'application/json'})
+ return opener.open(r,timeout=3).read()
+def cmd(action,**kw):return json.loads(req('/member/command',dict(aircraft='A1',action=action,**kw)))
+def status():return json.loads(req('/member/status'))
+log=open(ROOT/'evidence/flight.jsonl','a',buffering=1)
+occ=np.zeros((157,81),bool)
+def cell(n,e):return (round((n+5)*2),round((e+20)*2))
+def world(c):return (c[0]/2-5,c[1]/2-20)
+def add(n,e):
+ i,j=cell(n,e)
+ if 0<=i<157 and 0<=j<81:occ[i,j]=True
+moves=[(i,j,math.hypot(i,j)) for i in [-1,0,1] for j in [-1,0,1] if i or j]
+def plan(n,e):
+ blocked=occ.copy()
+ for di in range(-3,4):
+  for dj in range(-3,4):
+   if di*di+dj*dj<=10:
+    blocked|=np.roll(np.roll(occ,di,0),dj,1)
+ start=cell(n,e); goal=cell(66,0);blocked[start]=False
+ q=[(0,start)]; cost={start:0};prev={}
+ while q:
+  _,a=heapq.heappop(q)
+  if a==goal:break
+  for di,dj,d in moves:
+   b=(a[0]+di,a[1]+dj)
+   if not (0<=b[0]<157 and 0<=b[1]<81) or blocked[b]:continue
+   v=cost[a]+d
+   if v<cost.get(b,1e9):
+    cost[b]=v;prev[b]=a;heapq.heappush(q,(v+math.dist(b,goal),b))
+ if goal not in prev:return []
+ p=[goal]
+ while p[-1]!=start:p.append(prev[p[-1]])
+ return [world(c) for c in p[::-1]]
+req('/member/gimbal',{'aircraft':'A1','pitch_deg':0,'yaw_deg':0})
+print(cmd('takeoff',height=4),flush=True)
+k=0
+while True:
+ t0=time.monotonic();s=status();a=s['aircraft'][0];log.write(json.dumps(s)+'\n')
+ if s.get('verdict') or a.get('arrived'):
+  (ROOT/'evidence/verdict.json').write_text(json.dumps(s,indent=2));break
+ n,e,h=a['north'],a['east'],a['height']; yaw=math.radians(a['heading_deg'])
+ if h<3 and n<2:
+  time.sleep(.1);continue
+ raw=req('/member/camera/A1.depth');dep=np.frombuffer(raw,dtype='<f4').reshape(360,640)
+ if k%10==0:
+  (ROOT/f'evidence/rgb-{k:04}.jpg').write_bytes(req('/member/camera/A1.jpg'));np.save(ROOT/f'evidence/depth-{k:04}.npy',dep)
+ # Vertical walls intersect every upper-center image ray. Robust medians reject stereo outliers.
+ for u in range(4,637,4):
+  z=float(np.median(dep[110:150,u-2:u+3]));r=(u-320)/320*z
+  if .5<z<48:
+   add(n+(z+.25)*math.cos(yaw)-r*math.sin(yaw),e+(z+.25)*math.sin(yaw)+r*math.cos(yaw))
+ for ob in a.get('obstacles',[]):
+  if ob.get('rises_to',0)>h+1 and ob['distance']>1:
+   b=math.radians(ob['bearing_deg']);add(n+ob['distance']*math.cos(b),e+ob['distance']*math.sin(b))
+ p=plan(n,e)
+ if math.hypot(n-66,e)<1.3:
+  print(cmd('land'),flush=True)
+  # Land command remains active while recording the final descent.
+  while True:
+   s=status();log.write(json.dumps(s)+'\n')
+   if s.get('verdict') or s['aircraft'][0].get('arrived'):
+    (ROOT/'evidence/verdict.json').write_text(json.dumps(s,indent=2));break
+   time.sleep(.2)
+  break
+ if p:
+  target=p[min(6,len(p)-1)];dn,de=target[0]-n,target[1]-e;d=math.hypot(dn,de);speed=min(3.3,1.6*d)
+  vn,ve=speed*dn/max(d,.01),speed*de/max(d,.01)
+ else:vn=ve=0
+ vu=float(np.clip((4-h)*1.5,-1.2,1.2))
+ out=cmd('velocity',north=vn,east=ve,up=vu,seconds=.6)
+ print(json.dumps({'t':s['sim_time'],'n':n,'e':e,'h':h,'v':[vn,ve,vu],'path':len(p)}),flush=True)
+ k+=1;time.sleep(max(.02,.2-(time.monotonic()-t0)))

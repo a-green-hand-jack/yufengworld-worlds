@@ -1,0 +1,87 @@
+#!/usr/bin/env python3
+"""Greedy gap-seeking flight controller for the blind labyrinth (lockstep).
+
+Each iteration: read state, scan horizontal clearance around the nose,
+choose the clearest bearing biased toward the goal, fly a short velocity
+segment, log. Stops when close enough to land.
+"""
+import json, math, subprocess, sys, time
+import numpy as np
+from perceive import state, depth_capture
+
+LOG = "/hutian/repo/fly/track.jsonl"
+YAWS = [-72, -48, -24, 0, 24, 48, 72]
+ROWS = slice(148, 214)          # near-horizon band
+COLS = slice(150, 490)
+
+
+def clearance(d, yaw):
+    c = d[ROWS, COLS]
+    cl = np.where(c > 0, c, np.inf)
+    colmin = cl.min(axis=0)
+    colmin = np.where(np.isfinite(colmin), colmin, 60.0)
+    return float(np.percentile(colmin, 35)), float(colmin.min())
+
+
+def scan(st):
+    out = []
+    for y in YAWS:
+        d = depth_capture("/tmp/opencode/scan/c.jpg", 0.0, float(y))
+        med, mn = clearance(d, y)
+        out.append((y, med, mn))
+    return out
+
+
+def log(rec):
+    with open(LOG, "a") as f:
+        f.write(json.dumps(rec) + "\n")
+
+
+def main(iters=8, speed=1.8, secs=3.0):
+    for it in range(iters):
+        st = state()
+        n, e = st["north"], st["east"]
+        gn, ge = st["goal"]
+        dist = math.hypot(gn - n, ge - e)
+        goal_bearing = math.degrees(math.atan2(ge - e, gn - n)) % 360
+        hdg = st["heading_deg"]
+        rel_goal = (goal_bearing - hdg + 180) % 360 - 180
+        sc = scan(st)
+        best = None
+        for y, med, mn in sc:
+            bear = (hdg + y) % 360
+            off = abs((bear - goal_bearing + 180) % 360 - 180)
+            score = med - 0.06 * off
+            if mn < 3.0:
+                score -= 100
+            if best is None or score > best[0]:
+                best = (score, y, med, mn, bear)
+        score, y, med, mn, bear = best
+        rec = dict(t=st.get("sim_time"), n=n, e=e, h=st["height"], hdg=hdg,
+                   dist=dist, goal_bearing=goal_bearing, yaws=sc,
+                   pick=y, med=med, mn=mn, bear=bear)
+        log(rec)
+        print(json.dumps({k: rec[k] for k in ("t", "n", "e", "h", "hdg", "dist")}),
+              "scan", [(y, round(m, 1), round(x, 1)) for y, m, x in sc],
+              "-> yaw", y, "bear", round(bear, 1), "clr", round(med, 1), "min", round(mn, 1))
+        if dist < 2.5:
+            print("CLOSE ENOUGH")
+            break
+        if mn < 3.0 and med < 4.0:
+            print("BLOCKED; hovering 1s")
+            subprocess.check_output(["ht-role", "fly", "A1", "hover", "--seconds", "1",
+                                     "--step-seconds", "1"])
+            continue
+        rad = math.radians(bear)
+        vn = speed * math.cos(rad)
+        ve = speed * math.sin(rad)
+        subprocess.check_output(["ht-role", "fly", "A1", "velocity", "--north", f"{vn:.2f}",
+                                 "--east", f"{ve:.2f}", "--up", "0", "--seconds", f"{secs}",
+                                 "--step-seconds", f"{secs}"])
+    st = state()
+    print("END", json.dumps({k: st[k] for k in ("north", "east", "height", "agl_m",
+                                                "distance_to_goal", "arrived", "battery_percent")}))
+
+
+if __name__ == "__main__":
+    main(int(sys.argv[1]) if len(sys.argv) > 1 else 8)

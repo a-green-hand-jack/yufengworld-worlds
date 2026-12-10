@@ -1,0 +1,109 @@
+import math
+import time
+from flight_lib import (
+    get_state,
+    log_state,
+    fly_cmd,
+    step_sim,
+    capture_camera,
+    full_yaw_scan,
+    print_ascii_map,
+)
+
+
+def lidar_by_bearing(ac):
+    return {int(round(o["bearing_deg"])) % 360: o["distance"] for o in ac.get("obstacles", [])}
+
+
+def check_safety(ac, min_clearance=2.5):
+    spd = math.sqrt(ac["velocity_north"]**2 + ac["velocity_east"]**2 + ac["velocity_up"]**2)
+    min_l = min((o["distance"] for o in ac.get("obstacles", [])), default=99.0)
+    if ac.get("contacts"):
+        return False, f"CONTACTS: {ac['contacts']}"
+    if ac["height"] > 12.0:
+        return False, f"HEIGHT TOO HIGH: {ac['height']:.2f}"
+    if spd > 7.8:
+        return False, f"SPEED TOO HIGH: {spd:.2f}"
+    if min_l < min_clearance:
+        return False, f"OBSTACLE TOO CLOSE: {min_l:.2f}m"
+    return True, "ok"
+
+
+def main():
+    t0 = time.time()
+    H_CRUISE = 5.0
+
+    # Waypoint 1: clear laterally to E=+7.5 well south of Pillar 1 (N=11.5)
+    # Switch smoothly to Waypoint 2 (N=25.0, E=+7.5) once E >= 5.8
+    wp1 = (5.5, 7.5, H_CRUISE)
+    wp2 = (25.0, 7.5, H_CRUISE)
+    current_wp = 1
+
+    print(f"Commanding goto WP1 {wp1} at 4.5 m/s")
+    res = fly_cmd(["goto", "--north", wp1[0], "--east", wp1[1], "--height", wp1[2], "--speed", 4.5], step_seconds=0.6)
+    print("wp1 cmd res:", res)
+
+    for k in range(30):
+        data, ac = get_state()
+        lb = lidar_by_bearing(ac)
+        spd = math.sqrt(ac["velocity_north"]**2 + ac["velocity_east"]**2 + ac["velocity_up"]**2)
+        rec = log_state(f"p2_k{k}", data, ac, extra={"wp": current_wp, "spd": round(spd, 2), "L0": lb.get(0), "L90": lb.get(90), "L270": lb.get(270)})
+        print(
+            f"k={k:2d} t={rec['sim_time']:5.2f} wp={current_wp} N={rec['N']:5.2f} E={rec['E']:+5.2f} H={rec['H']:4.2f} "
+            f"v=({rec['vN']:+4.2f},{rec['vE']:+4.2f},{rec['vU']:+4.2f}) spd={spd:4.2f} hdg={rec['hdg']:5.1f} "
+            f"L[0,90,270]=({lb.get(0)},{lb.get(90)},{lb.get(270)}) minL={rec['min_lidar']}"
+        )
+
+        if data.get("verdict") is not None or data.get("phase") != "flying":
+            print("FLIGHT ENDED:", data.get("phase"), data.get("verdict"))
+            break
+
+        ok, msg = check_safety(ac, min_clearance=2.6)
+        if not ok:
+            print("SAFETY HALT:", msg)
+            fly_cmd(["hover"], step_seconds=0.5)
+            break
+
+        # Also check forward obstacle along North when moving North in Gap 1
+        if current_wp == 2 and lb.get(0, 99.0) < 7.0:
+            print(f"Forward lidar L0={lb.get(0)} < 7.0m, braking to hover early!")
+            fly_cmd(["hover"], step_seconds=0.6)
+            break
+
+        # Smooth transition from WP1 -> WP2 once clearly in East lane
+        if current_wp == 1 and ac["east"] >= 5.5:
+            current_wp = 2
+            # Center laterally using live lidar east wall distance if valid
+            l90 = lb.get(90, 5.0)
+            # East wall is at true E=+12.5; desired true E=+7.5 means l90=5.0.
+            # Adjust commanded East to compensate any telemetry drift:
+            # drift_E = ac["east"] - (12.5 - l90)
+            target_E = 7.5
+            if 3.0 < l90 < 10.0:
+                est_true_E = 12.5 - l90
+                drift_E = ac["east"] - est_true_E
+                target_E = 7.5 + drift_E
+                print(f"Switching to WP2: l90={l90:.2f} -> est_true_E={est_true_E:.2f}, drift_E={drift_E:+.2f}, cmd_E={target_E:.2f}")
+            fly_cmd(["goto", "--north", wp2[0], "--east", round(target_E, 2), "--height", wp2[2], "--speed", 4.5], step_seconds=0.6)
+            continue
+
+        # Arrival at WP2 (N >= 24.2 and speed settled or N >= 24.5)
+        if current_wp == 2 and ac["north"] >= 24.3 and abs(ac["velocity_north"]) < 1.5:
+            print("Reached WP2! Braking to clean hover for scan.")
+            fly_cmd(["hover"], step_seconds=0.6)
+            break
+
+        step_sim(0.6)
+
+    # Scan environment from WP2 (zero sim time!)
+    data, ac = get_state()
+    print(f"\nPhase 2 complete at t={data['sim_time']:.2f}s, N={ac['north']:.2f}, E={ac['east']:.2f}, H={ac['height']:.2f}, hdg={ac['heading_deg']:.1f}, bat={ac['battery_percent']:.1f}%")
+    print("Lidar at WP2:", [(o["bearing_deg"], o["distance"]) for o in ac.get("obstacles", [])])
+
+    pts = full_yaw_scan(ac, yaws=(-90, -45, 0, 45, 90), tag_prefix="p2_wp2")
+    print_ascii_map(pts, ac, n_min=5, n_max=68, e_min=-15, e_max=15, step=1.0)
+    print(f"Wall time elapsed: {time.time() - t0:.2f}s")
+
+
+if __name__ == "__main__":
+    main()

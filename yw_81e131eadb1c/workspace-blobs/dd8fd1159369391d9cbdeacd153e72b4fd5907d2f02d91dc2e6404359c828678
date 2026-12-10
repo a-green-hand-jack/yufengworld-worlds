@@ -1,0 +1,29 @@
+"""Horizontal depth scan: per image column, median depth near the horizon -> world N/E points."""
+import json, subprocess, sys
+import numpy as np
+
+def scan(yaws, rows=(165, 196), step=8):
+    out = []
+    for yw in yaws:
+        subprocess.check_output(["ht-role", "camera", "A1", "--pitch", "0", "--yaw", str(yw), "--depth", "/tmp/d.npy"])
+        a = json.loads(subprocess.check_output(["ht-role", "aircraft"]))["aircraft"][0]
+        d = np.load("/tmp/d.npy")
+        for c in range(0, 640, step):
+            blk = d[rows[0]:rows[1], c:c + step]
+            z = blk[blk > 0]
+            if z.size < 10: continue
+            z = float(np.median(z))
+            if z > 45: continue
+            x = (c + step / 2 - 320) / 320 * z
+            b = np.radians(a["heading_deg"] + yw)
+            n = a["north"] + z * np.cos(b) - x * np.sin(b)
+            e = a["east"] + z * np.sin(b) + x * np.cos(b)
+            out.append((np.degrees(b + np.arctan2(x, z)) % 360, float(np.hypot(z, x)), n, e))
+    return a, out
+
+if __name__ == "__main__":
+    yaws = [float(s) for s in sys.argv[1].split(",")] if len(sys.argv) > 1 else [-90, -45, 0, 45, 90]
+    a, pts = scan(yaws)
+    print("A1 N=%.2f E=%.2f H=%.2f hdg=%.0f vN=%.2f vE=%.2f" % (a["north"], a["east"], a["height"], a["heading_deg"], a["velocity_north"], a["velocity_east"]))
+    for brg, r, n, e in sorted(pts):
+        print("brg %5.1f r %5.1f  N %6.1f E %6.1f" % (brg, r, n, e))

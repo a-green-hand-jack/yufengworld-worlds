@@ -1,0 +1,15 @@
+#!/usr/bin/env python3
+"""Offline privileged-map clearance check; does not advance simulation."""
+import json,math,numpy as np
+cfg=json.load(open('flight_config.json'))
+route=[(0,0),(6,8.2),(20.5,8.2),(20.5,-8.2),(35,-8.2),(35,8.2),(49,8.2),(53.5,0)]
+mins=[]
+for a,b in zip(route,route[1:]):
+ gap=math.inf
+ for p in np.linspace(a,b,1001):
+  for o in cfg['obstacles']:
+   d=math.hypot(max(o['north'][0]-p[0],0,p[0]-o['north'][1]),max(o['east'][0]-p[1],0,p[1]-o['east'][1]))
+   gap=min(gap,d)
+ assert gap>=2.79,(a,b,gap)
+ mins.append(gap)
+print(json.dumps({'planned_segment_center_wall_clearance_m':mins,'height_m':3,'height_limit_m':cfg['rules']['height_limit_m']},indent=2))

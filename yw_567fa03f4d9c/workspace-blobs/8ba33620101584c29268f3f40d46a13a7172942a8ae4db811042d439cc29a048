@@ -1,0 +1,21 @@
+#!/usr/bin/env python3
+"""Horizontal depth profile: for each gimbal yaw, report clearance near image centre."""
+import sys
+import numpy as np
+from perceive import state, depth_capture
+
+st = state()
+yaws = np.arange(-88, 89, 8)
+print("heading", st["heading_deg"], "pos", round(st["north"], 1), round(st["east"], 1))
+print("yaw  world_bearing  min_depth  p20_depth   (centre rows 120-240)")
+for y in yaws:
+    d = depth_capture("/tmp/opencode/scan/h.jpg", 0.0, float(y))
+    c = d[120:240, :]
+    v = c[c > 0]
+    if v.size == 0:
+        print(f"{y:4.0f} {st['heading_deg']+y:7.0f}  no-return")
+        continue
+    # per-column min along the central band, then take the median of the middle third of columns
+    colmin = np.where(np.all(c <= 0, axis=0), np.inf, np.min(np.where(c > 0, c, np.inf), axis=0))
+    mid = colmin[220:420]
+    print(f"{y:4.0f} {st['heading_deg']+y:7.0f} {np.min(v):8.2f} {np.percentile(v,20):8.2f}  med-col {np.median(mid):6.2f}")

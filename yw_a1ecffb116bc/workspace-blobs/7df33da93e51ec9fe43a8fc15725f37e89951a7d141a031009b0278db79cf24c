@@ -1,0 +1,160 @@
+import argparse
+import json
+import os
+from pathlib import Path
+import subprocess
+import urllib.error
+import urllib.request
+
+import numpy as np
+
+
+LOG = Path('flight-telemetry.jsonl')
+DT = 0.12
+HOME_BIAS = np.array([0.30, -0.16])
+
+
+def limit(vector, maximum):
+    return vector * min(1.0, maximum / max(1e-9, np.linalg.norm(vector)))
+
+
+class Airspace:
+    def __init__(self):
+        base = subprocess.check_output(['ht-resource', 'url', 'airspace'], text=True).strip()
+        self.base = f'{base}/member'
+        self.headers = {
+            'Authorization': f'Bearer {os.environ["HT_RESOURCE_TOKEN"]}',
+            'Content-Type': 'application/json',
+        }
+
+    def request(self, route, data=None):
+        payload = None if data is None else json.dumps(data).encode()
+        req = urllib.request.Request(f'{self.base}/{route}', data=payload, headers=self.headers)
+        try:
+            with urllib.request.urlopen(req, timeout=20) as response:
+                return json.load(response)
+        except urllib.error.HTTPError as exc:
+            raise RuntimeError(exc.read().decode()) from exc
+
+
+def observation(status):
+    aircraft = status['aircraft'][0]
+    return {
+        't': status['sim_time'], 'step': status['step'], 'phase': status['phase'],
+        'pos': [aircraft['north'], aircraft['east'], aircraft['agl_m']],
+        'height': aircraft['height'], 'goal_ground_m': aircraft['goal_ground_m'],
+        'vel': [aircraft['velocity_north'], aircraft['velocity_east'], aircraft['velocity_up']],
+        'goal': aircraft['goal'], 'state': aircraft['state'], 'cmd': aircraft['command'],
+        'attitude': [aircraft['roll_deg'], aircraft['pitch_deg'], aircraft['heading_deg']],
+        'verdict': status.get('verdict'),
+    }
+
+
+class Tracking:
+    def __init__(self, rows):
+        self.rows = rows
+        previous = rows[-1] if rows else {}
+        self.pos = np.array(previous.get('est_pos', [0., 0., 0.]))
+        self.vel = np.array(previous.get('est_vel', [0., 0., 0.]))
+        self.integral = np.array(previous.get('integral', [0., 0.]))
+
+    def observe(self, row):
+        pos = np.array(row['pos'], dtype=float)
+        pos[:2] -= HOME_BIAS
+        vel = np.array(row['vel'])
+        last_t = self.rows[-1]['t'] if self.rows else None
+        if last_t is not None and abs(row['t'] - last_t) < 1e-7:
+            self.rows.pop()
+            last_t = self.rows[-1]['t'] if self.rows else None
+        if last_t is None or row['t'] - last_t > 0.35:
+            self.pos, self.vel = pos, vel
+        else:
+            elapsed = row['t'] - last_t
+            self.vel = 0.65 * self.vel + 0.35 * vel
+            self.pos[:2] += elapsed * self.vel[:2]
+            self.pos[:2] += 0.23 * (pos[:2] - self.pos[:2])
+            self.pos[2] = 0.23 * (self.pos[2] + elapsed * self.vel[2]) + 0.77 * pos[2]
+        row['est_pos'], row['est_vel'] = self.pos.tolist(), self.vel.tolist()
+        self.rows.append(row)
+
+    def deck(self):
+        latest = self.rows[-1]
+        recent = [row for row in self.rows[-20:] if latest['t'] - row['t'] <= 1.35]
+        if len(recent) < 2:
+            return np.zeros(2), np.zeros(2), np.zeros(2)
+        time = np.array([row['t'] - latest['t'] for row in recent])
+        offset = np.array([row['goal'] for row in recent]) - latest['goal']
+        degree = min(3 if len(recent) >= 6 else 2, len(recent) - 1)
+        basis = np.stack([time ** order for order in range(1, degree + 1)], axis=1)
+        weights = np.exp(time * 0.75)
+        fit = np.linalg.lstsq(basis * weights[:, None], offset * weights[:, None], rcond=None)[0]
+        speed = fit[0]
+        accel = limit(2 * fit[1], 5.0) if degree >= 2 else np.zeros(2)
+        jerk = limit(6 * fit[2], 5.0) if degree >= 3 else np.zeros(2)
+        return speed, accel, jerk
+
+    def command(self, row, altitude, cap, up_override):
+        goal = np.array(row['goal'])
+        deck_vel, deck_acc, deck_jerk = self.deck()
+        error = goal - self.pos[:2]
+        distance = np.linalg.norm(error)
+        lead = 0.28
+        anticipated = error + 0.05 * deck_vel + 0.025 * deck_acc
+        feedforward = deck_vel + lead * deck_acc + 0.5 * lead ** 2 * deck_jerk
+        proportional = 0.88 * anticipated
+        if distance < 3.5 and np.linalg.norm(feedforward + proportional + self.integral) < cap - 0.12:
+            self.integral = limit(self.integral + 0.46 * DT * anticipated, 1.0)
+        elif distance >= 5.0:
+            self.integral *= 0.94
+        horizontal = feedforward + proportional + self.integral
+        height_target = min(altitude, 1.55) if distance < 5.5 else altitude
+        up = float(np.clip(1.15 * (height_target - self.pos[2]) - 0.23 * self.vel[2], -0.75, 1.1))
+        if up_override is not None:
+            up = up_override
+        desired = limit(np.array([*horizontal, up]), cap)
+        speed = np.linalg.norm(self.vel)
+        if speed > 6.15:
+            desired -= (speed - 6.15) * 1.15 * self.vel / speed
+        row.update(deck_v=deck_vel.tolist(), deck_a=deck_acc.tolist(), deck_j=deck_jerk.tolist(),
+                   integral=self.integral.tolist(), distance=float(distance), request=desired.tolist())
+        return desired.tolist()
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument('until', type=float)
+    parser.add_argument('--altitude', type=float, default=2.4)
+    parser.add_argument('--cap', type=float, default=5.65)
+    parser.add_argument('--up', type=float)
+    args = parser.parse_args()
+    assert 0.0 < args.until <= 46.0
+    assert 0.0 < args.cap <= 6.1
+    history = [json.loads(line) for line in LOG.read_text().splitlines()] if LOG.exists() else []
+    tracking = Tracking(history)
+    air = Airspace()
+    last_report = -1.0
+    with LOG.open('a', buffering=1) as log:
+        while True:
+            row = observation(air.request('status'))
+            tracking.observe(row)
+            if row['phase'] != 'flying' or row['state'] != 'flying' or row['t'] >= args.until - 0.009:
+                print(json.dumps(row, ensure_ascii=False), flush=True)
+                break
+            north, east, up = tracking.command(row, args.altitude, args.cap, args.up)
+            print(json.dumps(row), file=log)
+            if row['t'] - last_report >= 0.83:
+                print(f"t={row['t']:5.2f} gap={row['distance']:5.2f} z={row['pos'][2]:4.1f} "
+                      f"veh={np.round(tracking.vel, 2)} deck={np.round(row['deck_v'], 2)} "
+                      f"err={np.round(np.array(row['goal']) - tracking.pos[:2], 2)} "
+                      f"ctrl={np.round(row['request'], 2)}", flush=True)
+                last_report = row['t']
+            elapsed = max(0.02, min(DT, round((args.until - row['t']) / 0.02) * 0.02))
+            reply = air.request('command', {'aircraft': 'A1', 'action': 'velocity',
+                                            'north': north, 'east': east, 'up': up, 'seconds': 1.0,
+                                            'step_seconds': elapsed})
+            if reply.get('events') or reply.get('phase') != 'flying':
+                print(json.dumps(reply, ensure_ascii=False), flush=True)
+
+
+if __name__ == '__main__':
+    main()

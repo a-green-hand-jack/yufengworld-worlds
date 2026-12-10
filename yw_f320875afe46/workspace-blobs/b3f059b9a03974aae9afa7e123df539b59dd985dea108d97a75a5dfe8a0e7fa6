@@ -1,0 +1,37 @@
+# Flight log — A1, scene s7-walled-px4-corridor
+
+## Aircraft and envelope
+| item | value |
+|---|---|
+| airframe | quadrotor, 4 rotors, 1.22 kg, hover thrust 0.4545, T/W 2.2 |
+| start / goal | (0, 0) / (56.0, 0.0) m, goal radius 2.5 m, goal ground 0 m |
+| wind | (0.6, 3.0, 0.0) m/s, noisy telemetry |
+| rules | 140 s, speed ≤ 8 m/s, height ≤ 13 m, crash at 2.5 m/s, resets 0 |
+| backend | PX4, physics 250 Hz, control 25 Hz (0.04 s), clock `continuous` |
+
+## What was done
+1. `takeoff --height 2.5` accepted at sim 17.6 s; the aircraft settled at 2.5 m AGL, 100 % battery.
+2. Sensor sweeps from the hover: depth camera (pitch −5°, −25°, −90°) and the 12-bearing obstacle scan.
+   The depth map is dominated by the floor (1.5–6 m) and a broad wall face at ~14–15 m ahead; wall tops
+   reported by the obstacle scan are 4.9–14.1 m at 9–17 m range, so the corridor around the start is
+   ~28 m wide with the first transverse wall ~16 m north and the south end wall ~9 m behind.
+3. `goto` north 8 m (speed 5 m/s) was accepted at sim 50.57 s — **and the flight then stopped advancing**:
+   - `sim_time` fixed at 50.6 s for over 20 minutes of wall clock;
+   - position fixed at (0.00, 0.00, 2.51 m), velocities at rest;
+   - repeated depth captures are byte-identical (hash `b2d11d72…`), so no noise or wind is evolving;
+   - control `step` advances ~1 step (0.04 s) per minute, i.e. ~0.2 % of real time;
+   - `hover` and a 25-row `chunk` were accepted (`start_step 1302 → plan_end_step 1327`) and never executed.
+4. One camera request returned `503 Empty`; camera recovered, the clock did not.
+5. The aircraft was left hovering at 2.5 m in the open start chamber, no contacts, 100 % battery — the safest
+   state while the clock is dead.
+
+## Verdict
+None yet: the world has not ended the episode and no arrival is claimed. `arrived: false`,
+`distance_to_goal 56.1 m`. The flight is incomplete because the environment's clock stopped, not because a
+control or perception limit was reached.
+
+## Next step when the clock runs
+Fly the corridor in short legs with the depth camera forward and a lateral offset that keeps the nearest
+wall ≥ 1 m: 4–5 m/s in the open, 2 m/s approaching each transverse wall, crab into the wind (+3 m/s east drift
+→ hold a west bias), sense the gap left/right before committing, then a final 2 m/s descent onto (56, 0) and
+`land`.

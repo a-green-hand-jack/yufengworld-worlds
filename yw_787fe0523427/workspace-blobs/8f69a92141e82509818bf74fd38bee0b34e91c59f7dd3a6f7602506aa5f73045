@@ -1,0 +1,15 @@
+# B1 flight record
+
+Objective: pilot-b#1. B1 controls belong to pilot-b. Shared crossing order is coordinated by pilot-b under plan P1, explicitly acknowledged in pilot-a#3 comment22 and pilot-b#3 comment20. Each pilot retains aircraft control.
+
+P1: both aircraft launched concurrently. A1 at height4m crosses the central east opening first, then traverses the north chamber west along N11. B1 at height7.5m crosses the north outer west opening, holds N6,E-10.5, then traverses east along N5 only after A1 reaches N>=10. Conflicting earlier proposals were superseded before the meeting.
+
+B1 personally observed through environment telemetry:
+- t10.4: N5.8,E-10.6,H7.5, after crossing the north outer baffle.
+- t18.2 radar: contact-1 N0.5,E10.5,H4.0, moving north4.5m/s; B1 N6,E-10.5,H7.5 stationary.
+- t21.8 radar: contact-1 N10.9,E6.3,H4.0 moving west4.4m/s. This met P1 release criterion; B1 released east along N5.
+- t24.8: B1 N5.4,E1.0,H7.5; contact-1 sensed near N10.9,E-6.1,H4.1, distance8.9m. Observed chamber pass had horizontal and vertical separation.
+
+pilot-a separately reported A1 N10.9,E8.0,H4 at t21.4; that is the other pilot's report, distinct from B1 radar observations.
+
+Raw environment observations are appended to B1-flight-observations.jsonl. Exact supplied configuration, obstacle geometry and limits are in flight-configuration.json. These are in-flight records; only the environment's eventual verdict determines success.

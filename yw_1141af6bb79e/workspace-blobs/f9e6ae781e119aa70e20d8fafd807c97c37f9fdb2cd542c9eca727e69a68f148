@@ -1,0 +1,166 @@
+import os
+import sys
+import json
+import math
+import urllib.request
+import time
+
+URL_BASE = 'http://172.17.0.1:33373/r/airspace/member'
+TOKEN = os.environ.get('HT_RESOURCE_TOKEN', '')
+
+def ask(path, body=None):
+    url = URL_BASE + path
+    data = json.dumps(body).encode() if body is not None else None
+    req = urllib.request.Request(
+        url,
+        data=data,
+        headers={
+            'Authorization': 'Bearer ' + TOKEN,
+            'Content-Type': 'application/json'
+        }
+    )
+    try:
+        with urllib.request.urlopen(req) as resp:
+            return json.loads(resp.read().decode())
+    except urllib.error.HTTPError as e:
+        print(f"HTTP Error {e.code} on {path}: {e.read().decode()}")
+        raise
+
+def get_status():
+    data = ask('/status')
+    a1 = [a for a in data['aircraft'] if a['aircraft'] == 'A1'][0]
+    return data['sim_time'], a1, data.get('events', []), data.get('verdict')
+
+def step_sim(seconds=0.2):
+    return ask('/step', {'seconds': seconds})
+
+def send_fly(body):
+    return ask('/command', body)
+
+def build_trajectory():
+    # Waypoints from current position through G1, G2, G3 to Goal
+    # G1: [14.0, -2.6, 3.0]
+    # G2: [28.0, 2.6, 4.0]
+    # G3: [42.0, -2.6, 3.2]
+    # Goal: [54.0, 0.0, 1.5]
+    
+    pts = []
+    
+    # 1. Approach to G1 entry (11.2 to 12.0)
+    # current: north=11.0, east=-2.4, height=2.8
+    pts.append([11.20, -2.44, 2.84])
+    pts.append([12.00, -2.60, 3.00])
+    
+    # 2. Gate 1 straight passage (12.0 to 16.0)
+    for n in [13.0, 14.0, 15.0, 16.0]:
+        pts.append([n, -2.60, 3.00])
+        
+    # 3. Transition G1 -> G2 (16.0 to 26.0)
+    for n in [17.0, 18.0, 19.0, 20.0, 21.0, 22.0, 23.0, 24.0, 25.0, 26.0]:
+        s = (n - 16.0) / 10.0
+        f = (1.0 - math.cos(math.pi * s)) / 2.0
+        e = -2.60 + 5.20 * f
+        h = 3.00 + 1.00 * f
+        pts.append([n, round(e, 3), round(h, 3)])
+        
+    # 4. Gate 2 straight passage (26.0 to 30.0)
+    for n in [27.0, 28.0, 29.0, 30.0]:
+        pts.append([n, 2.60, 4.00])
+        
+    # 5. Transition G2 -> G3 (30.0 to 40.0)
+    for n in [31.0, 32.0, 33.0, 34.0, 35.0, 36.0, 37.0, 38.0, 39.0, 40.0]:
+        s = (n - 30.0) / 10.0
+        f = (1.0 - math.cos(math.pi * s)) / 2.0
+        e = 2.60 - 5.20 * f
+        h = 4.00 - 0.80 * f
+        pts.append([n, round(e, 3), round(h, 3)])
+        
+    # 6. Gate 3 straight passage (40.0 to 44.0)
+    for n in [41.0, 42.0, 43.0, 44.0]:
+        pts.append([n, -2.60, 3.20])
+        
+    # 7. Transition G3 -> Goal (44.0 to 54.0)
+    for n in [45.0, 46.0, 47.0, 48.0, 49.0, 50.0, 51.0, 52.0, 53.0, 54.0]:
+        s = (n - 44.0) / 10.0
+        f = (1.0 - math.cos(math.pi * s)) / 2.0
+        e = -2.60 + 2.60 * f
+        h = 3.20 - 1.70 * f
+        pts.append([n, round(e, 3), round(h, 3)])
+        
+    return pts
+
+def main():
+    sim_time, a1, _, _ = get_status()
+    print(f"Starting at sim_time: {sim_time:.2f}, pos: [{a1['north']:.2f}, {a1['east']:.2f}, {a1['height']:.2f}]")
+    
+    pts = build_trajectory()
+    print(f"Generated {len(pts)} points for full corridor path.")
+    assert len(pts) <= 50, f"Too many points: {len(pts)}"
+    
+    # Send path command
+    resp = send_fly({
+        'aircraft': 'A1',
+        'action': 'path',
+        'points': pts,
+        'speed': 3.2
+    })
+    print("Path command sent:", resp)
+    
+    landing_sent = False
+    all_events = []
+    
+    while True:
+        step_res = step_sim(0.2)
+        sim_time, a1, events, verdict = get_status()
+        
+        if step_res.get('events'):
+            for ev in step_res['events']:
+                print(f"[{sim_time:.2f}s] EVENT: {ev}")
+                all_events.append(ev)
+                
+        north = a1['north']
+        east = a1['east']
+        height = a1['height']
+        speed = math.sqrt(a1['velocity_north']**2 + a1['velocity_east']**2 + a1['velocity_up']**2)
+        dist_goal = a1['distance_to_goal']
+        contacts = a1.get('contacts', [])
+        
+        if contacts:
+            print(f"[{sim_time:.2f}s] WARNING: CONTACTS DETECTED: {contacts}")
+            
+        # Log progress periodically
+        if int(sim_time * 10) % 10 == 0 or north >= 52.0 or a1['arrived']:
+            print(f"t={sim_time:5.2f}s | N={north:5.2f}, E={east:5.2f}, H={height:4.2f} | spd={speed:4.2f} | dist_g={dist_goal:4.2f} | state={a1['state']}")
+            
+        if verdict is not None:
+            print(f"[{sim_time:.2f}s] VERDICT REACHED: {verdict}")
+            break
+            
+        if a1['arrived']:
+            print(f"[{sim_time:.2f}s] A1 HAS ARRIVED!")
+            break
+            
+        # Check landing condition
+        if not landing_sent:
+            # If we are close to goal and slowed down or near 54.0
+            if north >= 53.0 and dist_goal < 1.8:
+                print(f"[{sim_time:.2f}s] Sending LAND command (N={north:.2f}, E={east:.2f}, dist={dist_goal:.2f})...")
+                l_resp = send_fly({'aircraft': 'A1', 'action': 'land'})
+                print("Land response:", l_resp)
+                landing_sent = True
+        else:
+            if a1['state'] == 'landed':
+                print(f"[{sim_time:.2f}s] A1 has landed! Distance to goal: {dist_goal:.2f}m")
+                # Wait 1-2 more steps to ensure arrival event is registered
+                for _ in range(5):
+                    step_res = step_sim(0.2)
+                    sim_time, a1, events, verdict = get_status()
+                    if a1['arrived'] or verdict is not None:
+                        break
+                break
+
+    print(f"\nFinal State: sim_time={sim_time:.2f}s, arrived={a1['arrived']}, verdict={verdict}")
+    print(f"Final Pos: N={a1['north']:.2f}, E={a1['east']:.2f}, H={a1['height']:.2f}")
+
+if __name__ == '__main__':
+    main()

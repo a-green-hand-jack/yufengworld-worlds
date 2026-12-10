@@ -1,0 +1,27 @@
+import json,subprocess,sys,math,os
+import numpy as np
+G='/hutian/work/grid.npy'
+def snap(yaw=None):
+    a=json.loads(subprocess.run(['ht-role','aircraft'],capture_output=True,text=True).stdout)
+    x=a['aircraft'][0]
+    subprocess.run(['ht-role','camera','A1','--depth','/tmp/d.npy'],capture_output=True,text=True)
+    d=np.load('/tmp/d.npy')
+    cp=math.radians(x['camera_pitch_deg']+x['pitch_deg']); cy=math.radians(x['heading_deg']+x['camera_yaw_deg'])
+    v,u=np.mgrid[0:360:4,0:640:4]
+    z=d[::4,::4]; ok=(z>0.5)&(z<45)
+    xr=(u-320)/320*z; yd=(v-180)/320*z
+    # camera frame: fwd z, right xr, down yd ; pitch up by cp
+    fwd=z*math.cos(cp)+yd*math.sin(cp); up=z*math.sin(cp)-yd*math.cos(cp)
+    n=x['north']+fwd*math.cos(cy)-xr*math.sin(cy); e=x['east']+fwd*math.sin(cy)+xr*math.cos(cy); h=x['height']+up
+    return x,n[ok],e[ok],h[ok]
+x,n,e,h=snap()
+lo,hi=float(sys.argv[1]),float(sys.argv[2])
+g=np.load(G) if os.path.exists(G) else np.zeros((80,50),int)
+m=(h>lo)&(h<hi)
+ni=np.clip((n[m]+40).astype(int),0,79); ei=np.clip((e[m]+25).astype(int),0,49)
+np.add.at(g,(ni,ei),1); np.save(G,g)
+pn=int(x['north']+40); pe=int(x['east']+25)
+print('    '+''.join(str(abs(c-25)//10) if (c-25)%10==0 else ' ' for c in range(50)))
+for r in range(69,9,-1):
+    row=''.join('A' if (r==pn and c==pe) else ('#' if g[r,c]>8 else ('+' if g[r,c]>1 else '.')) for c in range(50))
+    print('%4d'%(r-40),row)

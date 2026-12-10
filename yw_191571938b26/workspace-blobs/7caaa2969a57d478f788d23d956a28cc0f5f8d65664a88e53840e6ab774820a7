@@ -1,0 +1,82 @@
+import urllib.request
+import json
+import os
+import time
+import math
+
+TOKEN = os.environ['HT_RESOURCE_TOKEN']
+BASE = 'http://172.17.0.1:45387/r/airspace'
+
+def get_status():
+    req = urllib.request.Request(BASE + '/member/status', headers={'Authorization': 'Bearer ' + TOKEN})
+    with urllib.request.urlopen(req) as resp:
+        return json.load(resp)
+
+def send_command(body):
+    req = urllib.request.Request(BASE + '/member/command', 
+                                 data=json.dumps(body).encode(), 
+                                 headers={'Authorization': 'Bearer ' + TOKEN, 'Content-Type': 'application/json'})
+    with urllib.request.urlopen(req) as resp:
+        return json.load(resp)
+
+def step(seconds):
+    req = urllib.request.Request(BASE + '/member/step', 
+                                 data=json.dumps({'seconds': seconds}).encode(), 
+                                 headers={'Authorization': 'Bearer ' + TOKEN, 'Content-Type': 'application/json'})
+    with urllib.request.urlopen(req) as resp:
+        return json.load(resp)
+
+def main():
+    s0 = get_status()
+    print("Initial status at sim_time:", s0['sim_time'])
+    a0 = s0['aircraft'][0]
+    print(f"Drone pos: N={a0['north']:.2f}, E={a0['east']:.2f}, H={a0['height']:.2f}")
+    print(f"Goal pos:  N={a0['goal'][0]:.2f}, E={a0['goal'][1]:.2f}")
+    
+    # Step 10 times with dt = 0.2s (total 2.0s sim time)
+    prev_goal = a0['goal']
+    prev_time = s0['sim_time']
+    
+    for i in range(10):
+        # Read status
+        st = get_status()
+        a = st['aircraft'][0]
+        t = st['sim_time']
+        
+        goal_n, goal_e = a['goal']
+        dt = t - prev_time if t > prev_time else 0.2
+        v_goal_n = (goal_n - prev_goal[0]) / dt if dt > 0 else 0.0
+        v_goal_e = (goal_e - prev_goal[1]) / dt if dt > 0 else 0.0
+        prev_goal = [goal_n, goal_e]
+        prev_time = t
+        
+        # Command goto towards the goal with lead
+        target_n = goal_n + v_goal_n * 1.5
+        target_e = goal_e + v_goal_e * 1.5
+        target_h = 4.0
+        speed = 4.2
+        
+        cmd = {
+            'aircraft': 'A1',
+            'action': 'goto',
+            'north': target_n,
+            'east': target_e,
+            'height': target_h,
+            'speed': speed
+        }
+        send_command(cmd)
+        step_res = step(0.2)
+        
+        st_after = get_status()
+        ac = st_after['aircraft'][0]
+        dist = ac['distance_to_goal']
+        v_total = math.sqrt(ac['velocity_north']**2 + ac['velocity_east']**2 + ac['velocity_up']**2)
+        print(f"t={st_after['sim_time']:.2f}s: Drone N={ac['north']:.2f}, E={ac['east']:.2f}, H={ac['height']:.2f} | Vel=({ac['velocity_north']:.2f}, {ac['velocity_east']:.2f}, {ac['velocity_up']:.2f}) |spd={v_total:.2f} | Goal N={ac['goal'][0]:.2f}, E={ac['goal'][1]:.2f} | dist={dist:.2f}m")
+        if step_res.get('events'):
+            print("Events:", step_res['events'])
+        if st_after.get('verdict'):
+            print("Verdict:", st_after['verdict'])
+            break
+
+if __name__ == '__main__':
+    main()

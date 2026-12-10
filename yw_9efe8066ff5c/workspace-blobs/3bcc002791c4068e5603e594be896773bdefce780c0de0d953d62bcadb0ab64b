@@ -1,0 +1,6 @@
+import json, time
+import api
+with api.session():
+    t = time.time(); s = api.status(); print(time.time() - t)
+    a = s['aircraft'][0]
+    print(s['sim_time'], s['step'], s['phase'], a['state'], a['north'], a['east'], a['height'], a['contacts'])

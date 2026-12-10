@@ -1,0 +1,483 @@
+#!/usr/bin/env python3
+"""Real-time occupancy-grid A* closed-loop autopilot for A1 in s7-walled-px4-corridor."""
+
+import heapq
+import json
+import math
+import os
+import subprocess
+import sys
+import time
+import urllib.request
+from collections import deque
+
+import numpy as np
+
+BASE_URL = os.environ.get("AIRSPACE_URL", "http://172.17.0.1:46591/r/airspace")
+TOKEN = os.environ["HT_RESOURCE_TOKEN"]
+
+GOAL_N = 56.0
+GOAL_E = 0.0
+CRUISE_H = 5.0
+
+# 2D occupancy grid bounds (metres)
+N_MIN, N_MAX = -12.0, 68.0
+E_MIN, E_MAX = -16.0, 16.0
+RES = 0.5
+HN = int(round((N_MAX - N_MIN) / RES))
+WE = int(round((E_MAX - E_MIN) / RES))
+
+
+def to_idx(n: float, e: float):
+    i = int(round((n - N_MIN) / RES))
+    j = int(round((e - E_MIN) / RES))
+    return max(0, min(HN - 1, i)), max(0, min(WE - 1, j))
+
+
+def to_ne(i: int, j: int):
+    return N_MIN + i * RES, E_MIN + j * RES
+
+
+def http_get(path: str, timeout: float = 3.0):
+    req = urllib.request.Request(
+        BASE_URL + path, headers={"Authorization": "Bearer " + TOKEN}
+    )
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        return r.read(), dict(r.headers)
+
+
+def get_status():
+    raw, _ = http_get("/member/status")
+    return json.loads(raw.decode("utf-8"))
+
+
+def get_depth():
+    raw, hdrs = http_get("/member/camera/A1.depth")
+    w = int(hdrs["X-Depth-Width"])
+    h = int(hdrs["X-Depth-Height"])
+    arr = np.frombuffer(raw, dtype=np.float32).reshape(h, w)
+    return arr, float(hdrs.get("X-Sim-Time", "0"))
+
+
+def send_fly(args):
+    cmd = ["ht-role", "fly", "A1"] + [str(a) for a in args]
+    try:
+        res = subprocess.run(cmd, capture_output=True, text=True, timeout=5)
+        return res.returncode == 0, res.stdout.strip()
+    except Exception as e:
+        return False, str(e)
+
+
+def bresenham(i0, j0, i1, j1):
+    cells = []
+    di = abs(i1 - i0)
+    dj = abs(j1 - j0)
+    si = 1 if i0 < i1 else -1
+    sj = 1 if j0 < j1 else -1
+    err = di - dj
+    i, j = i0, j0
+    while True:
+        cells.append((i, j))
+        if i == i1 and j == j1:
+            break
+        e2 = 2 * err
+        if e2 > -dj:
+            err -= dj
+            i += si
+        if e2 < di:
+            err += di
+            j += sj
+    return cells
+
+
+def distance_transform(obs_mask: np.ndarray) -> np.ndarray:
+    """Fast approximate Euclidean distance (in metres) via 2-pass chamfer."""
+    inf = 1e6
+    dist = np.where(obs_mask, 0.0, inf).astype(np.float32)
+    h, w = dist.shape
+    # Forward pass
+    for i in range(h):
+        row = dist[i]
+        for j in range(w):
+            v = row[j]
+            if v == 0.0:
+                continue
+            if i > 0:
+                v = min(v, dist[i - 1, j] + 1.0)
+                if j > 0:
+                    v = min(v, dist[i - 1, j - 1] + 1.414)
+                if j + 1 < w:
+                    v = min(v, dist[i - 1, j + 1] + 1.414)
+            if j > 0:
+                v = min(v, row[j - 1] + 1.0)
+            row[j] = v
+    # Backward pass
+    for i in range(h - 1, -1, -1):
+        row = dist[i]
+        for j in range(w - 1, -1, -1):
+            v = row[j]
+            if v == 0.0:
+                continue
+            if i + 1 < h:
+                v = min(v, dist[i + 1, j] + 1.0)
+                if j > 0:
+                    v = min(v, dist[i + 1, j - 1] + 1.414)
+                if j + 1 < w:
+                    v = min(v, dist[i + 1, j + 1] + 1.414)
+            if j + 1 < w:
+                v = min(v, row[j + 1] + 1.0)
+            row[j] = v
+    return dist * RES
+
+
+def astar(start_ij, goal_ij, dist_m: np.ndarray, occ: np.ndarray, r_hard: float):
+    h, w = dist_m.shape
+    si, sj = start_ij
+    gi, gj = goal_ij
+
+    def h_fn(i, j):
+        return math.hypot(i - gi, j - gj) * RES
+
+    g_score = np.full((h, w), 1e9, dtype=np.float32)
+    g_score[si, sj] = 0.0
+    parent = {}
+    pq = [(h_fn(si, sj), 0.0, si, sj)]
+    nbrs = [
+        (-1, 0, 1.0), (1, 0, 1.0), (0, -1, 1.0), (0, 1, 1.0),
+        (-1, -1, 1.414), (-1, 1, 1.414), (1, -1, 1.414), (1, 1, 1.414),
+    ]
+    closed = np.zeros((h, w), dtype=bool)
+    while pq:
+        _, cg, i, j = heapq.heappop(pq)
+        if closed[i, j]:
+            continue
+        closed[i, j] = True
+        if i == gi and j == gj:
+            path = []
+            cur = (gi, gj)
+            while cur in parent:
+                path.append(to_ne(cur[0], cur[1]))
+                cur = parent[cur]
+            path.append(to_ne(si, sj))
+            path.reverse()
+            return path
+        for di, dj, step in nbrs:
+            ni, nj = i + di, j + dj
+            if not (0 <= ni < h and 0 <= nj < w) or closed[ni, nj]:
+                continue
+            dm = float(dist_m[ni, nj])
+            # Allow escaping if starting slightly inside r_hard
+            if dm < r_hard and not (ni == gi and nj == gj):
+                if math.hypot(ni - si, nj - sj) * RES > 1.5 or dm < 0.7:
+                    continue
+            # Soft clearance cost encourages centering in gaps
+            pen = 0.0
+            if dm < 4.5:
+                pen += 2.2 * (4.5 - dm) ** 2
+            if abs(occ[ni, nj]) < 0.1:
+                pen += 0.15
+            ng = cg + step * RES + pen * RES
+            if ng < g_score[ni, nj]:
+                g_score[ni, nj] = ng
+                parent[(ni, nj)] = (i, j)
+                heapq.heappush(pq, (ng + h_fn(ni, nj), ng, ni, nj))
+    return None
+
+
+def line_clear(n0, e0, n1, e1, dist_m: np.ndarray, min_clear: float) -> bool:
+    i0, j0 = to_idx(n0, e0)
+    i1, j1 = to_idx(n1, e1)
+    cells = bresenham(i0, j0, i1, j1)
+    # Skip first 2 cells near aircraft
+    for idx, (ci, cj) in enumerate(cells):
+        if idx < 2:
+            continue
+        if dist_m[ci, cj] < min_clear:
+            return False
+    return True
+
+
+def wrap_deg(a):
+    return (a + 180.0) % 360.0 - 180.0
+
+
+def main():
+    occ = np.zeros((HN, WE), dtype=np.float32)
+    fixed_wall = np.zeros((HN, WE), dtype=bool)
+    # Mark known outer enclosure walls (E=+-14, N=-9, N=66)
+    for i in range(HN):
+        n = N_MIN + i * RES
+        for j in range(WE):
+            e = E_MIN + j * RES
+            if e <= -13.5 or e >= 13.5 or n <= -8.5 or n >= 65.5:
+                occ[i, j] = 10.0
+                fixed_wall[i, j] = True
+
+    last_cmd_time = 0.0
+    last_log_time = 0.0
+    landing_started = False
+    max_speed_seen = 0.0
+    min_lidar_seen = 99.0
+    min_height_cruise = 99.0
+    max_height_seen = 0.0
+    stuck_since = None
+
+    print("Autopilot starting...", flush=True)
+
+    while True:
+        t_loop = time.time()
+        try:
+            st = get_status()
+        except Exception as e:
+            print(f"Status error: {e}", flush=True)
+            time.sleep(0.2)
+            continue
+
+        sim_t = st.get("sim_time", 0.0)
+        phase = st.get("phase")
+        verdict = st.get("verdict")
+        ac = st["aircraft"][0]
+
+        n = ac["north"]
+        e = ac["east"]
+        h = ac["height"]
+        hdg = ac["heading_deg"]
+        cam_yaw = ac.get("camera_yaw_deg", 0.0)
+        vn = ac["velocity_north"]
+        ve = ac["velocity_east"]
+        vz = ac["velocity_up"]
+        spd = math.hypot(vn, ve)
+        spd3 = math.hypot(spd, vz)
+        state = ac["state"]
+        arrived = ac.get("arrived", False)
+        obstacles = ac.get("obstacles", [])
+
+        max_speed_seen = max(max_speed_seen, spd3)
+        max_height_seen = max(max_height_seen, h)
+        if h > 2.0 and not landing_started:
+            min_height_cruise = min(min_height_cruise, h)
+
+        d_goal = math.hypot(GOAL_N - n, GOAL_E - e)
+
+        if arrived or verdict is not None or phase == "ended":
+            print(
+                f"FLIGHT ENDED sim_t={sim_t:.2f} phase={phase} arrived={arrived} "
+                f"state={state} pos=({n:.2f},{e:.2f},{h:.2f}) d_goal={d_goal:.2f} "
+                f"verdict={verdict}",
+                flush=True,
+            )
+            print(
+                f"STATS max_speed={max_speed_seen:.2f} max_h={max_height_seen:.2f} "
+                f"min_lidar={min_lidar_seen:.2f}",
+                flush=True,
+            )
+            break
+
+        # 1. Fuse depth map into occupancy grid
+        if h > 2.2:
+            try:
+                depth, _ = get_depth()
+                yaw_w = math.radians(hdg + cam_yaw)
+                cy, sy = math.cos(yaw_w), math.sin(yaw_w)
+                n0 = n + 0.25 * cy
+                e0 = e + 0.25 * sy
+                i0, j0 = to_idx(n0, e0)
+
+                band = depth[115:155, :]
+                for u in range(20, 621, 8):
+                    col = band[:, u]
+                    valid = col[(col > 0.6) & (col < 48.0)]
+                    if valid.size < 10:
+                        # Open space out to 22m
+                        z = 22.0
+                        hit = False
+                    else:
+                        z = float(np.median(valid))
+                        hit = z < 36.0
+
+                    x_r = z * (u - 320.0) / 320.0
+                    nh = n0 + z * cy - x_r * sy
+                    eh = e0 + z * sy + x_r * cy
+                    dist_ray = math.hypot(nh - n0, eh - e0)
+                    if dist_ray < 0.8:
+                        continue
+
+                    # Free cells along ray up to dist - 1.2m (max 24m)
+                    free_dist = min(dist_ray - 1.2, 24.0)
+                    if free_dist > 0.6:
+                        frac = free_dist / dist_ray
+                        nf = n0 + (nh - n0) * frac
+                        ef = e0 + (eh - e0) * frac
+                        fi, fj = to_idx(nf, ef)
+                        for ci, cj in bresenham(i0, j0, fi, fj):
+                            if not fixed_wall[ci, cj]:
+                                occ[ci, cj] = max(-6.0, occ[ci, cj] - 0.55)
+
+                    # Mark hit cell if reliable range (<= 30m)
+                    if hit and dist_ray <= 30.0:
+                        hi, hj = to_idx(nh, eh)
+                        if not fixed_wall[hi, hj]:
+                            occ[hi, hj] = min(10.0, occ[hi, hj] + 1.6)
+            except Exception as ex:
+                print(f"Depth err: {ex}", flush=True)
+
+        # 2. Fuse lidar free space & compute min lidar distance / repulsion
+        min_lidar = 99.0
+        min_lidar_brg = 0.0
+        rep_n, rep_e = 0.0, 0.0
+        i_ac, j_ac = to_idx(n, e)
+        for ob in obstacles:
+            brg = ob["bearing_deg"]
+            d = ob["distance"]
+            if d < min_lidar:
+                min_lidar = d
+                min_lidar_brg = brg
+            br = math.radians(brg)
+            # Safe free space along lidar ray up to d - 1.5m
+            if d > 2.2:
+                fd = min(d - 1.5, 16.0)
+                fi, fj = to_idx(n + fd * math.cos(br), e + fd * math.sin(br))
+                for ci, cj in bresenham(i_ac, j_ac, fi, fj):
+                    if not fixed_wall[ci, cj]:
+                        occ[ci, cj] = max(-6.0, occ[ci, cj] - 0.25)
+            # Very close obstacle warning
+            if d < 4.0:
+                hi, hj = to_idx(n + d * math.cos(br), e + d * math.sin(br))
+                if not fixed_wall[hi, hj] and occ[hi, hj] < 2.0:
+                    occ[hi, hj] = min(10.0, occ[hi, hj] + 0.6)
+                if d < 3.4:
+                    w = (3.4 - d) / 3.4
+                    rep_n -= w * 2.5 * math.cos(br)
+                    rep_e -= w * 2.5 * math.sin(br)
+
+        if h > 1.5:
+            min_lidar_seen = min(min_lidar_seen, min_lidar)
+
+        # 3. Check landing condition
+        if landing_started:
+            # Monitor landing; if wind pushes us outside 1.8m while still high, re-center!
+            if d_goal > 1.8 and h > 1.8 and (time.time() - last_cmd_time > 1.0):
+                print(f"[sim={sim_t:.1f}] Wind drift during land (d={d_goal:.2f}m, h={h:.2f}m), recentering!", flush=True)
+                send_fly(["goto", "--north", f"{GOAL_N:.2f}", "--east", f"{GOAL_E:.2f}", "--height", "2.0", "--speed", "2.0"])
+                landing_started = False
+                last_cmd_time = time.time()
+            else:
+                if time.time() - last_log_time > 1.5:
+                    print(f"[sim={sim_t:.1f}] LANDING pos=({n:.2f},{e:.2f},{h:.2f}) d_goal={d_goal:.2f} v=({vn:.2f},{ve:.2f},{vz:.2f})", flush=True)
+                    last_log_time = time.time()
+                time.sleep(0.25)
+                continue
+
+        if d_goal <= 1.1 and spd < 1.2:
+            print(f"[sim={sim_t:.1f}] OVER GOAL d={d_goal:.2f}m spd={spd:.2f} -> LANDING!", flush=True)
+            send_fly(["land"])
+            landing_started = True
+            last_cmd_time = time.time()
+            time.sleep(0.3)
+            continue
+
+        # 4. Plan A* path on current occupancy grid
+        obs_mask = occ > 1.2
+        dist_m = distance_transform(obs_mask)
+        start_ij = to_idx(n, e)
+        goal_ij = to_idx(GOAL_N, GOAL_E)
+
+        path = None
+        used_r = 2.4
+        for r_try in (2.4, 1.9, 1.4, 1.0):
+            path = astar(start_ij, goal_ij, dist_m, occ, r_try)
+            if path is not None:
+                used_r = r_try
+                break
+
+        # 5. Choose lookahead waypoint & speed
+        if path is None:
+            # Fallback: move away from closest wall / toward clearest lidar sector
+            best_ob = max(obstacles, key=lambda o: o["distance"]) if obstacles else {"bearing_deg": 0.0, "distance": 5.0}
+            br = math.radians(best_ob["bearing_deg"])
+            wp_n = n + 3.0 * math.cos(br)
+            wp_e = e + 3.0 * math.sin(br)
+            wp_h = CRUISE_H
+            cmd_speed = 2.0
+        elif d_goal < 10.0 and line_clear(n, e, GOAL_N, GOAL_E, dist_m, min(1.5, used_r)):
+            wp_n, wp_e = GOAL_N, GOAL_E
+            wp_h = 2.8 if d_goal < 4.5 else CRUISE_H
+            cmd_speed = max(1.4, min(4.2, d_goal * 0.55))
+        else:
+            # Pick furthest point on path within 8.0m that has clear LOS
+            wp_n, wp_e = path[min(len(path) - 1, 4)]
+            cum = 0.0
+            for k in range(1, len(path)):
+                cum += math.hypot(path[k][0] - path[k - 1][0], path[k][1] - path[k - 1][1])
+                if cum > 8.5:
+                    break
+                if line_clear(n, e, path[k][0], path[k][1], dist_m, max(1.3, used_r - 0.3)):
+                    wp_n, wp_e = path[k]
+            wp_h = CRUISE_H
+
+            # Apply close-range lidar repulsion
+            wp_n += rep_n
+            wp_e += rep_e
+
+            # Speed modulation based on clearance and heading error
+            des_brg = math.degrees(math.atan2(wp_e - e, wp_n - n))
+            hdg_err = abs(wrap_deg(des_brg - hdg))
+            if min_lidar < 3.2:
+                cmd_speed = 2.5
+            elif min_lidar < 4.5 or hdg_err > 50.0:
+                cmd_speed = 3.5
+            elif hdg_err > 25.0:
+                cmd_speed = 4.2
+            else:
+                cmd_speed = 5.2
+
+        # Stuck detection
+        if spd < 0.35 and d_goal > 2.0:
+            if stuck_since is None:
+                stuck_since = sim_t
+            elif sim_t - stuck_since > 3.0:
+                # Gently yaw to scan surroundings
+                print(f"[sim={sim_t:.1f}] Stuck detected, turning to scan!", flush=True)
+                send_fly(["turn", "--turn", "60", "--yaw-rate", "45"])
+                stuck_since = sim_t
+                last_cmd_time = time.time()
+                time.sleep(0.5)
+                continue
+        else:
+            stuck_since = None
+
+        # 6. Send command at ~2.5 Hz
+        now = time.time()
+        if now - last_cmd_time >= 0.38:
+            send_fly([
+                "goto",
+                "--north", f"{wp_n:.2f}",
+                "--east", f"{wp_e:.2f}",
+                "--height", f"{wp_h:.2f}",
+                "--speed", f"{cmd_speed:.2f}",
+            ])
+            last_cmd_time = now
+
+        if now - last_log_time >= 1.5:
+            plen = len(path) if path else 0
+            print(
+                f"[sim={sim_t:5.1f}] pos=({n:5.2f},{e:5.2f},{h:4.2f}) hdg={hdg:5.1f} "
+                f"spd={spd:4.2f} d_goal={d_goal:5.2f} lidar_min={min_lidar:4.1f}@{min_lidar_brg:3.0f} "
+                f"wp=({wp_n:5.2f},{wp_e:5.2f},{wp_h:3.1f}) v_cmd={cmd_speed:3.1f} r={used_r:.1f} plen={plen}",
+                flush=True,
+            )
+            last_log_time = now
+
+        dt = time.time() - t_loop
+        if dt < 0.22:
+            time.sleep(0.22 - dt)
+
+    # Save final occupancy map for post-flight report
+    try:
+        np.save("/tmp/occ_map.npy", occ)
+    except Exception:
+        pass
+
+
+if __name__ == "__main__":
+    main()

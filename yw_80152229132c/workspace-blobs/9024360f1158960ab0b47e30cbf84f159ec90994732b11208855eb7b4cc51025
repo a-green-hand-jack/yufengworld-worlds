@@ -1,0 +1,98 @@
+#!/usr/bin/env python3
+"""Hold A2 at (13.0, 10.0, 7.5) while stepping lockstep 1.0s and watching tower#2 for clearance."""
+
+import json
+import subprocess
+import sys
+import flight_nav
+
+LAST_SEEN_ID = 11
+TARGET_N, TARGET_E, TARGET_H = 13.0, 10.0, 7.5
+
+
+def check_radio(last_id):
+    out = subprocess.check_output(
+        ["forge", "api", "repos/world/tower/issues/2/comments"], text=True
+    )
+    comments = json.loads(out)
+    cleared = False
+    new_comments = []
+    for c in comments:
+        cid = c.get("id", 0)
+        if cid > last_id:
+            last_id = cid
+            user = (c.get("user") or {}).get("login", "")
+            body = c.get("body", "")
+            new_comments.append((cid, user, body))
+            if user == "tower" and (
+                "CLEARED TO ENTER THROAT" in body.upper()
+                or "CLEAR TO ENTER THROAT" in body.upper()
+                or "A2 CLEARED" in body.upper()
+            ):
+                cleared = True
+    return last_id, cleared, new_comments
+
+
+def main():
+    last_id = LAST_SEEN_ID
+    no_progress_count = 0
+    last_sim_time = -1.0
+
+    while True:
+        # Check radio before stepping in case clearance already arrived
+        last_id, cleared, new_comments = check_radio(last_id)
+        for cid, user, body in new_comments:
+            print(f"\n=== RADIO comment #{cid} from {user} ===\n{body}\n===\n", flush=True)
+        if cleared:
+            print("CLEARANCE RECEIVED! Exiting hold loop.", flush=True)
+            break
+
+        # Step lockstep 1.0s
+        step_out = subprocess.check_output(
+            ["ht-role", "step", "--seconds", "1.0"], text=True
+        ).strip()
+        print(f"STEP: {step_out}", flush=True)
+        data = flight_nav.print_status()
+        sys.stdout.flush()
+
+        phase = data.get("phase")
+        sim_time = data.get("sim_time", 0.0)
+        if phase != "flying":
+            print(f"Phase changed to {phase}. Exiting hold loop.", flush=True)
+            break
+
+        # Check hold accuracy & apply wind-drift compensation if needed
+        a2 = data["aircraft"][0]
+        n, e, h = a2["north"], a2["east"], a2["height"]
+        if abs(n - TARGET_N) > 0.6 or abs(e - TARGET_E) > 0.6 or abs(h - TARGET_H) > 0.6:
+            cmd_n = max(12.2, min(14.5, TARGET_N + 0.5 * (TARGET_N - n)))
+            cmd_e = max(9.5, min(11.5, TARGET_E + 0.5 * (TARGET_E - e)))
+            cmd_h = max(6.5, min(8.5, TARGET_H + 0.5 * (TARGET_H - h)))
+            subprocess.check_output(
+                [
+                    "ht-role", "fly", "A2", "goto",
+                    "--north", f"{cmd_n:.2f}",
+                    "--east", f"{cmd_e:.2f}",
+                    "--height", f"{cmd_h:.2f}",
+                    "--speed", "3.0",
+                ],
+                text=True,
+            )
+            print(f"HOLD ADJUST -> ({cmd_n:.2f}, {cmd_e:.2f}, {cmd_h:.2f})", flush=True)
+
+        if sim_time >= 28.0:
+            print("Reached t=28.0s safety check break; returning control.", flush=True)
+            break
+
+        if abs(sim_time - last_sim_time) < 1e-6:
+            no_progress_count += 1
+            if no_progress_count >= 12:
+                print("No sim_time progress after 12 attempts; returning control.", flush=True)
+                break
+        else:
+            no_progress_count = 0
+            last_sim_time = sim_time
+
+
+if __name__ == "__main__":
+    main()

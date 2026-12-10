@@ -1,0 +1,28 @@
+# Flight Record — `A1` (`s1-quad-baffle-storm-run`)
+
+## Overview
+- **Role / Aircraft**: `pilot-a` / quadrotor `A1`
+- **Clock / Mode**: `lockstep` (privileged mode; ground-truth obstacles known, zero sensor noise)
+- **Wind**: `[-1.0, +3.0, 0.0] m/s` (headwind + strong eastward crosswind)
+- **Limits**: `time_limit_s = 64.0 s`, `height_limit_m = 8.0 m`, `speed_limit_m_s = 7.0 m/s`, `crash_speed_m_s = 2.5 m/s`, `goal_radius_m = 2.4 m`
+- **Controller**: [`fly_corridor.py`](fly_corridor.py) — curvature-aware smoothed centerline path + 16.7 Hz (`dt = 0.06 s`) closed-loop Frenet cross-track feedback + world-frame velocity-error integral wind rejection + obstacle distance barrier + converged precision landing.
+
+## Observed Flight Summary (In-Flight Telemetry)
+- **Logged samples**: 405 (from `t = 1.00 s` to `t = 25.20 s`)
+- **Minimum obstacle clearance**: `2.24 m` at `t = 9.30 s`, `(N=16.80, E=-3.90)` near `baffle_2_left`
+- **Maximum cross-track error (transit)**: `0.45 m`
+- **Maximum horizontal/3D speed**: `4.33 m/s` (limit `7.0 m/s`)
+- **Maximum height**: `3.00 m` (limit `8.0 m`)
+- **Obstacle contacts**: `None (0 contacts)`
+- **Latest state**: state=flying, arrived=False, pos=(N=44.00, E=-0.00, H=0.90, AGL=0.80), vel=(N=-0.10, E=-0.00, U=-0.10), dist_to_goal=0.00 m, battery=99.9%, contacts=[]
+
+## Baffle Gap Crossings
+| Gap | North | Opening | Sim Time | Actual Position | Center Offset | Obstacle Clearance |
+|---|---|---|---|---|---|---|
+| Gap 1 | N=9.0 | E in (1.9, 7.0), center +4.45 | t=5.10s | (N=9.00, E=+4.60, H=3.00) | +0.15 m | 2.40 m |
+| Gap 2 | N=18.0 | E in (-6.1, -1.2), center -3.65 | t=9.80s | (N=17.90, E=-3.70, H=3.00) | -0.05 m | 2.40 m |
+| Gap 3 | N=27.0 | E in (0.8, 6.0), center +3.40 | t=14.20s | (N=27.00, E=+3.30, H=3.00) | -0.10 m | 2.50 m |
+| Gap 4 | N=36.0 | E in (-7.0, -2.0), center -4.50 | t=18.80s | (N=35.90, E=-4.50, H=3.00) | +0.00 m | 2.50 m |
+
+## Environment Verdict
+- **Verdict**: `in progress (pre-touchdown hover)`

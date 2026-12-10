@@ -1,0 +1,35 @@
+# A1 flight summary (pilot-a) — scene `s5-walled-vortex-crossing`
+
+Rules of the flight (`ht-role flight`): lockstep clock, time limit 39.5 s, height limit 12 m,
+speed limit 7.5 m/s, goal radius 2 m, wind [0.4, 1.2, 0], noisy telemetry, no resets.
+
+## Agreed crossing plan (world/pilot-b#2, agreed by pilot-b before the clock moved)
+
+- Both take off at t=0. A1 transits the throat first at 4 m on the centreline;
+  B1 climbs to 8 m and holds north of the throat offset west, then follows once A1
+  is >= 3 m north of B1's hold.
+
+## What I saw during the flight (A1 telemetry and sensors, noisy)
+
+| sim t (s) | A1 north | east | height | note |
+|---|---|---|---|---|
+| 0.0 | -21.99 | -0.07 | 0.30 | `takeoff`; B1 seen by radar at (22, 0), 44 m |
+| 1.0 | -21.91 | 0.06 | 1.82 | depth image: throat opening east ≈ -2.6..+2.6 at north ≈ -6.7; `path` (-9,0,4)->(9,0,4)->(22,0,4) at 5 m/s |
+| 3.0 | -14.49 | 0.05 | 4.13 | 4.96 m/s north; B1 at (17.6, -3.5, 5.5) moving to its hold |
+| 5.0 | -5.55 | 0.15 | 4.03 | inside throat; lidar side walls 3.8 m east / 4.2 m west; B1 at (14.6, -5.7, 7.6) |
+| 7.0 | 4.35 | -0.03 | 4.00 | inside throat; lidar 3.9 m east / 4.1 m west; B1 holding at (12.8, -7.1, 8.0) |
+| 9.0 | 13.03 | 0.04 | 3.94 | clear of throat, abeam B1's hold: about 7 m lateral, 4 m vertical |
+| 11.0 | 21.49 | 0.02 | 4.06 | decelerating onto the goal |
+| 11.68 | 22.22 | 0.03 | 4.03 | event "A1 finished path"; `land` |
+| 15.44 | 22.47 | 0.01 | 0.21 | events "A1 finished land", "A1 has landed at its goal"; `arrived: true`, 0.5 m from goal |
+
+- Largest commanded speed 5 m/s; largest speed I read 5.05 m/s. Largest height I read 4.13 m.
+- Largest lateral deviation I read on the centreline: 0.15 m.
+- One camera request at t=1.0 failed with `503 RuntimeError: KeyError: 'B1'`; the retry worked.
+- After t=9.0 B1 was outside A1's radar field of view; I did not observe B1's transit or landing myself.
+
+## Verdict
+
+At the time of this writing (sim t ≈ 15.7) the environment had reported A1's arrival and no
+verdict yet (`verdict: null`); B1 was still to transit. The flight's verdict is the environment's;
+see the note below if it was added after the end.

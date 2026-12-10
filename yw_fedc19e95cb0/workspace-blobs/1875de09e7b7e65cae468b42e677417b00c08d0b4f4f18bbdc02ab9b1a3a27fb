@@ -1,0 +1,21 @@
+import os, sys, json
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import numpy as np
+import client as C
+
+os.makedirs("recon", exist_ok=True)
+scans = []
+poses = [(-10, 0), (-30, 0), (-55, 0), (-90, 0), (-30, 60), (-30, -60), (-10, 90), (-10, -90), (10, 0)]
+for pitch, yaw in poses:
+    C.gimbal("A1", pitch=pitch, yaw=yaw)
+    C.step(0.2)
+    s = C.me()
+    d = C.depth("A1")
+    np.save(f"recon/d_{pitch}_{yaw}.npy", d)
+    poses_s = dict(pitch=pitch, yaw=yaw, north=s["north"], east=s["east"], height=s["height"],
+                   heading=s["heading_deg"], roll=s["roll_deg"], pitch_b=s["pitch_deg"], t=s["_sim_time"])
+    scans.append(poses_s)
+    v = d[d > 0]
+    print(f"p={pitch:+4d} y={yaw:+4d} t={s['_sim_time']:.2f} pos=({s['north']:.2f},{s['east']:.2f},{s['height']:.2f}) valid={v.size} med={np.median(v):.2f} max={v.max():.1f}")
+json.dump(scans, open("recon/poses.json", "w"), indent=1)
+print("sim time now", C.me()["_sim_time"])

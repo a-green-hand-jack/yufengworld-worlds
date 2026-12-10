@@ -1,0 +1,54 @@
+import json
+import math
+import os
+import subprocess
+import sys
+import time
+import urllib.request
+
+import numpy as np
+
+BASE = subprocess.check_output(['ht-resource', 'url', 'airspace'], text=True).strip().rstrip('/')
+OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+
+def request(path, payload=None):
+    query = urllib.request.Request(BASE + '/member/' + path,
+        data=None if payload is None else json.dumps(payload).encode(),
+        headers={'Authorization': 'Bearer ' + os.environ['HT_RESOURCE_TOKEN'],
+                 'Content-Type': 'application/json'})
+    with OPENER.open(query, timeout=1.5) as response:
+        return response.read(), response.headers
+
+
+def status():
+    return json.loads(request('status')[0])
+
+
+def survey(heading):
+    aircraft = status()['aircraft'][0]
+    yaw = (heading - aircraft['heading_deg'] + 180) % 360 - 180
+    request('gimbal', {'aircraft': 'A1', 'yaw_deg': max(-90, min(90, yaw)), 'pitch_deg': 0})
+    time.sleep(0.24)
+    telemetry = status()
+    aircraft = telemetry['aircraft'][0]
+    raw, headers = request('camera/A1.depth')
+    rgb, _ = request('camera/A1.jpg')
+    with open('/tmp/flight-view.jpg', 'wb') as output:
+        output.write(rgb)
+    depth = np.frombuffer(raw, dtype='<f4').reshape(int(headers['X-Depth-Height']), -1)
+    sampled = depth[100:174, 8::8]
+    ranges = np.nanmedian(np.where(sampled > 0, sampled, np.nan), axis=0)
+    across = (np.arange(8, 640, 8) - 320) / 320 * ranges
+    body = math.radians(aircraft['heading_deg'])
+    view = body + math.radians(aircraft['camera_yaw_deg'])
+    north = aircraft['north'] + 0.25*math.cos(body) + np.cos(view)*ranges - np.sin(view)*across
+    east = aircraft['east'] + 0.25*math.sin(body) + np.sin(view)*ranges + np.cos(view)*across
+    print(json.dumps({'sim_time': telemetry['sim_time'], 'scan_time': headers['X-Sim-Time'],
+                      'north': aircraft['north'], 'east': aircraft['east'],
+                      'obstacles': aircraft['obstacles']}))
+    print(np.column_stack((north, east)).round(2))
+
+
+if __name__ == '__main__':
+    survey(float(sys.argv[1]))

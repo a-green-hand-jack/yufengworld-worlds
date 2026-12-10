@@ -1,0 +1,23 @@
+from lib import *
+import sys,json
+log=[]
+def cmd(vn,ve,vu,dt):
+    sh('ht-role','fly','A1','velocity','--north',f'{vn:.2f}','--east',f'{ve:.2f}','--up',f'{vu:.2f}','--seconds','0.5','--step-seconds',str(dt))
+H=float(sys.argv[2]); T=float(sys.argv[1])
+dt=0.25
+while True:
+    a=st()
+    if a['t']>T: break
+    g=a['goal']; log.append((a['t'],g[0],g[1],a['north'],a['east'],a['height']))
+    ln=g[0]+0.5*0.5-a['north']; le=g[1]-a['east']
+    vn=0.5+1.0*ln; ve=1.0*le
+    # use est goal velocity from log
+    if len(log)>3:
+        t0,n0,e0=log[-4][:3]; t1=log[-1][0]
+        vn=(g[0]-n0)/(t1-t0)+1.0*ln; ve=(g[1]-e0)/(t1-t0)+1.0*le
+    s=(vn**2+ve**2)**.5
+    if s>7: vn,ve=vn*7/s,ve*7/s
+    vu=max(-2,min(2,1.0*(H-a['height'])))
+    cmd(vn,ve,vu,dt)
+json.dump(log,open('log.json','w'))
+a=st(); print(a['t'],a['north'],a['east'],a['height'],a['goal'],a['distance_to_goal'])

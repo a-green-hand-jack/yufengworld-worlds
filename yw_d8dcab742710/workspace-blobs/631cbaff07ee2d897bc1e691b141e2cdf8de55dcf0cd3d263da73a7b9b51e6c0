@@ -1,0 +1,14 @@
+# A1 flight log
+
+Aircraft: A1; scene: s2-blind-pocket-switchback; backend: MuJoCo, 50 Hz control, lockstep.
+Limits: 68 s, 6.8 m/s, 9 m; destination (53.5, 0), radius 2.4 m. No resets.
+
+`control.py` executes online velocity feedback at 0.2 s simulation intervals. Position uses prediction and exponential measurement smoothing; velocity is smoothed. Bounded integral tracking correction compensates sustained wind. Command acceleration and braking speed are bounded. Stereo scans record raw RGB/depth and local world-frame horizontal profiles. Route decisions use only current and previously captured aircraft observations.
+
+At t=1.4 s: first forward view, central wall roughly 10 m away. Left opening shows a rear wall roughly 14 m away; right opening has deeper sight lines (~19 m). Moving to (5, 7.8, 3) for parallax confirmation, with a nominal maximum 4.6 m/s command.
+
+Telemetry, commands and simulator step responses are appended to `record.jsonl`. Scan poses and raw images are in `observations/`. The final simulator verdict, when available, is authoritative.
+
+At t=8.4 s, from measured (5.03, 8.07), the right lane sees forward to about N=29 while its inner boundary ends near N=16: first opening confirmed. At t=19.8 s, from (19.63, 7.82), scans show second central wall near N=24–25 and a right pocket closed near N=29. Leftward views extend beyond this barrier toward N=38: choose left opening, crossing at N=20.
+
+The first controller tuning overshot a longitudinal waypoint by roughly 2.2 m without reported contact. Before the lateral crossing, velocity damping was added and command deceleration allowance increased, reducing the lag that caused this overshoot. A lidar proximity stop rejects motion toward walls within 1.15 m. These are observed tuning changes within the same episode, not resets.

@@ -1,0 +1,55 @@
+"""Step the lockstep clock and log what the north radar holds.
+
+Usage: watch.py LOG.jsonl WALL_SECONDS [HORIZON_S]
+Stops on a verdict, an event, a track outside its cleared lane/layer, or the wall limit.
+"""
+import json, subprocess, sys, time
+
+log_path, wall = sys.argv[1], float(sys.argv[2])
+horizon = sys.argv[3] if len(sys.argv) > 3 else "5"
+t0 = time.time()
+
+# cleared layer per direction inside the band north 60..140
+LAYER = {"A1": 5.0, "H1": 5.0, "A2": 9.5, "H2": 9.5}
+
+
+def run(*a):
+    p = subprocess.run(["ht-role", *a], capture_output=True, text=True, timeout=600)
+    try:
+        return json.loads(p.stdout)
+    except Exception:
+        return {"raw": p.stdout[-500:], "err": p.stderr[-500:], "rc": p.returncode}
+
+
+last_print = -1e9
+seen = set()
+while time.time() - t0 < wall:
+    s = run("step", "--seconds", horizon)
+    t = run("tracks")
+    rec = {"wall": round(time.time(), 1), "step": s, "tracks": t}
+    with open(log_path, "a") as f:
+        f.write(json.dumps(rec) + "\n")
+    st = t.get("stations", {}).get("tower-north", []) if isinstance(t, dict) else []
+    sim = t.get("sim_time")
+    stop = None
+    if "raw" in s or "raw" in t:
+        stop = "unparsed"
+    if s.get("events"):
+        stop = "event"
+    if t.get("verdict") is not None or t.get("phase") not in ("flying", None):
+        stop = "verdict/phase"
+    ids = set()
+    for tr in st:
+        ident = str(tr.get("id") or tr.get("aircraft") or tr.get("name"))
+        ids.add(ident)
+    if ids - seen:
+        stop = stop or "new-track"
+    seen |= ids
+    if st or sim is None or sim - last_print >= 5 or stop:
+        print(json.dumps({"sim": sim, "waiting_for": s.get("waiting_for"), "events": s.get("events"), "tracks": st}), flush=True)
+        last_print = sim if sim is not None else last_print
+    if stop:
+        print("STOP:", stop, flush=True)
+        break
+else:
+    print("STOP: wall", flush=True)

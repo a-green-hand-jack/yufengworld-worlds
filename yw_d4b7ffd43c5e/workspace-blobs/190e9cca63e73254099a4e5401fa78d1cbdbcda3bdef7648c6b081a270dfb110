@@ -1,0 +1,79 @@
+import os,json,time,urllib.request,subprocess,math
+import numpy as np
+BASE=subprocess.check_output(['ht-resource','url','airspace'],text=True).strip()
+op=urllib.request.build_opener(urllib.request.ProxyHandler({}))
+def ask(path,body=None,raw=False):
+ r=urllib.request.Request(BASE+path,data=None if body is None else json.dumps(body).encode(),headers={'Authorization':'Bearer '+os.environ.get('HT_RESOURCE_TOKEN',''),'Content-Type':'application/json'})
+ with op.open(r,timeout=3) as f:
+  b=f.read(); return b if raw else json.loads(b)
+def cmd(action,**kw):return ask('/member/command',dict(aircraft='A1',action=action,**kw))
+log=open('/hutian/repo/flight.jsonl','a',buffering=1)
+def record(x):log.write(json.dumps(x)+'\n');print(json.dumps(x),flush=True)
+y,x=np.mgrid[0:360:3,0:640:3]; rays=np.stack([np.ones(x.shape),(x-320)/320,-(y-180)/320],axis=-1)
+def detect(a):
+ raw=ask('/member/camera/A1.depth',raw=True);d=np.frombuffer(raw,dtype='<f4').reshape(360,640)[::3,::3]
+ yaw,pitch,roll=np.deg2rad([a['heading_deg'],a['pitch_deg'],a['roll_deg']]);c,s=np.cos,np.sin
+ R=np.array([[c(yaw),-s(yaw),0],[s(yaw),c(yaw),0],[0,0,1]])@np.array([[c(pitch),0,-s(pitch)],[0,1,0],[s(pitch),0,c(pitch)]])@np.array([[1,0,0],[0,c(roll),s(roll)],[0,-s(roll),c(roll)]])
+ p=np.array([a['north'],a['east'],a['height']])+R@np.array([.25,0,-.05]);v=rays@R.T;q=p+d[...,None]*v
+ good=(d>0)&(q[...,0]>p[0]+2)&(abs(q[...,1])<5.7)&(q[...,2]>.5)&(q[...,2]<8.5)
+ vals=q[...,0][good];bins=np.arange(p[0]+2,58,.25)
+ if len(vals)<30 or len(bins)<3:return None
+ hist,edges=np.histogram(vals,bins); inds=np.where(hist>max(55,hist.max()*.25))[0]
+ if not len(inds):return None
+ i=inds[0]; near=(q[...,0]>edges[i]-.1)&(q[...,0]<edges[i+1]+.1)&good
+ gn=float(np.median(q[...,0][near]));t=(gn-p[0])/v[...,0];cross=p+t[...,None]*v
+ free=(d>0)&(q[...,0]>gn+1.2)&(t>0)&(abs(cross[...,1])<5.5)&(cross[...,2]>.6)&(cross[...,2]<8.3)
+ # project open rays onto a coarse gate-plane grid and find a dense rectangular hole
+ ee=cross[...,1][free];zz=cross[...,2][free]
+ if len(ee)<15:return None
+ he,xe,ze=np.histogram2d(ee,zz,bins=[np.arange(-5.5,5.61,.15),np.arange(.6,8.41,.15)])
+ mask=he>0; seen=set();groups=[]
+ for ii,jj in zip(*np.where(mask)):
+  if (ii,jj) in seen:continue
+  todo=[(ii,jj)];seen.add((ii,jj));group=[]
+  while todo:
+   u,w=todo.pop();group.append((u,w))
+   for du,dw in [(1,0),(-1,0),(0,1),(0,-1),(1,1),(-1,-1),(1,-1),(-1,1)]:
+    b=(u+du,w+dw)
+    if 0<=b[0]<mask.shape[0] and 0<=b[1]<mask.shape[1] and mask[b] and b not in seen:seen.add(b);todo.append(b)
+  groups.append(group)
+ if not groups:return None
+ g=max(groups,key=len)
+ if len(g)<12:return None
+ u,w=np.array(g).T
+ return [gn,float((xe[u.min()]+xe[u.max()+1])/2),float((ze[w.min()]+ze[w.max()+1])/2)]
+try:
+ st=ask('/member/status');record({'initial':st})
+ if st.get('verdict'):raise SystemExit
+ ask('/member/gimbal',{'aircraft':'A1','pitch_deg':0,'yaw_deg':0})
+ goal=None;passed=[];lastprint=0;start=time.monotonic();stage='gates';last_detect=0
+ cmd('takeoff',height=2.7)
+ while time.monotonic()-start<75:
+  tic=time.monotonic();s0=ask('/member/status');a=s0['aircraft'][0]
+  if s0.get('verdict') or s0.get('phase') not in ['flying','running']:
+   record({'final':s0});break
+  n,e,h=a['north'],a['east'],a['height']
+  if goal is not None and n>goal[0]+1.0:
+   passed.append(goal);record({'passed_observed':goal,'state':s0});goal=None
+  if len(passed)<3 and (goal is None or (tic-last_detect>.35 and n<goal[0]-3)):
+   cand=detect(a);last_detect=tic
+   if cand is not None and (not passed or cand[0]>passed[-1][0]+3):
+    if goal is None:goal=cand;record({'gate_sensed':goal,'t':s0['sim_time']})
+    elif abs(cand[0]-goal[0])<2:goal=(np.array(goal)*.75+np.array(cand)*.25).tolist()
+  if len(passed)>=3:
+   err=np.array([51-n,-e,1.1-h]);vn=np.clip(1.5*err[0],-3,5);ve=np.clip(1.8*err[1],-3,3);vu=np.clip(1.5*err[2],-2,2)
+   if abs(err[0])<.8 and abs(err[1])<.7:cmd('land');record({'landing':s0});stage='land'
+  elif goal is not None:
+   dx=goal[0]-n;ey=goal[1]-e;ez=goal[2]-h
+   vn=min(5.8,max(.65,dx*1.15));ve=float(np.clip(2.2*ey,-3.8,3.8));vu=float(np.clip(2.3*ez,-2.8,2.8))
+   if dx<3 and (abs(ey)>.38 or abs(ez)>.4):vn=min(vn,.8)
+   if dx<.7:vn=2.5
+  else:vn=1.8;ve=float(np.clip(-1.5*e,-2,2));vu=float(np.clip(2*(3-h),-2,2))
+  if stage!='land':cmd('velocity',north=float(vn),east=float(ve),up=float(vu),seconds=.5)
+  if tic-lastprint>.45:record({'t':s0['sim_time'],'a':a,'goal':goal,'passed':len(passed),'stage':stage});lastprint=tic
+  time.sleep(max(0,.08-(time.monotonic()-tic)))
+except Exception as exc:
+ record({'error':repr(exc)})
+ try:record({'after_error':ask('/member/status')})
+ except:pass
+ raise

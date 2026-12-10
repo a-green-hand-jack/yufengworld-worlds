@@ -1,0 +1,65 @@
+#!/usr/bin/env python3
+"""Tower watch loop: step the lockstep clock, log tracks, make the standing calls.
+
+Exits (so the controller can speak) on: a verdict, a new pilot comment on the
+frequency, a conflict, or the wall-clock limit.
+"""
+import json, subprocess, sys, time, os
+
+FREQ = "2"
+LOG = "/hutian/repo/tower/tracks.jsonl"
+STATE = "/hutian/repo/tower/state.json"
+STEP = float(sys.argv[1]) if len(sys.argv) > 1 else 1.0
+WALL = float(sys.argv[2]) if len(sys.argv) > 2 else 420.0
+
+
+def sh(*a, timeout=120):
+    try:
+        return subprocess.run(a, capture_output=True, text=True, timeout=timeout).stdout
+    except subprocess.TimeoutExpired:
+        return ""
+
+
+def js(*a, **k):
+    try:
+        return json.loads(sh(*a, **k))
+    except Exception:
+        return {}
+
+
+def comments():
+    return js("forge", "api", f"repos/world/tower/issues/{FREQ}/comments") or []
+
+
+def say(text):
+    sh("forge", "issue", "comment", FREQ, "-b", text)
+    print("SAID:", text, flush=True)
+
+
+st = json.load(open(STATE)) if os.path.exists(STATE) else {}
+st.setdefault("seen", len(comments()))
+st.setdefault("said", [])
+t0 = time.time()
+while time.time() - t0 < WALL:
+    r = js("ht-role", "step", "--seconds", str(STEP), timeout=100)
+    tr = js("ht-role", "tracks")
+    with open(LOG, "a") as f:
+        f.write(json.dumps({"step": r, "tracks": tr}) + "\n")
+    print(json.dumps({"t": tr.get("sim_time"), "wait": r.get("waiting_for"), "ev": r.get("events"),
+                      "tr": tr.get("stations")}), flush=True)
+    stop = None
+    if tr.get("verdict") or r.get("verdict") or tr.get("phase") != "flying":
+        stop = "verdict/phase"
+    cs = comments()
+    new = [c for c in cs[st["seen"]:] if c["user"]["login"] != "tower"]
+    st["seen"] = len(cs)
+    for c in new:
+        print("NEW", c["user"]["login"], ":", c["body"], flush=True)
+    if new:
+        stop = stop or "comment"
+    if "--raw" in sys.argv and tr.get("stations", {}).get("tower"):
+        stop = stop or "first track"
+    json.dump(st, open(STATE, "w"))
+    if stop:
+        print("STOP:", stop)
+        break

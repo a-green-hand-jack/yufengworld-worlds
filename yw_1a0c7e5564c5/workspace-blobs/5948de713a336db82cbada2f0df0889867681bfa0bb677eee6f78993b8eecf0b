@@ -1,0 +1,31 @@
+# Tower coordination record
+
+Authority and commitment: tower issue #2. Consolidated pilot requests: #3 and #4.
+
+Tower directs order and observes its own station; pilots retain all aircraft control.
+Both aircraft received concurrent takeoff/approach clearances. Assigned transit layers
+are A1 7.5 m and A2 4.5 m. A2 is cleared via north throat E=-9 into west bay
+(N=0,E=-18), then holds. A1 is cleared to south/east buffer (N=0,E=9), then holds.
+Tower will release A1 only after A2 is safely established in the bay, and release
+A2 only after A1 has cleared the north mouth with adequate spacing.
+
+`radar_watch.py` reads only tower tracks and advances tower's lockstep horizon.
+It logs the actual views to `radar.jsonl`; it sends no aircraft commands.
+At t=0..4 s the tower station returned no tracks. This is an observation limitation,
+not evidence that an aircraft is on its pad. Pilots reported concurrent airborne
+approaches. Final outcome must use the environment verdict, once available.
+
+At t=8.5 s tower radar acquired both aircraft: A1 N=-4.6,E=9.1,H=7.5,
+speed=4.0; A2 N=3.2,E=-9.1,H=4.5,speed=3.9. Both concurrent approaches
+and the 3 m vertical layer separation were directly observed. The initial
+empty track lists do not establish a radar malfunction. Observer now stops
+on A2 N within 1 m of zero, E<-15.5, speed<1.2, H within 0.7 m of 4.5,
+with fresh tracks, or at t20 for human assessment; this does not issue clearance.
+
+At t=10.2 s tower directly observed A1 established in the east buffer at
+(N0.1,E9.0,H7.5), speed0.3. At t=13.2 s fresh radar showed A2 established
+in the WEST bay at (N0.0,E-18.1,H4.5), speed0.3, while A1 held at
+(N0.0,E9.0,H7.5), speed0.0. Tower released A1 on frequency #2 for the
+priority westbound crossing and north-throat exit, and explicitly retained
+A2 in the bay with active holding horizons. The bay was confirmed from
+tower's own contemporaneous radar, not inferred from a flight plan.

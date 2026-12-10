@@ -1,0 +1,57 @@
+"""Closed-loop velocity guidance for B1: west corridor -> south goal -> land."""
+import json, math, subprocess, sys
+
+GOAL = (-23.0, 0.0)
+LANE_E = -11.25
+CRUISE_H = 6.0
+DT = 0.2
+
+def sh(*args):
+    out = subprocess.run(["ht-role", *args], capture_output=True, text=True, timeout=120)
+    return out.stdout.strip() or out.stderr.strip()
+
+def state():
+    d = json.loads(sh("aircraft"))
+    return d, d["aircraft"][0]
+
+def clamp(x, lim):
+    return max(-lim, min(lim, x))
+
+log = open("/hutian/repo/b1_log.jsonl", "a")
+landing = False
+for i in range(200):
+    d, a = state()
+    n, e, h = a["north"], a["east"], a["height"]
+    vn, ve = a["velocity_north"], a["velocity_east"]
+    rec = dict(t=d["sim_time"], n=n, e=e, h=h, vn=vn, ve=ve, vu=a["velocity_up"], state=a["state"],
+               contacts=a["contacts"], phase=d["phase"], verdict=d["verdict"], arrived=a["arrived"])
+    log.write(json.dumps(rec) + "\n"); log.flush()
+    print(rec, flush=True)
+    if d["phase"] != "flying" or d["verdict"]:
+        break
+    if a["state"] == "landed" and landing:
+        print(sh("step", "--seconds", "1.0"), flush=True)
+        continue
+    dn, de = GOAL[0] - n, GOAL[1] - e
+    dist = math.hypot(dn, de)
+    if n > -13.0:
+        # corridor leg: hold the lane centreline, run south
+        cn = -7.0 if n > -9.0 else -5.5
+        ce = clamp(1.2 * (LANE_E - e), 2.5)
+        th = CRUISE_H
+    else:
+        sp = min(6.0, 0.9 * dist)
+        cn, ce = (sp * dn / dist, sp * de / dist) if dist > 1e-3 else (0.0, 0.0)
+        th = CRUISE_H if dist > 8.0 else (2.5 if dist > 0.8 else 1.0)
+    cu = clamp(1.2 * (th - h), 2.0)
+    if n <= -13.0 and dist < 0.5 and math.hypot(vn, ve) < 0.6 and h < 1.6:
+        landing = True
+        print(sh("fly", "B1", "land", "--step-seconds", str(DT)), flush=True)
+        continue
+    if landing:
+        print(sh("step", "--seconds", str(DT)), flush=True)
+        continue
+    r = sh("fly", "B1", "velocity", "--north", f"{cn:.2f}", "--east", f"{ce:.2f}", "--up", f"{cu:.2f}",
+           "--seconds", "1.0", "--step-seconds", str(DT))
+    if '"events": []' not in r:
+        print(r, flush=True)

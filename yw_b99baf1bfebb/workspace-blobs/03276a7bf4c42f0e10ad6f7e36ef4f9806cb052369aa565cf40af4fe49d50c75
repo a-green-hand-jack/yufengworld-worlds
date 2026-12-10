@@ -1,0 +1,20 @@
+"""Hold at the forward hold point; return as soon as the radio has something new."""
+import sys, time, json, subprocess
+from sense import *
+from tick import show
+def comments():
+    r = subprocess.run(['forge','api','repos/world/tower/issues/2/comments'],capture_output=True,text=True)
+    try: return json.loads(r.stdout)
+    except Exception: return None
+seen = int(sys.argv[1]); maxwall = float(sys.argv[2]) if len(sys.argv) > 2 else 200
+t0 = time.time()
+while time.time() - t0 < maxwall:
+    r = sh('fly','A2','goto','--north','14.5','--east','10.8','--height','6.0','--speed','2.0','--step-seconds','1.0')
+    a = state(); show(a)
+    if r.get('events'): print('events', r['events'])
+    c = comments()
+    if c is not None and len(c) > seen:
+        for x in c[seen:]: print('--', x['user']['login'], x['created_at'][11:19], ':', x['body'][:1200])
+        print('NCOMMENTS', len(c)); break
+    if a['verdict'] or a['phase'] != 'flying': break
+print('wall', round(time.time()-t0))

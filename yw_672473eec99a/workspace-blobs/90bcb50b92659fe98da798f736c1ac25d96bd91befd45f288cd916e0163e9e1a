@@ -1,0 +1,382 @@
+"""3D metric depth perception: corridor localization and yaw-tilted gate detection."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from typing import Any
+
+import numpy as np
+
+from .client import AirspaceClient
+
+CORRIDOR_HALF_WIDTH_M = 5.50
+MOUNT_FWD_M = 0.25
+MOUNT_RIGHT_M = 0.00
+MOUNT_UP_M = -0.05
+
+
+@dataclass
+class GateEstimate:
+    name: str
+    north: float
+    east: float
+    height: float
+    inner_width_east: float
+    inner_height: float
+    true_width: float
+    slope_dn_de: float  # dNorth / dEast along gate plane
+    yaw_normal_deg: float  # compass heading of forward gate normal (+clockwise from North)
+    normal_ne: tuple[float, float]
+    e_left_inner: float
+    e_right_inner: float
+    h_bot_inner: float
+    h_top_inner: float
+
+
+def camera_axes_in_ned_up(
+    heading_deg: float,
+    pitch_deg: float,
+    roll_deg: float,
+    cam_pitch_deg: float,
+    cam_yaw_deg: float,
+    gimbal_stabilized: bool = False,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Return (c_fwd, c_right, c_up, mount_offset) in world-aligned (North, East, Up)."""
+    hdg = np.radians(heading_deg)
+    b_fwd0 = np.array([np.cos(hdg), np.sin(hdg), 0.0], dtype=np.float64)
+    b_right0 = np.array([-np.sin(hdg), np.cos(hdg), 0.0], dtype=np.float64)
+    b_up0 = np.array([0.0, 0.0, 1.0], dtype=np.float64)
+
+    p = np.radians(pitch_deg)
+    r = np.radians(roll_deg)
+    b_fwd = np.cos(p) * b_fwd0 + np.sin(p) * b_up0
+    b_up_p = -np.sin(p) * b_fwd0 + np.cos(p) * b_up0
+    b_right = np.cos(r) * b_right0 - np.sin(r) * b_up_p
+    b_up = np.sin(r) * b_right0 + np.cos(r) * b_up_p
+
+    mount_offset = MOUNT_FWD_M * b_fwd + MOUNT_RIGHT_M * b_right + MOUNT_UP_M * b_up
+
+    base_fwd = b_fwd0 if gimbal_stabilized else b_fwd
+    base_right = b_right0 if gimbal_stabilized else b_right
+    base_up = b_up0 if gimbal_stabilized else b_up
+
+    cy = np.radians(cam_yaw_deg)
+    cp = np.radians(cam_pitch_deg)
+    g_fwd = np.cos(cy) * base_fwd + np.sin(cy) * base_right
+    g_right = -np.sin(cy) * base_fwd + np.cos(cy) * base_right
+    c_fwd = np.cos(cp) * g_fwd + np.sin(cp) * base_up
+    c_up = -np.sin(cp) * g_fwd + np.cos(cp) * base_up
+    c_right = g_right
+    return c_fwd, c_right, c_up, mount_offset
+
+
+def depth_to_relative_neu(
+    depth: np.ndarray,
+    me: dict[str, Any],
+    cam_pitch_deg: float | None = None,
+    cam_yaw_deg: float | None = None,
+    stride: int = 2,
+    min_z: float = 0.25,
+    max_z: float = 48.0,
+    gimbal_stabilized: bool = False,
+) -> np.ndarray:
+    """Project depth map into drift-free relative (dNorth, dEast, dUp) from aircraft CG."""
+    H, W = depth.shape
+    Z = depth[::stride, ::stride]
+    ys = np.arange(0, H, stride, dtype=np.float64)[:, None]
+    xs = np.arange(0, W, stride, dtype=np.float64)[None, :]
+    mask = (Z > min_z) & (Z < max_z)
+    if not np.any(mask):
+        return np.zeros((0, 3), dtype=np.float64)
+
+    zc = Z[mask].astype(np.float64)
+    xc = ((xs - 320.0) / 320.0 * Z)[mask].astype(np.float64)
+    yc = ((ys - 180.0) / 320.0 * Z)[mask].astype(np.float64)
+
+    cp = float(me.get("camera_pitch_deg", 0.0) if cam_pitch_deg is None else cam_pitch_deg)
+    cy = float(me.get("camera_yaw_deg", 0.0) if cam_yaw_deg is None else cam_yaw_deg)
+
+    c_fwd, c_right, c_up, mount_off = camera_axes_in_ned_up(
+        heading_deg=float(me.get("heading_deg", 0.0)),
+        pitch_deg=float(me.get("pitch_deg", 0.0)),
+        roll_deg=float(me.get("roll_deg", 0.0)),
+        cam_pitch_deg=cp,
+        cam_yaw_deg=cy,
+        gimbal_stabilized=gimbal_stabilized,
+    )
+    # Optical frame: +xc along c_right, +yc downward (-c_up), +zc along c_fwd
+    pts = (
+        mount_off[None, :]
+        + zc[:, None] * c_fwd[None, :]
+        + xc[:, None] * c_right[None, :]
+        - yc[:, None] * c_up[None, :]
+    )
+    return pts
+
+
+def estimate_corridor_eh_from_rel(
+    rel_neu: np.ndarray,
+    height_hint: float,
+    east_hint: float,
+) -> tuple[float | None, float | None, dict[str, float]]:
+    """Estimate true (east, height) directly from corridor floor (H=0) and side walls (E=+-5.5m)."""
+    info: dict[str, float] = {}
+    if len(rel_neu) < 200:
+        return None, None, info
+
+    dN, dE, dU = rel_neu[:, 0], rel_neu[:, 1], rel_neu[:, 2]
+
+    # 1. Floor height estimation: look ahead 1.5..12m inside corridor interior
+    floor_cand = (dN > 1.2) & (dN < 12.0) & (np.abs(dE + east_hint) < 4.5)
+    height_est: float | None = None
+    if np.sum(floor_cand) > 80:
+        du_sub = dU[floor_cand]
+        # Floor points cluster near -height_true
+        near_floor = du_sub[np.abs(du_sub + height_hint) < 0.9]
+        if len(near_floor) > 50:
+            floor_du = float(np.percentile(near_floor, 10))
+            height_est = -floor_du
+            info["height_depth"] = height_est
+
+    h_ref = height_est if height_est is not None else height_hint
+
+    # 2. Side wall East estimation: points elevated off floor [0.6, 7.5] and 2..20m ahead
+    wall_band = (dN > 1.5) & (dN < 20.0) & ((dU + h_ref) > 0.6) & ((dU + h_ref) < 7.5)
+    east_left_est: float | None = None
+    east_right_est: float | None = None
+    if np.sum(wall_band) > 100:
+        de_w = dE[wall_band]
+        dn_w = dN[wall_band]
+        # Left wall expected near dE ≈ -5.50 - east_hint
+        exp_left = -CORRIDOR_HALF_WIDTH_M - east_hint
+        left_pts = (np.abs(de_w - exp_left) < 0.9)
+        if np.sum(left_pts) > 60 and (np.max(dn_w[left_pts]) - np.min(dn_w[left_pts]) > 1.5):
+            if np.std(de_w[left_pts]) < 0.22:
+                de_left = float(np.median(de_w[left_pts]))
+                east_left_est = -CORRIDOR_HALF_WIDTH_M - de_left
+                info["de_left_wall"] = de_left
+
+        # Right wall expected near dE ≈ +5.50 - east_hint
+        exp_right = CORRIDOR_HALF_WIDTH_M - east_hint
+        right_pts = (np.abs(de_w - exp_right) < 0.9)
+        if np.sum(right_pts) > 60 and (np.max(dn_w[right_pts]) - np.min(dn_w[right_pts]) > 1.5):
+            if np.std(de_w[right_pts]) < 0.22:
+                de_right = float(np.median(de_w[right_pts]))
+                east_right_est = CORRIDOR_HALF_WIDTH_M - de_right
+                info["de_right_wall"] = de_right
+
+    east_est: float | None = None
+    if east_left_est is not None and east_right_est is not None:
+        width_meas = float(info["de_right_wall"] - info["de_left_wall"])
+        info["corridor_width_meas"] = width_meas
+        if abs(width_meas - 2 * CORRIDOR_HALF_WIDTH_M) < 0.5:
+            east_est = 0.5 * (east_left_est + east_right_est)
+    elif east_left_est is not None:
+        east_est = east_left_est
+    elif east_right_est is not None:
+        east_est = east_right_est
+
+    if east_est is not None:
+        info["east_depth"] = east_est
+    return east_est, height_est, info
+
+
+def panoramic_scan_neu(
+    client: AirspaceClient,
+    aircraft: str = "A1",
+    yaws: tuple[float, ...] = (-30.0, 0.0, 30.0),
+    pitches: tuple[float, ...] = (-5.0, 15.0),
+    stride: int = 1,
+    restore_pitch: float = 0.0,
+    restore_yaw: float = 0.0,
+    gimbal_stabilized: bool = False,
+) -> tuple[dict[str, Any], np.ndarray]:
+    """Capture a wide-FOV 3D relative point cloud at 0.0s simulation cost in lockstep."""
+    st = client.status(aircraft)
+    me = st["me"]
+    clouds = []
+    for p_deg in pitches:
+        for y_deg in yaws:
+            client.set_gimbal(aircraft, pitch_deg=p_deg, yaw_deg=y_deg)
+            depth = client.get_depth(aircraft)
+            pts = depth_to_relative_neu(
+                depth,
+                me,
+                cam_pitch_deg=p_deg,
+                cam_yaw_deg=y_deg,
+                stride=stride,
+                gimbal_stabilized=gimbal_stabilized,
+            )
+            clouds.append(pts)
+    client.set_gimbal(aircraft, pitch_deg=restore_pitch, yaw_deg=restore_yaw)
+    rel = np.concatenate(clouds, axis=0) if clouds else np.zeros((0, 3), dtype=np.float64)
+    return me, rel
+
+
+def detect_gate_in_window(
+    world_neu: np.ndarray,
+    n_min: float,
+    n_max: float,
+    name: str = "G",
+) -> GateEstimate:
+    """Detect a yaw-tilted rectangular gate frame & opening inside North in [n_min, n_max]."""
+    sub = world_neu[
+        (world_neu[:, 0] >= n_min)
+        & (world_neu[:, 0] <= n_max)
+        & (np.abs(world_neu[:, 1]) <= 4.95)  # exclude corridor side walls at +-5.5m
+        & (world_neu[:, 2] >= 0.25)          # exclude floor at 0m
+        & (world_neu[:, 2] <= 8.50)          # exclude ceiling
+    ]
+    if len(sub) < 300:
+        raise RuntimeError(f"Insufficient points ({len(sub)}) to detect gate {name} in [{n_min}, {n_max}]")
+
+    # Build a fine 2D occupancy grid in (East, Height): cell = 0.125m x 0.125m
+    de = 0.125
+    dh = 0.125
+    e_edges = np.arange(-4.875, 4.875 + 1e-6, de)
+    h_edges = np.arange(0.25, 7.25 + 1e-6, dh)
+    ne = len(e_edges) - 1
+    nh = len(h_edges) - 1
+    e_centers = 0.5 * (e_edges[:-1] + e_edges[1:])
+    h_centers = 0.5 * (h_edges[:-1] + h_edges[1:])
+
+    ei = np.clip(np.searchsorted(e_edges, sub[:, 1]) - 1, 0, ne - 1)
+    hi = np.clip(np.searchsorted(h_edges, sub[:, 2]) - 1, 0, nh - 1)
+
+    counts = np.zeros((nh, ne), dtype=np.int32)
+    np.add.at(counts, (hi, ei), 1)
+    occ = counts >= 4
+
+    # Baffle columns: occupied across almost full height (e.g. > 70% of rows in H=[0.5, 6.0])
+    h_baffle_mask = (h_centers >= 0.5) & (h_centers <= 6.0)
+    col_fill = occ[h_baffle_mask, :].mean(axis=0)
+
+    # Gate frame columns: NOT full-height baffle (col_fill < 0.60), yet have TWO distinct occupied
+    # height bands (bottom bar and top bar) separated by an empty interior opening!
+    best_rect = None
+    best_score = -1.0
+
+    # Search over candidate inner rectangular openings [c0..c1] x [r0..r1]
+    # Inner width in [1.0m, 2.8m] (8..22 cols), inner height in [1.0m, 2.8m] (8..22 rows)
+    occ_f = occ.astype(np.float64)
+    # Prefix sum for fast rectangle queries
+    ps = np.zeros((nh + 1, ne + 1), dtype=np.float64)
+    ps[1:, 1:] = np.cumsum(np.cumsum(occ_f, axis=0), axis=1)
+
+    def rect_mean(r0: int, r1: int, c0: int, c1: int) -> float:
+        r0c = max(0, min(nh, r0))
+        r1c = max(0, min(nh, r1))
+        c0c = max(0, min(ne, c0))
+        c1c = max(0, min(ne, c1))
+        area = (r1c - r0c) * (c1c - c0c)
+        if area <= 0:
+            return 0.0
+        s = ps[r1c, c1c] - ps[r0c, c1c] - ps[r1c, c0c] + ps[r0c, c0c]
+        return float(s / area)
+
+    bar_thick = 3  # ~0.375m frame bar thickness
+    for c0 in range(2, ne - 10):
+        if col_fill[c0] > 0.72:
+            continue
+        for w_cols in range(9, 21):  # 1.125m .. 2.5m
+            c1 = c0 + w_cols
+            if c1 >= ne - 2:
+                break
+            if np.mean(col_fill[c0:c1]) > 0.55:
+                continue
+            for r0 in range(3, nh - 12):
+                for h_rows in range(9, 21):  # 1.125m .. 2.5m
+                    r1 = r0 + h_rows
+                    if r1 >= nh - 3:
+                        break
+                    inside = rect_mean(r0, r1, c0, c1)
+                    if inside > 0.08:
+                        continue
+                    top_bar = rect_mean(r1, r1 + bar_thick, c0, c1)
+                    bot_bar = rect_mean(r0 - bar_thick, r0, c0, c1)
+                    if top_bar < 0.50 or bot_bar < 0.50:
+                        continue
+                    left_post = rect_mean(r0, r1, c0 - bar_thick, c0)
+                    right_post = rect_mean(r0, r1, c1, c1 + bar_thick)
+                    if left_post < 0.35 or right_post < 0.35:
+                        continue
+                    # Also verify space ABOVE top_bar is empty (distinguishes a gate frame from a wall hole)
+                    above_top = rect_mean(r1 + bar_thick + 2, min(nh, r1 + bar_thick + 7), c0, c1)
+                    # Prefer largest clean interior opening bounded tightly by all 4 bars!
+                    border_score = top_bar + bot_bar + 0.8 * (left_post + right_post)
+                    area_bonus = 0.025 * (w_cols * h_rows)
+                    score = border_score + area_bonus - 4.0 * inside - 1.2 * above_top
+                    if score > best_score:
+                        best_score = score
+                        best_rect = (r0, r1, c0, c1)
+
+    if best_rect is None:
+        raise RuntimeError(f"Could not find 4-bar rectangular gate opening for {name} in [{n_min}, {n_max}]")
+
+    r0, r1, c0, c1 = best_rect
+    e_left_inner = float(e_edges[c0])
+    e_right_inner = float(e_edges[c1])
+    h_bot_inner = float(h_edges[r0])
+    h_top_inner = float(h_edges[r1])
+
+    e_center = 0.5 * (e_left_inner + e_right_inner)
+    h_center = 0.5 * (h_bot_inner + h_top_inner)
+
+    # Fit gate plane N(E) = n_center + slope * (E - e_center) using top and bottom bar 3D points!
+    top_pts = sub[
+        (sub[:, 1] >= e_left_inner - 0.15)
+        & (sub[:, 1] <= e_right_inner + 0.15)
+        & (sub[:, 2] >= h_top_inner)
+        & (sub[:, 2] <= h_top_inner + 0.55)
+    ]
+    bot_pts = sub[
+        (sub[:, 1] >= e_left_inner - 0.15)
+        & (sub[:, 1] <= e_right_inner + 0.15)
+        & (sub[:, 2] >= h_bot_inner - 0.55)
+        & (sub[:, 2] <= h_bot_inner)
+    ]
+    bar_pts = np.concatenate([top_pts, bot_pts], axis=0)
+    if len(bar_pts) < 30:
+        bar_pts = sub[
+            (sub[:, 1] >= e_left_inner - 0.4)
+            & (sub[:, 1] <= e_right_inner + 0.4)
+            & (sub[:, 2] >= h_bot_inner - 0.5)
+            & (sub[:, 2] <= h_top_inner + 0.5)
+        ]
+
+    # Robust IRLS / Huber line fit for N = a + slope * (E - e_center)
+    x = bar_pts[:, 1] - e_center
+    y = bar_pts[:, 0]
+    # Trim stereo edge outliers outside [10th, 90th] percentile per East bin
+    slope, n_center = np.polyfit(x, y, 1)
+    for _ in range(4):
+        resid = y - (n_center + slope * x)
+        inliers = np.abs(resid) < max(0.22, 1.8 * np.median(np.abs(resid)))
+        if np.sum(inliers) >= 20:
+            slope, n_center = np.polyfit(x[inliers], y[inliers], 1)
+
+    slope = float(slope)
+    n_center = float(n_center)
+    norm_len = float(np.hypot(1.0, -slope))
+    nn = 1.0 / norm_len
+    ne_vec = -slope / norm_len
+    yaw_normal_deg = float(np.degrees(np.arctan2(ne_vec, nn)))
+    inner_w_east = e_right_inner - e_left_inner
+    true_width = float(inner_w_east * np.hypot(1.0, slope))
+
+    return GateEstimate(
+        name=name,
+        north=n_center,
+        east=e_center,
+        height=h_center,
+        inner_width_east=inner_w_east,
+        inner_height=h_top_inner - h_bot_inner,
+        true_width=true_width,
+        slope_dn_de=slope,
+        yaw_normal_deg=yaw_normal_deg,
+        normal_ne=(nn, ne_vec),
+        e_left_inner=e_left_inner,
+        e_right_inner=e_right_inner,
+        h_bot_inner=h_bot_inner,
+        h_top_inner=h_top_inner,
+    )

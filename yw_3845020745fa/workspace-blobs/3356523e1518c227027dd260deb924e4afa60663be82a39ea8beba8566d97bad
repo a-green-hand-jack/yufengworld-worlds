@@ -1,0 +1,84 @@
+import os,json,time,math,subprocess,urllib.request,heapq
+import numpy as np
+BASE=subprocess.check_output(['ht-resource','url','airspace'],text=True).strip()
+op=urllib.request.build_opener(urllib.request.ProxyHandler({}))
+log=open('/hutian/repo/flight.jsonl','a',buffering=1)
+def req(path,body=None,raw=False):
+ r=urllib.request.Request(BASE+path,data=None if body is None else json.dumps(body).encode(),headers={'Authorization':'Bearer '+os.environ.get('HT_RESOURCE_TOKEN',''),'Content-Type':'application/json'})
+ with op.open(r,timeout=5) as f:
+  b=f.read();return b if raw else json.loads(b)
+def command(action,**kw):
+ b={'aircraft':'A1','action':action,**kw};a=req('/member/command',b);log.write(json.dumps({'command':b,'reply':a})+'\n');return a
+def status():
+ s=req('/member/status');log.write(json.dumps(s)+'\n');return s
+res=.4; n0=-6;e0=-15; shape=(146,76);occ=np.zeros(shape,dtype=float)
+def cell(n,e):return (int(round((n-n0)/res)),int(round((e-e0)/res)))
+def world(i,j):return np.array([n0+i*res,e0+j*res])
+def scan(a,yaw):
+ req('/member/gimbal',{'aircraft':'A1','pitch_deg':0,'yaw_deg':yaw})
+ d=np.frombuffer(req('/member/camera/A1.depth',raw=True),dtype='<f4').reshape(360,640)
+ v,u=np.mgrid[40:260:8,8:632:5];z=d[v,u];x=(u-320)*z/320;y=(v-180)*z/320
+ # camera forward-right-down to world north-east-up, pitch positive nose up
+ h=math.radians(a['heading_deg']+yaw);p=math.radians(a['pitch_deg']);r=math.radians(a['roll_deg'])
+ f=z;right=x*np.cos(r)-y*np.sin(r);up=-x*np.sin(r)-y*np.cos(r)
+ ff=f*np.cos(p)-up*np.sin(p);zz=f*np.sin(p)+up*np.cos(p)
+ nn=a['north']+ff*np.cos(h)-right*np.sin(h);ee=a['east']+ff*np.sin(h)+right*np.cos(h);hh=a['height']+zz
+ valid=(z>.5)&(z<45)&(hh>1.4)&(hh<9)
+ ii=np.rint((nn[valid]-n0)/res).astype(int);jj=np.rint((ee[valid]-e0)/res).astype(int)
+ ok=(ii>=0)&(ii<shape[0])&(jj>=0)&(jj<shape[1]);occ[ii[ok],jj[ok]]=1
+ np.save('/hutian/repo/map.npy',occ)
+def plan(a):
+ blocked=np.zeros(shape,bool);pts=np.argwhere(occ>.5)
+ for di in range(-3,4):
+  for dj in range(-3,4):
+   if di*di+dj*dj>10:continue
+   q=pts+[di,dj];ok=(q[:,0]>=0)&(q[:,0]<shape[0])&(q[:,1]>=0)&(q[:,1]<shape[1]);blocked[q[ok,0],q[ok,1]]=1
+ start=cell(a['north'],a['east']);goal=cell(44,0);blocked[start]=False
+ # Constrain to observed corridor approach; hidden space remains exploratory.
+ Q=[(0,start)];dist={start:0};prev={};end=None
+ while Q:
+  _,cur=heapq.heappop(Q)
+  if cur==goal:end=cur;break
+  for di,dj in ((1,0),(-1,0),(0,1),(0,-1),(1,1),(1,-1),(-1,1),(-1,-1)):
+   nxt=(cur[0]+di,cur[1]+dj)
+   if not(0<=nxt[0]<shape[0] and 0<=nxt[1]<shape[1]) or blocked[nxt]:continue
+   if di and dj and (blocked[cur[0]+di,cur[1]] or blocked[cur[0],cur[1]+dj]):continue
+   cost=dist[cur]+math.hypot(di,dj)
+   if cost<dist.get(nxt,1e9):
+    dist[nxt]=cost;prev[nxt]=cur;heapq.heappush(Q,(cost+math.hypot(nxt[0]-goal[0],nxt[1]-goal[1]),nxt))
+ if end is None:return None
+ path=[]
+ while end!=start:path.append(world(*end));end=prev[end]
+ path.reverse();return path
+req('/member/gimbal',{'aircraft':'A1','pitch_deg':0,'yaw_deg':0})
+time.sleep(.6)
+stage='cruise';lastscan=-1;idx=0;lastprint=-9
+while True:
+ tick=time.monotonic();s=status();a=s['aircraft'][0];t=s['sim_time']
+ if s.get('verdict') or s.get('phase') not in ('flying',None):
+  print('HUTIAN_WAKE: '+json.dumps(s),flush=True);break
+ if t-lastprint>2:
+  print(json.dumps({'t':t,'stage':stage,'n':a['north'],'e':a['east'],'h':a['height'],'state':a['state']}),flush=True);lastprint=t
+ if stage=='up':
+  if a['height']>3:stage='scan'
+ elif stage=='scan':
+  scan(a,[-70,0,70][idx]);idx+=1
+  if idx>=3:stage='cruise';idx=0
+ elif stage=='cruise':
+  if t-lastscan>.55:
+   scan(a,0);idx+=1;lastscan=t
+  path=plan(a)
+  if a['distance_to_goal']<.8:
+   command('goto',north=44,east=0,height=2,speed=1);stage='settle'
+  elif path:
+   pos=np.array([a['north'],a['east']]);target=path[min(6,len(path)-1)];delta=target-pos
+   vel=delta*1.3;mag=np.linalg.norm(vel)
+   if mag>3.5:vel*=3.5/mag
+   command('velocity',north=float(vel[0]),east=float(vel[1]),up=float(np.clip((4-a['height'])*1.0,-1,1)),seconds=1.5)
+  else:command('hover');print('No path',flush=True)
+ elif stage=='settle':
+  if a['height']<2.4 and math.hypot(a['velocity_north'],a['velocity_east'])<.6:
+   command('land');stage='land'
+ if a.get('arrived'):
+  print('HUTIAN_WAKE: arrived '+json.dumps(s),flush=True);break
+ time.sleep(max(0,.15-(time.monotonic()-tick)))

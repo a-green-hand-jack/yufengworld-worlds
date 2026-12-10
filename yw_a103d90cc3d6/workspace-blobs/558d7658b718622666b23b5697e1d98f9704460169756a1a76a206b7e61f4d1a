@@ -1,0 +1,113 @@
+import json, subprocess, time, sys
+import numpy as np
+
+A = "A1"
+H = 3.0
+GOAL = (47.0, 0.0)
+
+
+def sh(*args):
+    r = subprocess.run(["ht-role", *args], capture_output=True, text=True)
+    return r.stdout
+
+
+def state():
+    d = json.loads(sh("aircraft"))
+    return d, d["aircraft"][0]
+
+
+def fly(*args):
+    out = sh("fly", A, *args)
+    print("CMD", args, out.strip()[:120], flush=True)
+
+
+def depth():
+    sh("camera", A, "--pitch", "0", "--yaw", "0", "--depth", "/tmp/w/d.npy")
+    d = np.load("/tmp/w/d.npy")
+    band = d[165:196]
+    band = np.where(band > 0.1, band, np.nan)
+    z = np.nanmedian(band, axis=0)
+    return z
+
+
+def log(*a):
+    print(f"{time.time():.1f}", *a, flush=True)
+
+
+d, a = state()
+log("start", d["sim_time"], a["north"], a["east"], a["height"], a["state"])
+fly("takeoff", "--height", str(H))
+while True:
+    d, a = state()
+    if a["height"] > H - 0.6:
+        break
+    time.sleep(0.3)
+log("airborne", d["sim_time"], a["north"], a["east"], a["height"])
+
+walls_passed = 0
+target_e = None
+while walls_passed < 3:
+    d, a = state()
+    n, e, hd = a["north"], a["east"], a["heading_deg"]
+    z = depth()
+    u = np.arange(640)
+    lat = (u - 320) / 320.0 * z
+    east = e + lat
+    north_hit = n + z
+    # columns pointing inside corridor and seeing ahead
+    ok = np.isfinite(z) & (np.abs(u - 320) < 260)
+    zz = z[ok]
+    Dw = np.nanpercentile(zz, 25)
+    gap = ok & (z > Dw + 3.0)
+    log("sim", d["sim_time"], "pos", round(n, 2), round(e, 2), round(a["height"], 2), "hd", hd, "Dw", round(Dw, 2),
+        "gapcols", int(gap.sum()))
+    if gap.sum() < 3 or Dw > 14:
+        # no clear wall/gap: creep north
+        fly("goto", "--north", str(n + 2.0), "--east", str(e if target_e is None else target_e), "--height", str(H), "--speed", "1.5")
+        time.sleep(0.8)
+        continue
+    idx = np.where(gap)[0]
+    # largest contiguous run
+    runs = np.split(idx, np.where(np.diff(idx) > 2)[0] + 1)
+    run = max(runs, key=len)
+    ul, ur = run[0], run[-1]
+    el = e + (ul - 320) / 320.0 * Dw
+    er = e + (ur - 320) / 320.0 * Dw
+    gc = 0.5 * (el + er)
+    target_e = gc
+    log("gap east", round(el, 2), round(er, 2), "center", round(gc, 2), "wall at north", round(n + Dw, 2))
+    if Dw > 3.5:
+        fly("goto", "--north", str(n + Dw - 2.5), "--east", str(gc), "--height", str(H), "--speed", "2.5")
+        time.sleep(1.0)
+        continue
+    if abs(e - gc) > 0.35:
+        fly("goto", "--north", str(n), "--east", str(gc), "--height", str(H), "--speed", "1.5")
+        time.sleep(0.8)
+        continue
+    wall_n = n + Dw
+    fly("goto", "--north", str(wall_n + 2.0), "--east", str(gc), "--height", str(H), "--speed", "2.0")
+    while True:
+        time.sleep(0.4)
+        d, a = state()
+        log("passing", d["sim_time"], round(a["north"], 2), round(a["east"], 2))
+        if a["north"] > wall_n + 1.2:
+            break
+    walls_passed += 1
+    log("passed wall", walls_passed)
+
+d, a = state()
+fly("goto", "--north", str(GOAL[0]), "--east", str(GOAL[1]), "--height", str(H), "--speed", "3.0")
+while True:
+    time.sleep(0.5)
+    d, a = state()
+    log("to goal", d["sim_time"], round(a["north"], 2), round(a["east"], 2), a["distance_to_goal"],
+        [(o["bearing_deg"], o["distance"]) for o in a["obstacles"] if o["distance"] < 2.0])
+    if a["distance_to_goal"] < 0.6:
+        break
+fly("land")
+while True:
+    time.sleep(0.5)
+    d, a = state()
+    log("land", d["sim_time"], a["state"], round(a["north"], 2), round(a["east"], 2), a["arrived"], d["verdict"])
+    if a["arrived"] or d["verdict"] or a["state"] == "landed":
+        break

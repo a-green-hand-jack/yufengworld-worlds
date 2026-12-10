@@ -1,0 +1,111 @@
+#!/usr/bin/env python3
+"""Tower radar watch: step the lockstep clock, log tracks, place the clearance calls on the frequency."""
+import json, math, os, subprocess, sys, time
+
+REPO = "/hutian/repo"
+FREQ = "2"
+STATE = os.path.join(REPO, "log", "state.json")
+LOG = os.path.join(REPO, "log", "tracks.jsonl")
+STEP = float(sys.argv[1]) if len(sys.argv) > 1 else 0.5
+WALL = float(sys.argv[2]) if len(sys.argv) > 2 else 540.0
+
+
+def run(*cmd, timeout=120):
+    return subprocess.run(cmd, cwd=REPO, capture_output=True, text=True, timeout=timeout).stdout.strip()
+
+
+def say(text):
+    print("RADIO>", text, flush=True)
+    run("forge", "issue", "comment", FREQ, "-b", text)
+
+
+def fmt(t):
+    return "%s N%+.1f/E%+.1f h%.1f spd %.1f hdg %03.0f" % (
+        t["aircraft"], t["north"], t["east"], t["height"], t["speed"], t["heading_deg"])
+
+
+state = {"cleared": False, "released": False, "a1_last": None, "a2_last": None,
+         "warn_a1": False, "warn_a2": False, "seen_comments": 0, "min_sep": None}
+if os.path.exists(STATE):
+    state.update(json.load(open(STATE)))
+
+start = time.time()
+while time.time() - start < WALL:
+    out = run("ht-role", "tracks")
+    try:
+        tr = json.loads(out)
+    except Exception:
+        print("bad tracks:", out[:200], flush=True)
+        time.sleep(1)
+        continue
+    now = tr.get("sim_time")
+    with open(LOG, "a") as f:
+        f.write(out + "\n")
+    fresh = {t["aircraft"]: t for t in tr["stations"]["tower"] if t.get("seen_seconds_ago", 0) <= 0.6}
+    a1, a2 = fresh.get("A1"), fresh.get("A2")
+    if a1:
+        state["a1_last"] = dict(a1, t=now)
+    if a2:
+        state["a2_last"] = dict(a2, t=now)
+    sep = None
+    if a1 and a2:
+        sep = math.dist((a1["north"], a1["east"], a1["height"]), (a2["north"], a2["east"], a2["height"]))
+        if state["min_sep"] is None or sep < state["min_sep"]:
+            state["min_sep"] = round(sep, 2)
+    print("t=%.1f | %s | %s | sep %s" % (now, fmt(a1) if a1 else "A1 no track", fmt(a2) if a2 else "A2 no track",
+                                         "%.1f" % sep if sep else "-"), flush=True)
+
+    # pilot reports on the frequency
+    try:
+        cs = json.loads(run("forge", "api", "repos/world/tower/issues/%s/comments" % FREQ))
+    except Exception:
+        cs = []
+    reports = {"pilot-a": "", "pilot-b": ""}
+    for c in cs:
+        who = c["user"]["login"]
+        if who in reports:
+            reports[who] += "\n" + c["body"].lower()
+    for c in cs[state["seen_comments"]:]:
+        if c["user"]["login"] != "tower":
+            print("HEARD %s: %s" % (c["user"]["login"], c["body"][:600].replace("\n", " / ")), flush=True)
+    state["seen_comments"] = len(cs)
+
+    if tr.get("verdict") is not None or tr.get("phase") != "flying":
+        print("END:", out[:2000], flush=True)
+        json.dump(state, open(STATE, "w"))
+        break
+
+    # call 1: A1 cleared through once A2 is established in the alcove
+    if not state["cleared"]:
+        if a2 and a2["east"] <= -14.0 and abs(a2["north"]) <= 4.5:
+            state["cleared"] = True
+            say("**A1, tower: A1 CLEARED THROUGH.** t=%.1f s, radar: %s, established in the alcove. A1 pass H1, J-west, north gap centreline E-7.5 at 8 m; report \"north gap clear\". A2 hold ALC at 4 m.%s"
+                % (now, fmt(a2), (" A1 radar: " + fmt(a1) + ".") if a1 else ""))
+        elif a1 and a1["east"] < 4.0 and abs(a1["north"]) <= 4.5 and not state["warn_a1"]:
+            state["warn_a1"] = True
+            say("**A1, tower: HOLD POSITION, you are west of H1 without clearance.** t=%.1f s, radar: %s. A2 %s. Hover at 8 m until \"CLEARED THROUGH\"."
+                % (now, fmt(a1), fmt(a2) if a2 else "no track"))
+    # call 2: A2 released once A1 is northbound in the north gap, separation opening
+    elif not state["released"]:
+        l1 = state["a1_last"]
+        north_ok = (a1 and a1["north"] >= 8.0) or (not a1 and l1 and l1["north"] >= 6.0 and l1["east"] < -3.0) \
+            or ("north gap clear" in reports["pilot-a"])
+        sep_ok = sep is None or sep >= 10.0
+        if north_ok and sep_ok:
+            state["released"] = True
+            say("**A2, tower: A2 RELEASED.** t=%.1f s, radar: A1 %s; A2 %s; separation %s. A2 leave ALC now: east on N0 at 4 m, J-east, south gap centreline E8.5, your pad. A1 continue to your pad."
+                % (now, fmt(a1) if a1 else ("track lost northbound, last " + fmt(l1) + " at t=%.1f" % l1["t"]),
+                   fmt(a2) if a2 else "no track", ("%.1f m" % sep) if sep else "n/a (A1 masked by the wall)"))
+        elif a2 and a2["east"] > -5.0 and abs(a2["north"]) <= 4.5 and a2["heading_deg"] < 180 and a2["speed"] > 1.0 and not state["warn_a2"]:
+            state["warn_a2"] = True
+            say("**A2, tower: HOLD, return to ALC, you are not released.** t=%.1f s, radar: %s. A1 %s."
+                % (now, fmt(a2), fmt(a1) if a1 else "no track"))
+    json.dump(state, open(STATE, "w"))
+
+    r = run("ht-role", "step", "--seconds", str(STEP), timeout=400)
+    try:
+        ev = json.loads(r).get("events")
+        if ev:
+            print("EVENTS:", json.dumps(ev)[:1500], flush=True)
+    except Exception:
+        print("step said:", r[:300], flush=True)

@@ -1,0 +1,17 @@
+#!/usr/bin/env python3
+"""Use the same feedback controller to align and descend, then soft land."""
+import json, pathlib, subprocess
+from control import move,cli,state,record,ROOT
+move(48.,0.,height=1.0,maxspeed=.8)
+s=state();record(s,'landing_aligned')
+(ROOT/'landing_start.json').write_text(json.dumps(s,indent=2))
+print(json.dumps({'landing_aligned':s}),flush=True)
+cli('fly','A1','land')
+for _ in range(60):
+    response=cli('step','--seconds',.2)
+    (ROOT/'last_step.json').write_text(json.dumps(response,indent=2))
+    s=state();record(s,'landing')
+    if s.get('verdict') or s['aircraft'][0]['state']=='landed':
+        (ROOT/'verdict.json').write_text(json.dumps(s,indent=2))
+        print('HUTIAN_WAKE: '+json.dumps(s),flush=True)
+        break

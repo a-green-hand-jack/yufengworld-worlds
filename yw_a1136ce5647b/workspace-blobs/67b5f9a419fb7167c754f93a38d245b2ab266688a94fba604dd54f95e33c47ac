@@ -1,0 +1,10 @@
+import subprocess,json,time
+while True:
+ r=json.loads(subprocess.check_output(['ht-role','aircraft']))
+ print(json.dumps(r),flush=True)
+ if r.get('verdict') or r.get('phase')!='flying':break
+ a=r['aircraft'][0]
+ if a['distance_to_goal']<0.7 and abs(a['velocity_north'])<0.5 and abs(a['velocity_east'])<0.5:
+  print(subprocess.check_output(['ht-role','fly','A1','land']).decode(),flush=True)
+  break
+ time.sleep(.2)

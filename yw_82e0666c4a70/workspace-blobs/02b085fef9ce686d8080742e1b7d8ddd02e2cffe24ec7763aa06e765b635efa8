@@ -1,0 +1,261 @@
+#!/usr/bin/env python3
+"""
+Corridor Slalom Flight Mission & Closed-loop Guidance
+Role: pilot-a
+Aircraft: A1
+"""
+
+import json
+import os
+import struct
+import sys
+import time
+import urllib.request
+import numpy as np
+
+AIRSPACE_URL = "http://172.17.0.1:35957/r/airspace"
+TOKEN = os.environ.get("HT_RESOURCE_TOKEN", "")
+
+def ask_raw(path, body=None):
+    url = f"{AIRSPACE_URL}{path}"
+    data = None if body is None else json.dumps(body).encode()
+    headers = {
+        "Authorization": f"Bearer {TOKEN}",
+        "Content-Type": "application/json"
+    }
+    req = urllib.request.Request(url, data=data, headers=headers)
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    with opener.open(req, timeout=60) as resp:
+        return resp.read(), resp.headers
+
+def ask(path, body=None):
+    raw, headers = ask_raw(path, body)
+    return json.loads(raw)
+
+def get_aircraft_status(name="A1"):
+    data = ask("/member/status")
+    for ac in data.get("aircraft", []):
+        if ac["aircraft"] == name:
+            return ac, data.get("phase"), data.get("sim_time"), data.get("verdict")
+    return None, data.get("phase"), data.get("sim_time"), data.get("verdict")
+
+def send_command(body):
+    return ask("/member/command", body)
+
+def step_sim(seconds=0.2):
+    return ask("/member/step", {"seconds": seconds})
+
+def set_gimbal(pitch_deg=0.0, yaw_deg=0.0, aircraft="A1"):
+    return ask("/member/gimbal", {"aircraft": aircraft, "pitch_deg": pitch_deg, "yaw_deg": yaw_deg})
+
+def capture_depth(aircraft="A1"):
+    raw, headers = ask_raw(f"/member/camera/{aircraft}.depth")
+    w = int(headers.get("x-depth-width", 640))
+    h = int(headers.get("x-depth-height", 360))
+    arr = np.frombuffer(raw, dtype=np.float32).reshape((h, w))
+    return arr, w, h
+
+def capture_rgb(save_path, aircraft="A1"):
+    raw, headers = ask_raw(f"/member/camera/{aircraft}.jpg")
+    with open(save_path, "wb") as f:
+        f.write(raw)
+    return len(raw)
+
+def analyze_gap(depth_map):
+    """
+    Analyzes front-facing depth map (360x640) to locate obstacles and gaps.
+    Samples central vertical band (rows 160:200).
+    """
+    band = depth_map[160:200, :]
+    col_depths = np.median(band, axis=0)
+    
+    # Valid depths
+    valid_mask = col_depths > 0.5
+    if not np.any(valid_mask):
+        return {"detected": False}
+    
+    min_d = np.min(col_depths[valid_mask])
+    max_d = np.max(col_depths[valid_mask])
+    
+    # Gap detection: columns where depth is significantly larger than min_d (e.g. > min_d + 3.0m)
+    gap_cols = np.where(col_depths > min_d + 3.0)[0]
+    
+    return {
+        "detected": True,
+        "min_depth_m": float(min_d),
+        "max_depth_m": float(max_d),
+        "gap_columns_count": int(len(gap_cols)),
+        "gap_center_col": float(np.mean(gap_cols)) if len(gap_cols) > 0 else None
+    }
+
+def main():
+    print("=== Starting Corridor Slalom Autonomous Mission ===")
+    
+    # 1. Check initial status
+    ac, phase, sim_time, verdict = get_aircraft_status("A1")
+    print(f"Initial State: sim_time={sim_time:.2f}s, pos=[N:{ac['north']:.2f}, E:{ac['east']:.2f}, H:{ac['height']:.2f}], state={ac['state']}")
+    
+    # Ensure camera pitch is 0.0 for forward horizon scanning
+    set_gimbal(pitch_deg=0.0, yaw_deg=0.0)
+    
+    # 2. Waypoints for navigating through the 3 slalom gaps and landing at goal
+    waypoints = [
+        # Gap 1 (Wall 1 at N:[11, 13], gap at E:[3, 9], center E:6)
+        [8.0, 5.0, 2.0],
+        [10.0, 6.0, 2.0],
+        [12.0, 6.0, 2.0],
+        [14.0, 6.0, 2.0],
+        
+        # Traverse corridor towards Gap 2
+        [16.0, 4.0, 2.0],
+        [18.0, 0.0, 2.0],
+        [20.0, -4.0, 2.0],
+        
+        # Gap 2 (Wall 2 at N:[23, 25], gap at E:[-9, -3], center E:-6)
+        [22.0, -6.0, 2.0],
+        [24.0, -6.0, 2.0],
+        [26.0, -6.0, 2.0],
+        
+        # Traverse corridor towards Gap 3
+        [28.0, -4.0, 2.0],
+        [30.0, 0.0, 2.0],
+        [32.0, 4.0, 2.0],
+        
+        # Gap 3 (Wall 3 at N:[35, 37], gap at E:[3, 9], center E:6)
+        [34.0, 6.0, 2.0],
+        [36.0, 6.0, 2.0],
+        [38.0, 6.0, 2.0],
+        
+        # Approach and align with landing goal at N:48.0, E:0.0
+        [41.0, 4.0, 2.0],
+        [44.0, 2.0, 2.0],
+        [47.0, 0.5, 2.0],
+        [48.0, 0.0, 2.0],
+    ]
+    
+    # Send path command
+    cmd_body = {
+        "aircraft": "A1",
+        "action": "path",
+        "points": waypoints,
+        "speed": 2.5
+    }
+    resp = send_command(cmd_body)
+    print("Path command sent:", resp)
+    
+    telemetry_log = []
+    perception_snapshots = []
+    
+    last_snapshot_north = 0.0
+    snapshot_triggers = [7.0, 12.0, 19.0, 24.0, 31.0, 36.0, 45.0]
+    
+    step_dt = 0.2
+    land_commanded = False
+    
+    while True:
+        # Step simulation
+        step_resp = step_sim(step_dt)
+        sim_time = step_resp.get("sim_time", 0.0)
+        events = step_resp.get("events", [])
+        
+        ac, phase, sim_time, verdict = get_aircraft_status("A1")
+        if ac is None:
+            print("Failed to get aircraft status!")
+            break
+            
+        cur_n = ac["north"]
+        cur_e = ac["east"]
+        cur_h = ac["height"]
+        dist_to_goal = ac["distance_to_goal"]
+        lidar_obs = ac.get("obstacles", [])
+        
+        # Min lidar distance
+        min_lidar_d = min([o["distance"] for o in lidar_obs]) if lidar_obs else 999.0
+        
+        record = {
+            "time": round(sim_time, 2),
+            "north": round(cur_n, 2),
+            "east": round(cur_e, 2),
+            "height": round(cur_h, 2),
+            "vn": round(ac["velocity_north"], 2),
+            "ve": round(ac["velocity_east"], 2),
+            "vu": round(ac["velocity_up"], 2),
+            "heading": round(ac["heading_deg"], 1),
+            "roll": round(ac["roll_deg"], 1),
+            "pitch": round(ac["pitch_deg"], 1),
+            "battery": round(ac["battery_percent"], 1),
+            "dist_to_goal": round(dist_to_goal, 2),
+            "min_lidar_dist": round(min_lidar_d, 2) if min_lidar_d < 999 else None,
+            "state": ac["state"],
+            "arrived": ac["arrived"]
+        }
+        telemetry_log.append(record)
+        
+        # Check snapshot triggers
+        for trig in snapshot_triggers:
+            if abs(cur_n - trig) < 0.6 and abs(last_snapshot_north - trig) > 1.5:
+                last_snapshot_north = trig
+                depth, w, h = capture_depth("A1")
+                gap_info = analyze_gap(depth)
+                rgb_file = f"/hutian/repo/snapshot_N{int(trig)}.jpg"
+                capture_rgb(rgb_file, "A1")
+                snap_rec = {
+                    "sim_time": round(sim_time, 2),
+                    "trigger_north": trig,
+                    "actual_pos": [round(cur_n, 2), round(cur_e, 2), round(cur_h, 2)],
+                    "gap_info": gap_info,
+                    "rgb_file": rgb_file
+                }
+                perception_snapshots.append(snap_rec)
+                print(f"[Snapshot @ N={cur_n:.1f}m, E={cur_e:.1f}m] Gap info: {gap_info}")
+                break
+        
+        # Print progress periodically
+        if len(telemetry_log) % 10 == 0:
+            print(f"t={sim_time:5.1f}s | Pos: [{cur_n:5.2f}, {cur_e:5.2f}, {cur_h:4.2f}] | Lidar min: {min_lidar_d:4.1f}m | Goal dist: {dist_to_goal:5.2f}m")
+        
+        # Check if events indicate path completion or near goal
+        path_done = any(e.get("kind") == "command" and "finished path" in e.get("text", "") for e in events)
+        
+        # When close to goal and path finished (or dist < 0.4m), command landing
+        if not land_commanded:
+            if (path_done and dist_to_goal < 2.0) or dist_to_goal < 0.4:
+                print(f"\n>>> Reached landing pad! dist_to_goal={dist_to_goal:.2f}m. Commanding LAND! <<<")
+                land_resp = send_command({"aircraft": "A1", "action": "land"})
+                print("Land command sent:", land_resp)
+                land_commanded = True
+        
+        # Check if arrived and landed
+        if land_commanded and ac["state"] == "landed":
+            print(f"\n>>> Aircraft landed! arrived={ac['arrived']}, final dist_to_goal={dist_to_goal:.2f}m <<<")
+            # Step a little more to ensure final verdict is recorded
+            step_resp = step_sim(0.5)
+            ac, phase, sim_time, verdict = get_aircraft_status("A1")
+            break
+            
+        if phase != "flying" and phase is not None:
+            print(f"Phase changed to {phase}!")
+            break
+            
+        if sim_time > 78.0:
+            print("Approaching time limit!")
+            break
+            
+    print(f"\n=== Flight Complete ===")
+    print(f"Final sim_time: {sim_time:.2f}s")
+    print(f"Aircraft arrived: {ac['arrived'] if ac else 'Unknown'}")
+    print(f"Phase: {phase}, Verdict: {verdict}")
+    
+    # Save telemetry log
+    with open("/hutian/repo/flight_telemetry.json", "w") as f:
+        json.dump({
+            "verdict": verdict,
+            "phase": phase,
+            "final_telemetry": ac,
+            "snapshots": perception_snapshots,
+            "telemetry": telemetry_log
+        }, f, indent=2)
+    print("Telemetry log saved to /hutian/repo/flight_telemetry.json")
+
+if __name__ == "__main__":
+    main()

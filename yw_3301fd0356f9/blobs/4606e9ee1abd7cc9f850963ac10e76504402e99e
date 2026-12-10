@@ -1,0 +1,46 @@
+# A1 flight plan and record
+
+The mission is issue #1; the pilot commitment is issue #2. The environment's final verdict determines the outcome. No reset is available.
+
+## Published constraints and geometry
+
+- Lockstep MuJoCo backend, 500 Hz physics, 50 Hz onboard control.
+- Flight deadline 55 s; speed limit 7.5 m/s; height limit 10 m; arrival radius 2.2 m.
+- Start N=0, E=0; goal N=41, E=0; commanded cruise altitude 3 m.
+- Outer corridor E in (-11,11), N in (-5,46); wall height 16 m.
+- First partition N=[12,16], E=[-11,5.2]: east gap center E=8.1.
+- Second partition N=[25,29], E=[-5.2,11]: west gap center E=-8.1.
+- Published wind N=-0.8, E=3.3 m/s. Use actual `flight_config.json` as the full configuration; the privileged configuration reports zero gust amplitude and unit mass scale.
+
+## Control and sensing
+
+`controller.py` reads aircraft telemetry after each explicit 0.20 s advance and sends world-frame velocity targets to the onboard 50 Hz controller. The outer position loop has gain 1.25/s, a horizontal speed cap of 3.2 m/s and a vertical cap of 1.2 m/s. A bounded integral of perpendicular segment error provides crosswind compensation. A bounded integral of velocity tracking error rejects residual disturbance. Partition approach barriers require alignment with each opening before northward approach; outer-wall velocity limits reduce speed as wall clearance decreases. Waypoint acceptance is 0.55 m horizontally and 0.35 m vertically. The onboard landing action handles the final descent after convergence at the goal.
+
+Waypoints (north,east,height): (8.8,8.1,3), (18.8,8.1,3), (21.4,-8.1,3), (31.6,-8.1,3), (41,0,3). All turns occur clear of partition ends. The path stays inside the enclosing walls and below the ceiling.
+
+State reports include the aircraft's available lidar/radar obstacle observations. Forward RGB and metric depth are captured before navigation and at waypoints, and are used to check the published geometry. At t=1.0 s the forward depth center measured 11.8133 m and the northward obstacle return was 12.1 m. The RGB image visibly showed the first partition and its east-side opening. No other aircraft or radar station is reported in this flight.
+
+## Evidence
+
+- `flight_config.json`: published configuration.
+- `records/initial_state.json`, `records/takeoff_1.json`: initial state and accepted takeoff/first step.
+- `records/trajectory.jsonl`: complete subsequent command, control-integral, telemetry, camera-summary and step responses.
+- `records/*.jpg`, `records/*_depth.npy`: directly captured RGB and depth observations.
+- `records/checkpoint.json`: intermediate navigation checkpoint.
+- `records/final_state.json`: final environment state when available. Its verdict and the environment flight record, rather than a pilot inference, establish success or failure.
+
+## Execution adapter
+
+The first resource job (`job-357e0eec32`) exited before reading flight telemetry: its generic `ht-role` entry point could not select among installed world definitions. It made no flight advance. The controller now uses the same documented `/member/status`, `/member/command`, `/member/step`, `/member/gimbal` and camera routes as the flight CLI, with the resource's provided URL and bearer token. Tokens are neither saved nor printed.
+
+## First opening observation
+
+At t=8.4 s the recorded state was N=18.4, E=8.1, H=3.0 m, beyond the first partition. The pilot inspected the recorded forward image and obstacle returns before starting the lateral transfer. The northward range was 6.6 m to the second partition. In the 38 telemetry samples through this checkpoint, no contacts were reported; maximum sampled speed was 3.444 m/s, maximum sampled height 3.1 m, and minimum sampled horizontal center-to-wall distance computed against the published boxes was 2.7 m. These are sampled pilot observations, not a final environment verdict. A left-looking RGB/depth survey was additionally captured at this stationary simulation time.
+
+## Second opening observation
+
+The lateral transfer reached N=21.2, E=-7.6 at t=14.0 s, then the west opening was traversed. At t=17.6 s the recorded state was N=31.2, E=-8.2, H=3.0 m, beyond the second partition. These positions and the lack of reported contacts were observed in flight telemetry before the final approach. The flight remained in the `flying` phase with no environment verdict yet.
+
+## Goal approach and landing acceptance
+
+At t=21.8 s, A1 was observed at N=40.7, E=-0.2, H=3.0 m, within 0.37 m of the goal center, with remaining horizontal velocity. Before issuing the landing command, the final feedback stage requires horizontal error below 0.30 m and total speed below 0.30 m/s. The goal is clear of the partitions. The terminal HTTP response, final telemetry and environment verdict are saved directly when returned; a completed environment verdict is the only success claim.

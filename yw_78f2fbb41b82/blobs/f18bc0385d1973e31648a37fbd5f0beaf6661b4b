@@ -1,0 +1,134 @@
+#!/usr/bin/env python3
+"""3D stereo depth unprojection (with full 3D body attitude) and corridor/portal slice mapper."""
+
+import numpy as np
+
+
+def _body_to_world_matrix(roll_deg: float, pitch_deg: float, heading_deg: float) -> np.ndarray:
+    """Rotation matrix mapping body [forward, right, up] to world [North, East, Up].
+
+    Units from ht-role flight:
+    - heading_deg: clockwise from North (+yaw turns forward->East)
+    - pitch_deg: +nose up (+pitch rotates forward->Up, Up->-forward)
+    - roll_deg: +right wing down (+roll rotates right->-Up, Up->right)
+    """
+    r = np.deg2rad(roll_deg)
+    p = np.deg2rad(pitch_deg)
+    y = np.deg2rad(heading_deg)
+
+    cr, sr = np.cos(r), np.sin(r)
+    cp, sp = np.cos(p), np.sin(p)
+    cy, sy = np.cos(y), np.sin(y)
+
+    # R_z(heading) in [N, E, U]: forward=[cy, sy, 0], right=[-sy, cy, 0], up=[0, 0, 1]
+    rz = np.array([
+        [cy, -sy, 0.0],
+        [sy,  cy, 0.0],
+        [0.0, 0.0, 1.0],
+    ])
+    # R_pitch(+nose up around body right axis): fwd' = cp*fwd + sp*up, up' = -sp*fwd + cp*up
+    ry = np.array([
+        [cp,  0.0, -sp],
+        [0.0, 1.0, 0.0],
+        [sp,  0.0,  cp],
+    ])
+    # R_roll(+right wing down around body forward axis): right' = cr*right - sr*up, up' = sr*right + cr*up
+    rx = np.array([
+        [1.0, 0.0,  0.0],
+        [0.0,  cr,  sr],
+        [0.0, -sr,  cr],
+    ])
+    return rz @ ry @ rx
+
+
+def unproject_depth_to_world(
+    depth: np.ndarray,
+    north: float,
+    east: float,
+    agl_m: float,
+    heading_deg: float,
+    cam_pitch_deg: float,
+    cam_yaw_deg: float,
+    roll_deg: float = 0.0,
+    pitch_deg: float = 0.0,
+    stride: int = 2,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Unproject stereo Z-depth image (360x640) to world (North, East, Up_AGL) points."""
+    h, w = depth.shape
+    vv, uu = np.mgrid[0:h:stride, 0:w:stride]
+    z = depth[0:h:stride, 0:w:stride]
+    mask = (z > 3.6) & (z < 48.0)
+    if not np.any(mask):
+        empty = np.empty(0, dtype=np.float32)
+        return empty, empty, empty
+
+    zc = z[mask].astype(np.float64)
+    xc = (uu[mask].astype(np.float64) - 320.0) / 320.0 * zc  # right in CV cam frame
+    yc = (vv[mask].astype(np.float64) - 180.0) / 320.0 * zc  # down in CV cam frame
+
+    # 1. Gimbal pitch (+up) and yaw (+right) in body [forward, right, up] frame
+    th = np.deg2rad(cam_pitch_deg)
+    cp, sp = np.cos(th), np.sin(th)
+    fwd_g = zc * cp + yc * sp
+    up_g = zc * sp - yc * cp
+    right_g = xc
+
+    az = np.deg2rad(cam_yaw_deg)
+    ca, sa = np.cos(az), np.sin(az)
+    fwd_b = fwd_g * ca - right_g * sa + 0.25
+    right_b = fwd_g * sa + right_g * ca
+    up_b = up_g - 0.05
+
+    # 2. Body [forward, right, up] to World [North, East, Up]
+    r_wb = _body_to_world_matrix(roll_deg, pitch_deg, heading_deg)
+    pts_b = np.vstack([fwd_b, right_b, up_b])  # (3, M)
+    pts_w = r_wb @ pts_b
+
+    pts_n = north + pts_w[0]
+    pts_e = east + pts_w[1]
+    pts_u = agl_m + pts_w[2]
+    return pts_n, pts_e, pts_u
+
+
+def summarize_corridor_slices(
+    pts_n: np.ndarray,
+    pts_e: np.ndarray,
+    pts_u: np.ndarray,
+    n_min: float,
+    n_max: float,
+    n_step: float = 1.0,
+) -> list[str]:
+    """Summarize 3D obstacle occupancy across North slices and East/Up bins."""
+    lines = []
+    keep = (pts_u >= 0.40) & (pts_u <= 8.4) & (pts_e >= -9.5) & (pts_e <= 9.5)
+    pn, pe, pu = pts_n[keep], pts_e[keep], pts_u[keep]
+
+    e_bins = np.arange(-9.0, 9.01, 1.0)
+    header = "North_bin   | " + " ".join(f"{e+0.5:+4.1f}" for e in e_bins[:-1])
+    lines.append(header)
+    lines.append("-" * len(header))
+
+    for n0 in np.arange(n_min, n_max, n_step):
+        n1 = n0 + n_step
+        in_n = (pn >= n0) & (pn < n1)
+        if np.sum(in_n) < 5:
+            continue
+        cells = []
+        for i in range(len(e_bins) - 1):
+            in_e = in_n & (pe >= e_bins[i]) & (pe < e_bins[i + 1])
+            cnt = int(np.sum(in_e))
+            if cnt < 4:
+                cells.append("  . ")
+            else:
+                u_vals = pu[in_e]
+                u_lo = float(np.percentile(u_vals, 5))
+                u_hi = float(np.percentile(u_vals, 95))
+                if u_lo > 1.1:
+                    # Overhead beam! Bottom of beam is at u_lo metres AGL!
+                    cells.append(f"B{u_lo:3.1f}")
+                elif u_hi < 3.8:
+                    cells.append(f"L{u_hi:3.1f}")
+                else:
+                    cells.append(" ###")
+        lines.append(f"[{n0:4.1f},{n1:4.1f}) | " + " ".join(cells))
+    return lines

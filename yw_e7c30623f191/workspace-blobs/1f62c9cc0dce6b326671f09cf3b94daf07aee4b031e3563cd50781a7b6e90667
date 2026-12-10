@@ -1,0 +1,104 @@
+import json, math, subprocess, sys, time
+
+def run_json(cmd):
+    out = subprocess.check_output(cmd, text=True)
+    return json.loads(out)
+
+def fly(args):
+    cmd = ["ht-role", "fly", "A1"] + [str(x) for x in args]
+    res = run_json(cmd)
+    print(f"[CMD] {' '.join(cmd)} -> {res}", flush=True)
+    return res
+
+def get_obs_map(a):
+    return {int(round(o["bearing_deg"])) % 360: o["distance"] for o in a.get("obstacles", [])}
+
+phase = "CROSS_WEST"
+last_cmd_t = 0.0
+print("[START] Closed-loop navigator started", flush=True)
+
+while True:
+    st = run_json(["ht-role", "aircraft"])
+    t = st["sim_time"]
+    verdict = st.get("verdict")
+    a = st["aircraft"][0]
+    n, e, h = a["north"], a["east"], a["height"]
+    vn, ve, vu = a["velocity_north"], a["velocity_east"], a["velocity_up"]
+    spd = math.hypot(vn, ve, vu)
+    obs = get_obs_map(a)
+    d_goal = a["distance_to_goal"]
+    print(f"t={t:5.2f} ph={phase:12s} pos=({n:5.2f},{e:5.2f},{h:4.2f}) vel=({vn:4.1f},{ve:4.1f},{vu:4.1f}) spd={spd:4.1f} dG={d_goal:4.1f} obs0={obs.get(0,99):4.1f} obs60={obs.get(60,99):4.1f} obs90={obs.get(90,99):4.1f} obs270={obs.get(270,99):4.1f} st={a['state']} arr={a['arrived']}", flush=True)
+
+    if verdict is not None or a["arrived"]:
+        print(f"[DONE] verdict={verdict} arrived={a['arrived']}", flush=True)
+        break
+
+    # Safety: keep away from West wall (obs 270) and North wall (obs 0)
+    obs0 = obs.get(0, 99.0)
+    obs30 = obs.get(30, 99.0)
+    obs60 = obs.get(60, 99.0)
+    obs90 = obs.get(90, 99.0)
+    obs270 = obs.get(270, 99.0)
+    obs330 = obs.get(330, 99.0)
+
+    if phase == "CROSS_WEST":
+        # As soon as we reach the west channel (E < -5.2), turn North without stopping!
+        if e < -5.2:
+            phase = "NORTH_WEST_GAP"
+            # Aim through west gap at E=-8.0 up to N=54, maintaining safe clearance from both W wall (-12.5) and Col2 (-4)
+            target_e = -8.2
+            fly(["path", "--point", 36.0, target_e, 4.0, "--point", 55.0, target_e, 3.0, "--speed", 7.8])
+            last_cmd_t = t
+        elif t - last_cmd_t > 2.0 and n < 29.0:
+            # Make sure we're moving briskly if still heading to N=30.5
+            pass
+
+    elif phase == "NORTH_WEST_GAP":
+        # Check if we've passed Column 2:
+        # Column 2 starts around N=35. Once N > 43 and East (90) and ENE (60) are wide open (> 9.5m),
+        # or if N > 52 and NE (30) / ENE (60) are clear, cut straight to goal (60, 0)!
+        col2_cleared = (n > 43.0 and obs60 > 9.5 and obs90 > 8.5) or (n > 51.0 and obs60 > 8.0)
+        if col2_cleared:
+            phase = "TO_GOAL"
+            # Fly directly to goal (60, 0) at height 2.0m so landing is fast!
+            fly(["goto", "--north", 60.0, "--east", 0.0, "--height", 2.0, "--speed", 7.5])
+            last_cmd_t = t
+        else:
+            # Dynamic centering between West wall (obs270) and Col2 (obs90) if too close to either
+            if t - last_cmd_t > 0.6:
+                if obs270 < 3.2:
+                    fly(["path", "--point", min(n + 8.0, 55.0), e + 1.8, 3.5, "--point", 55.0, -7.8, 3.0, "--speed", 7.5])
+                    last_cmd_t = t
+                elif obs90 < 3.2 and n > 34.0:
+                    fly(["path", "--point", min(n + 8.0, 55.0), e - 1.8, 3.5, "--point", 55.0, -8.5, 3.0, "--speed", 7.5])
+                    last_cmd_t = t
+
+    elif phase == "TO_GOAL":
+        # Check if we are over the goal pad (within 1.8m horizontally of (60, 0))
+        horiz_d = math.hypot(60.0 - n, 0.0 - e)
+        if horiz_d < 1.8 and math.hypot(vn, ve) < 2.0:
+            phase = "LANDING"
+            fly(["land"])
+            last_cmd_t = t
+        elif horiz_d < 2.2 and t > 75.0:
+            # Tight on time: land immediately if inside goal radius (3.0m)
+            phase = "LANDING"
+            fly(["land"])
+            last_cmd_t = t
+        elif t - last_cmd_t > 1.5 and horiz_d > 3.5:
+            # Keep descending gently toward 1.8m over goal
+            fly(["goto", "--north", 60.0, "--east", 0.0, "--height", 1.8, "--speed", 7.5])
+            last_cmd_t = t
+
+    elif phase == "LANDING":
+        if a["state"] == "landed":
+            print("[LANDED]", flush=True)
+            break
+        # If wind blew us outside 2.5m while still high, re-center
+        horiz_d = math.hypot(60.0 - n, 0.0 - e)
+        if horiz_d > 2.6 and h > 1.2 and t - last_cmd_t > 1.5:
+            phase = "TO_GOAL"
+            fly(["goto", "--north", 60.0, "--east", 0.0, "--height", 1.5, "--speed", 4.0])
+            last_cmd_t = t
+
+    time.sleep(0.15)

@@ -1,0 +1,8 @@
+#!/bin/sh
+# print a compact state line for A1
+ht-role aircraft | python3 -c "
+import json,sys
+d=json.load(sys.stdin); a=d['aircraft'][0]
+print('t',d['sim_time'],'verdict',d['verdict'],'N',a['north'],'E',a['east'],'H',a['height'],a['state'],'v',a['velocity_north'],a['velocity_east'],a['velocity_up'],'hdg',a['heading_deg'],'rp',a['roll_deg'],a['pitch_deg'],'dgoal',a['distance_to_goal'],'arrived',a['arrived'])
+c=a['command']; print(' cmd',c and (c.get('action'),c.get('status')))
+print(' obs',[(o['bearing_deg'],o['distance']) for o in a['obstacles']])"

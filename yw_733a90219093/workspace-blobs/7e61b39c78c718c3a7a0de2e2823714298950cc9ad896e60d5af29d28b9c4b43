@@ -1,0 +1,135 @@
+#!/usr/bin/env python3
+"""A1 lockstep: depth wall/gap discovery and feedback velocity control.
+No obstacle truth is used by the controller. North-aligned corridor assumption.
+"""
+import json, math, subprocess, pathlib, time
+import numpy as np
+ROOT=pathlib.Path(__file__).resolve().parent
+LOG=ROOT/'telemetry.jsonl'
+import os, urllib.request
+BASE=subprocess.check_output(['ht-resource','url','airspace'],text=True).strip()
+OPENER=urllib.request.build_opener(urllib.request.ProxyHandler({}))
+def request(path,body=None,raw=False):
+    req=urllib.request.Request(BASE+path,data=None if body is None else json.dumps(body).encode(),headers={'Authorization':'Bearer '+os.environ.get('HT_RESOURCE_TOKEN',''),'Content-Type':'application/json'})
+    with OPENER.open(req,timeout=45) as response:
+        data=response.read()
+        return (data,response.headers) if raw else json.loads(data)
+def cli(*args):
+    action=args[0]
+    if action=='aircraft':return request('/member/status')
+    if action=='step':return request('/member/step',{'seconds':float(args[2])})
+    if action=='fly':
+        body={'aircraft':args[1],'action':args[2]}
+        for i in range(3,len(args),2):body[args[i][2:].replace('-','_')]=float(args[i+1])
+        return request('/member/command',body)
+    if action=='camera':
+        opts=dict(zip(args[2::2],args[3::2]));name=args[1]
+        body={'aircraft':name}
+        for k in ['pitch','yaw']:
+            if '--'+k in opts:body[k+'_deg']=float(opts['--'+k])
+        out=request('/member/gimbal',body)
+        if '--output' in opts:
+            data,_=request('/member/camera/'+name+'.jpg',raw=True);pathlib.Path(opts['--output']).write_bytes(data)
+        if '--depth' in opts:
+            data,h=request('/member/camera/'+name+'.depth',raw=True)
+            d=np.frombuffer(data,dtype='<f4').reshape(int(h['X-Depth-Height']),int(h['X-Depth-Width']))
+            np.save(opts['--depth'],d)
+        return out
+    raise ValueError(action)
+def state():return cli('aircraft')
+def rot(a,axis):
+    c,s=math.cos(math.radians(a)),math.sin(math.radians(a))
+    if axis=='z':return np.array([[c,-s,0],[s,c,0],[0,0,1]])
+    if axis=='y':return np.array([[c,0,s],[0,1,0],[-s,0,c]])
+    return np.array([[1,0,0],[0,c,-s],[0,s,c]])
+def cloud(d,a,yaw):
+    v,u=np.mgrid[65:245:4,0:640:3];z=d[v,u]
+    p=np.stack([z,(u-320)*z/320,-(v-180)*z/320],axis=-1).reshape(-1,3)
+    R=rot(a['heading_deg'],'z')@rot(-a['pitch_deg'],'y')@rot(-a['roll_deg'],'x')
+    cam=R@rot(yaw,'z')
+    p=p@cam.T+(R@np.array([.25,0,-.05]))+np.array([a['north'],a['east'],a['height']])
+    return p[(z.ravel()>.1)&(p[:,2]>.7)&(p[:,2]<6)]
+def scan(label):
+    s=state();a=s['aircraft'][0]; ps=[]
+    for yaw in [-60,0,60]:
+        path=ROOT/f'{label}_{yaw}'
+        cli('camera','A1','--pitch',0,'--yaw',yaw,'--output',str(path)+'.jpg','--depth',str(path)+'.npy')
+        ps.append(cloud(np.load(str(path)+'.npy'),a,yaw))
+    cli('camera','A1','--pitch',0,'--yaw',0)
+    p=np.concatenate(ps); np.save(ROOT/f'{label}_cloud.npy',p)
+    # Strong north planes; continuous side walls do not create histogram peaks.
+    p=p[(p[:,0]>a['north']+1.0)&(p[:,0]<47)&(abs(p[:,1])<8.7)]
+    hist,edges=np.histogram(p[:,0],np.arange(-10,60,.25))
+    candidates=[]
+    for j in np.argsort(hist)[::-1]:
+        n=(edges[j]+edges[j+1])/2
+        if hist[j]<90:break
+        if any(abs(n-w['north'])<1 for w in candidates):continue
+        sel=p[abs(p[:,0]-n)<.3]
+        lo,hi=np.quantile(sel[:,1],[.005,.995])
+        if hi-lo<2:continue
+        candidates.append({'north':round(float(np.median(sel[:,0])),2),'east_min':round(float(lo),2),'east_max':round(float(hi),2),'points':len(sel)})
+    candidates.sort(key=lambda w:w['north'])
+    record={'event':'depth_scan','time':s['sim_time'],'position':[a['north'],a['east'],a['height']],'walls':candidates}
+    with LOG.open('a') as f:f.write(json.dumps(record)+'\n')
+    print(json.dumps(record),flush=True)
+    return candidates
+
+def record(s,event='control',**extra):
+    with LOG.open('a') as f:f.write(json.dumps(dict(event=event,**s,**extra))+'\n')
+
+def move(n,e,height=3.,maxspeed=3.2):
+    integral=np.zeros(2)
+    for _ in range(250):
+        s=state();a=s['aircraft'][0]
+        if s.get('verdict') or a['state']=='crashed':
+            record(s,'terminal');raise RuntimeError('Flight ended: '+str(s))
+        if s['sim_time']>69:raise RuntimeError('Landing reserve reached')
+        pos=np.array([a['north'],a['east']]);vel=np.array([a['velocity_north'],a['velocity_east']]);err=np.array([n,e])-pos
+        if np.linalg.norm(err)<.35 and np.linalg.norm(vel)<.55 and abs(height-a['height'])<.25:
+            record(s,'waypoint',target=[n,e,height]);print(json.dumps({'reached':[n,e],'time':s['sim_time'],'pos':pos.tolist()}),flush=True);return
+        integral=np.clip(integral+err*.25,-.6,.6)
+        v=1.25*err-.25*vel+.12*integral
+        speed=np.linalg.norm(v)
+        if speed>maxspeed:v*=maxspeed/speed
+        # Use range and bearing for local wall clearance; ignore ground returns.
+        near=[]
+        for o in a.get('obstacles',[]):
+            d=o['distance']
+            if d<2.2 and o.get('rises_to',0)>a['height']-.4:
+                b=math.radians(o['bearing_deg']);direction=np.array([math.cos(b),math.sin(b)])
+                if d<1.6:v-=1.5*(1.6-d)*direction
+                if d<1.0 and np.dot(v,direction)>0:v-=np.dot(v,direction)*direction
+                near.append(o)
+        # World velocity to body stick, with heading held north for stable vision.
+        h=math.radians(a['heading_deg']);forward=v[0]*math.cos(h)+v[1]*math.sin(h);right=-v[0]*math.sin(h)+v[1]*math.cos(h)
+        yawerr=(a['heading_deg']+180)%360-180
+        up=float(np.clip(1.4*(height-a['height'])-.3*a['velocity_up'],-.9,.9))
+        record(s,target=[n,e,height],command=[forward,right,up],near=near)
+        cli('fly','A1','stick','--forward',forward,'--right',right,'--up',up,'--yaw-rate',-1.8*yawerr,'--seconds',2,'--step-seconds',.25)
+    raise RuntimeError('Waypoint did not converge')
+
+def main():
+    # Discover each blocking wall from stereo depth; retain scan artifacts.
+    for i in range(3):
+        walls=scan(f'wall{i+1}')
+        if not walls:raise RuntimeError('No wall detected; refusing blind advance')
+        w=walls[0];n=w['north']
+        # The closest wall spans one corridor side. Its visible free end defines
+        # the opening; the corridor side is measured at +/-9 m in this scene.
+        if w['east_max']<5 and w['east_min']<-4:
+            e=(w['east_max']+9)/2
+        elif w['east_min']>-5 and w['east_max']>4:
+            e=(w['east_min']-9)/2
+        else:raise RuntimeError('Opening not fully observed: '+str(w))
+        if not 4.5<abs(e)<7:raise RuntimeError('Unusable opening '+str(w))
+        record(state(),'gap_selected',wall=w,gap_east=e)
+        move(n-3.5,e,maxspeed=3.2)
+        # Hold the gap center until safely beyond the 2 m thick wall.
+        move(n+4.0,e,maxspeed=2.8)
+    move(48.,0.,maxspeed=3.2)
+    cli('fly','A1','hover')
+    s=state();record(s,'ready_to_land')
+    (ROOT/'ready_to_land.json').write_text(json.dumps(s,indent=2))
+    print('HUTIAN_WAKE: A1 safely through all three gates, holding above landing target',flush=True)
+if __name__=='__main__':main()

@@ -1,0 +1,11 @@
+import subprocess,json,sys,time
+from pathlib import Path
+args=sys.argv[1:]
+r=subprocess.run(['ht-role',*args],capture_output=True,text=True)
+print(r.stdout.strip())
+with open('flight/actions.jsonl','a') as f:f.write(json.dumps({'args':args,'stdout':r.stdout,'stderr':r.stderr})+'\n')
+if r.returncode: print(r.stderr);sys.exit(r.returncode)
+if args[0] in ['fly','step']:
+ r=subprocess.run(['ht-role','aircraft'],capture_output=True,text=True)
+ with open('flight/telemetry.jsonl','a') as f:f.write(r.stdout.strip()+'\n')
+ print(r.stdout.strip())

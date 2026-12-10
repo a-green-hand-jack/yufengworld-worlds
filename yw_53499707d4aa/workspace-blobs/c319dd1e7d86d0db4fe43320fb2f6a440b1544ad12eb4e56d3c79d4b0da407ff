@@ -1,0 +1,643 @@
+#!/usr/bin/env python3
+"""
+Closed-loop depth-camera localization, 3D gate mapping, and wind-compensated
+flight controller for quadrotor A1 in quad_banked_slalom_gates (lockstep).
+"""
+import json
+import math
+import os
+import subprocess
+import sys
+import time
+import numpy as np
+
+CAP_DIR = "/hutian/repo/captures"
+STATE_FILE = "/hutian/repo/flight_state.json"
+os.makedirs(CAP_DIR, exist_ok=True)
+
+FX = 320.0
+FY = 320.0
+CX = 320.0
+CY = 180.0
+IMG_W = 640
+IMG_H = 360
+MOUNT_FWD = 0.25
+MOUNT_UP = -0.05
+WALL_HALF_WIDTH = 7.0
+
+_U_GRID, _V_GRID = np.meshgrid(
+    np.arange(IMG_W, dtype=np.float32),
+    np.arange(IMG_H, dtype=np.float32),
+)
+_U_NORM = (_U_GRID - CX) / FX
+_V_NORM = (_V_GRID - CY) / FY
+
+
+def run_json(cmd):
+    out = subprocess.check_output(cmd, stderr=subprocess.STDOUT).decode()
+    return json.loads(out)
+
+
+def get_aircraft():
+    data = run_json(["ht-role", "aircraft"])
+    return data["aircraft"][0], data["sim_time"], data["step"], data.get("verdict")
+
+
+def capture_depth(pitch_deg=5.0, yaw_deg=0.0, tag="live", save_rgb=False):
+    depth_path = os.path.join(CAP_DIR, f"{tag}_depth.npy")
+    cmd = [
+        "ht-role", "camera", "A1",
+        "--pitch", f"{pitch_deg:.1f}",
+        "--yaw", f"{yaw_deg:.1f}",
+        "--depth", depth_path,
+    ]
+    if save_rgb:
+        rgb_path = os.path.join(CAP_DIR, f"{tag}.jpg")
+        cmd += ["--output", rgb_path]
+    meta = run_json(cmd)
+    d = np.load(depth_path)
+    return d, meta
+
+
+def fly_velocity(vn, ve, vu, step_s=0.2, hold_s=1.0):
+    # Hard vertical clamp (avoid CLI climb/descent limit rejection)
+    vu = float(np.clip(vu, -2.0, 2.0))
+    spd = math.sqrt(vn * vn + ve * ve + vu * vu)
+    if spd > 5.2:
+        s = 5.2 / spd
+        vn, ve, vu = vn * s, ve * s, vu * s
+    cmd = [
+        "ht-role", "fly", "A1", "velocity",
+        "--north", f"{vn:.3f}",
+        "--east", f"{ve:.3f}",
+        "--up", f"{vu:.3f}",
+        "--seconds", f"{hold_s:.2f}",
+        "--step-seconds", f"{step_s:.2f}",
+    ]
+    return run_json(cmd)
+
+
+def lidar_east_estimate(ac):
+    """East estimate from 90 deg (right wall) and 270 deg (left wall) lidar."""
+    obs = {round(o["bearing_deg"]): o["distance"] for o in ac.get("obstacles", [])}
+    d90 = obs.get(90)
+    d270 = obs.get(270)
+    if d90 is not None and d270 is not None and abs((d90 + d270) - 14.0) < 1.2:
+        return 0.5 * (d270 - d90)
+    return None
+
+
+def expected_ground_normal(ac, cam_pitch_deg):
+    """Expected world-up normal in raw camera frame (fwd, right, up) from attitude + gimbal."""
+    tot_p = math.radians(ac["pitch_deg"] + cam_pitch_deg)
+    tot_r = math.radians(ac["roll_deg"])
+    n = np.array([
+        math.sin(tot_p),
+        -math.sin(tot_r) * math.cos(tot_p),
+        math.cos(tot_r) * math.cos(tot_p),
+    ], dtype=np.float64)
+    return n / np.linalg.norm(n)
+
+
+def estimate_pose_and_cloud(d, ac, prior_E=None, prior_H=None, cam_pitch_deg=5.0):
+    """
+    Level the depth point cloud using attitude-gated ground-plane RANSAC and corridor walls (E = +/-7.0).
+    """
+    valid = (d > 0.25) & (d < 49.0)
+    z_c = d[valid]
+    x_c = _U_NORM[valid] * z_c
+    y_c = _V_NORM[valid] * z_c
+    v_val = _V_GRID[valid]
+    pts = np.stack([z_c, x_c, -y_c], axis=-1)
+
+    n_exp = expected_ground_normal(ac, cam_pitch_deg)
+    agl_ref = ac.get("agl_m")
+
+    # 1. Attitude-gated ground-plane RANSAC (NEVER fits vertical baffles!)
+    ground_ok = False
+    n = None
+    H_cam = None
+    gmask = (v_val > IMG_H * 0.48) & (z_c < 25.0)
+    if gmask.sum() > 500:
+        gp = pts[gmask]
+        rng = np.random.default_rng(42)
+        sub_sz = min(3000, len(gp))
+        gp_sub = gp[rng.choice(len(gp), sub_sz, replace=False)]
+        best_cnt, best_n, best_d = 0, None, None
+        for _ in range(120):
+            tri = gp_sub[rng.choice(sub_sz, 3, replace=False)]
+            cand = np.cross(tri[1] - tri[0], tri[2] - tri[0])
+            nm = np.linalg.norm(cand)
+            if nm < 1e-4:
+                continue
+            cand /= nm
+            if np.dot(cand, n_exp) < 0:
+                cand = -cand
+            # MUST agree with expected ground normal within ~15 degrees!
+            if float(np.dot(cand, n_exp)) < 0.965:
+                continue
+            d0 = float(np.dot(tri[0], cand))
+            h_cand = -d0
+            if h_cand < 0.05 or h_cand > 9.5:
+                continue
+            if agl_ref is not None and abs(h_cand - (agl_ref - 0.05)) > 0.70:
+                continue
+            dist = gp_sub @ cand
+            cnt = int((np.abs(dist - d0) < 0.07).sum())
+            if cnt > best_cnt:
+                best_cnt, best_n, best_d = cnt, cand, d0
+        if best_n is not None and best_cnt > 120:
+            inl = np.abs(gp @ best_n - best_d) < 0.08
+            if inl.sum() > 300:
+                P = gp[inl]
+                c0 = P.mean(axis=0)
+                _, _, vt = np.linalg.svd(P - c0, full_matrices=False)
+                n_ref = vt[-1]
+                if np.dot(n_ref, n_exp) < 0:
+                    n_ref = -n_ref
+                h_ref = float(-(c0 @ n_ref))
+                if (
+                    float(np.dot(n_ref, n_exp)) > 0.96
+                    and 0.03 < h_ref < 9.5
+                    and (agl_ref is None or abs(h_ref - (agl_ref - 0.05)) < 0.65)
+                ):
+                    n = n_ref
+                    H_cam = h_ref
+                    ground_ok = True
+
+    if not ground_ok:
+        n = n_exp
+        H_cam = max(0.05, (agl_ref - 0.05) if agl_ref is not None else (prior_H - 0.05 if prior_H else 2.0))
+
+    # World-leveled horizontal basis (f_axis, r_axis, u_axis)
+    u_axis = n
+    f_proj = np.array([1.0, 0.0, 0.0]) - n[0] * n
+    f_axis = f_proj / np.linalg.norm(f_proj)
+    r_axis = np.cross(u_axis, f_axis)
+
+    F_h = pts @ f_axis
+    R_h = pts @ r_axis
+    U_h = pts @ u_axis + H_cam
+
+    # 2. Corridor wall fit for yaw_cam and E_cam
+    e_lidar = lidar_east_estimate(ac)
+    e_ref = prior_E if prior_E is not None else (e_lidar if e_lidar is not None else ac["east"])
+
+    wmask = (U_h > 0.5) & (U_h < 9.0) & (F_h > 1.2) & (F_h < 22.0)
+    Fw, Rw = F_h[wmask], R_h[wmask]
+
+    slopes = []
+    l_int = None
+    r_int = None
+    for side, wall_E in [("left", -WALL_HALF_WIDTH), ("right", +WALL_HALF_WIDTH)]:
+        expected_R = wall_E - e_ref
+        sm = (Rw < expected_R + 3.0) & (Rw > expected_R - 3.0)
+        if sm.sum() < 150:
+            continue
+        fs, rs = Fw[sm], Rw[sm]
+        if side == "left":
+            thr = np.percentile(rs, 18) + 0.35
+            inl = rs < thr
+        else:
+            thr = np.percentile(rs, 82) - 0.35
+            inl = rs > thr
+        c = None
+        for _ in range(5):
+            if inl.sum() < 80:
+                break
+            A = np.vstack([fs[inl], np.ones(inl.sum())]).T
+            c = np.linalg.lstsq(A, rs[inl], rcond=None)[0]
+            inl = np.abs(rs - (c[0] * fs + c[1])) < 0.14
+        if c is not None and inl.sum() >= 120 and abs(c[0]) < 0.45:
+            if (fs[inl].max() - fs[inl].min()) > 1.5:
+                slopes.append(float(c[0]))
+                if side == "left":
+                    l_int = float(c[1])
+                else:
+                    r_int = float(c[1])
+
+    wall_ok = False
+    width_check = None
+    if slopes:
+        yaw_rad = math.atan(-float(np.mean(slopes)))
+        cy = math.cos(yaw_rad)
+        Es = []
+        if l_int is not None:
+            Es.append(-WALL_HALF_WIDTH - l_int * cy)
+        if r_int is not None:
+            Es.append(+WALL_HALF_WIDTH - r_int * cy)
+        if l_int is not None and r_int is not None:
+            width_check = (r_int - l_int) * cy
+            if abs(width_check - 14.0) < 0.7:
+                E_cam = float(np.mean(Es))
+                wall_ok = True
+            else:
+                E_cam = min(Es, key=lambda val: abs(val - e_ref))
+                wall_ok = abs(E_cam - e_ref) < 1.2
+        else:
+            E_cam = Es[0]
+            wall_ok = abs(E_cam - e_ref) < 1.2
+    else:
+        yaw_rad = math.radians(((ac["heading_deg"] + 180.0) % 360.0) - 180.0)
+        E_cam = e_lidar if (e_lidar is not None and abs(e_lidar - e_ref) < 1.2) else e_ref
+
+    cy, sy = math.cos(yaw_rad), math.sin(yaw_rad)
+    dN_pts = cy * F_h - sy * R_h
+    E_pts = E_cam + sy * F_h + cy * R_h
+    H_pts = U_h
+
+    H_drone = H_cam - MOUNT_UP
+    E_drone = E_cam
+
+    return {
+        "H_cam": float(H_cam),
+        "H_drone": float(H_drone),
+        "E_cam": float(E_cam),
+        "E_drone": float(E_drone),
+        "yaw_cam_deg": float(math.degrees(yaw_rad)),
+        "width_check": float(width_check) if width_check is not None else None,
+        "ground_ok": ground_ok,
+        "wall_ok": wall_ok,
+        "dN_pts": dN_pts,
+        "E_pts": E_pts,
+        "H_pts": H_pts,
+        "n_up": n.tolist(),
+    }
+
+
+def measure_interior_profile(dN_pts, E_pts, H_pts, dN_min=2.0, dN_max=45.0):
+    mask = (np.abs(E_pts) < 6.3) & (H_pts > 0.4) & (H_pts < 9.0) & (dN_pts > dN_min) & (dN_pts < dN_max)
+    if mask.sum() < 50:
+        return []
+    bins = np.arange(dN_min, dN_max + 0.5, 0.5)
+    hist, edges = np.histogram(dN_pts[mask], bins=bins)
+    out = []
+    for i, cnt in enumerate(hist):
+        if cnt > 250:
+            out.append((float(edges[i]), float(edges[i + 1]), int(cnt)))
+    return out
+
+
+def inspect_slice(dN_pts, E_pts, H_pts, N_cam, N_lo, N_hi, E_lo=-6.8, E_hi=6.8, H_lo=0.0, H_hi=8.5, step=0.25):
+    N_pts = N_cam + dN_pts
+    m = (N_pts >= N_lo) & (N_pts <= N_hi) & (E_pts >= E_lo) & (E_pts <= E_hi) & (H_pts >= H_lo) & (H_pts <= H_hi)
+    Nm, Em, Hm = N_pts[m], E_pts[m], H_pts[m]
+    print(f"=== Slice N=[{N_lo:.1f}, {N_hi:.1f}] (pts={len(Nm)}) ===")
+    if len(Nm) < 20:
+        print("  (no points)")
+        return
+    E_bins = np.arange(E_lo, E_hi + 1e-6, step)
+    H_bins = np.arange(H_lo, H_hi + 1e-6, step)
+    grid, _, _ = np.histogram2d(Hm, Em, bins=[H_bins, E_bins])
+    hdr = "".join(
+        f"{int(round(e)):+d}"[0] if abs(e - round(e)) < 0.05 and int(round(e)) % 2 == 0 else " "
+        for e in E_bins[:-1]
+    )
+    hdr2 = "".join(
+        f"{abs(int(round(e)))}" if abs(e - round(e)) < 0.05 and int(round(e)) % 2 == 0 else " "
+        for e in E_bins[:-1]
+    )
+    print(f"       {hdr}")
+    print(f"       {hdr2}")
+    for hi in range(len(H_bins) - 2, -1, -1):
+        row = "".join("#" if grid[hi, ei] > 4 else "." for ei in range(len(E_bins) - 1))
+        print(f"H={H_bins[hi]:4.2f}:|{row}|")
+
+
+def measure_gate(dN_pts, E_pts, H_pts, N_cam, N_lo, N_hi, E_lo, E_hi, H_lo, H_hi):
+    N_pts = N_cam + dN_pts
+    m = (
+        (N_pts >= N_lo) & (N_pts <= N_hi)
+        & (E_pts >= E_lo) & (E_pts <= E_hi)
+        & (H_pts >= H_lo) & (H_pts <= H_hi)
+    )
+    Ng, Eg, Hg = N_pts[m], E_pts[m], H_pts[m]
+    if len(Ng) < 100:
+        return None
+    A = np.vstack([Eg, np.ones(len(Eg))]).T
+    inl = np.ones(len(Eg), dtype=bool)
+    for _ in range(5):
+        coef = np.linalg.lstsq(A[inl], Ng[inl], rcond=None)[0]
+        inl = np.abs(Ng - (coef[0] * Eg + coef[1])) < 0.30
+    a, b = float(coef[0]), float(coef[1])
+    Ni, Ei, Hi = Ng[inl], Eg[inl], Hg[inl]
+
+    e_min_o, e_max_o = float(np.percentile(Ei, 1)), float(np.percentile(Ei, 99))
+    h_min_o, h_max_o = float(np.percentile(Hi, 1)), float(np.percentile(Hi, 99))
+    e_mid = 0.5 * (e_min_o + e_max_o)
+    h_mid = 0.5 * (h_min_o + h_max_o)
+
+    mid_h = (Hi > h_mid - 0.55) & (Hi < h_mid + 0.55)
+    lp = Ei[mid_h & (Ei < e_mid)]
+    rp = Ei[mid_h & (Ei > e_mid)]
+    left_inner = float(np.percentile(lp, 94)) if len(lp) > 20 else (e_min_o + 0.35)
+    right_inner = float(np.percentile(rp, 6)) if len(rp) > 20 else (e_max_o - 0.35)
+
+    mid_e = (Ei > left_inner + 0.25) & (Ei < right_inner - 0.25)
+    bb = Hi[mid_e & (Hi < h_mid)]
+    tb = Hi[mid_e & (Hi > h_mid)]
+    bot_inner = float(np.percentile(bb, 94)) if len(bb) > 20 else (h_min_o + 0.35)
+    top_inner = float(np.percentile(tb, 6)) if len(tb) > 20 else (h_max_o - 0.35)
+
+    E_ctr = 0.5 * (left_inner + right_inner)
+    H_ctr = 0.5 * (bot_inner + top_inner)
+    N_ctr = a * E_ctr + b
+    inner_w = (right_inner - left_inner) * math.hypot(a, 1.0)
+    inner_h = top_inner - bot_inner
+    norm_N = 1.0 / math.hypot(1.0, a)
+    norm_E = -a / math.hypot(1.0, a)
+    normal_heading_deg = math.degrees(math.atan2(norm_E, norm_N))
+
+    return {
+        "N_ctr": N_ctr,
+        "E_ctr": E_ctr,
+        "H_ctr": H_ctr,
+        "a": a,
+        "b": b,
+        "left_inner_E": left_inner,
+        "right_inner_E": right_inner,
+        "bot_inner_H": bot_inner,
+        "top_inner_H": top_inner,
+        "inner_w": inner_w,
+        "inner_h": inner_h,
+        "normal_N": norm_N,
+        "normal_E": norm_E,
+        "normal_heading_deg": normal_heading_deg,
+        "n_pts": int(inl.sum()),
+    }
+
+
+def check_collision_guard(dN_pts, E_pts, H_pts, E_drone, H_drone, min_dN=0.45, max_dN=1.7, rad_E=0.38, rad_H=0.32):
+    m = (
+        (dN_pts > min_dN) & (dN_pts < max_dN)
+        & (np.abs(E_pts - E_drone) < rad_E)
+        & (np.abs(H_pts - H_drone) < rad_H)
+    )
+    cnt = int(m.sum())
+    nearest = float(np.percentile(dN_pts[m], 5)) if cnt > 0 else 99.0
+    return cnt, nearest
+
+
+def load_state():
+    if os.path.exists(STATE_FILE):
+        with open(STATE_FILE, "r") as f:
+            return json.load(f)
+    return None
+
+
+def save_state(st):
+    with open(STATE_FILE, "w") as f:
+        json.dump(st, f, indent=2)
+
+
+def update_N_estimate(prev_N, prev_pose, curr_pose, ac, dt, vN_true_prior, anchor_fn=None):
+    N_pred = prev_N + vN_true_prior * dt
+
+    if anchor_fn is not None:
+        N_anc = anchor_fn(curr_pose)
+        if N_anc is not None and abs(N_anc - N_pred) < 1.5:
+            return float(N_anc), "anchor"
+
+    if prev_pose is not None:
+        p_dN, p_E, p_H = prev_pose["dN_pts"], prev_pose["E_pts"], prev_pose["H_pts"]
+        c_dN, c_E, c_H = curr_pose["dN_pts"], curr_pose["E_pts"], curr_pose["H_pts"]
+        pm = (np.abs(p_E) < 6.0) & (p_H > 0.6) & (p_H < 8.5) & (p_dN > 3.5) & (p_dN < 32.0)
+        cm = (np.abs(c_E) < 6.0) & (c_H > 0.6) & (c_H < 8.5) & (c_dN > 2.5) & (c_dN < 31.0)
+        if pm.sum() > 800 and cm.sum() > 800:
+            bins = np.arange(0.0, 34.0, 0.05)
+            hp, _ = np.histogram(p_dN[pm], bins=bins)
+            hc, _ = np.histogram(c_dN[cm], bins=bins)
+            exp_k = int(round((vN_true_prior * dt) / 0.05))
+            best_score = -1.0
+            best_k = exp_k
+            hp_f = hp.astype(np.float64)
+            hc_f = hc.astype(np.float64)
+            for k in range(max(-10, exp_k - 14), min(40, exp_k + 15)):
+                if k >= 0:
+                    a = hp_f[k:]
+                    b = hc_f[:len(hc_f) - k]
+                else:
+                    a = hp_f[:len(hp_f) + k]
+                    b = hc_f[-k:]
+                denom = (np.linalg.norm(a) * np.linalg.norm(b)) + 1e-6
+                sc = float(np.dot(a, b) / denom)
+                if sc > best_score:
+                    best_score = sc
+                    best_k = k
+            if best_score > 0.80:
+                step_dN = best_k * 0.05
+                N_odom = prev_N + step_dN
+                if abs(N_odom - ac["north"]) < 1.2:
+                    return float(N_odom), f"odom({best_score:.2f})"
+
+    N_blend = 0.85 * N_pred + 0.15 * ac["north"]
+    return float(N_blend), "blend"
+
+
+def fly_through_gate(
+    state,
+    gate,
+    dt=0.20,
+    approach_speed=3.8,
+    gate_speed=2.8,
+    pre_dist=3.8,
+    post_dist=2.8,
+    anchor_fn=None,
+    gate_refit_box=None,
+    max_steps=90,
+):
+    N_est = state["N_drone"]
+    E_est = state["E_drone"]
+    H_est = state["H_drone"]
+    v_bias = np.array(state.get("v_bias", [0.20, -0.35, -0.05]), dtype=np.float64)
+    v_cmd_prev = np.array(state.get("v_cmd", [2.5, 0.0, 0.0]), dtype=np.float64)
+    v_true_est = np.array(state.get("v_true", [2.5, 0.0, 0.0]), dtype=np.float64)
+    prev_pose = None
+    refitted = False
+
+    def gate_vectors(g):
+        G = np.array([g["N_ctr"], g["E_ctr"], g["H_ctr"]], dtype=np.float64)
+        n_vec = np.array([g["normal_N"], g["normal_E"], 0.0], dtype=np.float64)
+        t_vec = np.array([-g["normal_E"], g["normal_N"], 0.0], dtype=np.float64)
+        return G, n_vec, t_vec
+
+    G, n_vec, t_vec = gate_vectors(gate)
+    phase = "align"
+
+    for step_i in range(max_steps):
+        ac, sim_t, sim_step, verdict = get_aircraft()
+        if verdict is not None:
+            print(f"[VERDICT] {verdict}")
+            break
+        if ac["contacts"]:
+            print(f"[WARNING] Contacts reported: {ac['contacts']}")
+
+        base_pitch = -5.0 if H_est > 4.2 else 2.0
+        cam_pitch = float(np.clip(round(-ac["pitch_deg"] + base_pitch), -15.0, 20.0))
+        d, _ = capture_depth(pitch_deg=cam_pitch, yaw_deg=0.0, tag="live")
+
+        E_prior = E_est + (0.0 if step_i == 0 else v_true_est[1] * dt)
+        H_prior = H_est + (0.0 if step_i == 0 else v_true_est[2] * dt)
+
+        pose = estimate_pose_and_cloud(
+            d, ac, prior_E=E_prior, prior_H=H_prior, cam_pitch_deg=cam_pitch
+        )
+
+        prev_N, prev_E, prev_H = N_est, E_est, H_est
+        if step_i == 0 and "t" in state and abs(sim_t - state["t"]) < 1e-3:
+            if pose["wall_ok"]:
+                E_est = pose["E_drone"]
+            if pose["ground_ok"]:
+                H_est = pose["H_drone"]
+            n_src = "init"
+        else:
+            N_est, n_src = update_N_estimate(
+                prev_N, prev_pose, pose, ac, dt, v_true_est[0], anchor_fn=anchor_fn
+            )
+            if pose["wall_ok"]:
+                E_est = pose["E_drone"]
+            else:
+                e_lid = lidar_east_estimate(ac)
+                if e_lid is not None and abs(e_lid - E_prior) < 0.8:
+                    E_est = 0.5 * E_prior + 0.5 * e_lid
+                else:
+                    E_est = E_prior
+            if pose["ground_ok"]:
+                H_est = pose["H_drone"]
+            else:
+                H_est = 0.5 * H_prior + 0.5 * ac["agl_m"]
+
+            v_vis = np.array([(N_est - prev_N) / dt, (E_est - prev_E) / dt, (H_est - prev_H) / dt])
+            v_tel = np.array([ac["velocity_north"], ac["velocity_east"], ac["velocity_up"]])
+            v_true_est = 0.65 * v_vis + 0.35 * v_tel
+            v_err = v_cmd_prev - v_true_est
+            v_bias = np.clip(v_bias + 0.25 * v_err * dt, -1.2, 1.2)
+
+        prev_pose = pose
+        N_cam = N_est + MOUNT_FWD
+
+        if (not refitted) and gate_refit_box is not None and pose["wall_ok"] and pose["ground_ok"]:
+            dN_to_g = G[0] - N_est
+            if 4.8 <= dN_to_g <= 9.0:
+                g_new = measure_gate(
+                    pose["dN_pts"], pose["E_pts"], pose["H_pts"], N_cam,
+                    *gate_refit_box
+                )
+                if g_new is not None and g_new["n_pts"] > 250 and 1.7 <= g_new["inner_w"] <= 3.2 and 1.4 <= g_new["inner_h"] <= 2.8:
+                    print(
+                        f"  [REFIT @ dN={dN_to_g:.1f}m] Gate updated: "
+                        f"N={g_new['N_ctr']:.2f} (was {gate['N_ctr']:.2f}), "
+                        f"E={g_new['E_ctr']:.2f} (was {gate['E_ctr']:.2f}), "
+                        f"H={g_new['H_ctr']:.2f} (was {gate['H_ctr']:.2f}), "
+                        f"w={g_new['inner_w']:.2f}, h={g_new['inner_h']:.2f}, "
+                        f"norm={g_new['normal_heading_deg']:.1f}deg (n={g_new['n_pts']})"
+                    )
+                    gate = g_new
+                    G, n_vec, t_vec = gate_vectors(gate)
+                    refitted = True
+
+        c_cnt, c_near = check_collision_guard(
+            pose["dN_pts"], pose["E_pts"], pose["H_pts"],
+            E_est, H_est, min_dN=0.45, max_dN=1.7, rad_E=0.38, rad_H=0.32
+        )
+        if c_cnt >= 60:
+            print(f"  [COLLISION GUARD TRIGGERED] cnt={c_cnt} nearest={c_near:.2f}m at N={N_est:.2f}, E={E_est:.2f}, H={H_est:.2f}! Pausing!")
+            break
+
+        pos = np.array([N_est, E_est, H_est], dtype=np.float64)
+        rel = pos - G
+        s_along = float(np.dot(rel, n_vec))
+        e_lat = float(np.dot(rel, t_vec))
+        e_H = float(pos[2] - G[2])
+
+        if phase == "align":
+            P_pre = G - pre_dist * n_vec
+            err = P_pre - pos
+            dist_pre = float(np.linalg.norm(err))
+            if dist_pre < 1.3 or (s_along > -pre_dist + 0.3 and abs(e_lat) < 0.7 and abs(e_H) < 0.5):
+                phase = "cross"
+
+        if phase == "align":
+            P_pre = G - pre_dist * n_vec
+            err = P_pre - pos
+            v_des = np.array([1.15 * err[0], 1.35 * err[1], 1.25 * err[2]])
+            v_des[2] = float(np.clip(v_des[2], -1.8, 1.8))
+            spd = float(np.linalg.norm(v_des))
+            if spd > approach_speed:
+                v_des *= approach_speed / spd
+            if E_est < -5.8 and v_des[1] < 0:
+                v_des[1] = 0.0
+            if E_est > 5.8 and v_des[1] > 0:
+                v_des[1] = 0.0
+        else:
+            if s_along >= post_dist:
+                print(
+                    f"  [GATE CLEARED] t={sim_t:.2f}s N={N_est:.2f} E={E_est:.2f} H={H_est:.2f} "
+                    f"s_along={s_along:.2f} e_lat={e_lat:+.2f} e_H={e_H:+.2f}"
+                )
+                break
+            err_2d = math.hypot(e_lat, e_H)
+            if s_along < 0.3:
+                if err_2d > 0.45:
+                    v_along = 1.0
+                elif err_2d > 0.25:
+                    v_along = 2.0
+                else:
+                    v_along = gate_speed
+            else:
+                v_along = approach_speed
+
+            v_lat_corr = float(np.clip(-1.6 * e_lat - 0.45 * float(np.dot(v_true_est, t_vec)), -2.4, 2.4))
+            v_u_corr = float(np.clip(-1.4 * e_H - 0.45 * v_true_est[2], -1.7, 1.7))
+            v_des = v_along * n_vec + v_lat_corr * t_vec + np.array([0.0, 0.0, v_u_corr])
+
+        if H_est > 8.2 and v_des[2] > 0:
+            v_des[2] = min(v_des[2], 0.0)
+        if H_est < 0.9 and v_des[2] < 0:
+            v_des[2] = max(v_des[2], 0.0)
+
+        v_raw = v_des + v_bias
+        v_raw[2] = float(np.clip(v_raw[2], -2.0, 2.0))
+        dv = v_raw - v_cmd_prev
+        dv_norm = float(np.linalg.norm(dv))
+        max_dv = 1.5
+        if dv_norm > max_dv:
+            v_cmd = v_cmd_prev + dv * (max_dv / dv_norm)
+        else:
+            v_cmd = v_raw
+        v_cmd[2] = float(np.clip(v_cmd[2], -2.0, 2.0))
+
+        tot_s = float(np.linalg.norm(v_cmd))
+        if tot_s > 5.0:
+            v_cmd *= 5.0 / tot_s
+
+        print(
+            f"t={sim_t:5.2f} [{phase:5s}] pos=({N_est:5.2f},{E_est:+5.2f},{H_est:4.2f})[{n_src:10s}] "
+            f"s={s_along:+5.2f} lat={e_lat:+5.2f} dH={e_H:+5.2f} "
+            f"v=({v_true_est[0]:+4.1f},{v_true_est[1]:+4.1f},{v_true_est[2]:+4.1f}) "
+            f"cmd=({v_cmd[0]:+4.1f},{v_cmd[1]:+4.1f},{v_cmd[2]:+4.1f}) "
+            f"w={pose['width_check'] or 0:.2f} g={int(pose['ground_ok'])} wl={int(pose['wall_ok'])}"
+        )
+
+        res = fly_velocity(v_cmd[0], v_cmd[1], v_cmd[2], step_s=dt, hold_s=1.0)
+        v_cmd_prev = v_cmd
+        if res.get("events"):
+            for ev in res["events"]:
+                print(f"  [EVENT] {ev}")
+        if res.get("phase") != "flying":
+            print(f"  [PHASE CHANGE] {res}")
+            break
+
+    ac_end, sim_t_end, _, _ = get_aircraft()
+    new_state = {
+        "t": sim_t_end,
+        "N_drone": N_est,
+        "E_drone": E_est,
+        "H_drone": H_est,
+        "v_bias": v_bias.tolist(),
+        "v_cmd": v_cmd_prev.tolist(),
+        "v_true": v_true_est.tolist(),
+        "gate_final": gate,
+    }
+    save_state(new_state)
+    return new_state, prev_pose

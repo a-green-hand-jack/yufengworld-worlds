@@ -1,0 +1,30 @@
+"""Scan camera yaws, project depth (row band) into world points, accumulate and render top-down ASCII map."""
+import json, subprocess, sys, numpy as np, os
+PTS = '/tmp/o/pts.npy'
+def sh(c): return subprocess.run(c, capture_output=True, text=True).stdout
+def state():
+    return json.loads(sh(['ht-role','aircraft']))['aircraft'][0]
+pts = list(np.load(PTS)) if os.path.exists(PTS) else []
+a = state(); hd = np.radians(a['heading_deg']); N, E = a['north'], a['east']
+for y in (-80, -40, 0, 40, 80):
+    sh(['ht-role','camera','A1','--pitch','0','--yaw',str(y),'--depth','/tmp/o/s.npy'])
+    d = np.load('/tmp/o/s.npy')
+    for c in range(0, 640, 8):
+        z = np.median(d[140:200, c])
+        if z <= 0.5 or z > 45: continue
+        ang = hd + np.radians(y) + np.arctan((c-320)/320)
+        r = z / np.cos(np.arctan((c-320)/320))
+        pts.append((N + r*np.cos(ang), E + r*np.sin(ang)))
+np.save(PTS, np.array(pts))
+P = np.array(pts)
+n0, n1, e0, e1 = [float(x) for x in sys.argv[1:5]]
+step = float(sys.argv[5]) if len(sys.argv) > 5 else 1.0
+rows = []
+for n in np.arange(n1, n0, -step):
+    line = ''
+    for e in np.arange(e0, e1, step):
+        hit = ((P[:,0]>=n)&(P[:,0]<n+step)&(P[:,1]>=e)&(P[:,1]<e+step)).sum()
+        me = n <= N < n+step and e <= E < e+step
+        line += 'A' if me else ('#' if hit>=2 else ('+' if hit else '.'))
+    rows.append(f'{n:5.0f} '+line)
+print('\n'.join(rows)); print('east from', e0, 'step', step, 'pos', N, E, a['heading_deg'])

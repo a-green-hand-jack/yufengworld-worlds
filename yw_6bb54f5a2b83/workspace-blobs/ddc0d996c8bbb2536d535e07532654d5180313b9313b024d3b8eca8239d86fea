@@ -1,0 +1,105 @@
+import math
+import sys
+import numpy as np
+from airspace_client import AirspaceClient
+
+BIAS_N = 0.1306
+BIAS_E = -0.2156
+BIAS_YAW = 0.3313
+
+def scan_now(max_n=48):
+    client = AirspaceClient()
+    ac, st = client.aircraft("A1")
+    print(f"sim_time={st['sim_time']:.2f}s step={st['step']} state={ac['state']}")
+    print("clearance_up_m:", ac["clearance_up_m"], "clearance_down_m:", ac["clearance_down_m"], "agl_m:", ac["agl_m"])
+    obs_str = ", ".join([f"{o['bearing_deg']:.0f}°:{o['distance']:.1f}m(h{o['rises_to']:.1f})" for o in ac["obstacles"]])
+    print("obstacles:", obs_str)
+
+    roll = math.radians(ac["roll_deg"])
+    pitch = math.radians(ac["pitch_deg"] + 0.13)
+    yaw_ac = math.radians(((ac["heading_deg"] - BIAS_YAW + 180.0) % 360.0) - 180.0)
+
+    # Measure West (-90) and East (+90) walls directly
+    z_sides = {}
+    for label, cyaw in [("west", -90.0), ("east", 90.0)]:
+        client.gimbal(pitch_deg=0.0, yaw_deg=cyaw)
+        d, t_d = client.depth()
+        patch = d[160:200, 300:340]
+        valid = patch[(patch > 0.2) & (patch < 49.0)]
+        z_med = float(np.median(valid)) if len(valid) > 10 else None
+        z_sides[label] = z_med
+        print(f"  side {label:4s} ({cyaw:+5.1f}°): median Z = {z_med:.3f} m" if z_med else f"  side {label}: none")
+
+    # Note: when drone rolls by `roll` (+right wing down), looking +90° (right) looks slightly down by `roll`, cos(roll)~1.0
+    # More importantly, could z_west + z_east == 14.00? If z_west + z_east < 14.00, one side is hitting a baffle side edge!
+    zw, ze = z_sides["west"], z_sides["east"]
+    if zw and ze and abs((zw + ze) - 14.0) < 0.6:
+        true_e = 0.5 * ((7.0 - ze) + (-7.0 + zw))
+        src_e = f"both_walls(sum={zw+ze:.2f})"
+    elif ze and ze < 13.8:
+        # Check if we are near east wall
+        true_e = 7.0 - ze
+        src_e = "east_wall"
+    elif zw and zw < 13.8:
+        true_e = -7.0 + zw
+        src_e = "west_wall"
+    else:
+        true_e = ac["east"] - BIAS_E
+        src_e = "telemetry"
+
+    tel_e = ac["east"] - BIAS_E
+    true_n = ac["north"] - BIAS_N
+    true_h = float(ac["agl_m"])
+    print(f"Pose: N_tel={true_n:.2f}, E_depth={true_e:.3f} ({src_e}, E_tel={tel_e:.3f}, diff={true_e-tel_e:+.3f}), H_agl={true_h:.2f}")
+
+    pts_N, pts_E = [], []
+    for cyaw in [-75.0, -40.0, 0.0, 40.0, 75.0]:
+        client.gimbal(pitch_deg=0.0, yaw_deg=cyaw)
+        d, _ = client.depth()
+        v, u = np.indices(d.shape)
+        valid = (d > 0.3) & (d < 49.0)
+        Z = d[valid]
+        Xc = (u[valid] - 320.0) * Z / 320.0
+        Yc = (v[valid] - 180.0) * Z / 320.0
+        # Body frame from camera frame (yaw=cyaw, pitch_cam=0):
+        psi_c = math.radians(cyaw)
+        bF = 0.25 + Z * math.cos(psi_c) - Xc * math.sin(psi_c)
+        bR = Z * math.sin(psi_c) + Xc * math.cos(psi_c)
+        bU = -0.05 - Yc
+        # Rotate body (bF, bR, bU) by aircraft roll, pitch, yaw_ac into world (dN, dE, dH):
+        # Roll (+right wing down): bR' = bR*cos(r) + bU*sin(r), bU' = -bR*sin(r) + bU*cos(r)
+        cr, sr = math.cos(roll), math.sin(roll)
+        bR1 = bR * cr + bU * sr
+        bU1 = -bR * sr + bU * cr
+        # Pitch (+nose up): bF' = bF*cos(p) - bU1*sin(p), bU'' = bF*sin(p) + bU1*cos(p)
+        cp, sp = math.cos(pitch), math.sin(pitch)
+        bF2 = bF * cp - bU1 * sp
+        dU = bF * sp + bU1 * cp
+        # Yaw (+clockwise from North):
+        cy, sy = math.cos(yaw_ac), math.sin(yaw_ac)
+        dN = bF2 * cy - bR1 * sy
+        dE = bF2 * sy + bR1 * cy
+
+        W_N = true_n + dN
+        W_E = true_e + dE
+        W_H = true_h + dU
+        m = (W_H > 1.2) & (W_H < 6.5)
+        pts_N.append(W_N[m])
+        pts_E.append(W_E[m])
+
+    client.gimbal(pitch_deg=0.0, yaw_deg=0.0)
+    Na = np.concatenate(pts_N)
+    Ea = np.concatenate(pts_E)
+
+    e_edges = np.arange(-7.5, 8.0, 0.5)
+    print("N\\E   " + "".join([f"{e:5.1f}" for e in e_edges[:-1]]))
+    start_n = max(0, int(math.floor(true_n)) - 2)
+    for n0 in range(start_n, max_n):
+        m = (Na >= n0) & (Na < n0 + 1.0)
+        if np.sum(m) > 0:
+            hist, _ = np.histogram(Ea[m], bins=e_edges)
+            row = "".join([f"{min(c,9999):5d}" if c > 12 else "    ." for c in hist])
+            print(f"{n0:2d}-{n0+1:2d}:" + row)
+
+if __name__ == "__main__":
+    scan_now()

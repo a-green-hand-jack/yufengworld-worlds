@@ -1,0 +1,32 @@
+"""Thin wrapper over ht-role for A1: every call is appended to log.jsonl."""
+import json, subprocess, time
+
+LOG = "/hutian/repo/flight/log.jsonl"
+
+def _run(args):
+    p = subprocess.run(["ht-role"] + args, capture_output=True, text=True)
+    out = p.stdout.strip()
+    try:
+        res = json.loads(out)
+    except Exception:
+        res = {"raw": out, "err": p.stderr.strip(), "rc": p.returncode}
+    with open(LOG, "a") as f:
+        f.write(json.dumps({"wall": time.time(), "args": args, "res": res}) + "\n")
+    return res
+
+def state():
+    r = _run(["aircraft"])
+    a = r["aircraft"][0]
+    a["sim_time"] = r["sim_time"]; a["phase"] = r["phase"]; a["verdict"] = r["verdict"]
+    return a
+
+def fly(action, step=None, **kw):
+    args = ["fly", "A1", action]
+    for k, v in kw.items():
+        args += ["--" + k.replace("_", "-"), str(v)]
+    if step is not None:
+        args += ["--step-seconds", str(step)]
+    return _run(args)
+
+def step(s):
+    return _run(["step", "--seconds", str(s)])

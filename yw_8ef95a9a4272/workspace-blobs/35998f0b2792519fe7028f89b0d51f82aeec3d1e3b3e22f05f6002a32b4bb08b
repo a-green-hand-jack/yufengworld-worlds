@@ -1,0 +1,11 @@
+# B1 concurrent corridor flight record
+
+Environment: s5-twin-lane-pillar-swap, lockstep, no resets. Objective: pilot-b#1. Commitment: pilot-b#2. Agreed split: pilot-b#3 and pilot-a#2; pilot-a owns overall coordination, A1 west E=-11.25 H4, B1 east E=11.25 H5.
+
+Observed directly: both takeoff commands were sent at t=0 according to own action and peer report, B1 takeoff event t=1.4 at H2.1; goto staging (18,11.25,5) speed5 began t1.4; corridor goto(-18,11.25,5) speed6 began t4.4. Saved JSON files are direct B1 aircraft telemetry at named simulation times. Initial lidar at t1.0 reported island north face 12m south and side walls 15.5m east/west. At t6.4 corridor clearance was east wall3.7m, island4.8m. Radar contacts were empty at sampled times.
+
+Camera/depth limitation: `ht-role camera B1 --pitch 0 --output /tmp/b1-start.jpg --depth /tmp/b1-start.npy` failed HTTP503 RuntimeError KeyError A1; depth-only retry after takeoff failed identically. Pilot-a separately reported KeyError B1. No imagery/depth observations are claimed. Navigation uses disclosed obstacle truth plus lidar/position/velocity telemetry.
+
+Verdict is exclusively the environment's. The partial record currently contains no final verdict; do not infer success from sampled safe flight.
+
+Direct B1 observations during approach: at t11.4 N=-17.6,E=11.3,H5,Vn=-2.1; island south face clearance6.6m. At t11.4 changed command to goto(-23,0,3), speed4.5. At t13.4 N=-21.1,E5.7,H3, remaining distance6m. At t14.4 N=-22.5,E1.6,H3, remaining distance1.7m, horizontal speed~3.5m/s; continued onboard braking before landing.

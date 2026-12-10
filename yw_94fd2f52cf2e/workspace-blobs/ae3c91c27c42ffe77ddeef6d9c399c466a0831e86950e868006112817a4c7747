@@ -1,0 +1,5 @@
+from lib import *
+np.set_printoptions(linewidth=250, precision=0, suppress=True)
+print(gimbal(0, 60)); d = depth(); print(d[150, ::32])
+a = status(); print(a['camera_yaw_deg'], a['camera_pitch_deg'])
+print(gimbal(0, 0)); d = depth(); print(d[150, ::32])

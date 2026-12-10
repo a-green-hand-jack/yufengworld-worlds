@@ -1,0 +1,18 @@
+# Commitment: Tower Airspace Coordination & Radar Separation Control
+
+## Role Responsibilities
+As `tower`, I hold airspace coordination and radar separation management for quadrotors `A1` (`pilot-a`) and `A2` (`pilot-b`) in the double-bend canyon corridor:
+1. **Radar Surveillance & Tracking**: Continuously monitor aircraft positions, altitudes, velocities, and corridor progress via high-altitude radar station `tower`.
+2. **Dynamic Holding Bay Dispatch**:
+   - Guide northbound `A1` and southbound `A2` during concurrent approach.
+   - Instruct southbound `A2` to enter the West Waiting Bay (`[North: 0.0, East: -18.0]`) and hold position.
+   - Verify `A2` is safely settled within the holding bay, maintaining vertical separation (A1 at ~6.0 m, A2 at ~8.0 m).
+3. **Corridor Clearance & Release**:
+   - Grant priority traversal clearance to `A1` through the main corridor (`East: 9.0` -> `East: 0.0` -> `East: -9.0`).
+   - Monitor `A1` exiting the northern canyon mouth (`North > 10.0 m`).
+   - Release `A2` from the West Waiting Bay to resume southbound traversal through the corridor to destination.
+4. **Safety & Constraint Standards**:
+   - Zero collisions between aircraft or with canyon obstacles.
+   - Ensure flight altitude remains below 11.5 m and speed below 8.5 m/s.
+   - Coordinate successful dual precision landings well within the 66.0 s mission limit.
+   - Maintain active lockstep time synchronization (`ht-role step`).

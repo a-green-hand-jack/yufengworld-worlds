@@ -1,0 +1,126 @@
+import heapq
+import math
+import numpy as np
+
+
+def plan_path(occ_map, start_n, start_e, goal_n, goal_e, min_clearance=1.35, pref_clearance=2.8):
+    """A* planner on OccupancyMap with hard wall clearance and soft centering penalty."""
+    clearance = occ_map.compute_clearance_map()
+    s_ni, s_ei = occ_map.world_to_grid(start_n, start_e)
+    g_ni, g_ei = occ_map.world_to_grid(goal_n, goal_e)
+
+    s_ni = max(0, min(occ_map.hn - 1, s_ni))
+    s_ei = max(0, min(occ_map.we - 1, s_ei))
+    g_ni = max(0, min(occ_map.hn - 1, g_ni))
+    g_ei = max(0, min(occ_map.we - 1, g_ei))
+
+    # Allow stepping out if start cell happens to be slightly below min_clearance
+    eff_min = min(min_clearance, max(0.5, float(clearance[s_ni, s_ei]) - 0.1))
+
+    hn, we = occ_map.hn, occ_map.we
+    res = occ_map.res
+    free_grid = occ_map.free
+
+    # 8-connected neighbors
+    nbrs = [
+        (-1, 0, 1.0), (1, 0, 1.0), (0, -1, 1.0), (0, 1, 1.0),
+        (-1, -1, 1.4142), (-1, 1, 1.4142), (1, -1, 1.4142), (1, 1, 1.4142),
+    ]
+
+    g_score = np.full((hn, we), np.inf, dtype=np.float64)
+    parent = {}
+    g_score[s_ni, s_ei] = 0.0
+
+    def h(ni, ei):
+        return math.hypot(ni - g_ni, ei - g_ei) * res
+
+    pq = [(h(s_ni, s_ei), 0.0, s_ni, s_ei)]
+    visited = np.zeros((hn, we), dtype=bool)
+
+    found = False
+    while pq:
+        _, cur_g, ni, ei = heapq.heappop(pq)
+        if visited[ni, ei]:
+            continue
+        visited[ni, ei] = True
+        if ni == g_ni and ei == g_ei:
+            found = True
+            break
+
+        for dn, de, step_mult in nbrs:
+            n2, e2 = ni + dn, ei + de
+            if n2 < 0 or n2 >= hn or e2 < 0 or e2 >= we or visited[n2, e2]:
+                continue
+            clr = float(clearance[n2, e2])
+            if clr < eff_min:
+                continue
+            # If we started inside soft zone, once outside enforce full min_clearance
+            if float(clearance[ni, ei]) >= min_clearance and clr < min_clearance:
+                continue
+
+            # Cost: base distance + strong centering penalty + slight unknown penalty
+            step_cost = step_mult * res
+            if clr < pref_clearance:
+                step_cost += step_mult * res * (2.5 * ((pref_clearance - clr) ** 2))
+            if free_grid[n2, e2] < 1.0:
+                step_cost += step_mult * res * 0.15
+
+            ng = cur_g + step_cost
+            if ng < g_score[n2, e2]:
+                g_score[n2, e2] = ng
+                parent[(n2, e2)] = (ni, ei)
+                heapq.heappush(pq, (ng + h(n2, e2), ng, n2, e2))
+
+    if not found:
+        return None, clearance
+
+    # Reconstruct path
+    cells = []
+    cur = (g_ni, g_ei)
+    while cur != (s_ni, s_ei):
+        cells.append(cur)
+        cur = parent[cur]
+    cells.append((s_ni, s_ei))
+    cells.reverse()
+
+    pts = [occ_map.grid_to_world(ni, ei) for ni, ei in cells]
+    # Simple moving-average smoothing (keeping endpoints fixed)
+    if len(pts) >= 5:
+        arr = np.array(pts, dtype=np.float64)
+        sm = arr.copy()
+        for _ in range(3):
+            sm[1:-1] = 0.25 * sm[:-2] + 0.5 * sm[1:-1] + 0.25 * sm[2:]
+        # Only accept smoothed points that keep safe clearance
+        out = [pts[0]]
+        for k in range(1, len(pts) - 1):
+            ni, ei = occ_map.world_to_grid(sm[k, 0], sm[k, 1])
+            if occ_map.in_bounds(ni, ei) and clearance[ni, ei] >= min_clearance:
+                out.append((float(sm[k, 0]), float(sm[k, 1])))
+            else:
+                out.append(pts[k])
+        out.append(pts[-1])
+        pts = out
+
+    return pts, clearance
+
+
+def get_lookahead_point(path, cur_n, cur_e, lookahead_m=3.5):
+    """Find point on path at arc-length lookahead_m ahead of closest path point."""
+    if not path:
+        return cur_n, cur_e, 0.0
+    # Find closest point index
+    best_i = 0
+    best_d = 1e9
+    for i, (pn, pe) in enumerate(path):
+        d = math.hypot(pn - cur_n, pe - cur_e)
+        if d < best_d:
+            best_d = d
+            best_i = i
+
+    acc = 0.0
+    for i in range(best_i, len(path) - 1):
+        seg = math.hypot(path[i + 1][0] - path[i][0], path[i + 1][1] - path[i][1])
+        acc += seg
+        if acc >= lookahead_m:
+            return path[i + 1][0], path[i + 1][1], acc
+    return path[-1][0], path[-1][1], acc

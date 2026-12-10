@@ -1,0 +1,544 @@
+#!/usr/bin/env python3
+"""Online stereo-depth perception, corridor wall SLAM, and blind-pocket classifier for A1."""
+
+from __future__ import annotations
+
+import json
+import math
+import subprocess
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Dict, List, Optional, Tuple
+
+import numpy as np
+
+
+# Camera intrinsics from `ht-role flight`
+FX = 320.0
+FY = 320.0
+CX = 320.0
+CY = 180.0
+IMG_W = 640
+IMG_H = 360
+MOUNT_F = 0.25
+MOUNT_R = 0.0
+MOUNT_U = -0.05
+
+# Known outer corridor walls measured at t=0 from exact start=[0.0, 0.0]
+OUTER_WEST_E = -11.0
+OUTER_EAST_E = 11.0
+BARRIER1_SOUTH_N = 10.0
+
+
+def _rot_x(rad: float) -> np.ndarray:
+    c, s = math.cos(rad), math.sin(rad)
+    return np.array([[1.0, 0.0, 0.0], [0.0, c, -s], [0.0, s, c]], dtype=np.float64)
+
+
+def _rot_y(rad: float) -> np.ndarray:
+    c, s = math.cos(rad), math.sin(rad)
+    return np.array([[c, 0.0, s], [0.0, 1.0, 0.0], [-s, 0.0, c]], dtype=np.float64)
+
+
+def _rot_z(rad: float) -> np.ndarray:
+    c, s = math.cos(rad), math.sin(rad)
+    return np.array([[c, -s, 0.0], [s, c, 0.0], [0.0, 0.0, 1.0]], dtype=np.float64)
+
+
+def capture_depth(
+    aircraft: str,
+    pitch_deg: float,
+    yaw_deg: float,
+    depth_path: Path,
+    rgb_path: Optional[Path] = None,
+) -> np.ndarray:
+    """Aim camera gimbal and capture metric float32 Z-depth (advances 0.0s in lockstep)."""
+    cmd = [
+        "ht-role",
+        "camera",
+        aircraft,
+        "--pitch",
+        f"{pitch_deg:.2f}",
+        "--yaw",
+        f"{yaw_deg:.2f}",
+        "--depth",
+        str(depth_path),
+    ]
+    if rgb_path is not None:
+        cmd.extend(["--output", str(rgb_path)])
+    subprocess.run(cmd, check=True, stdout=subprocess.DEVNULL)
+    return np.load(depth_path)
+
+
+def reset_gimbal(aircraft: str, pitch_deg: float = 0.0, yaw_deg: float = 0.0) -> None:
+    subprocess.run(
+        [
+            "ht-role",
+            "camera",
+            aircraft,
+            "--pitch",
+            f"{pitch_deg:.2f}",
+            "--yaw",
+            f"{yaw_deg:.2f}",
+        ],
+        check=True,
+        stdout=subprocess.DEVNULL,
+    )
+
+
+def project_depth_to_neu(
+    depth: np.ndarray,
+    pos_neu: Tuple[float, float, float],
+    roll_deg: float,
+    pitch_deg: float,
+    heading_deg: float,
+    cam_pitch_deg: float,
+    cam_yaw_deg: float,
+    body_stabilized_gimbal: bool = False,
+    u_step: int = 4,
+    v_step: int = 4,
+    v_min: int = 30,
+    v_max: int = 330,
+    z_min: float = 0.4,
+    z_max: float = 46.0,
+) -> np.ndarray:
+    """Project depth image pixels into world (North, East, Up) coordinates.
+
+    Applies a local 3x3 median-like spatial consistency check via strided neighbors
+    to reject stereo depth speckle noise.
+    """
+    # Quick spatial speckle filter: reject pixels differing > 0.6m from horizontal neighbor
+    d = depth
+    us = np.arange(2, IMG_W - 2, u_step)
+    vs = np.arange(max(2, v_min), min(IMG_H - 2, v_max), v_step)
+    U, V = np.meshgrid(us, vs)
+    Z0 = d[V, U]
+    Zl = d[V, U - 2]
+    Zr = d[V, U + 2]
+    valid = (
+        (Z0 > z_min)
+        & (Z0 < z_max)
+        & (Zl > z_min)
+        & (Zr > z_min)
+        & (np.abs(Z0 - Zl) < 0.75)
+        & (np.abs(Z0 - Zr) < 0.75)
+    )
+    if not np.any(valid):
+        return np.zeros((0, 3), dtype=np.float64)
+
+    Zf = (Z0[valid] + Zl[valid] + Zr[valid]) / 3.0
+    Uf = U[valid].astype(np.float64)
+    Vf = V[valid].astype(np.float64)
+
+    xc = (Uf - CX) / FX * Zf
+    yc = (Vf - CY) / FY * Zf
+    zc = Zf
+    # Camera vectors in (forward=zc, right=xc, down=yc)
+    v_cam = np.stack([zc, xc, yc], axis=0)  # (3, M)
+
+    psi = math.radians(heading_deg)
+    theta = math.radians(pitch_deg)
+    phi = math.radians(roll_deg)
+    alpha = math.radians(cam_yaw_deg)
+    beta = math.radians(cam_pitch_deg)
+
+    r_body_to_ned = _rot_z(psi) @ _rot_y(theta) @ _rot_x(phi)
+    mount_ned = r_body_to_ned @ np.array([MOUNT_F, MOUNT_R, -MOUNT_U], dtype=np.float64)
+
+    if body_stabilized_gimbal:
+        # Horizon-stabilized pitch/roll, yaw relative to heading
+        r_cam_to_ned = _rot_z(psi + alpha) @ _rot_y(beta)
+    else:
+        # Body-mounted pan-tilt gimbal
+        r_cam_to_ned = r_body_to_ned @ _rot_z(alpha) @ _rot_y(beta)
+
+    v_ned = r_cam_to_ned @ v_cam  # (3, M)
+    n0, e0, u0 = pos_neu
+    north = n0 + mount_ned[0] + v_ned[0]
+    east = e0 + mount_ned[1] + v_ned[1]
+    up = u0 - mount_ned[2] - v_ned[2]
+    return np.stack([north, east, up], axis=1)
+
+
+@dataclass
+class OpeningAssessment:
+    barrier_index: int
+    barrier_front_n: float
+    left_penetration_n: float
+    right_penetration_n: float
+    left_backwall_n: Optional[float]
+    right_backwall_n: Optional[float]
+    left_backwall_hits: int
+    right_backwall_hits: int
+    chosen_side: str  # "left" (West, E~-8) or "right" (East, E~+8)
+    opening_center_e: float
+    confidence: float
+
+
+@dataclass
+class CorridorMapper:
+    """2D occupancy grid + drift-correcting planar wall SLAM for enclosed corridor."""
+
+    res: float = 0.5
+    n_min: float = -4.0
+    n_max: float = 64.0
+    e_min: float = -13.0
+    e_max: float = 13.0
+    body_stabilized_gimbal: bool = False
+    gimbal_mode_calibrated: bool = False
+
+    # Telemetry bias estimates: telemetry = true + bias
+    bias_n: float = 0.23
+    bias_e: float = -0.48
+    bias_h: float = -0.10
+
+    # Known/discovered East-West wall N coordinates (in true world frame)
+    known_ew_walls: List[float] = field(default_factory=lambda: [BARRIER1_SOUTH_N])
+    assessments: Dict[int, OpeningAssessment] = field(default_factory=dict)
+    hit_counts: np.ndarray = field(init=False)
+    free_counts: np.ndarray = field(init=False)
+
+    def __post_init__(self) -> None:
+        self.gn = int(round((self.n_max - self.n_min) / self.res)) + 1
+        self.ge = int(round((self.e_max - self.e_min) / self.res)) + 1
+        self.hit_counts = np.zeros((self.gn, self.ge), dtype=np.int32)
+        self.free_counts = np.zeros((self.gn, self.ge), dtype=np.int32)
+
+    def _to_idx(self, n: np.ndarray, e: np.ndarray) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+        in_idx = np.rint((n - self.n_min) / self.res).astype(np.int32)
+        ie_idx = np.rint((e - self.e_min) / self.res).astype(np.int32)
+        ok = (in_idx >= 0) & (in_idx < self.gn) & (ie_idx >= 0) & (ie_idx < self.ge)
+        return in_idx, ie_idx, ok
+
+    def init_bias_at_start(self, tel: dict) -> None:
+        """At step=0 on start pad [0.0, 0.0], measure exact initial telemetry bias."""
+        self.bias_n = float(tel["north"]) - 0.0
+        self.bias_e = float(tel["east"]) - 0.0
+        if tel.get("agl_m") is not None:
+            self.bias_h = float(tel["height"]) - float(tel["agl_m"])
+
+    def corrected_pose(self, tel: dict) -> Tuple[float, float, float]:
+        """Return drift-corrected (north, east, up) position."""
+        if tel.get("agl_m") is not None:
+            # Update height bias smoothly whenever agl_m is reported over flat floor
+            obs_bh = float(tel["height"]) - float(tel["agl_m"])
+            self.bias_h = 0.8 * self.bias_h + 0.2 * obs_bh
+        n_true = float(tel["north"]) - self.bias_n
+        e_true = float(tel["east"]) - self.bias_e
+        h_true = (
+            float(tel["agl_m"])
+            if tel.get("agl_m") is not None
+            else float(tel["height"]) - self.bias_h
+        )
+        return n_true, e_true, h_true
+
+    def maybe_calibrate_gimbal_mode(
+        self,
+        depth_front: np.ndarray,
+        pos_neu: Tuple[float, float, float],
+        tel: dict,
+        cam_pitch_deg: float = -15.0,
+    ) -> None:
+        """Determine whether gimbal pitch/roll is body-mounted or horizon-stabilized using floor points."""
+        if self.gimbal_mode_calibrated:
+            return
+        pitch = abs(float(tel.get("pitch_deg", 0.0)))
+        roll = abs(float(tel.get("roll_deg", 0.0)))
+        if max(pitch, roll) < 2.5:
+            return
+        errs = {}
+        for mode in (False, True):
+            pts = project_depth_to_neu(
+                depth_front,
+                pos_neu,
+                float(tel["roll_deg"]),
+                float(tel["pitch_deg"]),
+                float(tel["heading_deg"]),
+                cam_pitch_deg,
+                0.0,
+                body_stabilized_gimbal=mode,
+                v_min=190,
+                v_max=340,
+                z_max=12.0,
+            )
+            floor_pts = pts[(pts[:, 2] > -0.8) & (pts[:, 2] < 0.8)]
+            if len(floor_pts) >= 40:
+                errs[mode] = float(np.median(np.abs(floor_pts[:, 2])))
+        if False in errs and True in errs:
+            self.body_stabilized_gimbal = errs[True] + 0.05 < errs[False]
+            self.gimbal_mode_calibrated = True
+
+    def integrate_scan(
+        self,
+        scans: List[Tuple[float, float, np.ndarray]],
+        tel: dict,
+        update_slam: bool = True,
+    ) -> Tuple[Tuple[float, float, float], np.ndarray]:
+        """Project multi-angle depth scans, update wall-SLAM bias_e/bias_n, and update 2D occupancy."""
+        pos = self.corrected_pose(tel)
+        roll = float(tel.get("roll_deg", 0.0))
+        pitch = float(tel.get("pitch_deg", 0.0))
+        heading = float(tel.get("heading_deg", 0.0))
+
+        all_pts = []
+        for cam_pitch, cam_yaw, depth in scans:
+            pts = project_depth_to_neu(
+                depth,
+                pos,
+                roll,
+                pitch,
+                heading,
+                cam_pitch,
+                cam_yaw,
+                body_stabilized_gimbal=self.body_stabilized_gimbal,
+            )
+            if len(pts) > 0:
+                all_pts.append(pts)
+
+        if not all_pts:
+            return pos, np.zeros((0, 3), dtype=np.float64)
+
+        P = np.concatenate(all_pts, axis=0)
+        # Filter to mid-wall height band [0.9m, 4.8m] so floor and ceiling/noise are excluded
+        W = P[(P[:, 2] > 0.9) & (P[:, 2] < 4.8)]
+        if len(W) == 0:
+            return pos, W
+
+        # --- Planar Wall SLAM Drift Correction ---
+        if update_slam:
+            # 1) East-West drift correction from Outer West (-11.0) and Outer East (+11.0) walls
+            west_cand = W[(W[:, 1] < -9.4) & (W[:, 1] > -12.6) & (np.abs(W[:, 0] - pos[0]) < 8.0)]
+            east_cand = W[(W[:, 1] > 9.4) & (W[:, 1] < 12.6) & (np.abs(W[:, 0] - pos[0]) < 8.0)]
+            e_corrs = []
+            if len(west_cand) >= 40:
+                # West outer wall should sit at OUTER_WEST_E = -11.0
+                e_err_w = float(np.median(west_cand[:, 1])) - OUTER_WEST_E
+                if abs(e_err_w) < 1.8:
+                    e_corrs.append(e_err_w)
+            if len(east_cand) >= 40:
+                # East outer wall should sit at OUTER_EAST_E = +11.0
+                e_err_e = float(np.median(east_cand[:, 1])) - OUTER_EAST_E
+                if abs(e_err_e) < 1.8:
+                    e_corrs.append(e_err_e)
+            if e_corrs:
+                de = float(np.mean(e_corrs))
+                # Since e_proj = e_tel - bias_e + delta_e_cam = OUTER_WALL + de => bias_e_new = bias_e + de
+                self.bias_e += 0.45 * de
+                W[:, 1] -= 0.45 * de
+
+            # 2) North-South drift correction by matching prominent E-W wall planes
+            # Find histogram peaks in N for points away from outer side walls (|E| < 9.8)
+            inner = W[np.abs(W[:, 1]) < 9.8]
+            if len(inner) >= 60:
+                bins = np.arange(self.n_min, self.n_max, 0.25)
+                hist, edges = np.histogram(inner[:, 0], bins=bins)
+                peak_bins = np.where(hist >= 45)[0]
+                detected_ns: List[float] = []
+                for b in peak_bins:
+                    n_c = 0.5 * (edges[b] + edges[b + 1])
+                    if not detected_ns or abs(n_c - detected_ns[-1]) > 0.7:
+                        band = inner[np.abs(inner[:, 0] - n_c) < 0.4]
+                        if len(band) >= 45 and (np.percentile(band[:, 1], 90) - np.percentile(band[:, 1], 10)) >= 2.0:
+                            detected_ns.append(float(np.median(band[:, 0])))
+
+                n_corrs = []
+                for dn in detected_ns:
+                    # Match against closest known E-W wall within 1.1m, otherwise register as newly discovered E-W wall
+                    dists = [abs(dn - kw) for kw in self.known_ew_walls]
+                    if dists and min(dists) < 1.1:
+                        kw = self.known_ew_walls[int(np.argmin(dists))]
+                        n_corrs.append(dn - kw)
+                    elif all(abs(dn - kw) > 2.2 for kw in self.known_ew_walls):
+                        # Snap only well-observed walls within 16m range
+                        if abs(dn - pos[0]) < 16.0:
+                            self.known_ew_walls.append(dn)
+                if n_corrs:
+                    dn_err = float(np.median(n_corrs))
+                    self.bias_n += 0.35 * dn_err
+                    W[:, 0] -= 0.35 * dn_err
+
+        pos = self.corrected_pose(tel)
+
+        # Update 2D occupancy hit counts and raycast free space (subsampled for speed)
+        in_idx, ie_idx, ok = self._to_idx(W[:, 0], W[:, 1])
+        np.add.at(self.hit_counts, (in_idx[ok], ie_idx[ok]), 1)
+
+        sub = W[::8]
+        for wn, we, _ in sub:
+            dist = math.hypot(wn - pos[0], we - pos[1])
+            if dist < 1.0:
+                continue
+            steps = int(min(dist, 28.0) / self.res)
+            if steps <= 2:
+                continue
+            ts = np.linspace(0.15, max(0.2, 1.0 - 0.6 / dist), steps)
+            rn = pos[0] + ts * (wn - pos[0])
+            re = pos[1] + ts * (we - pos[1])
+            ri, rj, rok = self._to_idx(rn, re)
+            np.add.at(self.free_counts, (ri[rok], rj[rok]), 1)
+
+        return pos, W
+
+    def find_next_barrier_front(self, current_n: float, search_max_dn: float = 18.0) -> Optional[float]:
+        """Find the South face N of the next central barrier wall ahead of current_n."""
+        i0 = max(0, int(math.ceil((current_n + 1.2 - self.n_min) / self.res)))
+        i1 = min(self.gn, int(math.ceil((current_n + search_max_dn - self.n_min) / self.res)))
+        j0 = int(round((-4.0 - self.e_min) / self.res))
+        j1 = int(round((4.0 - self.e_min) / self.res)) + 1
+        if i0 >= i1:
+            return None
+        row_hits = self.hit_counts[i0:i1, j0:j1].sum(axis=1)
+        occupied_rows = np.where(row_hits >= 10)[0]
+        if len(occupied_rows) == 0:
+            return None
+        first_i = i0 + int(occupied_rows[0])
+        return self.n_min + first_i * self.res
+
+    def find_corridor_center_n(
+        self,
+        approx_n: float,
+        e_probe: float,
+        default_width: float = 5.0,
+    ) -> Tuple[float, float, float]:
+        """Measure South wall and North wall N bounding a transverse corridor around approx_n."""
+        j_min = max(0, int(round((min(e_probe, 0.0) - 2.0 - self.e_min) / self.res)))
+        j_max = min(self.ge, int(round((max(e_probe, 0.0) + 2.0 - self.e_min) / self.res)) + 1)
+        i_center = int(round((approx_n - self.n_min) / self.res))
+
+        south_n = approx_n - default_width * 0.5
+        for i in range(i_center, max(0, i_center - int(10.0 / self.res)), -1):
+            if self.hit_counts[i, j_min:j_max].sum() >= 10:
+                south_n = self.n_min + i * self.res
+                break
+
+        north_n = approx_n + default_width * 0.5
+        for i in range(i_center, min(self.gn - 1, i_center + int(12.0 / self.res))):
+            if self.hit_counts[i, j_min:j_max].sum() >= 10:
+                north_n = self.n_min + i * self.res
+                break
+
+        center_n = 0.5 * (south_n + north_n)
+        return center_n, south_n, north_n
+
+    def classify_barrier_openings(
+        self,
+        barrier_index: int,
+        barrier_front_n: float,
+    ) -> OpeningAssessment:
+        """Compare Left (West, E in [-10.0, -5.8]) vs Right (East, E in [+5.8, +10.0]) openings.
+
+        A blind pocket has a sealed back wall within N in [barrier_front_n + 2.0, barrier_front_n + 8.0]
+        and limited free-space penetration, whereas the true opening penetrates into the next transverse
+        corridor with zero sealing back wall in that pocket depth band.
+        """
+        i_pocket_start = max(0, int(round((barrier_front_n + 1.5 - self.n_min) / self.res)))
+        i_pocket_end = min(self.gn, int(round((barrier_front_n + 7.5 - self.n_min) / self.res)) + 1)
+        i_far_end = min(self.gn, int(round((barrier_front_n + 15.0 - self.n_min) / self.res)) + 1)
+
+        def _eval_side(e_lo: float, e_hi: float) -> Tuple[float, Optional[float], int]:
+            j0 = max(0, int(round((e_lo - self.e_min) / self.res)))
+            j1 = min(self.ge, int(round((e_hi - self.e_min) / self.res)) + 1)
+
+            pocket_slice = self.hit_counts[i_pocket_start:i_pocket_end, j0:j1]
+            row_hits = pocket_slice.sum(axis=1)
+            wall_rows = np.where(row_hits >= 8)[0]
+            backwall_hits = int(pocket_slice.sum())
+            backwall_n = (
+                self.n_min + (i_pocket_start + int(wall_rows[0])) * self.res
+                if len(wall_rows) > 0
+                else None
+            )
+
+            # Max N with observed free space BEFORE any detected backwall
+            limit_i = (
+                i_pocket_start + int(wall_rows[0])
+                if len(wall_rows) > 0
+                else i_far_end
+            )
+            free_slice = self.free_counts[i_pocket_start:limit_i, j0:j1]
+            free_rows = np.where(free_slice.sum(axis=1) >= 2)[0]
+            max_free_n = (
+                self.n_min + (i_pocket_start + int(free_rows[-1])) * self.res
+                if len(free_rows) > 0
+                else barrier_front_n
+            )
+            return max_free_n, backwall_n, backwall_hits
+
+        left_pen, left_bw, left_hits = _eval_side(-9.8, -6.0)
+        right_pen, right_bw, right_hits = _eval_side(6.0, 9.8)
+
+        # Score: higher penetration + absence of backwall wins
+        left_score = (left_pen - barrier_front_n) - (6.0 if left_bw is not None else 0.0) - 0.02 * left_hits
+        right_score = (right_pen - barrier_front_n) - (6.0 if right_bw is not None else 0.0) - 0.02 * right_hits
+
+        if right_score >= left_score:
+            chosen = "right"
+            center_e = 8.0
+            conf = float(min(1.0, max(0.0, (right_score - left_score) / 6.0)))
+        else:
+            chosen = "left"
+            center_e = -8.0
+            conf = float(min(1.0, max(0.0, (left_score - right_score) / 6.0)))
+
+        assessment = OpeningAssessment(
+            barrier_index=barrier_index,
+            barrier_front_n=barrier_front_n,
+            left_penetration_n=left_pen,
+            right_penetration_n=right_pen,
+            left_backwall_n=left_bw,
+            right_backwall_n=right_bw,
+            left_backwall_hits=left_hits,
+            right_backwall_hits=right_hits,
+            chosen_side=chosen,
+            opening_center_e=center_e,
+            confidence=conf,
+        )
+        self.assessments[barrier_index] = assessment
+        return assessment
+
+    def measure_opening_center_e(self, barrier_front_n: float, side: str) -> float:
+        """Refine the exact E midpoint between the central barrier edge and outer corridor wall."""
+        i0 = max(0, int(round((barrier_front_n - 1.0 - self.n_min) / self.res)))
+        i1 = min(self.gn, int(round((barrier_front_n + 4.5 - self.n_min) / self.res)) + 1)
+        band = self.hit_counts[i0:i1, :].sum(axis=0)
+        es = self.e_min + np.arange(self.ge) * self.res
+        if side == "right":
+            inner_mask = (es > 1.0) & (es < 8.0) & (band >= 5)
+            outer_mask = (es > 9.0) & (es < 12.5) & (band >= 5)
+            inner_e = float(es[inner_mask].max()) if np.any(inner_mask) else 5.0
+            outer_e = float(es[outer_mask].min()) if np.any(outer_mask) else OUTER_EAST_E
+            return 0.5 * (inner_e + outer_e)
+        else:
+            inner_mask = (es < -1.0) & (es > -8.0) & (band >= 5)
+            outer_mask = (es < -9.0) & (es > -12.5) & (band >= 5)
+            inner_e = float(es[inner_mask].min()) if np.any(inner_mask) else -5.0
+            outer_e = float(es[outer_mask].max()) if np.any(outer_mask) else OUTER_WEST_E
+            return 0.5 * (inner_e + outer_e)
+
+    def ascii_map(self, drone_pos: Optional[Tuple[float, float]] = None) -> str:
+        lines = []
+        dn_i, de_j = (-999, -999)
+        if drone_pos is not None:
+            dn_i = int(round((drone_pos[0] - self.n_min) / self.res))
+            de_j = int(round((drone_pos[1] - self.e_min) / self.res))
+        # Print at 1.0m N steps and 1.0m E steps for readability
+        step = max(1, int(round(1.0 / self.res)))
+        for i in range(self.gn - 1, -1, -step):
+            n_val = self.n_min + i * self.res
+            if n_val < -1.0 or n_val > 58.0:
+                continue
+            chars = []
+            for j in range(0, self.ge, step):
+                if abs(i - dn_i) < step and abs(j - de_j) < step:
+                    chars.append("A")
+                    continue
+                h = self.hit_counts[max(0, i - 1) : min(self.gn, i + 2), max(0, j - 1) : min(self.ge, j + 2)].sum()
+                f = self.free_counts[max(0, i - 1) : min(self.gn, i + 2), max(0, j - 1) : min(self.ge, j + 2)].sum()
+                if h >= 8:
+                    chars.append("#")
+                elif f >= 2:
+                    chars.append(".")
+                else:
+                    chars.append(" ")
+            lines.append(f"N={n_val:4.0f} | " + "".join(chars))
+        return "\n".join(lines)

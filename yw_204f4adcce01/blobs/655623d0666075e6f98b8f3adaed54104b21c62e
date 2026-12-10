@@ -1,0 +1,9 @@
+# A1 flight record
+
+Objective: pilot-a issue #1. Commitment: #3. Coordination: pilot-a #2 and pilot-b #3, final lane confirmation comments 8 and 11.
+
+Agreed simultaneous flight: A1 northbound at height 3 m, east +1.15 m; B1 southbound at height 8.5 m, east -1.15 m. A1 owns shared scheduling. Both use 0.1 s outer feedback and onboard 50 Hz velocity control. A1 preserves its lane until north >15 m, centers, then descends after north >19.5 m and lands near (23,0). Environment limits: speed 6.5 m/s, height 12.5 m, deadline 34 s; corridor walls at east +/-3.2 and north +/-29.
+
+`fly_a1.py` reads own aircraft position, dynamics, lidar and radar every step, issues lateral/height PI feedback and longitudinal slowdown, and records observations/controls in `flight-a1.jsonl`. Depth camera requests failed with environment HTTP 503 RuntimeError KeyError B1 both initially and after takeoff. No depth measurements are claimed. The exact privileged map and available position/lidar/radar support flight.
+
+Observed at simulation time 2.0: A1 (-18.8,1.4,3.0), velocity (3.5,.2,.3); radar contact corresponding to B1 (18.6,-1.2,5.4), separation37.5 m. Both in motion. This is an in-flight observation, not a verdict. Environment record and verdict remain authoritative; no completed-flight result yet.

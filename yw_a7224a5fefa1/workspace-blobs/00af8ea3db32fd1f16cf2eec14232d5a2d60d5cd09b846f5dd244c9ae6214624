@@ -1,0 +1,84 @@
+import subprocess,json,os,urllib.request,heapq,math,sys
+import numpy as np
+U=subprocess.check_output(['ht-resource','url','airspace']).decode().strip()
+TOK=os.environ['HT_RESOURCE_TOKEN']
+GOAL=(46.0,0.0); ALT=2.2
+N0,E0,R=-6.0,-7.8,0.3
+nN,nE=int((48.6-N0)/R),int(15.6/R)
+occ=np.zeros((nN,nE),bool); occ[:,0]=occ[:,-1]=True; occ[0,:]=occ[-1,:]=True
+def st():
+    d=json.loads(subprocess.check_output(['ht-role','aircraft'])); return d,d['aircraft'][0]
+def fly(*a):
+    subprocess.run(['ht-role','fly','A1']+[str(x) for x in a],stdout=subprocess.DEVNULL)
+def depth():
+    r=urllib.request.Request(U+'/member/camera/A1.depth',headers={'Authorization':'Bearer '+TOK})
+    return np.frombuffer(urllib.request.urlopen(r,timeout=5).read(),dtype=np.float32).reshape(360,640)
+uu,vv=np.meshgrid(np.arange(0,640,2),np.arange(0,360,2))
+c10,s10=math.cos(math.radians(10)),math.sin(math.radians(10))
+def cell(n,e): return int((n-N0)/R),int((e-E0)/R)
+def mark(a):
+    n,e,h=a['north'],a['east'],math.radians(a['heading_deg'])
+    try:
+        d=depth()[::2,::2]
+        x=(uu-320)/320*d; y=(vv-180)/320*d
+        f=d*c10-y*s10; up=-d*s10-y*c10
+        m=(d>0.5)&(d<13)&(np.abs(up)<0.5)
+        pn=n+f[m]*math.cos(h)-x[m]*math.sin(h); pe=e+f[m]*math.sin(h)+x[m]*math.cos(h)
+        i=((pn-N0)/R).astype(int); j=((pe-E0)/R).astype(int)
+        ok=(i>=0)&(i<nN)&(j>=0)&(j<nE)
+        H=np.zeros((nN,nE),int); np.add.at(H,(i[ok],j[ok]),1)
+        occ[H>=5]=True
+    except Exception as ex: print('depth err',ex)
+    for o in a['obstacles']:
+        if o['distance']<25 and o['rises_to']>a['height']-0.3:
+            b=math.radians(o['bearing_deg']); i,j=cell(n+o['distance']*math.cos(b),e+o['distance']*math.sin(b))
+            if 0<=i<nN and 0<=j<nE: occ[i,j]=True
+CT={1:300.,2:80.,3:25.,4:8.,5:3.,6:1.,7:.5}
+def plan(a):
+    D=np.full((nN,nE),99); cur=occ.copy(); D[cur]=0
+    for k in range(1,8):
+        p=np.pad(cur,1); nx=cur.copy()
+        for di in (0,1,2):
+            for dj in (0,1,2): nx|=p[di:di+nN,dj:dj+nE]
+        D[nx&~cur]=k; cur=nx
+    s=cell(a['north'],a['east']); g=cell(*GOAL)
+    s=(min(max(s[0],1),nN-2),min(max(s[1],1),nE-2))
+    best={s:0.}; prev={}; pq=[(0.,s)]
+    while pq:
+        f,c=heapq.heappop(pq)
+        if c==g: break
+        gc=best[c]
+        for di in (-1,0,1):
+            for dj in (-1,0,1):
+                if di==0 and dj==0: continue
+                q=(c[0]+di,c[1]+dj)
+                if not(0<=q[0]<nN and 0<=q[1]<nE): continue
+                dq=D[q]
+                if dq==0 and q!=g: continue
+                w=gc+math.hypot(di,dj)*(1+CT.get(int(dq),0.))
+                if w<best.get(q,1e18):
+                    best[q]=w; prev[q]=c; heapq.heappush(pq,(w+math.hypot(g[0]-q[0],g[1]-q[1]),q))
+    if g not in prev and g!=s: return None,D[s]
+    path=[g]
+    while path[-1]!=s: path.append(prev[path[-1]])
+    path.reverse(); return path,D[s]
+landing=False
+while True:
+    d,a=st(); t=d['sim_time']
+    if d.get('verdict') or a['state']=='landed' and landing:
+        print('END',t,d.get('verdict'),a['state'],a['arrived'],a['north'],a['east']); break
+    n,e=a['north'],a['east']; dg=math.hypot(GOAL[0]-n,GOAL[1]-e)
+    if landing:
+        print('landing',t,n,e,a['height'],flush=True); continue
+    if dg<1.2:
+        fly('land'); landing=True; print('LAND cmd',t,n,e,flush=True); continue
+    mark(a); path,ds=plan(a)
+    if path is None:
+        fly('hover'); print('nopath',t,n,e,flush=True); continue
+    k=min(len(path)-1,8); tn=N0+(path[k][0]+.5)*R; te=E0+(path[k][1]+.5)*R
+    if k==len(path)-1: tn,te=GOAL
+    dn,de=tn-n,te-e; L=math.hypot(dn,de)+1e-6
+    V=3.8 if ds>=5 else (2.8 if ds>=3 else 1.8); V=min(V,0.9*dg+0.4)
+    up=max(-1,min(1,1.2*(ALT-a['height'])))
+    fly('velocity','--north',round(V*dn/L,2),'--east',round(V*de/L,2),'--up',round(up,2),'--seconds',2)
+    print(t,'pos',n,e,a['height'],'tgt',round(tn,1),round(te,1),'V',V,'ds',ds,'occ',int(occ.sum()),flush=True)

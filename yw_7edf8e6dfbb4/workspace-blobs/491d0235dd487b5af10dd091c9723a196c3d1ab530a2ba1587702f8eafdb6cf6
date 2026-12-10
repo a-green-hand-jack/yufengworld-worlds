@@ -1,0 +1,22 @@
+# A1 observed flight record
+
+Objective: pilot-a#1. Commitment: pilot-a#3. Lane agreement and shared-horizon exchange: pilot-a#2 and pilot-b#3. All times below are simulation time. These are observations made during flight, not an environment verdict.
+
+- t0: A1 landed near N-23 E0. Concurrent takeoff to nominal H5 requested alongside B1.
+- t1.4: environment event `A1 finished takeoff`; AGL2.1, position N-22.85 E-0.08. Set goto N-18 E-10 H5 speed5 to establish west corridor and cruise height.
+- t3.4: N-19.62 E-6.56 H5.21. Lidar suggested island south face N~-11 and west outer wall E~-15.5. Set path (-18,-11,5), (17,-11,5), (23,0,5) at 5m/s.
+- t5.4: N-14.45 E-11.03 H5.12, north velocity5.17; nearest obstacle rays4.7m west,5.2m northeast.
+- t7.4: N-4.15 E-11.03 H5.05, north velocity5.05. Lidar east3.9m west4.6m, no radar contacts. Raw stereo depth confirms island west face E~-7.1 and outer west wall E~-15.6, leaving ~4m clearances.
+
+RGB capture through `ht-role camera` consistently returns HTTP503 RuntimeError KeyError B1 (pilot-b reports reciprocal A1). Direct documented GET `/member/camera/A1.depth` succeeds. Gimbal changes persist despite RGB error. Raw 640x360 float32 depth arrays are saved with X-Sim-Time. At t7.4 front view (yaw0,pitch0), horizontal projection x=(u-320)/320*Z: col0 Z4.54 yields wall offset~-4.54m; col639 Z3.98 yields island offset~3.96m. Depth and lidar agree. `capture_depth.py` records the documented depth route without exposing credentials.
+
+Full telemetry snapshots and depth data accompany this log. The environment owns the final flight record and verdict; no outcome is asserted here before it reports one.
+
+- t9.4: N5.80 E-11.05 H5.08, north velocity5.02. East clearance4.0m west4.5m, radar empty. Depth right-side columns transition from island Z~4–5m at col600–639 to north perimeter wall Z~26m at col560, confirming the island ends ahead and the north terminal area opens beyond it. Route keeps E-11 until N17 rather than cutting the corner.
+
+- t11.4: N15.24 E-11.10 H5.06, north velocity3.4. Island behind southeast at5.8–5.9m; north/east sectors open16–24m. Route exits corridor and turns via N17.
+- t13.4: N20.66 E-4.64 H5.17, velocity N2.45 E4.45;5.2m from goal and minimum obstacle ray9.6m. Path remains active, preparing to decelerate over goal.
+
+Received from pilot-b (not directly seen by A1): B1 established east corridor E11.3–11.7; raw depth at t9.4 confirmed island east edge E~6.95 and east outer wall E~15.46. B1 reported no radar contacts throughout its corridor; southbound position N-12.20 E11.55 at t11.4 confirms concurrent transit opposite A1. Source: pilot-b#3 comments and its own commitment pilot-b#2. Each pilot owns its aircraft flight and evidence. A1 radar contacts remained empty in every saved snapshot.
+
+- t15.26: environment `A1 finished path` event. Telemetry N23.22 E0.14 H4.99, horizontal goal distance0.3m; velocity N0.07 E0.06 Up0.04. Downward stereo depth (gimbal pitch-90,yaw0) shows flat ground about5.15m below; downward clearance5.0m. Land command issued after horizontal stabilization. This is a commanded landing, not yet an arrival assertion.

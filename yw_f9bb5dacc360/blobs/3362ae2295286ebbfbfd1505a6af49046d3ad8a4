@@ -1,0 +1,20 @@
+#!/usr/bin/env python3
+"""Two lockstep landing stages allow the review/recap before final touchdown."""
+import argparse,json,subprocess
+from controller import cli,state,save,ROOT
+p=argparse.ArgumentParser();p.add_argument('stage',choices=['approach','touchdown']);args=p.parse_args()
+s=state();a=s['aircraft'][0]
+if a['distance_to_goal']>1.0:raise RuntimeError('Not centered over landing zone')
+if args.stage=='approach':
+    result=cli('fly','A1','land');save({'type':'landing_command','result':result})
+while s['phase']=='flying' and not s['aircraft'][0]['arrived']:
+    if args.stage=='approach' and s['aircraft'][0]['height']<=.65:break
+    result=cli('step','--seconds',.1 if args.stage=='touchdown' else .2)
+    # Persist the environment answer immediately, including any final verdict.
+    save({'type':'landing_step_result','result':result})
+    (ROOT/'landing_step_response.json').write_text(json.dumps(result,ensure_ascii=False,indent=2))
+    s=state()
+    (ROOT/'landing_state.json').write_text(json.dumps(s,ensure_ascii=False,indent=2))
+    subprocess.run(['python3',str(ROOT/'analyze.py')],stdout=subprocess.DEVNULL,check=True)
+    if s['sim_time']>67.5:raise RuntimeError('Landing has exhausted time reserve')
+print(json.dumps(s,ensure_ascii=False),flush=True)

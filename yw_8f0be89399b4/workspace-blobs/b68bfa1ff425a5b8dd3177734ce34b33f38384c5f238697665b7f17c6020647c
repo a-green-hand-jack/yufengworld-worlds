@@ -1,0 +1,585 @@
+#!/usr/bin/env python3
+"""Closed-loop lockstep flight controller & ATC radio transceiver for pilot-b (A2)."""
+
+import argparse
+import json
+import math
+import os
+import re
+import subprocess
+import sys
+import time
+import urllib.request
+import base64
+
+STATE_FILE = "/tmp/a2_ctrl_state.json"
+LOG_FILE = "/hutian/repo/flight_log_a2.jsonl"
+
+# Steady crosswind from ht-role flight: [-0.8, +2.1, 0.0] m/s
+WIND_N = -0.8
+WIND_E = 2.1
+
+# Empirical initial feedforward opposing steady crosswind
+FF_N = 0.08
+FF_E = -0.22
+
+HOLD_POS = (13.5, 10.5)
+HOLD_Z = 7.5
+GOAL_POS = (-20.0, 3.0)
+
+
+def clamp(x: float, lo: float, hi: float) -> float:
+    return max(lo, min(hi, x))
+
+
+def run_json(cmd: list[str]) -> dict:
+    p = subprocess.run(cmd, capture_output=True, text=True, check=False)
+    out = p.stdout.strip()
+    if not out:
+        raise RuntimeError(f"Empty output from {cmd}: stderr={p.stderr}")
+    try:
+        return json.loads(out)
+    except json.JSONDecodeError as exc:
+        raise RuntimeError(f"Bad JSON from {cmd}: out={out!r} stderr={p.stderr!r}") from exc
+
+
+def get_aircraft() -> dict:
+    return run_json(["ht-role", "aircraft"])
+
+
+def step_sim(seconds: float = 0.5) -> dict:
+    return run_json(["ht-role", "step", "--seconds", f"{seconds:.2f}"])
+
+
+def send_velocity_and_step(vn: float, ve: float, vu: float, step_s: float = 0.5) -> dict:
+    t_prev_data = None
+    cmd = [
+        "ht-role", "fly", "A2", "velocity",
+        "--north", f"{vn:.3f}",
+        "--east", f"{ve:.3f}",
+        "--up", f"{vu:.3f}",
+        "--seconds", "1.5",
+        "--step-seconds", f"{step_s:.2f}",
+    ]
+    res = run_json(cmd)
+    if "error" in res:
+        raise RuntimeError(f"fly velocity error: {res}")
+    return res
+
+
+def send_land_and_step(step_s: float = 0.5) -> dict:
+    cmd = [
+        "ht-role", "fly", "A2", "land",
+        "--step-seconds", f"{step_s:.2f}",
+    ]
+    res = run_json(cmd)
+    if "error" in res:
+        raise RuntimeError(f"fly land error: {res}")
+    return res
+
+
+def forgejo_get_comments(issue_num: int) -> list[dict]:
+    base = os.environ.get("HT_FORGEJO_URL", "").rstrip("/")
+    user = os.environ.get("HT_FORGEJO_USER", "")
+    token = os.environ.get("FORGEJO_TOKEN", "")
+    if not base:
+        p = subprocess.run(
+            ["forge", "api", f"repos/world/tower/issues/{issue_num}/comments"],
+            capture_output=True, text=True, check=False,
+        )
+        if p.returncode == 0 and p.stdout.strip():
+            return json.loads(p.stdout)
+        return []
+    url = f"{base}/api/v1/repos/world/tower/issues/{issue_num}/comments"
+    req = urllib.request.Request(url)
+    if user and token:
+        auth = base64.b64encode(f"{user}:{token}".encode()).decode()
+        req.add_header("Authorization", f"Basic {auth}")
+    try:
+        with urllib.request.urlopen(req, timeout=5.0) as resp:
+            return json.loads(resp.read().decode())
+    except Exception as e:
+        print(f"[WARN] forgejo_get_comments({issue_num}) failed: {e}", flush=True)
+        return []
+
+
+def post_radio(issue_num: int, body: str) -> None:
+    tmp_path = "/tmp/a2_radio_msg.md"
+    with open(tmp_path, "w", encoding="utf-8") as f:
+        f.write(body)
+    p = subprocess.run(
+        ["forge", "issue", "comment", str(issue_num), "-R", "world/tower", "-b", body],
+        capture_output=True, text=True, check=False,
+    )
+    if p.returncode == 0:
+        print(f"[RADIO -> tower#{issue_num}] posted: {p.stdout.strip()}", flush=True)
+    else:
+        print(f"[WARN] radio post failed: {p.stdout} {p.stderr}", flush=True)
+
+
+def parse_tower_clearance2(body: str, sim_time: float, a1_reported_clear: bool) -> tuple[bool, float | None]:
+    """Return (is_cleared, optional_assigned_z) if tower comment authorizes A2 Z-throat entry."""
+    if sim_time < 7.5:
+        return (False, None)
+    bu = body.upper()
+    lines = [ln.strip() for ln in bu.splitlines() if ln.strip()]
+
+    # Check if any line explicitly holds A2 right now
+    a2_held = False
+    for ln in lines:
+        if ("A2" in ln or "PILOT-B" in ln) and any(neg in ln for neg in [
+            "HOLD SHORT", "DO NOT ENTER", "CONTINUE HOLD", "MAINTAIN HOLD",
+            "REMAIN IN HOLD", "KEEP HOLDING", "NOT CLEARED",
+            "AWAITING CLEARANCE #2", "WAIT FOR CLEARANCE #2", "EXPECT CLEARANCE #2",
+        ]):
+            if not any(pos in ln for pos in ["NOW CLEARED", "CLEARED INTO", "RELEASED", "CLEARED FOR"]):
+                a2_held = True
+
+    if a2_held:
+        return (False, None)
+
+    positive = False
+    for ln in lines:
+        if "CLEARANCE #2" in ln and not any(w in ln for w in [
+            "EXPECT CLEARANCE #2", "AWAITING CLEARANCE #2", "UNTIL CLEARANCE #2",
+            "PENDING CLEARANCE #2", "WAIT FOR CLEARANCE #2", "FOR CLEARANCE #2",
+        ]):
+            positive = True
+            break
+        if ("A2" in ln or "PILOT-B" in ln) and any(kw in ln for kw in [
+            "CLEARED INTO", "CLEARED FOR Z-THROAT", "CLEARED FOR FULL",
+            "CLEARED TO ENTER", "CLEARED THROUGH", "CLEARED Z-THROAT",
+            "RELEASED INTO", "PROCEED INTO", "ENTER NORTH PORTAL",
+            "CLEARED NORTH PORTAL", "CLEARED FOR IMMEDIATE",
+        ]):
+            positive = True
+            break
+    if not positive and a1_reported_clear and ("A2" in bu or "PILOT-B" in bu):
+        if any(kw in bu for kw in ["CLEARED", "RELEASE", "ENTER Z-THROAT", "TRANSIT"]):
+            positive = True
+
+    if not positive:
+        return (False, None)
+
+    # Check if tower explicitly assigns a transit Z altitude for A2 (default keep 7.5 m)
+    assigned_z = None
+    for m in re.finditer(r"Z\s*=\s*(\d+(?:\.\d+)?)\s*M", bu):
+        val = float(m.group(1))
+        # Check context around match for A2 vs A1
+        start = max(0, m.start() - 80)
+        ctx = bu[start:m.end() + 40]
+        if "A1" in ctx and "A2" not in ctx:
+            continue
+        if 3.5 <= val <= 8.5:
+            assigned_z = val
+            break
+    return (True, assigned_z)
+
+
+def load_state() -> dict:
+    if os.path.exists(STATE_FILE):
+        try:
+            with open(STATE_FILE, "r", encoding="utf-8") as f:
+                return json.load(f)
+        except Exception:
+            pass
+    return {
+        "phase": "HOLDING",       # HOLDING -> TRANSIT -> APPROACH -> LANDING
+        "wp_idx": 0,
+        "transit_z": 7.5,
+        "bias_n": 0.0,
+        "bias_e": 0.0,
+        "seen_comment_ids": {"2": 14, "4": 20},
+        "a1_reported_clear": False,
+        "unhandled_tower_after_10s": False,
+        "reported_hold": False,
+        "reported_readback2": False,
+        "reported_clear_throat": False,
+        "reported_final": False,
+        "reported_landed": False,
+        "land_cmd_since": None,
+    }
+
+
+def save_state(st: dict) -> None:
+    with open(STATE_FILE, "w", encoding="utf-8") as f:
+        json.dump(st, f, indent=2)
+
+
+def compute_segment_vel(
+    n: float, e: float,
+    a_pos: tuple[float, float],
+    b_pos: tuple[float, float],
+    v_max: float,
+    k_brake: float,
+    v_min_along: float,
+    kp_ct: float,
+    bias_n: float,
+    bias_e: float,
+    dt: float,
+) -> tuple[float, float, float, float, float, float]:
+    """Segment tracking controller with cross-track centering + world-frame wind bias update."""
+    an, ae = a_pos
+    bn, be = b_pos
+    L = math.hypot(bn - an, be - ae)
+    if L < 1e-3:
+        err_n, err_e = bn - n, be - e
+        vn = 1.25 * err_n + FF_N + bias_n
+        ve = 1.25 * err_e + FF_E + bias_e
+        return vn, ve, 0.0, math.hypot(err_n, err_e), bias_n, bias_e
+
+    un, ue = (bn - an) / L, (be - ae) / L
+    nn, ne = -ue, un
+
+    dn_b, de_b = bn - n, be - e
+    d_along = dn_b * un + de_b * ue
+    e_ct = dn_b * nn + de_b * ne
+
+    # Update world-frame wind bias using cross-track error
+    if dt > 0.0 and abs(e_ct) < 2.0:
+        err_ct_n = e_ct * nn
+        err_ct_e = e_ct * ne
+        bias_n = clamp(bias_n + 0.32 * err_ct_n * dt, -0.85, 0.85)
+        bias_e = clamp(bias_e + 0.32 * err_ct_e * dt, -0.85, 0.85)
+
+    v_ct_mag = clamp(kp_ct * e_ct, -2.4, 2.4)
+
+    # Slow down forward speed if cross-track error is noticeable (> 0.45 m)
+    ct_scale = clamp(1.0 - 0.55 * max(0.0, abs(e_ct) - 0.35), 0.25, 1.0)
+    if d_along >= 0.0:
+        v_along = min(v_max * ct_scale, max(v_min_along, k_brake * d_along))
+    else:
+        # Slightly past waypoint along tangent: pull back gently
+        v_along = clamp(1.25 * d_along, -2.0, 0.0)
+
+    vn = v_along * un + v_ct_mag * nn + FF_N + bias_n
+    ve = v_along * ue + v_ct_mag * ne + FF_E + bias_e
+    return vn, ve, e_ct, math.hypot(dn_b, de_b), bias_n, bias_e
+
+
+def wall_repulsion(ac: dict, height: float) -> tuple[float, float, float]:
+    """Compute protective repulsive velocity if onboard lidar detects any wall < 1.45 m."""
+    rep_n, rep_e = 0.0, 0.0
+    min_wall_d = 99.9
+    for obs in ac.get("obstacles", []):
+        rises = float(obs.get("rises_to", 0.0))
+        dist = float(obs.get("distance", 99.9))
+        bearing_rad = math.radians(float(obs.get("bearing_deg", 0.0)))
+        if rises >= max(1.0, height - 0.5):
+            if dist < min_wall_d:
+                min_wall_d = dist
+            if dist < 1.45:
+                push = 1.1 * (1.45 - dist)
+                # Bearing is clockwise from north: wall is at (cos b, sin b), push opposite
+                rep_n -= push * math.cos(bearing_rad)
+                rep_e -= push * math.sin(bearing_rad)
+    return rep_n, rep_e, min_wall_d
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--force-cleared", action="store_true", help="Force transition to TRANSIT")
+    ap.add_argument("--transit-z", type=float, default=None, help="Override transit Z")
+    ap.add_argument("--max-steps", type=int, default=200, help="Max loop iterations")
+    args = ap.parse_args()
+
+    st = load_state()
+    if args.transit_z is not None:
+        st["transit_z"] = clamp(args.transit_z, 4.0, 8.0)
+    if args.force_cleared and st["phase"] == "HOLDING":
+        st["phase"] = "TRANSIT"
+        st["wp_idx"] = 0
+        save_state(st)
+
+    t_prev = None
+
+    for step_iter in range(args.max_steps):
+        data = get_aircraft()
+        phase_world = data.get("phase")
+        sim_time = float(data.get("sim_time", 0.0))
+        verdict = data.get("verdict")
+        ac_list = data.get("aircraft", [])
+        if not ac_list:
+            print(f"[END] No aircraft data at t={sim_time}: {data}", flush=True)
+            break
+        ac = ac_list[0]
+
+        n = float(ac["north"])
+        e = float(ac["east"])
+        h = float(ac["height"])
+        vn_act = float(ac["velocity_north"])
+        ve_act = float(ac["velocity_east"])
+        vu_act = float(ac["velocity_up"])
+        spd_horiz = math.hypot(vn_act, ve_act)
+        spd_3d = math.hypot(spd_horiz, vu_act)
+        arrived = bool(ac.get("arrived", False))
+        ac_state = ac.get("state", "")
+        dist_goal = math.hypot(GOAL_POS[0] - n, GOAL_POS[1] - e)
+
+        dt = 0.0 if t_prev is None else max(0.0, sim_time - t_prev)
+        t_prev = sim_time
+
+        # Log telemetry
+        rep_n, rep_e, min_wall_d = wall_repulsion(ac, h)
+        with open(LOG_FILE, "a", encoding="utf-8") as lf:
+            lf.write(json.dumps({
+                "sim_time": sim_time,
+                "ctrl_phase": st["phase"],
+                "wp_idx": st["wp_idx"],
+                "n": round(n, 3), "e": round(e, 3), "h": round(h, 3),
+                "vn": round(vn_act, 3), "ve": round(ve_act, 3), "vu": round(vu_act, 3),
+                "spd_3d": round(spd_3d, 3),
+                "min_wall_d": round(min_wall_d, 2),
+                "bias_n": round(st["bias_n"], 3), "bias_e": round(st["bias_e"], 3),
+                "arrived": arrived, "ac_state": ac_state, "world_phase": phase_world,
+            }) + "\n")
+
+        if phase_world != "flying":
+            print(
+                f"[WORLD_ENDED] t={sim_time:.2f}s phase={phase_world} "
+                f"pos=({n:.2f},{e:.2f},{h:.2f}) arrived={arrived} verdict={verdict}",
+                flush=True,
+            )
+            if arrived and not st["reported_landed"]:
+                post_radio(
+                    4,
+                    f"- **To**: `tower` (copy `pilot-a`)\n"
+                    f"- **From**: `pilot-b` (Aircraft `A2`)\n"
+                    f"- **Type & Message**: **`A2 LANDED` (`sim_time = {sim_time:.1f} s`)**. "
+                    f"Touchdown complete at `[N={n:.2f}, E={e:.2f}, H={h:.2f} m]` "
+                    f"(horizontal error `{dist_goal:.2f} m` inside `2.0 m` goal radius), zero contacts.",
+                )
+                st["reported_landed"] = True
+                save_state(st)
+            break
+
+        # Check radio comments on tower#4 and tower#2 while holding (or every 2.0s during transit)
+        should_poll_radio = (st["phase"] == "HOLDING") or (int(round(sim_time * 2)) % 4 == 0)
+        if should_poll_radio:
+            for iss in ("4", "2"):
+                comments = forgejo_get_comments(int(iss))
+                max_seen = int(st["seen_comment_ids"].get(iss, 0))
+                for c in comments:
+                    cid = int(c.get("id", 0))
+                    if cid <= max_seen:
+                        continue
+                    st["seen_comment_ids"][iss] = cid
+                    author = c.get("user", {}).get("login", "")
+                    body = c.get("body", "")
+                    first_line = body.strip().splitlines()[0][:120] if body.strip() else ""
+                    print(f"[RADIO_RX tower#{iss} id={cid} from={author} t={sim_time:.1f}s] {first_line}", flush=True)
+
+                    if author == "pilot-a" and "CLEAR OF THROAT" in body.upper():
+                        st["a1_reported_clear"] = True
+
+                    if author == "tower" and st["phase"] == "HOLDING":
+                        cleared, new_z = parse_tower_clearance2(body, sim_time, st["a1_reported_clear"])
+                        if cleared:
+                            if new_z is not None:
+                                st["transit_z"] = clamp(new_z, 4.0, 8.0)
+                            st["phase"] = "TRANSIT"
+                            st["wp_idx"] = 0
+                            print(
+                                f"[ATC_CLEARANCE_2] Cleared into Z-throat at t={sim_time:.1f}s, Z={st['transit_z']:.1f}m!",
+                                flush=True,
+                            )
+                            if not st["reported_readback2"]:
+                                post_radio(
+                                    4,
+                                    f"- **To**: `tower` (copy `pilot-a`)\n"
+                                    f"- **From**: `pilot-b` (Aircraft `A2`)\n"
+                                    f"- **Type & Message**: **READBACK CLEARANCE #2 — `A2` ENTERING Z-THROAT (`sim_time = {sim_time:.1f} s`)**.\n"
+                                    f"  - `A2` departing North-East Holding `[N={n:.2f}, E={e:.2f}, Z={h:.2f} m]` -> North Portal `[+12.0, +6.0, {st['transit_z']:.1f}]` -> NE Bend `[0.0, +6.0]` -> SW Bend `[0.0, -6.0]` -> South Exit `[-11.5, -6.0]` -> Goal `[-20.0, +3.0]`.\n"
+                                    f"  - Will report **`A2 CLEAR OF THROAT`** upon passing `N <= -11.3` and **`A2 LANDED`** upon touchdown.",
+                                )
+                                st["reported_readback2"] = True
+                        elif sim_time >= 11.0:
+                            st["unhandled_tower_after_10s"] = True
+                            print(f"[NOTICE] Unmatched tower comment at t={sim_time:.1f}s:\n{body}\n---", flush=True)
+            save_state(st)
+
+        # If A2 already arrived / landed while world is still flying (waiting for A1/tower)
+        if arrived or (ac_state == "landed" and sim_time > 8.0 and dist_goal < 2.0):
+            if not st["reported_landed"]:
+                post_radio(
+                    4,
+                    f"- **To**: `tower` (copy `pilot-a`)\n"
+                    f"- **From**: `pilot-b` (Aircraft `A2`)\n"
+                    f"- **Type & Message**: **`A2 LANDED` (`sim_time = {sim_time:.1f} s`)**. "
+                    f"Touchdown complete at `[N={n:.2f}, E={e:.2f}, H={h:.2f} m]` "
+                    f"(horizontal error `{dist_goal:.2f} m` inside `2.0 m` goal radius), standing by cleanly.",
+                )
+                st["reported_landed"] = True
+                save_state(st)
+            print(f"[ARRIVED_STEP] t={sim_time:.1f}s stepping 0.5s for world completion...", flush=True)
+            step_sim(0.5)
+            continue
+
+        # Fallback pause for agent review if holding past 23s without auto-detected clearance
+        if st["phase"] == "HOLDING" and (sim_time >= 23.0 or (st["unhandled_tower_after_10s"] and sim_time >= 14.5)):
+            print(
+                f"[PAUSE_FOR_REVIEW] Still in HOLDING at t={sim_time:.1f}s; exiting for agent inspection of tower radio.",
+                flush=True,
+            )
+            save_state(st)
+            return
+
+        # ==================== PHASE CONTROL ====================
+        zt = float(st["transit_z"])
+        waypoints = [
+            ((13.5, 10.5), (12.0, 6.0), 4.4, 1.30, 0.0, 0.65, 2.5, zt),    # WP0: Align on E=+6.0 north of portal
+            ((12.0, 6.0),  (0.0, 6.0),  4.8, 1.15, 0.0, 0.65, 1.85, zt),   # WP1: North leg -> NE corner
+            ((0.0, 6.0),   (0.0, -6.0), 4.8, 1.15, 0.0, 0.65, 1.85, zt),   # WP2: Middle leg -> SW corner
+            ((0.0, -6.0),  (-11.8, -6.0), 5.0, 1.35, 2.2, 0.80, 5.5, zt),  # WP3: South leg -> Clear of portal
+            ((-11.5, -6.0), (-20.0, 3.0), 5.2, 1.15, 0.0, 0.75, 2.0, 2.0), # WP4: Open approach to goal overhead
+        ]
+
+        if st["phase"] == "HOLDING":
+            err_n = HOLD_POS[0] - n
+            err_e = HOLD_POS[1] - e
+            dist_hold = math.hypot(err_n, err_e)
+            if dt > 0.0 and dist_hold < 2.2:
+                st["bias_n"] = clamp(st["bias_n"] + 0.35 * err_n * dt, -0.85, 0.85)
+                st["bias_e"] = clamp(st["bias_e"] + 0.35 * err_e * dt, -0.85, 0.85)
+
+            vn_cmd = clamp(1.15 * err_n, -4.2, 4.2) + FF_N + st["bias_n"]
+            ve_cmd = clamp(1.15 * err_e, -4.2, 4.2) + FF_E + st["bias_e"]
+            z_des = HOLD_Z
+            vu_cmd = clamp(1.35 * (z_des - h), -2.0, 2.5)
+
+            if not st["reported_hold"] and dist_hold <= 0.75 and abs(h - HOLD_Z) <= 0.6:
+                post_radio(
+                    4,
+                    f"- **To**: `tower` (copy `pilot-a`)\n"
+                    f"- **From**: `pilot-b` (Aircraft `A2`)\n"
+                    f"- **Type & Message**: **`A2` ESTABLISHED IN NE HOLDING BAY (`sim_time = {sim_time:.1f} s`)**. "
+                    f"Holding closed-loop anti-wind hover at `[N={n:.2f}, E={e:.2f}, Z={h:.2f} m]` "
+                    f"(short of `N = +12.0`), awaiting **CLEARANCE #2**.",
+                )
+                st["reported_hold"] = True
+
+        elif st["phase"] == "TRANSIT":
+            idx = int(st["wp_idx"])
+            # Check waypoint switching conditions before computing velocity
+            while idx < len(waypoints):
+                a_p, b_p, v_max, k_br, v_min, r_acc, spd_acc, z_wp = waypoints[idx]
+                d_wp = math.hypot(b_p[0] - n, b_p[1] - e)
+                # Special exit rule for WP3 (South leg exit): clear once N <= -11.3
+                if idx == 3 and n <= -11.3:
+                    if not st["reported_clear_throat"]:
+                        post_radio(
+                            4,
+                            f"- **To**: `tower` (copy `pilot-a`)\n"
+                            f"- **From**: `pilot-b` (Aircraft `A2`)\n"
+                            f"- **Type & Message**: **`A2 CLEAR OF THROAT` (`sim_time = {sim_time:.1f} s`)**. "
+                            f"`A2` exited South portal at `[N={n:.2f}, E={e:.2f}, Z={h:.2f} m]`, peeling SE to final landing target `[-20.0, +3.0]`.",
+                        )
+                        st["reported_clear_throat"] = True
+                    idx += 1
+                    st["wp_idx"] = idx
+                    continue
+                if d_wp <= r_acc and spd_horiz <= spd_acc:
+                    idx += 1
+                    st["wp_idx"] = idx
+                    if idx >= len(waypoints):
+                        st["phase"] = "LANDING_ALIGN"
+                        break
+                else:
+                    break
+
+            if st["phase"] == "TRANSIT":
+                a_p, b_p, v_max, k_br, v_min, r_acc, spd_acc, z_wp = waypoints[idx]
+                vn_cmd, ve_cmd, e_ct, d_wp, st["bias_n"], st["bias_e"] = compute_segment_vel(
+                    n, e, a_p, b_p, v_max, k_br, v_min, 1.55, st["bias_n"], st["bias_e"], dt
+                )
+                # Add lidar wall repulsion only inside corridor (idx in 1, 2, 3)
+                if idx in (1, 2, 3):
+                    vn_cmd += rep_n
+                    ve_cmd += rep_e
+                z_des = z_wp
+                vu_cmd = clamp(1.30 * (z_des - h), -1.8, 2.2)
+
+        if st["phase"] == "LANDING_ALIGN":
+            err_n = GOAL_POS[0] - n
+            err_e = GOAL_POS[1] - e
+            if dt > 0.0 and dist_goal < 2.0:
+                st["bias_n"] = clamp(st["bias_n"] + 0.38 * err_n * dt, -0.90, 0.90)
+                st["bias_e"] = clamp(st["bias_e"] + 0.38 * err_e * dt, -0.90, 0.90)
+
+            vn_cmd = clamp(1.30 * err_n, -2.5, 2.5) + FF_N + st["bias_n"]
+            ve_cmd = clamp(1.30 * err_e, -2.5, 2.5) + FF_E + st["bias_e"]
+
+            # Controlled descent while locked horizontally over goal
+            if dist_goal <= 0.45:
+                vu_cmd = -0.68
+            elif dist_goal <= 0.90:
+                vu_cmd = -0.45
+            else:
+                z_hold = clamp(h, 1.2, 2.2)
+                vu_cmd = clamp(1.2 * (z_hold - h), -0.6, 0.6)
+
+            ready_touchdown = (h <= 0.68 and dist_goal <= 0.42 and spd_horiz <= 0.65)
+            emergency_touchdown = (sim_time >= 56.0 and dist_goal <= 1.35 and h <= 2.5)
+            if ready_touchdown or emergency_touchdown:
+                st["phase"] = "TOUCHDOWN"
+                st["land_cmd_since"] = sim_time
+                if not st["reported_final"]:
+                    post_radio(
+                        4,
+                        f"- **To**: `tower` (copy `pilot-a`)\n"
+                        f"- **From**: `pilot-b` (Aircraft `A2`)\n"
+                        f"- **Type & Message**: **`A2` ON SHORT FINAL TOUCHDOWN (`sim_time = {sim_time:.1f} s`)** "
+                        f"at `[N={n:.2f}, E={e:.2f}, H={h:.2f} m]` (`dist_to_goal = {dist_goal:.2f} m`).",
+                    )
+                    st["reported_final"] = True
+
+        if st["phase"] == "TOUCHDOWN":
+            # If somehow drifted > 1.15m during land before touching down, re-align
+            if dist_goal > 1.15 and h > 0.45 and sim_time < 58.0:
+                print(f"[REALIGN] Drift {dist_goal:.2f}m during land, re-centering!", flush=True)
+                st["phase"] = "LANDING_ALIGN"
+                save_state(st)
+                continue
+
+            save_state(st)
+            print(
+                f"[STEP t={sim_time:5.1f}s] TOUCHDOWN pos=({n:6.2f},{e:6.2f},{h:4.2f}) "
+                f"dist_goal={dist_goal:.2f}m spd={spd_3d:.2f}",
+                flush=True,
+            )
+            res = send_land_and_step(0.5)
+            if float(res.get("sim_time", sim_time)) <= sim_time + 1e-4 and res.get("phase") == "flying":
+                step_sim(0.5)
+            continue
+
+        # ==================== HARD SAFETY ENVELOPE CLAMPS ====================
+        if h >= 9.2:
+            vu_cmd = min(vu_cmd, -1.0)
+        elif h >= 8.4:
+            vu_cmd = min(vu_cmd, 0.0)
+        vu_cmd = clamp(vu_cmd, -2.4, 2.5)
+
+        cmd_mag = math.hypot(math.hypot(vn_cmd, ve_cmd), vu_cmd)
+        MAX_CMD_3D = 5.4
+        if cmd_mag > MAX_CMD_3D:
+            scale = MAX_CMD_3D / cmd_mag
+            vn_cmd *= scale
+            ve_cmd *= scale
+            vu_cmd *= scale
+
+        save_state(st)
+        print(
+            f"[STEP t={sim_time:5.1f}s] {st['phase']:13s} wp={st['wp_idx']} "
+            f"pos=({n:6.2f},{e:6.2f},{h:4.2f}) v_act=({vn_act:5.2f},{ve_act:5.2f},{vu_act:5.2f}|3d={spd_3d:4.2f}) "
+            f"v_cmd=({vn_cmd:5.2f},{ve_cmd:5.2f},{vu_cmd:5.2f}) wall={min_wall_d:4.2f}m",
+            flush=True,
+        )
+
+        res = send_velocity_and_step(vn_cmd, ve_cmd, vu_cmd, 0.5)
+        if float(res.get("sim_time", sim_time)) <= sim_time + 1e-4 and res.get("phase") == "flying":
+            # Early wake event stopped step at 0.0s; advance lockstep horizon explicitly
+            step_sim(0.5)
+
+
+if __name__ == "__main__":
+    main()

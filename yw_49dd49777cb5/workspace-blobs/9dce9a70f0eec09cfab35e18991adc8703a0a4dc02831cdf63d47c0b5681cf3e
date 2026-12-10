@@ -1,0 +1,139 @@
+"""Gate perception from the stereo depth map: nearest barrier plane ahead and the opening in it."""
+import numpy as np
+
+FX = 320.0; CX = 320.0; CY = 180.0
+_u, _v = np.meshgrid(np.arange(640), np.arange(360))
+XR = (_u - CX) / FX          # right per unit Z
+YU = -(_v - CY) / FX         # up per unit Z
+
+def floor_fit(d):
+    """Camera pitch (deg, + up) and height above the floor from the bottom rows, or None."""
+    m = (_v >= 290) & (d > 0.2) & (d < 15)
+    if m.sum() < 3000:
+        return None
+    Z = d[m]; U = YU[m] * Z; R = XR[m] * Z
+    A = np.stack([Z, U, R], 1)
+    for _ in range(3):
+        sol, *_r = np.linalg.lstsq(A, -np.ones(len(A)), rcond=None)
+        res = A @ sol + 1
+        keep = np.abs(res) < max(2 * np.median(np.abs(res)), 0.02)
+        if keep.sum() < 2000:
+            return None
+        A = A[keep]
+    a, b, c = sol
+    h = 1 / np.linalg.norm(sol)
+    res = (A @ sol + 1) * h
+    if np.sqrt(np.mean(res ** 2)) > 0.15:
+        return None
+    return float(np.degrees(np.arcsin(a * h))), float(h), float(np.degrees(np.arctan2(-c, b)))
+
+def points(d, pitch_deg, heading_deg, roll_deg=0.0):
+    """Per pixel offsets from the camera: north, east, up (metres); valid mask."""
+    th = np.radians(pitch_deg); ps = np.radians(heading_deg)
+    ph = np.radians(roll_deg)
+    Z = d; U0 = YU * Z; R0 = XR * Z
+    R = R0 * np.cos(ph) + U0 * np.sin(ph); U = -R0 * np.sin(ph) + U0 * np.cos(ph)
+    fwd = Z * np.cos(th) - U * np.sin(th) + 0.25
+    up = Z * np.sin(th) + U * np.cos(th)
+    n = fwd * np.cos(ps) - R * np.sin(ps)
+    e = fwd * np.sin(ps) + R * np.cos(ps)
+    return n, e, up, d > 0.2
+
+def find_gate(d, pitch_deg, heading_deg, cam_h, n_min=1.0, n_max=40.0):
+    """Nearest barrier with north offset in [n_min, n_max] and its opening.
+    Returns dict(wall, e_lo, e_hi, e_c, h_lo, h_hi, h_c, npix, touch) with offsets from the aircraft
+    in north/east and heights above the floor, or None."""
+    n, e, up, ok = points(d, pitch_deg, heading_deg)
+    h = up + cam_h
+    m = ok & (h > 0.4) & (n > n_min) & (n < n_max)
+    if m.sum() < 500:
+        return None
+    # weight by n^2: a fronto-parallel wall covers pixels ~ 1/n^2
+    bins = np.arange(n_min, n_max + 0.25, 0.25)
+    hist, _ = np.histogram(n[m], bins=bins, weights=(n[m] ** 2))
+    sm = hist + np.roll(hist, 1) + np.roll(hist, -1)
+    thr = 0.35 * sm.max()
+    i = int(np.argmax(sm >= thr))
+    j = i + int(np.argmax(sm[i:i + 6]))
+    sel = m & (np.abs(n - (bins[j] + 0.125)) < 0.6)
+    if sel.sum() < 300:
+        return None
+    wall = float(np.median(n[sel]))
+    # rays that go beyond the wall: where do they cross its plane
+    thru = ok & (n > wall + 1.2)
+    if thru.sum() < 40:
+        return dict(wall=wall, npix=int(thru.sum()))
+    s = (wall - 0.25 * np.cos(np.radians(heading_deg))) / np.maximum(n[thru] - 0.25 * np.cos(np.radians(heading_deg)), 1e-3)
+    ec = e[thru] * s
+    hc = up[thru] * s + cam_h
+    good = (hc > 0.15) & (hc < 9.8)
+    ec, hc = ec[good], hc[good]
+    if len(ec) < 40:
+        return dict(wall=wall, npix=int(len(ec)))
+    e_lo, e_hi = np.percentile(ec, [3, 97]); h_lo, h_hi = np.percentile(hc, [3, 97])
+    vv, uu = _v[thru][good], _u[thru][good]
+    touch = dict(top=bool(vv.min() <= 2), bottom=bool(vv.max() >= 357), left=bool(uu.min() <= 2), right=bool(uu.max() >= 637))
+    return dict(wall=wall, e_lo=float(e_lo), e_hi=float(e_hi), e_c=float((e_lo + e_hi) / 2), h_lo=float(h_lo),
+                h_hi=float(h_hi), h_c=float((h_lo + h_hi) / 2), npix=int(len(ec)), touch=touch)
+
+
+def find_gate2(d, pitch_deg, heading_deg, cam_h, roll_deg=0.0, n_min=2.0, n_max=40.0):
+    """Nearest barrier ahead and the framed gate in its slot (between the lower and upper frame bars).
+    Offsets are from the aircraft: wall (north, barrier face), e_c (east), u_c (up); h_* above the floor."""
+    n, e, up, ok = points(d, pitch_deg, heading_deg, roll_deg)
+    h = up + cam_h
+    m = ok & (h > 0.4) & (n > n_min) & (n < n_max)
+    if m.sum() < 500:
+        return None
+    bins = np.arange(n_min, n_max + 0.25, 0.25)
+    hist, _ = np.histogram(n[m], bins=bins, weights=(n[m] ** 2))
+    sm = hist + np.roll(hist, 1) + np.roll(hist, -1)
+    i = int(np.argmax(sm >= 0.35 * sm.max()))
+    j = i + int(np.argmax(sm[i:i + 6]))
+    sel = m & (np.abs(n - (bins[j] + 0.125)) < 0.6)
+    if sel.sum() < 300:
+        return None
+    wall = float(np.median(n[sel]))
+    out = dict(wall=wall, ok=False)
+    ng = wall + 0.7
+    s = ng / np.maximum(n, 1e-3)
+    ec = e * s; hc = up * s + cam_h
+    thru = ok & (n > wall + 2.5) & (hc > 0.1) & (hc < 9.9)
+    blk = ok & (n > wall - 0.6) & (n < wall + 1.8)
+    out['npix'] = int(thru.sum())
+    if thru.sum() < 60:
+        return out
+    s_lo, s_hi = np.percentile(ec[thru], [3, 97])
+    out.update(slot_lo=float(s_lo), slot_hi=float(s_hi))
+    if s_hi - s_lo < 1.0:
+        return out
+    col = (ec > s_lo + 0.3) & (ec < s_hi - 0.3)
+    hb = np.arange(0, 10.01, 0.1)
+    T, _ = np.histogram(hc[thru & col], bins=hb)
+    B, _ = np.histogram(hc[blk & col], bins=hb)
+    tot = T + B
+    state = np.where(tot < 6, 0, np.where(T > 0.7 * tot, 1, np.where(T < 0.3 * tot, -1, 0)))  # 1 through, -1 bar
+    out['rows'] = ''.join('.' if x == 0 else ('o' if x == 1 else '#') for x in state)
+    best = None; k = 0; N = len(state)
+    while k < N:
+        if state[k] == 1:
+            a = k
+            while k < N and state[k] == 1:
+                k += 1
+            b = k  # run [a, b)
+            below = state[max(a - 3, 0):a]; above = state[b:b + 3]
+            if (-1 in below) and (-1 in above) and hb[a] > 0.5 and (b - a) >= 10:
+                if best is None or (b - a) > (best[1] - best[0]):
+                    best = (a, b)
+        else:
+            k += 1
+    if best is None:
+        return out
+    h_lo, h_hi = float(hb[best[0]]), float(hb[best[1]])
+    inr = thru & (hc > h_lo + 0.2) & (hc < h_hi - 0.2)
+    if inr.sum() < 40:
+        return out
+    e_lo, e_hi = np.percentile(ec[inr], [3, 97])
+    out.update(ok=True, h_lo=h_lo, h_hi=h_hi, e_lo=float(e_lo), e_hi=float(e_hi), e_c=float((e_lo + e_hi) / 2),
+               u_c=float((h_lo + h_hi) / 2 - cam_h), gate_n=float(ng))
+    return out

@@ -1,0 +1,238 @@
+import argparse
+import heapq
+import json
+import math
+import os
+import subprocess
+from pathlib import Path
+from urllib.request import Request, urlopen
+
+import numpy as np
+
+
+AIRCRAFT = 'A1'
+RESOLUTION = 0.5
+CRUISE_HEIGHT = 4.8
+HORIZON = 0.72
+SPEED = 3.6
+CLEARANCE = 2.75
+CHECKPOINT = Path('/tmp/a1-online-map.npz')
+
+
+def rpc(route, payload=None):
+    request = Request(
+        f'{BASE}/member/{route}',
+        data=None if payload is None else json.dumps(payload).encode(),
+        headers={'Authorization': f'Bearer {os.environ["HT_RESOURCE_TOKEN"]}',
+                 'Content-Type': 'application/json'},
+    )
+    with urlopen(request, timeout=30) as response:
+        raw = response.read()
+        if route.endswith('.depth'):
+            return np.frombuffer(raw, dtype='<f4').reshape(
+                int(response.headers['X-Depth-Height']), int(response.headers['X-Depth-Width']))
+    return json.loads(raw)
+
+
+def unit_limit(vector, limit):
+    return vector * (min(1.0, limit / max(1e-6, np.linalg.norm(vector))))
+
+
+class Map:
+    def __init__(self, brief):
+        frame = brief['your_aircraft'][AIRCRAFT]
+        start, goal = np.asarray([frame['start'], frame['goal']])
+        self.origin = np.minimum(start, goal) - [17, 26]
+        self.goal = tuple(self.index(goal))
+        shape = np.ceil((np.abs(goal - start) + [34, 52]) / RESOLUTION).astype(int) + 1
+        self.score = np.zeros(shape, dtype=np.float32)
+        self.camera = frame['sensors']['camera']
+        if CHECKPOINT.exists():
+            self.score[:] = np.load(CHECKPOINT)['score']
+
+    def index(self, point):
+        return np.rint((point - self.origin) / RESOLUTION).astype(int)
+
+    def point(self, cell):
+        return self.origin + RESOLUTION * np.asarray(cell)
+
+    def rays(self, center, directions, distances, obstacles, uncertainty, weight):
+        samples = np.arange(0.0, 32.01, 0.23)
+        rays = center + directions[:, None, :] * samples[None, :, None]
+        free_mask = samples[None, :] < (distances - uncertainty)[:, None]
+        free_cells = self.index(rays[free_mask])
+        end_cells = self.index(center + directions[obstacles] * distances[obstacles, None])
+        free_counts = self.counts(free_cells)
+        hit_counts = self.counts(end_cells)
+        self.score += np.where(free_counts > 0, -1.15 * weight, 0.0)
+        self.score += np.where(hit_counts > 0, weight * np.minimum(3.0, hit_counts) * 1.4, 0.0)
+        np.clip(self.score, -7.0, 10.0, out=self.score)
+
+    def counts(self, cells):
+        inside = np.all((cells >= 0) & (cells < self.score.shape), axis=1)
+        result = np.zeros_like(self.score)
+        np.add.at(result, tuple(cells[inside].T), 1.0)
+        return result
+
+    def scan(self, craft):
+        pos = np.asarray([craft['north'], craft['east'], craft['height']])
+        heading, pitch, roll = np.deg2rad([craft['heading_deg'], craft['pitch_deg'], craft['roll_deg']])
+        forward = np.array([np.cos(heading)*np.cos(pitch), np.sin(heading)*np.cos(pitch), np.sin(pitch)])
+        level_right = np.array([-np.sin(heading), np.cos(heading), 0.0])
+        base_up = np.cross(forward, level_right)
+        right = level_right*np.cos(roll) - base_up*np.sin(roll)
+        up = base_up*np.cos(roll) + level_right*np.sin(roll)
+        center = pos + np.asarray(self.camera['mount_xyz']) @ np.stack([forward, right, up])
+        lidar = np.asarray([(ray['bearing_deg'], ray['distance']) for ray in craft['obstacles']
+                            if ray['rises_to'] > pos[2] + 0.5]).reshape((-1, 2))
+        if len(lidar):
+            bearings = np.deg2rad(lidar[:, 0])
+            directions = np.column_stack([np.cos(bearings), np.sin(bearings)])
+            self.rays(pos[:2], directions, np.minimum(lidar[:, 1], 30), lidar[:, 1] < 30, 0.45, 2.0)
+        for yaw_degrees in (-70, 0, 70):
+            rpc('gimbal', {'aircraft': AIRCRAFT, 'pitch_deg': 0, 'yaw_deg': yaw_degrees})
+            depth = rpc(f'camera/{AIRCRAFT}.depth')
+            fx, _, cx = self.camera['intrinsic_cv'][0]
+            _, fy, cy = self.camera['intrinsic_cv'][1]
+            columns = np.arange(4, depth.shape[1] - 4, 4)
+            rows = np.arange(int(cy) - 14, int(cy) + 15, 2)
+            band = depth[np.ix_(rows, columns)]
+            valid = (band > 0).sum(axis=0) >= 11
+            band = np.where(band > 0, band, 1e3)
+            lower, median, upper = np.percentile(band[:, valid], [20, 50, 75], axis=0)
+            yaw = np.deg2rad(yaw_degrees)
+            optical_forward = np.cos(yaw)*forward + np.sin(yaw)*right
+            optical_right = -np.sin(yaw)*forward + np.cos(yaw)*right
+            rays = optical_forward + ((columns[valid] - cx) / fx)[:, None]*optical_right
+            rays -= ((np.median(rows)-cy) / fy)*up
+            reliable = (upper - lower < 0.25 + 0.012*median**2) & (median > 0.35)
+            reliable &= center[2] + median*rays[:, 2] > 0.85
+            projected = np.linalg.norm(rays[reliable, :2], axis=1)
+            distances = median[reliable] * projected
+            directions = rays[reliable, :2] / projected[:, None]
+            self.rays(center[:2], directions, np.minimum(distances, 28), distances < 28,
+                      0.3 + 0.0012*np.minimum(distances, 28)**2, 1.0)
+        self.score[tuple(self.index(pos[:2]))] = -7
+        np.savez_compressed(CHECKPOINT, score=self.score)
+
+    def distances(self):
+        occupied = self.score >= 1.5
+        padded = np.pad(occupied, 14, constant_values=True)
+        nearest = np.full(self.score.shape, 7.0)
+        rows, cols = occupied.shape
+        for north in range(-14, 15):
+            for east in range(-14, 15):
+                distance = RESOLUTION * math.hypot(north, east)
+                if distance <= 7.0:
+                    shifted = padded[14+north:14+north+rows, 14+east:14+east+cols]
+                    np.minimum(nearest, distance, out=nearest, where=shifted)
+        return nearest
+
+    def plan(self, pos):
+        start = tuple(self.index(pos))
+        distances = self.distances()
+        known = self.score < -0.65
+        passable = distances >= CLEARANCE
+        grid_cost = np.where(known, 1.0, 3.7) + 2.1 / np.maximum(0.7, distances - 1.7)
+        ns, es = distances.shape
+        queue = [(0.0, 0.0, start)]
+        parent = {start: None}
+        cost = {start: 0.0}
+        while queue:
+            _, current_cost, node = heapq.heappop(queue)
+            if current_cost != cost[node]:
+                continue
+            if node == self.goal:
+                path = []
+                while node is not None:
+                    path.append(node)
+                    node = parent[node]
+                return path[::-1], distances, known
+            for dn, de in ((-1, -1), (-1, 0), (-1, 1), (0, -1), (0, 1), (1, -1), (1, 0), (1, 1)):
+                north, east = node[0] + dn, node[1] + de
+                neighbor = (north, east)
+                if not (0 < north < ns-1 and 0 < east < es-1 and passable[neighbor]):
+                    continue
+                if dn and de and not (passable[north, node[1]] and passable[node[0], east]):
+                    continue
+                new_cost = current_cost + math.hypot(dn, de) * grid_cost[neighbor]
+                if new_cost < cost.get(neighbor, math.inf):
+                    cost[neighbor] = new_cost
+                    parent[neighbor] = node
+                    heuristic = math.hypot(north-self.goal[0], east-self.goal[1])
+                    heapq.heappush(queue, (new_cost + heuristic, new_cost, neighbor))
+        return [start], distances, known
+
+    def clear(self, start, end, distance, known, clearance=CLEARANCE):
+        count = max(2, math.ceil(np.linalg.norm(end-start) / 0.20) + 1)
+        cells = self.index(np.linspace(start, end, count))[1:]
+        if not np.all((cells >= 0) & (cells < self.score.shape)):
+            return False
+        cells = tuple(cells.T)
+        return np.all(known[cells] & (distance[cells] >= clearance))
+
+    def plot(self, path, distances, known):
+        print('East increases to the right; north increases up. + intended path, # hits, x buffer, ? unseen.', flush=True)
+        stripes = np.where(known, '.', '?')
+        stripes[distances < CLEARANCE] = 'x'
+        stripes[self.score >= 1.5] = '#'
+        for node in path:
+            stripes[node] = '+'
+        stripes[path[0]] = '@'
+        stripes[self.goal] = 'G'
+        for north in range(int(self.index([64, 0])[0]), int(self.index([-5, 0])[0])-1, -2):
+            print(f'{self.point((north, 0))[0]:4.0f} '+''.join(stripes[north, 19:-19]), flush=True)
+
+
+def run(args):
+    scene = Map(rpc('brief'))
+    for _ in range(args.cycles):
+        status = rpc('status')
+        craft = status['aircraft'][0]
+        if status['phase'] != 'flying' or craft['state'] != 'flying':
+            print(json.dumps(status), flush=True)
+            return
+        pos = np.array([craft['north'], craft['east']])
+        velocity = np.array([craft['velocity_north'], craft['velocity_east']])
+        scene.scan(craft)
+        path, distance, known = scene.plan(pos)
+        target = pos
+        for node in path[1:]:
+            point = scene.point(node)
+            if np.linalg.norm(point-pos) > 6.0 or not scene.clear(pos, point, distance, known):
+                break
+            target = point
+        goal = scene.point(scene.goal)
+        if np.linalg.norm(goal-pos) < 1.25 and scene.clear(pos, goal, distance, known, 2.4):
+            target = goal
+        desired = unit_limit(1.10*(target-pos), SPEED)
+        command = velocity + unit_limit(desired - velocity, 1.9*HORIZON)
+        if not scene.clear(pos, pos + velocity*0.28 + command*0.56, distance, known, 2.35):
+            command = np.zeros(2)
+        up = float(np.clip(1.3*(CRUISE_HEIGHT-craft['height']) - 0.22*craft['velocity_up'], -0.9, 0.9))
+        record = dict(time=status['sim_time'], north=pos[0], east=pos[1], height=craft['height'],
+                      speed=round(float(np.hypot(np.linalg.norm(velocity), craft['velocity_up'])), 2),
+                      sonar=craft['clearance_down_m'], lidar_min=min((x['distance'] for x in craft['obstacles']), default=None),
+                      map_clearance=round(float(distance[tuple(scene.index(pos))]), 2),
+                      target=np.round(target, 2).tolist(), command=np.round(command, 2).tolist())
+        print(json.dumps(record), flush=True)
+        if args.preview:
+            scene.plot(path, distance, known)
+            return
+        if np.linalg.norm(pos-goal) < 0.65 and np.linalg.norm(velocity) < 0.30:
+            print('Stable over landing point; ready for final descent.', flush=True)
+            return
+        outcome = rpc('command', dict(aircraft=AIRCRAFT, action='velocity', north=float(command[0]),
+                                      east=float(command[1]), up=up, seconds=HORIZON+0.16, step_seconds=HORIZON))
+        if not outcome.get('accepted') or outcome.get('events') or outcome.get('phase') != 'flying':
+            print(json.dumps(outcome), flush=True)
+            if not outcome.get('accepted') or outcome.get('phase') != 'flying':
+                return
+
+
+if __name__ == '__main__':
+    parser = argparse.ArgumentParser()
+    parser.add_argument('--cycles', type=int, default=1)
+    parser.add_argument('--preview', action='store_true')
+    BASE = subprocess.check_output(['ht-resource', 'url', 'airspace'], text=True).strip()
+    run(parser.parse_args())

@@ -1,0 +1,138 @@
+import json, math, os, subprocess, time, urllib.request
+from pathlib import Path
+import numpy as np
+
+BASE = subprocess.check_output(['ht-resource', 'url', 'airspace'], text=True).strip()
+OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+HEADERS = {'Authorization': 'Bearer ' + os.environ['HT_RESOURCE_TOKEN'], 'Content-Type': 'application/json'}
+
+def request(path, **body):
+    data = json.dumps(body).encode() if body else None
+    with OPENER.open(urllib.request.Request(BASE + '/member/' + path, data, HEADERS), timeout=1) as response:
+        return response.read(), response.headers
+
+def read(path, **body):
+    return json.loads(request(path, **body)[0])
+
+def fly(action, **body):
+    return read('command', aircraft='A1', action=action, **body)
+
+def walls(aircraft):
+    raw, headers = request('camera/A1.depth')
+    width, height = int(headers['X-Depth-Width']), int(headers['X-Depth-Height'])
+    depth = np.frombuffer(raw, '<f4').reshape(height, width)[44:172:4, 2::4]
+    columns = (np.arange(2, width, 4) - width/2) / 320
+    rows = (height/2 - np.arange(44, 172, 4)) / 320
+    pitch = math.radians(aircraft['pitch_deg'] + aircraft['camera_pitch_deg'])
+    yaw = math.radians(aircraft['heading_deg'] + aircraft['camera_yaw_deg'])
+    forward = depth * (math.cos(pitch) - rows[:, None] * math.sin(pitch))
+    right = depth * columns
+    north = forward * math.cos(yaw) - right * math.sin(yaw)
+    east = forward * math.sin(yaw) + right * math.cos(yaw)
+    valid = (depth > 0.5) & (depth < 49)
+    north, east = north[valid], east[valid]
+    if north.size < 100:
+        return None
+    stripe = (north > 1.6) & (abs(east) < 18)
+    counts, bins = np.histogram(north[stripe], bins=np.arange(1.5, 43, .5))
+    counts = np.convolve(counts, [1, 1, 1], 'same')
+    peaks = np.flatnonzero(counts > 320)
+    if not len(peaks):
+        return None
+    peak = peaks[0] + np.argmax(counts[peaks[0]:peaks[0]+4])
+    distance = bins[peak] + .25
+    wall = east[abs(north-distance) < .8]
+    left, right = np.percentile(wall, [4, 96])
+    sides = []
+    for sign in (-1, 1):
+        side = east[(north > 2) & (north < 25) & (east*sign > 2)] * sign
+        hist, edges = np.histogram(side, bins=np.arange(2, 22, .4))
+        sides.append((edges[hist.argmax()] + .2)*sign if hist.max() > 130 else None)
+    options = []
+    if sides[0] is not None and left - sides[0] > 2.3:
+        options.append((left-sides[0], (left+sides[0])/2))
+    if sides[1] is not None and sides[1] - right > 2.3:
+        options.append((sides[1]-right, (sides[1]+right)/2))
+    if not options:
+        return distance, None, 0
+    gap, target = max(options)
+    return distance, target, gap
+
+def main():
+    initial = read('status')
+    print('initial', initial['sim_time'], initial['phase'], flush=True)
+    if initial['phase'] != 'flying':
+        return
+    origin = initial['aircraft'][0]
+    bias_n, bias_e = origin['north'], origin['east']
+    fly('takeoff', height=2.4)
+    gate = None
+    landing = False
+    last_result = None
+    next_frame = 0
+    trim = np.zeros(2)
+    since = time.monotonic()
+    while True:
+        status = read('status')
+        craft = status['aircraft'][0]
+        stamp = status['sim_time']
+        if status['phase'] != 'flying' or craft['arrived']:
+            Path('flight-verdict.json').write_text(json.dumps(status, ensure_ascii=False, indent=2))
+            print('HUTIAN_WAKE:', json.dumps(status, ensure_ascii=False), flush=True)
+            return
+        north, east = craft['north']-bias_n, craft['east']-bias_e
+        vel = np.array([craft['velocity_north'], craft['velocity_east']])
+        if time.monotonic()-since < 1.6 or landing:
+            time.sleep(.09)
+            continue
+        if gate and north > gate[0] + 1.6:
+            print('passed visual plane', stamp, gate, north, east, flush=True)
+            gate = None
+        if stamp >= next_frame:
+            observation = walls(craft)
+            next_frame = stamp + .17
+            if observation:
+                distance, target, gap = observation
+                plane = north + distance + .25
+                if target is not None and plane < 47:
+                    candidate = np.array([plane, east+target])
+                    if gate is None:
+                        gate = candidate
+                        print('gap', stamp, gate, gap, flush=True)
+                    elif abs(plane-gate[0]) < 1.6 and distance > 4.5 and abs(candidate[1]-gate[1]) < 2:
+                        gate = .8*gate + .2*candidate
+            last_result = observation
+        if gate is None and north > 46.5 and abs(east) < .85 and np.linalg.norm(vel) < 1.0:
+            fly('land')
+            landing = True
+            print('landing', stamp, north, east, flush=True)
+            continue
+        if gate is not None:
+            remaining, offset = gate - [north, east]
+            east_speed = np.clip(1.4*offset-.18*vel[1], -3.4, 3.4)
+            brake = max(0., abs(offset) - .6) * 1.2
+            north_speed = np.clip((remaining-2.0-brake)*1.4, -.45, 4.1) if abs(offset) > .85 else 3.0
+        else:
+            north_speed = np.clip((48-north)*1.25, 0, 3.7)
+            east_speed = np.clip(-1.25*east, -2.8, 2.8)
+            if last_result and last_result[0] < min(7, 47-north):
+                north_speed = min(north_speed, max(0., (last_result[0]-3.4)*.85))
+        for obstacle in craft['obstacles']:
+            distance = obstacle['distance']
+            if obstacle['rises_to'] <= craft['height']+.25 or distance >= 1.65:
+                continue
+            bearing = math.radians(obstacle['bearing_deg'])
+            axis = np.array([math.cos(bearing), math.sin(bearing)])
+            desired = np.array([north_speed, east_speed])
+            parallel = desired @ axis
+            correction = max(0., parallel - 2*(distance-.95)) * axis
+            north_speed, east_speed = desired - correction
+        desired = np.array([north_speed, east_speed])
+        trim = np.clip(.98*trim + .07*(desired-vel), -.75, .75)
+        command = desired + trim
+        up = np.clip(1.6*(2.6-craft['agl_m']) - .25*craft['velocity_up'], -.8, 1.0)
+        fly('velocity', north=float(command[0]), east=float(command[1]), up=float(up), seconds=.42)
+        time.sleep(.055)
+
+if __name__ == '__main__':
+    main()

@@ -1,0 +1,96 @@
+#!/usr/bin/env python3
+"""Depth -> world points, occupancy grid, ASCII map for the blind labyrinth."""
+import json, subprocess, sys, os
+import numpy as np
+
+FX = 320.0; FY = 320.0; CX = 320.0; CY = 180.0
+W, H = 640, 360
+
+
+def state():
+    out = subprocess.check_output(["ht-role", "aircraft"], text=True)
+    return json.loads(out)["aircraft"][0]
+
+
+def depth_capture(path, pitch, yaw):
+    npy = path + ".npy"
+    subprocess.check_output([
+        "ht-role", "camera", "A1", "--pitch", str(pitch), "--yaw", str(yaw),
+        "--depth", npy], text=True)
+    return np.load(npy)
+
+
+def depth_to_world(d, pitch, yaw, st):
+    """Return Nx3 array (north, east, up) of finite points."""
+    us, vs = np.meshgrid(np.arange(W), np.arange(H))
+    a = (us - CX) / FX          # right
+    b = (vs - CY) / FY          # down
+    zc = d.astype(np.float64)
+    m = np.isfinite(zc) & (zc > 0.05)
+    # camera -> body (forward, right, up)
+    f = zc[m]
+    r = a[m] * zc[m]
+    u = -b[m] * zc[m]
+    p = np.radians(pitch); y = np.radians(yaw)
+    # gimbal pitch about body right axis: forward toward up
+    f2 = f * np.cos(p) + u * np.sin(p)
+    u2 = -f * np.sin(p) + u * np.cos(p)
+    r2 = r
+    # gimbal yaw about body up: forward toward right (clockwise)
+    f3 = f2 * np.cos(y) + r2 * np.sin(y)
+    r3 = -f2 * np.sin(y) + r2 * np.cos(y)
+    u3 = u2
+    h = np.radians(st["heading_deg"])
+    north = f3 * np.cos(h) - r3 * np.sin(h)
+    east = f3 * np.sin(h) + r3 * np.cos(h)
+    n0 = st["north"] + north
+    e0 = st["east"] + east
+    z0 = st["height"] + u3
+    return np.stack([n0, e0, z0], axis=1)
+
+
+def build_grid(points, res=0.5, zmin=0.6, zmax=7.0):
+    m = (points[:, 2] > zmin) & (points[:, 2] < zmax)
+    p = points[m]
+    return p
+
+
+def ascii_map(points, center, half_n=20, half_e=20, res=1.0, mark=None):
+    nmin = center[0] - half_n; emin = center[1] - half_e
+    nrows = int(2 * half_n / res); ncols = int(2 * half_e / res)
+    grid = np.zeros((nrows, ncols), dtype=int)
+    for p in points:
+        i = int((p[0] - nmin) / res)
+        j = int((p[1] - emin) / res)
+        if 0 <= i < nrows and 0 <= j < ncols:
+            grid[i, j] += 1
+    lines = []
+    hdr = "    " + "".join(str(int((emin + (j + .5) * res)) % 10) for j in range(ncols))
+    lines.append("north/east grid res=%.1f  cols: east %.0f..%.0f" % (res, emin, emin + ncols * res))
+    lines.append(hdr)
+    for i in range(nrows - 1, -1, -1):
+        n = nmin + (i + .5) * res
+        row = ""
+        for j in range(ncols):
+            e = emin + (j + .5) * res
+            c = "."
+            if grid[i, j] >= 8:
+                c = "#"
+            elif grid[i, j] >= 2:
+                c = "+"
+            if mark and abs(n - mark[0]) < res / 2 and abs(e - mark[1]) < res / 2:
+                c = "A"
+            row += c
+        lines.append("%4.0f %s" % (n, row))
+    return "\n".join(lines)
+
+
+if __name__ == "__main__":
+    pitch = float(sys.argv[1]); yaw = float(sys.argv[2])
+    st = state()
+    print("state", json.dumps({k: st[k] for k in ("north", "east", "height", "heading_deg", "roll_deg", "pitch_deg")}))
+    d = depth_capture("/tmp/opencode/scan/last.jpg", pitch, yaw)
+    pts = depth_to_world(d, pitch, yaw, st)
+    print("points", pts.shape)
+    print(ascii_map(pts, (st["north"], st["east"]), mark=(st["north"], st["east"])))
+    np.save("/tmp/opencode/scan/last_pts.npy", pts)

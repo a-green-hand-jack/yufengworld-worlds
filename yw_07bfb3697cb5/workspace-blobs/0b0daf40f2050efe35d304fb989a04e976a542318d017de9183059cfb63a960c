@@ -1,0 +1,20 @@
+#!/usr/bin/env python3
+"""Issue the deliberate landing, retain environment result, and summarize evidence."""
+import json,math,pathlib,subprocess
+from controller import cli
+P=pathlib.Path('records')
+f=(P/'landing.jsonl').open('a',buffering=1)
+def save(tag,s):
+    f.write(json.dumps({'tag':tag,'data':s})+'\n');print(tag,json.dumps(s),flush=True)
+s=cli('fly','A1','land','--step-seconds',.2);save('land',s)
+while s.get('phase')=='flying':
+    s=cli('aircraft');save('observation',s)
+    if s.get('phase')!='flying' or s.get('verdict') or s.get('sim_time',0)>=15:break
+    s=cli('step','--seconds',.2);save('step',s)
+(P/'final.json').write_text(json.dumps(s,indent=2)+'\n')
+f.close()
+with pathlib.Path('FLIGHT_RECORD.md').open('a') as out:
+    out.write('\n## 着陆后环境记录\n\n```json\n'+json.dumps(s,ensure_ascii=False,indent=2)+'\n```\n')
+subprocess.run(['git','add','controller.py','land_and_record.py','FLIGHT_RECORD.md','records'],check=True)
+subprocess.run(['git','commit','-m','Record A1 closed-loop deck pursuit and environment landing result'],check=True)
+subprocess.run(['git','push','origin','HEAD:main'],check=True)

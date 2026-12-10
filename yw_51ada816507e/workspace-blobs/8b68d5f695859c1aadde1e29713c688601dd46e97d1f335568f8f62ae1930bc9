@@ -1,0 +1,11 @@
+import subprocess, json, pathlib, sys, time
+logpath=pathlib.Path('flight-record/telemetry.jsonl')
+def run(*args):
+    p=subprocess.run(['ht-role',*map(str,args)],text=True,capture_output=True)
+    try: result=json.loads(p.stdout)
+    except Exception: result={'stdout':p.stdout,'stderr':p.stderr,'returncode':p.returncode}
+    with logpath.open('a') as f: f.write(json.dumps({'command':args,'result':result},ensure_ascii=False)+'\n')
+    if p.returncode: raise RuntimeError(result)
+    return result
+if __name__=='__main__':
+    print(json.dumps(run(*sys.argv[1:]),ensure_ascii=False))

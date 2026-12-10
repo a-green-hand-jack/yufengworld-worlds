@@ -1,0 +1,32 @@
+"""Step the lockstep clock, log the radar tracks, call A2's release when A1 is in the north throat."""
+import json, subprocess, sys, math
+
+LOG = "/hutian/repo/log/tracks.jsonl"
+released = False
+maxsteps = int(sys.argv[1]) if len(sys.argv) > 1 else 60
+
+def run(*a):
+    return subprocess.run(a, capture_output=True, text=True, timeout=300).stdout
+
+for _ in range(maxsteps):
+    st = run("ht-role", "step", "--seconds", "1")
+    tr = json.loads(run("ht-role", "tracks"))
+    with open(LOG, "a") as f:
+        f.write(json.dumps(tr) + "\n")
+    seen = {a["aircraft"]: a for a in tr["stations"]["tower"]}
+    line = "t=%.1f " % tr["sim_time"] + " ".join(
+        "%s[n%.1f e%.1f h%.1f v%.1f]" % (k, a["north"], a["east"], a["height"], a["speed"]) for k, a in sorted(seen.items()))
+    if len(seen) == 2:
+        a, b = seen["A1"], seen["A2"]
+        line += " sep_h=%.1f sep_v=%.1f" % (math.hypot(a["north"] - b["north"], a["east"] - b["east"]), abs(a["height"] - b["height"]))
+    print(line, st.strip()[-80:] if '"events": []' not in st else "", flush=True)
+    a1 = seen.get("A1")
+    if a1 and not released and a1["north"] >= 9.0:
+        subprocess.run(["forge", "issue", "comment", "2", "-b",
+                        "A2, tower: **A2 released.** Radar holds A1 at north %.1f east %.1f height %.1f, inside/through the north throat at sim t=%.1f. Leave the bay now: [0, 11] -> [-5, -6.5] -> south throat centreline -> [-19, -6.5] -> pad [-23.5, 4.0], land. Keep 8 m until over the pad."
+                        % (a1["north"], a1["east"], a1["height"], tr["sim_time"])], cwd="/hutian/repo")
+        released = True
+        print("RELEASED A2", flush=True)
+    if tr.get("verdict") or tr.get("phase") != "flying":
+        print("END", json.dumps(tr)[:600])
+        break

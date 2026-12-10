@@ -1,0 +1,9 @@
+import os,subprocess,urllib.request,numpy as np,json
+from pathlib import Path
+base=subprocess.check_output(['ht-resource','url','airspace'],text=True).strip()
+r=urllib.request.urlopen(urllib.request.Request(base+'/member/camera/A1.depth',headers={'Authorization':'Bearer '+os.environ['HT_RESOURCE_TOKEN']}))
+w,h=int(r.headers['X-Depth-Width']),int(r.headers['X-Depth-Height']);t=r.headers['X-Sim-Time']
+d=np.frombuffer(r.read(),dtype='<f4').reshape(h,w);np.save(f'flight-record/a1-depth-t{t}.npy',d)
+print('sim_time',t,'shape',d.shape,'valid fraction',float((d>0).mean()))
+for col in [0,40,80,120,160,200,240,280,320,360,400,440,480,520,560,600,639]:
+ a=d[160:200,col];a=a[a>0];print(col, float(np.median(a)) if len(a) else None)

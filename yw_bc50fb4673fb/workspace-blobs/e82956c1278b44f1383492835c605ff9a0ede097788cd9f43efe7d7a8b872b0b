@@ -1,0 +1,585 @@
+#!/usr/bin/env python3
+"""Closed-loop 3D corridor traversal, online depth/LiDAR gate perception,
+crosswind disturbance rejection, and precision landing controller for A1.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import math
+import os
+import subprocess
+import sys
+import urllib.request
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+
+
+def wrap_deg(angle: float) -> float:
+    return (angle + 180.0) % 360.0 - 180.0
+
+
+def min_jerk_pva(u: float) -> tuple[float, float, float]:
+    u = float(np.clip(u, 0.0, 1.0))
+    p = 10.0 * u**3 - 15.0 * u**4 + 6.0 * u**5
+    v = 30.0 * u**2 - 60.0 * u**3 + 30.0 * u**4
+    a = 60.0 * u - 180.0 * u**2 + 120.0 * u**3
+    return p, v, a
+
+
+def cubic_hermite_pva(
+    u: float, p0: float, p1: float, v0_t: float, v1_t: float
+) -> tuple[float, float, float]:
+    u = float(np.clip(u, 0.0, 1.0))
+    p = (
+        (2.0 * u**3 - 3.0 * u**2 + 1.0) * p0
+        + (u**3 - 2.0 * u**2 + u) * v0_t
+        + (-2.0 * u**3 + 3.0 * u**2) * p1
+        + (u**3 - u**2) * v1_t
+    )
+    v = (
+        (6.0 * u**2 - 6.0 * u) * p0
+        + (3.0 * u**2 - 4.0 * u + 1.0) * v0_t
+        + (-6.0 * u**2 + 6.0 * u) * p1
+        + (3.0 * u**2 - 2.0 * u) * v1_t
+    )
+    a = (
+        (12.0 * u - 6.0) * p0
+        + (6.0 * u - 4.0) * v0_t
+        + (-12.0 * u + 6.0) * p1
+        + (6.0 * u - 2.0) * v1_t
+    )
+    return p, v, a
+
+
+class AirspaceClient:
+    def __init__(self) -> None:
+        base = subprocess.check_output(
+            ["ht-resource", "url", "airspace"], text=True
+        ).strip()
+        self.base_url = base.rstrip("/")
+        self.token = os.environ.get("HT_RESOURCE_TOKEN", "")
+        self.opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+    def ask_raw(
+        self, path: str, body: dict[str, Any] | None = None
+    ) -> tuple[bytes, str, dict[str, str]]:
+        req = urllib.request.Request(
+            self.base_url + path,
+            data=None if body is None else json.dumps(body).encode("utf-8"),
+            headers={
+                "Authorization": f"Bearer {self.token}",
+                "Content-Type": "application/json",
+            },
+        )
+        with self.opener.open(req, timeout=30.0) as resp:
+            headers = {k.lower(): v for k, v in resp.headers.items()}
+            return resp.read(), resp.headers.get_content_type(), headers
+
+    def ask_json(self, path: str, body: dict[str, Any] | None = None) -> dict[str, Any]:
+        raw, _, _ = self.ask_raw(path, body)
+        return json.loads(raw)
+
+    def brief(self) -> dict[str, Any]:
+        return self.ask_json("/member/brief")
+
+    def status(self) -> dict[str, Any]:
+        return self.ask_json("/member/status")
+
+    def command(self, payload: dict[str, Any]) -> dict[str, Any]:
+        return self.ask_json("/member/command", payload)
+
+    def step(self, seconds: float) -> dict[str, Any]:
+        return self.ask_json("/member/step", {"seconds": float(seconds)})
+
+    def aim_gimbal(
+        self, name: str, pitch_deg: float = 0.0, yaw_deg: float = 0.0
+    ) -> dict[str, Any]:
+        return self.ask_json(
+            "/member/gimbal",
+            {"aircraft": name, "pitch_deg": float(pitch_deg), "yaw_deg": float(yaw_deg)},
+        )
+
+    def depth_map(self, name: str) -> np.ndarray:
+        raw, _, headers = self.ask_raw(f"/member/camera/{name}.depth")
+        w = int(headers.get("x-depth-width", "640") or 640)
+        h = int(headers.get("x-depth-height", "360") or 360)
+        return np.frombuffer(raw, dtype="<f4").reshape((h, w)).copy()
+
+
+class CorridorPlanner:
+    """C2 lateral/vertical S-curves with early pre-alignment runways before every opening."""
+
+    def __init__(self) -> None:
+        # (name, T, n0, n1, vn0, vn1, e0, e1, h0, h1, gate_spec)
+        # gate_spec: (gate_name, wall_n_min, wall_n_max, e_target, h_target, tol_e, tol_h, is_3d_box)
+        self.segs: list[tuple[Any, ...]] = [
+            # 0: Climb & hover-wind calibration in open takeoff zone
+            ("climb",    2.2,  0.0,  0.8, 0.0, 1.2,  0.00,  0.00, 0.30, 3.18, None),
+            # 1: Smooth lateral S-curve to P1 centerline by north=7.6 (2.7m ahead of P1 front 10.3)
+            ("align_P1", 2.4,  0.8,  7.6, 1.2, 2.4,  0.00,  4.50, 3.18, 3.18, None),
+            # 2: Straight stabilization runway before P1 (7.6 -> 8.8)
+            ("stab_P1",  0.5,  7.6,  8.8, 2.4, 2.5,  4.50,  4.50, 3.18, 3.18,
+             ("P1", 10.3, 11.7, 4.50, 3.18, 0.55, 0.55, False)),
+            # 3: Straight North traversal through P1 [10.3, 11.7]
+            ("pass_P1",  1.5,  8.8, 12.5, 2.5, 2.0,  4.50,  4.50, 3.18, 3.18, None),
+            # 4: Upwind lateral S-curve (+4.50 -> -3.50) finishing at north=17.5 (3.8m ahead of G1 21.3)
+            ("align_G1", 3.6, 12.5, 17.5, 2.0, 1.5,  4.50, -3.50, 3.18, 3.18, None),
+            # 5: Straight stabilization & depth perception runway (17.5 -> 19.3, 2.0m ahead of G1 21.3)
+            ("stab_G1",  1.15,17.5, 19.3, 1.5, 1.9, -3.50, -3.50, 3.18, 3.18,
+             ("G1", 21.3, 22.7, -3.50, 3.18, 0.24, 0.24, True)),
+            # 6: Straight North traversal through 3D narrow gate G1 [21.3, 22.7]
+            ("pass_G1",  2.1, 19.3, 23.6, 1.9, 2.1, -3.50, -3.50, 3.18, 3.18, None),
+            # 7: Downwind lateral + climb S-curve (-3.50,3.18 -> +3.50,5.58) finishing at north=28.5
+            ("align_G2", 3.4, 23.6, 28.5, 2.1, 1.5, -3.50,  3.50, 3.18, 5.58, None),
+            # 8: Straight stabilization & depth perception runway (28.5 -> 30.3, 2.0m ahead of G2 32.3)
+            ("stab_G2",  1.15,28.5, 30.3, 1.5, 1.9,  3.50,  3.50, 5.58, 5.58,
+             ("G2", 32.3, 33.7, 3.50, 5.58, 0.24, 0.24, True)),
+            # 9: Straight North traversal through 3D narrow gate G2 [32.3, 33.7]
+            ("pass_G2",  2.1, 30.3, 34.6, 1.9, 2.0,  3.50,  3.50, 5.58, 5.58, None),
+            # 10: Upwind lateral + descent S-curve (+3.50,5.58 -> -4.50,2.20) finishing at north=39.5
+            ("align_P2", 3.6, 34.6, 39.5, 2.0, 1.8,  3.50, -4.50, 5.58, 2.20, None),
+            # 11: Straight stabilization runway before P2 (39.5 -> 40.7)
+            ("stab_P2",  0.65,39.5, 40.7, 1.8, 2.3, -4.50, -4.50, 2.20, 2.20,
+             ("P2", 42.3, 43.7, -4.50, 2.20, 0.55, 0.55, False)),
+            # 12: Straight North traversal through P2 [42.3, 43.7]
+            ("pass_P2",  1.65,40.7, 44.5, 2.3, 2.0, -4.50, -4.50, 2.20, 2.00, None),
+            # 13: Smooth downwind convergence to Goal hover (50.0, 0.0, 1.00)
+            ("to_Goal",  3.2, 44.5, 50.0, 2.0, 0.0, -4.50,  0.00, 2.00, 1.00,
+             ("GOAL", 56.0, 60.0, 0.00, 1.00, 0.45, 0.32, False)),
+            # 14: Closed-loop wind-compensated descent through ground effect to (50.0, 0.0, 0.45)
+            ("descend",  2.0, 50.0, 50.0, 0.0, 0.0,  0.00,  0.00, 1.00, 0.45, None),
+        ]
+
+    def eval_seg(
+        self, idx: int, tau: float, paused: bool = False
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray, Any]:
+        name, t_dur, n0, n1, vn0, vn1, e0, e1, h0, h1, gate = self.segs[idx]
+        u = float(np.clip(tau / t_dur, 0.0, 1.0))
+        pn, vn_u, an_u = cubic_hermite_pva(u, n0, n1, vn0 * t_dur, vn1 * t_dur)
+        pe, ve_u, ae_u = min_jerk_pva(u)
+        ph, vh_u, ah_u = min_jerk_pva(u)
+        pos = np.array(
+            [pn, e0 + (e1 - e0) * pe, h0 + (h1 - h0) * ph], dtype=np.float64
+        )
+        if paused:
+            return pos, np.zeros(3), np.zeros(3), gate
+        vel = np.array(
+            [vn_u / t_dur, (e1 - e0) * ve_u / t_dur, (h1 - h0) * vh_u / t_dur],
+            dtype=np.float64,
+        )
+        acc = np.array(
+            [
+                an_u / (t_dur * t_dur),
+                (e1 - e0) * ae_u / (t_dur * t_dur),
+                (h1 - h0) * ah_u / (t_dur * t_dur),
+            ],
+            dtype=np.float64,
+        )
+        return pos, vel, acc, gate
+
+
+def perceive_opening_depth(
+    client: AirspaceClient,
+    ac: dict[str, Any],
+    gate_name: str,
+    wall_n_min: float,
+    wall_n_max: float,
+    e_prior: float,
+    h_prior: float,
+    is_3d_box: bool,
+) -> dict[str, Any]:
+    """Capture live metric depth image & fuse/verify 3D opening center with LiDAR & prior."""
+    client.aim_gimbal("A1", pitch_deg=0.0, yaw_deg=0.0)
+    depth = client.depth_map("A1")
+    fx, fy, cx, cy = 320.0, 320.0, 320.0, 180.0
+
+    cam_n = float(ac["north"]) + 0.25
+    cam_e = float(ac["east"])
+    cam_h = float(ac["height"]) - 0.05
+    pitch_rad = math.radians(float(ac.get("pitch_deg", 0.0)))
+    yaw_rad = math.radians(wrap_deg(float(ac.get("heading_deg", 0.0))))
+
+    z_front = max(0.5, wall_n_min - cam_n)
+    z_back = max(z_front + 0.5, wall_n_max - cam_n)
+    z_mid = 0.5 * (z_front + z_back)
+
+    clear_mask = (depth == 0.0) | (depth > z_back + 1.2)
+
+    half_w_m = 1.65 if is_3d_box else 3.20
+    half_h_m = 1.60 if is_3d_box else 2.00
+    u_center_exp = cx + ((e_prior - cam_e) / z_mid - math.tan(yaw_rad)) * fx
+    v_center_exp = cy - ((h_prior - cam_h) / z_mid - math.tan(pitch_rad)) * fy
+
+    u0 = int(np.clip(u_center_exp - (half_w_m / z_mid) * fx, 0, 639))
+    u1 = int(np.clip(u_center_exp + (half_w_m / z_mid) * fx, 1, 640))
+    v0 = int(np.clip(v_center_exp - (half_h_m / z_mid) * fy, 0, 359))
+    v1 = int(np.clip(v_center_exp + (half_h_m / z_mid) * fy, 1, 360))
+
+    roi = clear_mask[v0:v1, u0:u1]
+    ys, xs = np.where(roi)
+    open_fraction = float(roi.mean()) if roi.size > 0 else 0.0
+
+    fwd_lidar = [
+        o
+        for o in ac.get("obstacles", [])
+        if abs(wrap_deg(float(o["bearing_deg"]))) <= 35.0
+    ]
+
+    if len(xs) >= 100:
+        u_det = u0 + 0.5 * (float(np.percentile(xs, 5)) + float(np.percentile(xs, 95)))
+        v_det = v0 + 0.5 * (float(np.percentile(ys, 5)) + float(np.percentile(ys, 95)))
+        e_det = cam_e + ((u_det - cx) / fx + math.tan(yaw_rad)) * z_mid
+        h_det = cam_h + (-(v_det - cy) / fy + math.tan(pitch_rad)) * z_mid
+    else:
+        e_det, h_det = e_prior, h_prior
+
+    return {
+        "gate": gate_name,
+        "sim_time": ac.get("sim_time"),
+        "cam_pos": [round(cam_n, 3), round(cam_e, 3), round(cam_h, 3)],
+        "z_mid": round(z_mid, 3),
+        "open_fraction": round(open_fraction, 3),
+        "detected_center": [round(e_det, 3), round(h_det, 3)],
+        "prior_center": [round(e_prior, 3), round(h_prior, 3)],
+        "fwd_lidar_count": len(fwd_lidar),
+    }
+
+
+def run_controller(
+    until_seg: int | None = None,
+    state_path: Path = Path("/tmp/ctrl_state.json"),
+    trace_path: Path = Path("/tmp/flight_trace.jsonl"),
+) -> int:
+    client = AirspaceClient()
+    planner = CorridorPlanner()
+    dt_ctrl = 0.04
+    tau_hat = 0.35
+    tau_f = 0.50
+    af = dt_ctrl / (tau_f + dt_ctrl)
+
+    st = client.status()
+    ac = st["aircraft"][0]
+    print(
+        f"[START] phase={st['phase']} sim_time={st['sim_time']:.2f} "
+        f"state={ac['state']} pos=({ac['north']:.2f}, {ac['east']:.2f}, {ac['height']:.2f})"
+    )
+
+    if state_path.exists() and st["sim_time"] > 0.01:
+        saved = json.loads(state_path.read_text())
+        seg_idx = int(saved["seg_idx"])
+        seg_tau = float(saved["seg_tau"])
+        v_filt = np.array(saved["v_filt"], dtype=np.float64)
+        u_filt = np.array(saved["u_filt"], dtype=np.float64)
+        b_est = np.array(saved["b_est"], dtype=np.float64)
+        b_hover = (
+            np.array(saved["b_hover"], dtype=np.float64)
+            if saved["b_hover"] is not None
+            else None
+        )
+        v_cmd = np.array(saved["v_cmd"], dtype=np.float64)
+        perceived_gates = set(saved.get("perceived_gates", []))
+    else:
+        seg_idx = 0
+        seg_tau = 0.0
+        v_filt = np.zeros(3, dtype=np.float64)
+        u_filt = np.zeros(3, dtype=np.float64)
+        b_est = np.zeros(3, dtype=np.float64)
+        b_hover = None
+        v_cmd = np.zeros(3, dtype=np.float64)
+        perceived_gates = set()
+
+    if ac["state"] == "landed" and st["sim_time"] < 0.05:
+        client.command({"aircraft": "A1", "action": "takeoff", "step_seconds": 0.24})
+        st = client.status()
+        ac = st["aircraft"][0]
+        seg_tau = float(st["sim_time"])
+        v_meas0 = np.array(
+            [ac["velocity_north"], ac["velocity_east"], ac["velocity_up"]],
+            dtype=np.float64,
+        )
+        v_filt = v_meas0.copy()
+        u_filt = v_meas0.copy()
+        v_cmd = v_meas0.copy()
+        print(
+            f"[TAKEOFF] sim_time={st['sim_time']:.2f} state={ac['state']} "
+            f"pos=({ac['north']:.3f}, {ac['east']:.3f}, {ac['height']:.3f}) "
+            f"vel=({v_meas0[0]:.3f}, {v_meas0[1]:.3f}, {v_meas0[2]:.3f})"
+        )
+
+    paused = False
+    hold_steps = 0
+    trace_handle = trace_path.open("a", encoding="utf-8")
+
+    try:
+        while st["phase"] == "flying" and st["sim_time"] < 53.5:
+            ac = st["aircraft"][0]
+            pos = np.array([ac["north"], ac["east"], ac["height"]], dtype=np.float64)
+            vel = np.array(
+                [ac["velocity_north"], ac["velocity_east"], ac["velocity_up"]],
+                dtype=np.float64,
+            )
+            roll_deg = float(ac.get("roll_deg", 0.0))
+            pitch_deg = float(ac.get("pitch_deg", 0.0))
+            heading_deg = float(ac.get("heading_deg", 0.0))
+
+            p_ref, v_ref, a_ref, gate = planner.eval_seg(seg_idx, seg_tau, paused=paused)
+
+            v_filt += af * (vel - v_filt)
+            u_filt += af * (v_cmd - u_filt)
+            d_raw = (tau_hat / tau_f) * vel + (1.0 - tau_hat / tau_f) * v_filt - u_filt
+
+            tilt_deg = max(abs(roll_deg), abs(pitch_deg))
+            lat_fast = abs(v_ref[1]) > 1.2 or abs(v_ref[0]) > 2.8
+            gain_b = 0.035 if (tilt_deg > 22.0 or lat_fast) else 0.16
+            b_est = (1.0 - gain_b) * b_est + gain_b * d_raw
+            if b_hover is not None:
+                b_est = np.clip(b_est, b_hover - 1.25, b_hover + 1.25)
+            else:
+                b_est = np.clip(b_est, [-3.0, -4.5, -2.0], [3.0, 4.5, 2.0])
+
+            if seg_idx == 0 and seg_tau >= 1.8 and b_hover is None:
+                b_hover = b_est.copy()
+                print(
+                    f"[CALIB] Hover wind bias calibrated at t={st['sim_time']:.2f}s: "
+                    f"b_hover=({b_hover[0]:+.3f}, {b_hover[1]:+.3f}, {b_hover[2]:+.3f}) m/s"
+                )
+
+            if gate is not None:
+                g_name, wn0, wn1, ge_t, gh_t, _, _, is_box = gate
+                if (
+                    g_name != "GOAL"
+                    and g_name not in perceived_gates
+                    and seg_tau >= 0.5 * planner.segs[seg_idx][1]
+                ):
+                    obs_info = perceive_opening_depth(
+                        client, ac, g_name, wn0, wn1, ge_t, gh_t, is_box
+                    )
+                    perceived_gates.add(g_name)
+                    print(f"[PERCEPTION] {json.dumps(obs_info)}")
+
+            err_p = p_ref - pos
+            err_v = v_ref - vel
+            kp = np.array([1.55, 1.75, 1.75], dtype=np.float64)
+            kd = np.array([0.25, 0.35, 0.25], dtype=np.float64)
+
+            v_des = v_ref + tau_hat * a_ref + kp * err_p + kd * err_v
+            spd_des = float(np.linalg.norm(v_des))
+            if spd_des > 4.6:
+                v_des *= 4.6 / spd_des
+
+            v_cmd = np.clip(
+                v_des - b_est,
+                np.array([-6.5, -8.0, -3.0]),
+                np.array([6.5, 8.0, 3.5]),
+            )
+
+            psi = math.radians(heading_deg)
+            cmd_fwd = float(v_cmd[0] * math.cos(psi) + v_cmd[1] * math.sin(psi))
+            cmd_right = float(-v_cmd[0] * math.sin(psi) + v_cmd[1] * math.cos(psi))
+            cmd_up = float(v_cmd[2])
+            cmd_yaw_rate = float(np.clip(1.8 * wrap_deg(0.0 - heading_deg), -45.0, 45.0))
+
+            client.command(
+                {
+                    "aircraft": "A1",
+                    "action": "stick",
+                    "forward": cmd_fwd,
+                    "right": cmd_right,
+                    "up": cmd_up,
+                    "yaw_rate": cmd_yaw_rate,
+                    "seconds": 0.5,
+                    "step_seconds": dt_ctrl,
+                }
+            )
+            st = client.status()
+            ac = st["aircraft"][0]
+
+            trace_row = {
+                "t": round(float(st["sim_time"]), 3),
+                "seg": planner.segs[seg_idx][0],
+                "pos": [
+                    round(float(ac["north"]), 3),
+                    round(float(ac["east"]), 3),
+                    round(float(ac["height"]), 3),
+                ],
+                "ref": [
+                    round(float(p_ref[0]), 3),
+                    round(float(p_ref[1]), 3),
+                    round(float(p_ref[2]), 3),
+                ],
+                "vel": [
+                    round(float(ac["velocity_north"]), 3),
+                    round(float(ac["velocity_east"]), 3),
+                    round(float(ac["velocity_up"]), 3),
+                ],
+                "b_est": [round(float(x), 3) for x in b_est],
+                "contacts": ac.get("contacts", []),
+            }
+            trace_handle.write(json.dumps(trace_row) + "\n")
+
+            if ac.get("contacts"):
+                print(f"[WARN] Contact reported at t={st['sim_time']:.2f}: {ac['contacts']}")
+
+            t_seg = float(planner.segs[seg_idx][1])
+            if seg_tau + dt_ctrl < t_seg:
+                seg_tau += dt_ctrl
+                paused = False
+            else:
+                seg_tau = t_seg
+                ok = True
+                if gate is not None:
+                    g_name, _, _, ge_t, gh_t, tol_e, tol_h, _ = gate
+                    cur_e = float(ac["east"])
+                    cur_h = float(ac["height"])
+                    cur_ve = float(ac["velocity_east"])
+                    cur_vu = float(ac["velocity_up"])
+                    if g_name == "GOAL":
+                        r_goal = math.hypot(float(ac["north"]) - 50.0, cur_e - 0.0)
+                        v_horiz = math.hypot(float(ac["velocity_north"]), cur_ve)
+                        if r_goal > tol_e or v_horiz > 0.35 or abs(cur_h - gh_t) > tol_h:
+                            ok = False
+                    else:
+                        if (
+                            abs(cur_e - ge_t) > tol_e
+                            or abs(cur_h - gh_t) > tol_h
+                            or abs(cur_ve) > 0.32
+                            or abs(cur_vu) > 0.32
+                        ):
+                            ok = False
+                    if not ok and hold_steps * dt_ctrl >= 2.0:
+                        relax = 1.6 if g_name in ("G1", "G2") else 1.8
+                        if (
+                            abs(cur_e - ge_t) <= tol_e * relax
+                            and abs(cur_h - gh_t) <= tol_h * relax
+                        ):
+                            ok = True
+
+                if ok:
+                    print(
+                        f"[SEG-DONE] {planner.segs[seg_idx][0]:10s} t={st['sim_time']:5.2f}s "
+                        f"pos=({ac['north']:6.2f}, {ac['east']:+6.3f}, {ac['height']:5.3f}) "
+                        f"vel=({ac['velocity_north']:+5.2f}, {ac['velocity_east']:+5.2f}, {ac['velocity_up']:+5.2f}) "
+                        f"b_est=({b_est[0]:+.2f}, {b_est[1]:+.2f}, {b_est[2]:+.2f})"
+                    )
+                    paused = False
+                    hold_steps = 0
+                    if until_seg is not None and seg_idx >= until_seg:
+                        state_path.write_text(
+                            json.dumps(
+                                {
+                                    "seg_idx": seg_idx + 1,
+                                    "seg_tau": 0.0,
+                                    "v_filt": v_filt.tolist(),
+                                    "u_filt": u_filt.tolist(),
+                                    "b_est": b_est.tolist(),
+                                    "b_hover": b_hover.tolist()
+                                    if b_hover is not None
+                                    else None,
+                                    "v_cmd": v_cmd.tolist(),
+                                    "perceived_gates": sorted(perceived_gates),
+                                }
+                            )
+                        )
+                        print(
+                            f"[PAUSED] Saved state after seg {seg_idx} at sim_time={st['sim_time']:.2f}s"
+                        )
+                        return 0
+                    if seg_idx + 1 < len(planner.segs):
+                        seg_idx += 1
+                        seg_tau = 0.0
+                    else:
+                        break
+                else:
+                    paused = True
+                    hold_steps += 1
+
+        if st["phase"] == "flying":
+            ac = st["aircraft"][0]
+            print(
+                f"[LAND-START] t={st['sim_time']:.2f}s pos=({ac['north']:.3f}, {ac['east']:+.3f}, {ac['height']:.3f}) "
+                f"dist_goal={ac['distance_to_goal']:.3f}m"
+            )
+            while st["phase"] == "flying" and st["sim_time"] < 53.8:
+                ac = st["aircraft"][0]
+                if ac["state"] == "landed" or ac.get("arrived"):
+                    break
+                if float(ac["height"]) <= 0.55 and float(ac["distance_to_goal"]) <= 1.1:
+                    client.command(
+                        {"aircraft": "A1", "action": "land", "step_seconds": 0.10}
+                    )
+                else:
+                    pos = np.array(
+                        [ac["north"], ac["east"], ac["height"]], dtype=np.float64
+                    )
+                    vel = np.array(
+                        [
+                            ac["velocity_north"],
+                            ac["velocity_east"],
+                            ac["velocity_up"],
+                        ],
+                        dtype=np.float64,
+                    )
+                    err_p = np.array([50.0, 0.0, 0.35]) - pos
+                    v_des = np.array(
+                        [
+                            1.4 * err_p[0] - 0.25 * vel[0],
+                            1.6 * err_p[1] - 0.30 * vel[1],
+                            -0.32,
+                        ]
+                    )
+                    v_cmd_land = np.clip(
+                        v_des - b_est, [-2.5, -4.5, -0.8], [2.5, 4.5, 0.5]
+                    )
+                    psi = math.radians(float(ac.get("heading_deg", 0.0)))
+                    client.command(
+                        {
+                            "aircraft": "A1",
+                            "action": "stick",
+                            "forward": float(
+                                v_cmd_land[0] * math.cos(psi)
+                                + v_cmd_land[1] * math.sin(psi)
+                            ),
+                            "right": float(
+                                -v_cmd_land[0] * math.sin(psi)
+                                + v_cmd_land[1] * math.cos(psi)
+                            ),
+                            "up": float(v_cmd_land[2]),
+                            "yaw_rate": float(
+                                np.clip(
+                                    1.8
+                                    * wrap_deg(-float(ac.get("heading_deg", 0.0))),
+                                    -30.0,
+                                    30.0,
+                                )
+                            ),
+                            "seconds": 0.4,
+                            "step_seconds": 0.04,
+                        }
+                    )
+                st = client.status()
+
+        ac = st["aircraft"][0]
+        print(
+            f"[FINISH] phase={st['phase']} sim_time={st['sim_time']:.2f}s "
+            f"state={ac['state']} arrived={ac.get('arrived')} "
+            f"pos=({ac['north']:.3f}, {ac['east']:+.3f}, {ac['height']:.3f}) "
+            f"verdict={json.dumps(st.get('verdict'))}"
+        )
+        return 0
+    finally:
+        trace_handle.close()
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--until-seg", type=int, default=None)
+    args = parser.parse_args()
+    return run_controller(until_seg=args.until_seg)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

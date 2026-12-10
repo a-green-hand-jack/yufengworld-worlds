@@ -1,0 +1,21 @@
+import json, subprocess, math, pathlib
+LOG=pathlib.Path('/hutian/repo/flight/telemetry.jsonl')
+def call(*args):
+    r=subprocess.run(['ht-role',*map(str,args)],capture_output=True,text=True,check=True)
+    return json.loads(r.stdout)
+def read():
+    s=call('aircraft')
+    with LOG.open('a') as f:f.write(json.dumps(s)+'\n')
+    return s
+def vel(n,e,u,dt):
+    return call('fly','A1','velocity','--north',n,'--east',e,'--up',u,'--seconds',dt+0.2,'--step-seconds',dt)
+if __name__=='__main__':
+    s=read()
+    for _ in range(5):
+        a=s['aircraft'][0]; t=s['sim_time']; dn=a['goal'][0]-a['north']; de=a['goal'][1]-a['east']; d=math.hypot(dn,de)
+        up=max(-.5,min(.7,(3-a['height'])*.8))
+        print(json.dumps({'t':t,'pos':[a['north'],a['east'],a['height']],'goal':a['goal'],'v':[a['velocity_north'],a['velocity_east'],a['velocity_up']],'d':d}),flush=True)
+        r=vel(4.4*dn/d,4.4*de/d,up,2)
+        if r['phase']!='flying': print(r,flush=True);break
+        s=read()
+    print(json.dumps(s),flush=True)

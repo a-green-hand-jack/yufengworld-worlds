@@ -1,0 +1,219 @@
+"""Smooth 3D joint horizontal-vertical trajectory generator and obstacle clearance verifier."""
+
+from __future__ import annotations
+import math
+from typing import Dict, List, Tuple
+import numpy as np
+
+
+def point_to_aabb_clearance(pt: np.ndarray, box: Dict) -> float:
+    """Signed Euclidean distance from 3D point [N, E, H] to an obstacle AABB."""
+    n, e, h = float(pt[0]), float(pt[1]), float(pt[2])
+    n_min, n_max = float(box["north"][0]), float(box["north"][1])
+    e_min, e_max = float(box["east"][0]), float(box["east"][1])
+    h_min, h_max = float(box["bottom"]), float(box["top"])
+
+    dn = max(n_min - n, 0.0, n - n_max)
+    de = max(e_min - e, 0.0, e - e_max)
+    dh = max(h_min - h, 0.0, h - h_max)
+    outside_dist = math.sqrt(dn * dn + de * de + dh * dh)
+    if outside_dist > 0.0:
+        return outside_dist
+    # Inside box -> negative penetration depth
+    inside_margin = min(n - n_min, n_max - n, e - e_min, e_max - e, h - h_min, h_max - h)
+    return -inside_margin
+
+
+class SmoothCorridorTrajectory:
+    """Corner-blended 3D trajectory with smooth velocity & acceleration profiles."""
+
+    def __init__(
+        self,
+        start_pos: Tuple[float, float, float],
+        east_gap1: float = 6.0,
+        east_portal: float = -3.5,
+        height_portal: float = 1.8,
+        east_gap2: float = 6.0,
+        v_cruise: float = 3.35,
+    ) -> None:
+        # Waypoints [North, East, Height] designed for maximum 3D clearance & active vertical switching:
+        # - Cruise at 4.0 m around Baffle 1 (above the 3.8 m beam level to demonstrate active descent)
+        # - Actively descend to 1.8 m well before North=25.1 m and align at East=-3.5 m for portal under-flight
+        # - Climb back to 3.5 m after clearing North=29.2 m and align at East=+6.0 m for Baffle 2
+        # - Descend smoothly to precision hover at Goal (52.0, 0.0, 0.50)
+        raw_wps = [
+            np.array(start_pos, dtype=float),
+            np.array([4.8, 4.4, 4.0]),
+            np.array([9.2, east_gap1, 4.0]),
+            np.array([15.4, east_gap1, 4.0]),
+            np.array([18.7, 1.25, 2.85]),
+            np.array([21.8, east_portal, height_portal]),
+            np.array([26.0, east_portal, height_portal]),
+            np.array([29.3, east_portal, height_portal]),
+            np.array([32.5, 1.25, 2.75]),
+            np.array([35.5, east_gap2, 3.5]),
+            np.array([41.8, east_gap2, 3.5]),
+            np.array([47.2, 2.0, 2.0]),
+            np.array([51.2, 0.2, 0.95]),
+            np.array([52.0, 0.0, 0.50]),
+        ]
+        self.waypoints = raw_wps
+        self.samples_t, self.samples_p, self.samples_v, self.samples_a = self._build_smooth_profile(
+            raw_wps, v_cruise=v_cruise
+        )
+        self.duration = float(self.samples_t[-1])
+
+    @staticmethod
+    def _build_smooth_profile(
+        wps: List[np.ndarray],
+        v_cruise: float = 3.35,
+        blend_radius: float = 1.35,
+        ds: float = 0.04,
+    ) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+        # Step 1: Build corner-blended dense geometric curve p(s) using quadratic Bezier fillets at interior vertices
+        pts: List[np.ndarray] = [wps[0].copy()]
+        n_wp = len(wps)
+
+        # Compute trim points around each interior vertex
+        entry_pts = [None] * n_wp
+        exit_pts = [None] * n_wp
+        for i in range(1, n_wp - 1):
+            v_in = wps[i] - wps[i - 1]
+            v_out = wps[i + 1] - wps[i]
+            d_in = float(np.linalg.norm(v_in))
+            d_out = float(np.linalg.norm(v_out))
+            r = min(blend_radius, 0.38 * d_in, 0.38 * d_out)
+            entry_pts[i] = wps[i] - (v_in / max(d_in, 1e-6)) * r
+            exit_pts[i] = wps[i] + (v_out / max(d_out, 1e-6)) * r
+
+        curr = wps[0]
+        for i in range(1, n_wp - 1):
+            p_en = entry_pts[i]
+            # Line segment from curr to p_en
+            seg_len = float(np.linalg.norm(p_en - curr))
+            n_sub = max(2, int(math.ceil(seg_len / ds)))
+            for k in range(1, n_sub + 1):
+                pts.append(curr + (p_en - curr) * (k / n_sub))
+            # Quadratic Bezier fillet from p_en through wps[i] to exit_pts[i]
+            p_ex = exit_pts[i]
+            arc_est = float(np.linalg.norm(wps[i] - p_en) + np.linalg.norm(p_ex - wps[i]))
+            n_arc = max(4, int(math.ceil(arc_est / ds)))
+            for k in range(1, n_arc + 1):
+                u = k / n_arc
+                b = ((1.0 - u) ** 2) * p_en + 2.0 * (1.0 - u) * u * wps[i] + (u ** 2) * p_ex
+                pts.append(b)
+            curr = p_ex
+
+        # Final segment to wps[-1]
+        seg_len = float(np.linalg.norm(wps[-1] - curr))
+        n_sub = max(2, int(math.ceil(seg_len / ds)))
+        for k in range(1, n_sub + 1):
+            pts.append(curr + (wps[-1] - curr) * (k / n_sub))
+
+        curve = np.array(pts, dtype=float)
+        diffs = np.diff(curve, axis=0)
+        seg_ds = np.linalg.norm(diffs, axis=1)
+        keep = np.concatenate([[True], seg_ds > 1e-5])
+        curve = curve[keep]
+        diffs = np.diff(curve, axis=0)
+        seg_ds = np.linalg.norm(diffs, axis=1)
+        s_grid = np.concatenate([[0.0], np.cumsum(seg_ds)])
+        total_s = float(s_grid[-1])
+
+        # Compute curvature kappa(s) along curve to limit lateral acceleration on turns
+        tangents = np.gradient(curve, s_grid, axis=0)
+        t_norm = np.linalg.norm(tangents, axis=1, keepdims=True)
+        tangents = tangents / np.maximum(t_norm, 1e-6)
+        dt_ds = np.gradient(tangents, s_grid, axis=0)
+        kappa = np.linalg.norm(dt_ds, axis=1)
+
+        # Speed limit profile v_max(s): curvature limit + portal cautious limit + smooth start/end
+        a_lat_max = 2.6  # m/s^2 comfortable lateral accel
+        v_curv = np.sqrt(a_lat_max / np.maximum(kappa, 1e-4))
+        v_limit = np.minimum(v_cruise, v_curv)
+
+        # Slightly gentler speed (2.9 m/s) inside portal [23..28.5] for rock-steady clearance
+        in_portal = (curve[:, 0] >= 22.0) & (curve[:, 0] <= 29.0)
+        v_limit[in_portal] = np.minimum(v_limit[in_portal], 2.95)
+
+        # Forward & backward longitudinal acceleration pass (a_long = 1.8 m/s^2, decel = 1.4 m/s^2)
+        a_acc = 1.85
+        a_dec = 1.35
+        v_prof = v_limit.copy()
+        v_prof[0] = 0.85  # already flying at ~0.8-1.1 m/s at sim_time=1.3s
+        v_prof[-1] = 0.05  # near-zero hover at goal
+
+        for i in range(1, len(v_prof)):
+            ds_i = s_grid[i] - s_grid[i - 1]
+            v_prof[i] = min(v_prof[i], math.sqrt(v_prof[i - 1] ** 2 + 2.0 * a_acc * ds_i))
+        for i in range(len(v_prof) - 2, -1, -1):
+            ds_i = s_grid[i + 1] - s_grid[i]
+            v_prof[i] = min(v_prof[i], math.sqrt(v_prof[i + 1] ** 2 + 2.0 * a_dec * ds_i))
+
+        # Smooth v_prof slightly to keep jerk small
+        kernel = np.ones(7) / 7.0
+        v_smooth = np.convolve(np.pad(v_prof, (3, 3), mode="edge"), kernel, mode="valid")
+        v_smooth[-1] = 0.0
+        v_avg = np.maximum(0.5 * (v_smooth[:-1] + v_smooth[1:]), 0.08)
+        dt_segs = seg_ds / v_avg
+        t_raw = np.concatenate([[0.0], np.cumsum(dt_segs)])
+
+        # Resample onto uniform 0.02 s control grid
+        t_End = float(t_raw[-1])
+        t_grid = np.arange(0.0, t_End + 0.02, 0.02)
+        p_grid = np.column_stack([np.interp(t_grid, t_raw, curve[:, j]) for j in range(3)])
+        v_grid = np.gradient(p_grid, t_grid, axis=0)
+        v_grid[-1] = np.zeros(3)
+        a_grid = np.gradient(v_grid, t_grid, axis=0)
+        a_grid[-1] = np.zeros(3)
+        return t_grid, p_grid, v_grid, a_grid
+
+    def sample(self, t: float) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+        """Return (p_ref, v_ref, a_ref) at relative trajectory time t >= 0."""
+        if t <= 0.0:
+            return self.samples_p[0].copy(), self.samples_v[0].copy(), self.samples_a[0].copy()
+        if t >= self.duration:
+            return self.samples_p[-1].copy(), np.zeros(3), np.zeros(3)
+        idx = np.searchsorted(self.samples_t, t)
+        if idx == 0:
+            return self.samples_p[0].copy(), self.samples_v[0].copy(), self.samples_a[0].copy()
+        t0, t1 = self.samples_t[idx - 1], self.samples_t[idx]
+        w = (t - t0) / max(t1 - t0, 1e-8)
+        p = (1.0 - w) * self.samples_p[idx - 1] + w * self.samples_p[idx]
+        v = (1.0 - w) * self.samples_v[idx - 1] + w * self.samples_v[idx]
+        a = (1.0 - w) * self.samples_a[idx - 1] + w * self.samples_a[idx]
+        return p, v, a
+
+    def audit_clearance(self, obstacles: List[Dict], height_limit: float = 8.5) -> Dict:
+        """Verify 3D clearance of all trajectory points past takeoff against every obstacle box."""
+        min_obs_dist = float("inf")
+        worst_pt = None
+        worst_box_idx = -1
+        for p in self.samples_p:
+            for bi, box in enumerate(obstacles):
+                c = point_to_aabb_clearance(p, box)
+                if c < min_obs_dist:
+                    min_obs_dist = c
+                    worst_pt = p.tolist()
+                    worst_box_idx = bi
+        speeds = np.linalg.norm(self.samples_v, axis=1)
+        portal_mask = (self.samples_p[:, 0] >= 25.0) & (self.samples_p[:, 0] <= 27.0)
+        portal_heights = self.samples_p[portal_mask, 2]
+        portal_easts = self.samples_p[portal_mask, 1]
+        return {
+            "duration_s": round(self.duration, 2),
+            "max_speed_m_s": round(float(np.max(speeds)), 3),
+            "max_height_m": round(float(np.max(self.samples_p[:, 2])), 3),
+            "ceiling_margin_m": round(float(height_limit - np.max(self.samples_p[:, 2])), 3),
+            "min_3d_obstacle_clearance_m": round(float(min_obs_dist), 3),
+            "worst_clearance_point_neh": [round(x, 3) for x in worst_pt],
+            "worst_obstacle_index": worst_box_idx,
+            "portal_height_range_m": [
+                round(float(np.min(portal_heights)), 3),
+                round(float(np.max(portal_heights)), 3),
+            ],
+            "portal_east_range_m": [
+                round(float(np.min(portal_easts)), 3),
+                round(float(np.max(portal_easts)), 3),
+            ],
+        }

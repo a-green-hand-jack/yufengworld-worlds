@@ -1,0 +1,188 @@
+"""Tower's standing step and radar watch.
+
+Advances tower's lockstep horizon in small steps for the whole flight (so tower
+never holds the clock on its own), reads the tracks of the `tower` station after
+each step, logs them, and checks the clearance of issue #2:
+layers (A1 HIGH 8-10 m, A2 LOW 3.5-5.5 m), right-hand lanes, ceiling, speed,
+and the separation of the pair. On a new finding it prints a `HUTIAN_WAKE:` line
+and holds the clock (stops stepping) until `radar/resume` is touched or HOLD_S
+real seconds pass, so that a call on the frequency lands at zero sim time.
+"""
+import json, math, os, subprocess, sys, time, urllib.request
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+LOG = os.path.join(HERE, "tracks.jsonl")
+RESUME = os.path.join(HERE, "resume")
+STEP_S = float(os.environ.get("TOWER_STEP_S", "0.5"))
+HOLD_S = float(os.environ.get("TOWER_HOLD_S", "75"))
+TIME_LIMIT = 54.0
+
+BANDS = {"A1": (8.0, 10.0), "A2": (3.5, 5.5)}
+BAND_TOL = 1.0          # outside the band by more than this is a bust
+CEILING, SPEED = 13.5, 8.5
+
+URL = subprocess.run(["ht-resource", "url", "airspace"], capture_output=True, text=True, check=True).stdout.strip()
+TOKEN = os.environ["HT_RESOURCE_TOKEN"]
+
+
+def call(path, body=None, timeout=3600):
+    req = urllib.request.Request(URL + path, method="POST" if body is not None else "GET",
+                                 data=None if body is None else json.dumps(body).encode(),
+                                 headers={"Authorization": "Bearer " + TOKEN, "Content-Type": "application/json"})
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        return json.loads(r.read().decode() or "null")
+
+
+def say(*a):
+    print(*a, flush=True)
+
+
+def log(rec):
+    with open(LOG, "a") as f:
+        f.write(json.dumps(rec) + "\n")
+
+
+def num(d, *keys):
+    for k in keys:
+        if isinstance(d, dict) and isinstance(d.get(k), (int, float)):
+            return float(d[k])
+    return None
+
+
+def parse(tr):
+    """One track -> (callsign, east, north, height, speed, heading, ve, vn) or None."""
+    if not isinstance(tr, dict):
+        return None
+    name = next((str(tr[k]) for k in ("aircraft", "id", "callsign", "name", "target") if k in tr), None)
+    e, n, h = num(tr, "east", "e", "x"), num(tr, "north", "n", "y"), num(tr, "height", "h", "alt", "altitude", "up", "z")
+    pos = tr.get("position")
+    if isinstance(pos, dict):
+        e, n, h = num(pos, "east", "e"), num(pos, "north", "n"), num(pos, "height", "up", "h", "alt")
+    spd, hdg = num(tr, "speed", "speed_m_s", "ground_speed"), num(tr, "heading", "heading_deg", "track", "course")
+    if name is None or None in (e, n, h):
+        return None
+    ve = vn = None
+    if spd is not None and hdg is not None:
+        ve, vn = spd * math.sin(math.radians(hdg)), spd * math.cos(math.radians(hdg))
+    return name, e, n, h, spd, hdg, ve, vn
+
+
+def lane_side(e, n, hdg):
+    """Signed offset to the right of the corridor centerline (m), or None outside the corridor / unknown direction."""
+    if hdg is None:
+        return None
+    hn, he = math.cos(math.radians(hdg)), math.sin(math.radians(hdg))
+    if -15.0 <= n < -4.2 and -14.6 <= e <= -6.2 and abs(hn) > 0.7:      # south leg: north/south-bound
+        return (e + 10.4) * (1 if hn > 0 else -1)
+    if 4.2 < n <= 15.0 and 6.2 <= e <= 14.6 and abs(hn) > 0.7:          # north leg
+        return (e - 10.4) * (1 if hn > 0 else -1)
+    if -4.2 <= n <= 4.2 and -6.2 <= e <= 6.2 and abs(he) > 0.7:         # middle leg, away from the bends
+        return -n * (1 if he > 0 else -1)
+    return None
+
+
+def wall_margin(e, n):
+    """Distance to the nearest corridor wall while inside the corridor box (m), else None."""
+    if -15.0 <= n < -4.2:
+        return min(e + 14.6, -6.2 - e)
+    if 4.2 < n <= 15.0:
+        return min(e - 6.2, 14.6 - e)
+    if -4.2 <= n <= 4.2:
+        m = [e + 14.6, 14.6 - e]
+        if e > -6.2:
+            m.append(n + 4.2)
+        if e < 6.2:
+            m.append(4.2 - n)
+        return min(m)
+    return None
+
+
+def check(t, tracks):
+    out = []
+    ps = {}
+    for tr in tracks:
+        p = parse(tr)
+        if p is None:
+            out.append(("parse", "cannot parse track %s" % json.dumps(tr)[:200]))
+            continue
+        name, e, n, h, spd, hdg, ve, vn = p
+        ps[name] = p
+        if h > CEILING - 1.0:
+            out.append((name + "-ceiling", "%s height %.1f m, ceiling %.1f" % (name, h, CEILING)))
+        if spd is not None and spd > SPEED - 1.0:
+            out.append((name + "-speed", "%s speed %.1f m/s, limit %.1f" % (name, spd, SPEED)))
+        band = BANDS.get(name)
+        if band and abs(n) <= 15.0 and not (band[0] - BAND_TOL <= h <= band[1] + BAND_TOL):
+            out.append((name + "-layer", "%s height %.1f m in the corridor at E %.1f N %.1f, cleared band %.1f-%.1f" % (name, h, e, n, band[0], band[1])))
+        side = lane_side(e, n, hdg)
+        if side is not None and side < -0.6 and spd is not None and spd > 0.8:
+            out.append((name + "-lane", "%s is %.1f m LEFT of the centerline at E %.1f N %.1f hdg %.0f" % (name, -side, e, n, hdg)))
+        wm = wall_margin(e, n)
+        if wm is not None and wm < 0.9:
+            out.append((name + "-wall", "%s %.1f m from the wall at E %.1f N %.1f" % (name, wm, e, n)))
+    if len(ps) >= 2:
+        (na, ea, nna, ha, _, _, vea, vna), (nb, eb, nnb, hb, _, _, veb, vnb) = list(ps.values())[:2]
+        dh, dv = math.hypot(ea - eb, nna - nnb), abs(ha - hb)
+        if dv < 2.5 and dh < 6.0:
+            out.append(("pair-sep", "%s/%s separation %.1f m horizontal, %.1f m vertical" % (na, nb, dh, dv)))
+        elif dv < 2.5 and None not in (vea, vna, veb, vnb):
+            re, rn, rve, rvn = eb - ea, nnb - nna, veb - vea, vnb - vna
+            v2 = rve * rve + rvn * rvn
+            tc = -(re * rve + rn * rvn) / v2 if v2 > 1e-6 else -1
+            if 0 < tc < 5.0 and math.hypot(re + rve * tc, rn + rvn * tc) < 3.0:
+                out.append(("pair-conv", "%s/%s converging: %.1f m apart, vertical %.1f m, closest in %.1f s" % (na, nb, dh, dv, tc)))
+    return out
+
+
+def hold(t, findings):
+    try:
+        os.remove(RESUME)
+    except OSError:
+        pass
+    say("HUTIAN_WAKE: tower radar t=%.1f HOLDING CLOCK: %s" % (t, "; ".join(m for _, m in findings)))
+    t0 = time.time()
+    while time.time() - t0 < HOLD_S and not os.path.exists(RESUME):
+        time.sleep(0.5)
+    say("resume after %.0f s hold" % (time.time() - t0))
+
+
+def main():
+    seen, last_t, stall = set(), None, 0
+    say("watch start step=%.2f url ok" % STEP_S)
+    while True:
+        try:
+            st = call("/member/step", {"seconds": STEP_S})
+        except Exception as ex:             # keep the clock free whatever happens
+            say("step error %r" % (ex,))
+            time.sleep(1.0)
+            st = None
+        try:
+            tk = call("/member/tracks", timeout=30)
+        except Exception as ex:
+            say("tracks error %r" % (ex,))
+            time.sleep(1.0)
+            continue
+        t = tk.get("sim_time")
+        tracks = (tk.get("stations") or {}).get("tower") or []
+        log({"t": t, "tracks": tracks, "step": st if (st is None or len(json.dumps(st)) < 600) else "…", "phase": tk.get("phase"), "verdict": tk.get("verdict")})
+        if tk.get("verdict") is not None or tk.get("phase") not in ("flying", None):
+            say("HUTIAN_WAKE: flight ended t=%s phase=%s verdict=%s" % (t, tk.get("phase"), json.dumps(tk.get("verdict"))[:400]))
+            return
+        stall = stall + 1 if t == last_t else 0
+        last_t = t
+        if stall > 200:                      # clock not moving though steps return: do not spin
+            time.sleep(2.0)
+        if tracks:
+            say("t=%.2f %s" % (t, json.dumps(tracks)[:400]))
+        new = [(k, m) for k, m in check(t, tracks) if k not in seen]
+        if new:
+            seen.update(k for k, _ in new)
+            log({"t": t, "findings": new})
+            if all(k == "parse" for k, _ in new):
+                say("HUTIAN_WAKE: tower radar t=%s %s" % (t, new[0][1]))
+            else:
+                hold(t, new)
+
+
+if __name__ == "__main__":
+    main()

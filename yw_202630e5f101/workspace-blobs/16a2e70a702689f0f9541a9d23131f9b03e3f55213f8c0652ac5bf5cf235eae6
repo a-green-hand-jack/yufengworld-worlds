@@ -1,0 +1,20 @@
+import numpy as np,json,sys
+p=sys.argv[1];a=json.load(open(p+'.json'))['aircraft'][0]
+def rx(t):
+ t=np.deg2rad(t);c,s=np.cos(t),np.sin(t);return np.array([[1,0,0],[0,c,-s],[0,s,c]])
+def ry(t):
+ t=np.deg2rad(t);c,s=np.cos(t),np.sin(t);return np.array([[c,0,s],[0,1,0],[-s,0,c]])
+def rz(t):
+ t=np.deg2rad(t);c,s=np.cos(t),np.sin(t);return np.array([[c,-s,0],[s,c,0],[0,0,1]])
+R=rz(a['heading_deg'])@ry(a['pitch_deg'])@rx(a['roll_deg'])
+G=rz(a['camera_yaw_deg'])@ry(a['camera_pitch_deg'])
+d=np.load(p+'.npy');vv,uu=np.mgrid[20:280:3,0:640:3];z=d[vv,uu];xyz=np.stack([z,(uu-320)*z/320,(vv-180)*z/320],-1)
+w=xyz@G.T@R.T + R@np.array([.25,0,-.05])+[a['north'],a['east'],-a['height']]
+w=w[(z>0)&(w[:,:,2]<-1)&(w[:,:,2]>-8)]
+np.save(p+'-points.npy',w)
+for axis in [0,1]:
+ counts,edges=np.histogram(w[:,axis],bins=np.arange(-15,51,.25));inds=np.argsort(counts)[-14:][::-1]
+ print('axis',axis,[(round((edges[i]+edges[i+1])/2,2),int(counts[i])) for i in inds])
+for n in [12,13,14,15,16,24,25,26,27,28,29,30]:
+ cut=w[np.abs(w[:,0]-n)<.6]
+ if len(cut)>10:print('N',n,'E percentiles',np.percentile(cut[:,1],[0,5,50,95,100]).round(2).tolist(),'samples',len(cut))

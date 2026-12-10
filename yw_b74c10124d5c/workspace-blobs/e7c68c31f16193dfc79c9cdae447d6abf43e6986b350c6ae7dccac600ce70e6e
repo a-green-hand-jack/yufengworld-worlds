@@ -1,0 +1,34 @@
+"""Project A1's depth camera into north/east wall points (horizontal slice)."""
+import json, subprocess, sys
+import numpy as np
+
+def scan(pitch=0.0, yaw=0.0, name="A1", band=0.6):
+    out = subprocess.run(["ht-role", "camera", name, "--pitch", str(pitch), "--yaw", str(yaw),
+                          "--depth", "/tmp/d.npy"], capture_output=True, text=True).stdout
+    st = json.loads(subprocess.run(["ht-role", "aircraft"], capture_output=True, text=True).stdout)
+    a = st["aircraft"][0]
+    d = np.load("/tmp/d.npy")
+    h, w = d.shape
+    u, v = np.meshgrid(np.arange(w), np.arange(h))
+    x = (u - 320.0) / 320.0 * d   # right
+    y = (v - 180.0) / 320.0 * d   # down
+    z = d                          # forward
+    p = np.radians(pitch)
+    fwd = z * np.cos(p) + y * np.sin(p)   # pitch>0 is up: camera down axis tilts
+    up = -y * np.cos(p) + z * np.sin(p)
+    hd = np.radians(a["heading_deg"] + yaw)
+    n = a["north"] + fwd * np.cos(hd) - x * np.sin(hd)
+    e = a["east"] + fwd * np.sin(hd) + x * np.cos(hd)
+    ok = (d > 0.3) & (np.abs(up) < band)
+    return a, st, n, e, up, ok, d
+
+if __name__ == "__main__":
+    yaw = float(sys.argv[1]) if len(sys.argv) > 1 else 0.0
+    a, st, n, e, up, ok, d = scan(yaw=yaw)
+    print("t", st["sim_time"], "pos", a["north"], a["east"], a["height"], "hdg", a["heading_deg"])
+    for c in range(0, 640, 20):
+        m = ok[:, c:c+20]
+        if m.sum() == 0:
+            print(c, "none"); continue
+        nn = n[:, c:c+20][m]; ee = e[:, c:c+20][m]
+        print(c, "N %.1f E %.1f  (N range %.1f..%.1f) rng %.1f" % (np.median(nn), np.median(ee), nn.min(), nn.max(), np.median(d[:, c:c+20][m])))

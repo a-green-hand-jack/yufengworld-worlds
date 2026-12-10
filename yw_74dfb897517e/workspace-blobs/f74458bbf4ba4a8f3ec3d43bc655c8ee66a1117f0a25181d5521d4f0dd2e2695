@@ -1,0 +1,60 @@
+import math
+import numpy as np
+import jpg
+F = 320.0; CX = 320.0; CY = 180.0
+
+def orange_mask(rgb):
+    r = rgb[..., 0].astype(int); g = rgb[..., 1].astype(int); b = rgb[..., 2].astype(int)
+    return (r > 170) & (g > 70) & (g < 190) & (b < 110) & (r - b > 90) & (r - g > 40)
+
+def detect(rgb, d, min_px=40):
+    """nearest orange frame cluster: returns dict with camera-frame points (right, down, fwd) or None"""
+    m = orange_mask(rgb) & (d > 0.3)
+    if m.sum() < min_px:
+        return None
+    v, u = np.nonzero(m)
+    z = d[v, u]
+    zs = np.sort(z)
+    # nearest cluster: smallest depth z0 such that >= min_px pixels lie in [z0, z0+2.5]
+    hi = np.searchsorted(zs, zs + 2.5, side='right')
+    cnt = hi - np.arange(len(zs))
+    ok = np.nonzero(cnt >= max(min_px, 0.15 * len(zs)))[0]
+    if len(ok) == 0:
+        return None
+    z0 = zs[ok[0]]
+    sel = (z >= z0 - 0.05) & (z <= z0 + 2.5)
+    u = u[sel]; v = v[sel]; z = z[sel]
+    x = (u - CX) / F * z; y = (v - CY) / F * z
+    border = bool(u.min() < 3 or u.max() > 636 or v.min() < 3 or v.max() > 356)
+    return dict(pts=np.stack([x, y, z], 1), n=len(z), border=border, ubox=(int(u.min()), int(u.max()), int(v.min()), int(v.max())))
+
+def cam_to_world(pts, heading_deg, pitch_deg, roll_deg):
+    """camera (right, down, fwd) -> world offsets (north, east, up) from camera position"""
+    x, y, z = pts[:, 0], pts[:, 1], pts[:, 2]
+    fwd = z + 0.25; right = x; up = -y - 0.05
+    p = math.radians(pitch_deg); r = math.radians(roll_deg)
+    # roll about forward (+right wing down): right' , up'
+    right1 = right * math.cos(r) - up * math.sin(r)
+    up1 = right * math.sin(r) + up * math.cos(r)
+    # pitch (+nose up) about right axis
+    fwd2 = fwd * math.cos(p) - up1 * math.sin(p)
+    up2 = fwd * math.sin(p) + up1 * math.cos(p)
+    h = math.radians(heading_deg)
+    north = fwd2 * math.cos(h) - right1 * math.sin(h)
+    east = fwd2 * math.sin(h) + right1 * math.cos(h)
+    return np.stack([north, east, up2], 1)
+
+def gate_from_world(w):
+    """w: frame points as world offsets. returns centre (n,e,u), yaw of normal (rad from north), extents"""
+    lo = np.percentile(w, 2, axis=0); hi = np.percentile(w, 98, axis=0)
+    c = (lo + hi) / 2
+    # normal: fit north = a*east + b on frame points
+    e = w[:, 1] - w[:, 1].mean(); n = w[:, 0] - w[:, 0].mean()
+    a = float((e * n).sum() / max((e * e).sum(), 1e-6))
+    yaw = -math.atan(a)   # wall direction (da/de) -> normal rotated; normal = (cos yaw, sin yaw) in (n,e)
+    c[0] = np.median(w[:, 0]) if abs(a) < 0.05 else c[0]
+    width = math.hypot(hi[1] - lo[1], hi[0] - lo[0]); height = hi[2] - lo[2]
+    return c, yaw, width, height
+
+def load_rgb(raw):
+    return jpg.decode(raw)

@@ -1,0 +1,89 @@
+import urllib.request
+import json
+import os
+import sys
+import time
+
+URL = 'http://172.17.0.1:35139/r/airspace'
+TOKEN = os.environ.get('HT_RESOURCE_TOKEN', '')
+HEADERS = {'Authorization': f'Bearer {TOKEN}', 'Content-Type': 'application/json'}
+
+def ask(path, body=None, timeout=120):
+    data = None if body is None else json.dumps(body).encode()
+    req = urllib.request.Request(URL + path, data=data, headers=HEADERS)
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        return json.loads(resp.read().decode())
+
+def get_b1_status():
+    status = ask('/member/status')
+    for ac in status.get('aircraft', []):
+        if ac.get('aircraft') == 'B1':
+            return ac, status
+    return None, status
+
+def main():
+    print("Starting B1 flight stepping loop...", flush=True)
+    land_cmd_sent = False
+    
+    while True:
+        try:
+            b1, status = get_b1_status()
+        except Exception as ex:
+            print(f"Error getting status: {ex}", flush=True)
+            time.sleep(1)
+            continue
+            
+        if not b1:
+            print("B1 not found in status!", flush=True)
+            break
+            
+        sim_time = status.get('sim_time', 0.0)
+        phase = status.get('phase')
+        verdict = status.get('verdict')
+        state = b1.get('state')
+        arrived = b1.get('arrived', False)
+        n = b1.get('north', 0.0)
+        e = b1.get('east', 0.0)
+        h = b1.get('height', 0.0)
+        dist = b1.get('distance_to_goal', 999.0)
+        contacts = b1.get('contacts', [])
+        
+        print(f"[{sim_time:5.2f}s] state={state:<7} pos=({n:6.2f}, {e:6.2f}, {h:5.2f}) dist_to_goal={dist:5.2f} arrived={arrived} contacts={contacts} phase={phase}", flush=True)
+        
+        if phase != 'flying' or verdict is not None:
+            print(f"Flight ended! Phase: {phase}, Verdict: {verdict}", flush=True)
+            break
+            
+        if arrived:
+            print("B1 arrived at goal successfully! Waiting for flight to complete...", flush=True)
+            try:
+                res = ask('/member/step', {'seconds': 1.0})
+                if res.get('phase') != 'flying':
+                    print("Flight finished with phase:", res.get('phase'), "verdict:", res.get('verdict'), flush=True)
+                    break
+            except Exception as ex:
+                print("Step after arrival:", ex, flush=True)
+                break
+            continue
+            
+        # Check if B1 is approaching goal waypoint [-23.0, 0.0, 2.0]
+        horiz_dist = ((n - (-23.0))**2 + (e - 0.0)**2)**0.5
+        
+        if not land_cmd_sent and (horiz_dist <= 1.5 or dist <= 1.5) and h <= 3.5:
+            print(f"B1 reached goal pad vicinity! (horiz_dist={horiz_dist:.2f}m, dist={dist:.2f}m, h={h:.2f}m). Sending 'land' command...", flush=True)
+            cmd_res = ask('/member/command', {'aircraft': 'B1', 'action': 'land'})
+            print("Land command result:", cmd_res, flush=True)
+            land_cmd_sent = True
+            
+        # Step simulation horizon
+        step_sz = 1.0
+        try:
+            step_res = ask('/member/step', {'seconds': step_sz})
+            if step_res.get('phase') != 'flying':
+                print(f"Step reported phase: {step_res.get('phase')}, events: {step_res.get('events')}", flush=True)
+        except Exception as ex:
+            print(f"Error stepping at sim_time={sim_time}: {ex}", flush=True)
+            time.sleep(2)
+
+if __name__ == '__main__':
+    main()

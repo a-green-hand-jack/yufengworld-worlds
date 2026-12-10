@@ -1,0 +1,8 @@
+import api, json
+print(api.cmd('takeoff', height=5.0))
+for i in range(6):
+    r = api.step(0.5)
+    s = api.status()
+    print(round(s['sim_time'],2), s['state'], 'N%.2f E%.2f H%.2f agl%.2f v(%.2f,%.2f,%.2f) hd%.1f' % (s['north'], s['east'], s['height'], s['agl_m'], s['velocity_north'], s['velocity_east'], s['velocity_up'], s['heading_deg']), s['command'], {k: v for k, v in r.items() if k not in ('aircraft',)} if i == 0 else '')
+print(json.dumps(s['obstacles']))
+print(s['clearance_up_m'], s['clearance_down_m'], s['contacts'])

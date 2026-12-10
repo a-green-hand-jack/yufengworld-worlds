@@ -1,0 +1,30 @@
+import json, math, subprocess
+
+def call(args):
+    raw=subprocess.check_output(['ht-role']+args,text=True)
+    print(raw.strip(),flush=True)
+    return json.loads(raw)
+
+def observe():
+    s=call(['aircraft'])
+    with open('flight-record/a2-states.jsonl','a') as f: f.write(json.dumps(s)+'\n')
+    return s,s['aircraft'][0]
+
+subprocess.run(['python3','flight-record/leg.py','-24','0','2','4'],check=True)
+s,a=observe()
+if s['phase']!='flying': raise SystemExit()
+call(['fly','A2','hover'])
+for _ in range(4):
+    call(['step','--seconds','1'])
+    s,a=observe()
+    if math.hypot(a['velocity_north'],a['velocity_east'])<.3 and abs(a['velocity_up'])<.2 and a['distance_to_goal']<1:
+        print('HUTIAN_WAKE: A2 low goal hover verified; executing authorized landing',flush=True)
+        break
+else: raise RuntimeError('Goal hover did not stabilize; landing withheld')
+call(['fly','A2','land'])
+for _ in range(8):
+    call(['step','--seconds','1'])
+    s,a=observe()
+    if a['arrived'] or s['phase']!='flying': break
+else: raise RuntimeError('Landing incomplete')
+print('HUTIAN_WAKE: A2 landing result '+json.dumps(s),flush=True)

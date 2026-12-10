@@ -1,0 +1,109 @@
+#!/usr/bin/env python3
+"""Closed-loop onboard sensor fusion & 2D corridor occupancy mapper for A2 (pilot-b)."""
+
+import json
+import subprocess
+import sys
+import numpy as np
+
+
+def get_aircraft():
+    raw = subprocess.check_output(["ht-role", "aircraft"], text=True)
+    return json.loads(raw)
+
+
+def capture_depth(prefix="/tmp/scan"):
+    subprocess.run(
+        [
+            "ht-role",
+            "camera",
+            "A2",
+            "--output",
+            f"{prefix}.jpg",
+            "--depth",
+            f"{prefix}.npy",
+        ],
+        check=True,
+        stdout=subprocess.DEVNULL,
+    )
+    return np.load(f"{prefix}.npy")
+
+
+def main():
+    state = get_aircraft()
+    sim_t = state.get("sim_time", 0.0)
+    phase = state.get("phase")
+    verdict = state.get("verdict")
+    if not state.get("aircraft"):
+        print(json.dumps(state, indent=2))
+        return
+    ac = state["aircraft"][0]
+    n0, e0, h0 = ac["north"], ac["east"], ac["height"]
+    vn, ve, vu = ac["velocity_north"], ac["velocity_east"], ac["velocity_up"]
+    spd3d = float(np.sqrt(vn**2 + ve**2 + vu**2))
+    hdg_deg = ac["heading_deg"]
+    cp, cy = ac["camera_pitch_deg"], ac["camera_yaw_deg"]
+
+    print(
+        f"[t={sim_t:.2f}s | phase={phase} | verdict={verdict}] "
+        f"A2 pos=[{n0:.2f}, {e0:.2f}, {h0:.2f}]m (agl={ac['agl_m']}m) "
+        f"vel=[{vn:.2f}, {ve:.2f}, {vu:.2f}]m/s (3D={spd3d:.2f}m/s) "
+        f"hdg={hdg_deg:.1f}deg state={ac['state']} arrived={ac['arrived']} "
+        f"dist_goal={ac['distance_to_goal']:.2f}m bat={ac['battery_percent']}%"
+    )
+    print(f"  command={ac['command']}")
+    print(f"  contacts={ac['contacts']}")
+    obs_str = ", ".join(
+        f"{o['bearing_deg']:.0f}deg:{o['distance']:.1f}m(h={o['rises_to']:.1f})"
+        for o in ac.get("obstacles", [])
+    )
+    print(f"  lidar_sectors: {obs_str}")
+
+    if "--no-cam" in sys.argv or phase != "flying":
+        return
+
+    d = capture_depth(f"/tmp/scan_{int(sim_t*10)}")
+    u = np.arange(640)[None, :]
+    v = np.arange(360)[:, None]
+    valid = (d > 0.35) & (d < 48.0)
+    X_c = (u - 320.0) / 320.0 * d
+    Y_c = (v - 180.0) / 320.0 * d
+    pd = np.radians(-cp)
+    fwd_c = d * np.cos(pd) - Y_c * np.sin(pd)
+    right_c = X_c
+    up_c = -d * np.sin(pd) - Y_c * np.cos(pd)
+
+    hdg_rad = np.radians(hdg_deg)
+    cam_rad = np.radians(hdg_deg + cy)
+    cam_n = n0 + 0.25 * np.cos(hdg_rad)
+    cam_e = e0 + 0.25 * np.sin(hdg_rad)
+    cam_h = h0 - 0.05
+
+    north = cam_n + fwd_c * np.cos(cam_rad) - right_c * np.sin(cam_rad)
+    east = cam_e + fwd_c * np.sin(cam_rad) + right_c * np.cos(cam_rad)
+    height = cam_h + up_c
+
+    wall = valid & (height > 1.8) & (height < 9.5)
+    wn, we = north[wall], east[wall]
+
+    n_min = int(np.floor(n0)) - 18
+    n_max = int(np.ceil(n0)) + 4
+    e_min = -14
+    e_max = 20
+    print(f"  Depth wall pts (1.8m<H<9.5m): {wn.size}")
+    print("  N\\E " + "".join(f"{e:3d}" for e in range(e_min, e_max + 1, 2)))
+    for n in range(n_max, n_min - 1, -2):
+        row = f"  {n:3d}:"
+        for e in range(e_min, e_max + 1, 2):
+            if abs(n - n0) <= 1.0 and abs(e - e0) <= 1.0:
+                row += " A2"
+                continue
+            cnt = int(
+                np.sum((wn >= n - 1.0) & (wn < n + 1.0) & (we >= e - 1.0) & (we < e + 1.0))
+            )
+            row += " ##" if cnt > 15 else ("  ." if cnt == 0 else "  +")
+        print(row)
+
+
+if __name__ == "__main__":
+    main()

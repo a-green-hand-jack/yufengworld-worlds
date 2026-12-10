@@ -1,0 +1,204 @@
+#!/usr/bin/env python3
+"""Closed-loop lockstep tracker and landing controller for A1 on drifting/swaying barge."""
+
+import argparse
+import json
+import math
+import pathlib
+import subprocess
+import sys
+from typing import Dict, List, Tuple
+
+TELEMETRY_PATH = pathlib.Path("/hutian/repo/telemetry.jsonl")
+CONTROL_DT = 0.02
+
+
+def run_json(cmd: List[str]) -> Dict:
+    out = subprocess.check_output(cmd, text=True)
+    return json.loads(out)
+
+
+def load_history() -> List[Dict]:
+    if not TELEMETRY_PATH.exists():
+        return []
+    rows = []
+    with TELEMETRY_PATH.open("r", encoding="utf-8") as f:
+        for line in f:
+            line = line.strip()
+            if line:
+                rows.append(json.loads(line))
+    return rows
+
+
+def append_telemetry(state: Dict) -> None:
+    with TELEMETRY_PATH.open("a", encoding="utf-8") as f:
+        f.write(json.dumps(state) + "\n")
+
+
+def estimate_goal_velocity(history: List[Dict], cur_state: Dict) -> Tuple[float, float]:
+    t_now = cur_state["step"] * CONTROL_DT
+    gn_now, ge_now = cur_state["aircraft"][0]["goal"]
+    # Find sample ~0.5 - 1.0s ago for clean finite-difference velocity
+    best = None
+    for s in reversed(history):
+        dt = t_now - s["step"] * CONTROL_DT
+        if dt >= 0.35:
+            best = s
+            if dt >= 0.6:
+                break
+    if best is None:
+        return 0.5, 0.0
+    dt = t_now - best["step"] * CONTROL_DT
+    gn_prev, ge_prev = best["aircraft"][0]["goal"]
+    return (gn_now - gn_prev) / dt, (ge_now - ge_prev) / dt
+
+
+def clamp_vec2(x: float, y: float, max_norm: float) -> Tuple[float, float]:
+    norm = math.hypot(x, y)
+    if norm > max_norm and norm > 1e-9:
+        scale = max_norm / norm
+        return x * scale, y * scale
+    return x, y
+
+
+def run_approach(lead_s: float = 0.85, target_agl: float = 1.15) -> None:
+    history = load_history()
+    cur = run_json(["ht-role", "aircraft"])
+    if not history or history[-1]["step"] != cur["step"]:
+        append_telemetry(cur)
+        history.append(cur)
+
+    stable_count = 0
+    for step_idx in range(220):
+        if cur.get("verdict") is not None or cur.get("phase") != "flying":
+            print(f"Flight ended early: phase={cur.get('phase')} verdict={cur.get('verdict')}")
+            return
+
+        a = cur["aircraft"][0]
+        t = cur["step"] * CONTROL_DT
+        n, e, h = a["north"], a["east"], a["height"]
+        vn, ve, vu = a["velocity_north"], a["velocity_east"], a["velocity_up"]
+        gn, ge = a["goal"]
+        g_gnd = a.get("goal_ground_m") or 0.0
+        agl = a.get("agl_m") if a.get("agl_m") is not None else h
+
+        v_gn, v_ge = estimate_goal_velocity(history[:-1], cur)
+        raw_dist = math.hypot(gn - n, ge - e)
+
+        # Once close to barge, add horizontal lead along barge motion so descent lands near center
+        active_lead = lead_s * max(0.0, min(1.0, (3.0 - raw_dist) / 2.0))
+        aim_n = gn + v_gn * active_lead
+        aim_e = ge + v_ge * active_lead
+
+        err_n = aim_n - n
+        err_e = aim_e - e
+        aim_dist = math.hypot(err_n, err_e)
+
+        # Deck height estimate: combine goal_ground_m and local surface under aircraft when over barge
+        local_gnd = (h - agl) if raw_dist < 2.2 else 0.0
+        deck_z = max(g_gnd, local_gnd)
+
+        if raw_dist > 10.0:
+            h_target = deck_z + 4.2
+        elif raw_dist > 2.0:
+            frac = (raw_dist - 2.0) / 8.0
+            h_target = deck_z + target_agl + (4.2 - target_agl) * frac
+        else:
+            h_target = deck_z + target_agl
+
+        # Critically damped position + velocity feedforward
+        kp_xy = 0.85 if raw_dist > 2.5 else 1.05
+        cmd_vn = v_gn + kp_xy * err_n
+        cmd_ve = v_ge + kp_xy * err_e
+        cmd_vn, cmd_ve = clamp_vec2(cmd_vn, cmd_ve, 3.6)
+
+        cmd_vu = max(-0.9, min(1.0, 0.95 * (h_target - h)))
+        # Ensure 3D commanded speed stays well below 5.5 m/s limit
+        speed_3d = math.sqrt(cmd_vn**2 + cmd_ve**2 + cmd_vu**2)
+        if speed_3d > 3.8:
+            s_scale = 3.8 / speed_3d
+            cmd_vn *= s_scale
+            cmd_ve *= s_scale
+            cmd_vu *= s_scale
+
+        vel_err = math.hypot(vn - v_gn, ve - v_ge)
+        actual_speed = math.sqrt(vn**2 + ve**2 + vu**2)
+        print(
+            f"[t={t:5.2f}s] pos=({n:6.2f},{e:6.2f},{h:4.2f}) agl={agl:4.2f} "
+            f"goal=({gn:6.2f},{ge:6.2f}) g_gnd={g_gnd:4.2f} v_goal=({v_gn:5.2f},{v_ge:5.2f}) "
+            f"raw_d={raw_dist:5.2f} aim_d={aim_dist:4.2f} spd={actual_speed:4.2f}"
+        )
+
+        # Check terminal readiness right above barge deck with lead established
+        if raw_dist < 1.2 and aim_dist < 0.30 and abs(h - h_target) < 0.20 and vel_err < 0.35:
+            stable_count += 1
+        else:
+            stable_count = 0
+
+        if stable_count >= 3:
+            print("READY_FOR_LAND: stably tracking low above barge with drift lead.")
+            return
+
+        dt_step = 0.35 if raw_dist > 6.0 else 0.20
+        run_json([
+            "ht-role", "fly", "A1", "velocity",
+            "--north", f"{cmd_vn:.4f}",
+            "--east", f"{cmd_ve:.4f}",
+            "--up", f"{cmd_vu:.4f}",
+            "--seconds", "1.5",
+            "--step-seconds", f"{dt_step:.2f}",
+        ])
+        cur = run_json(["ht-role", "aircraft"])
+        append_telemetry(cur)
+        history.append(cur)
+
+
+def run_land() -> Dict:
+    history = load_history()
+    cur = run_json(["ht-role", "aircraft"])
+    if not history or history[-1]["step"] != cur["step"]:
+        append_telemetry(cur)
+        history.append(cur)
+
+    a = cur["aircraft"][0]
+    print(
+        f"ISSUING LAND at t={cur['step']*CONTROL_DT:.2f}s: "
+        f"pos=({a['north']:.2f},{a['east']:.2f},{a['height']:.2f}) "
+        f"agl={a['agl_m']} goal=({a['goal'][0]:.2f},{a['goal'][1]:.2f}) dist={a['distance_to_goal']}"
+    )
+    run_json(["ht-role", "fly", "A1", "land", "--step-seconds", "0.25"])
+    cur = run_json(["ht-role", "aircraft"])
+    append_telemetry(cur)
+
+    for _ in range(60):
+        a = cur["aircraft"][0]
+        print(
+            f"[LAND t={cur['step']*CONTROL_DT:5.2f}s] state={a['state']} arrived={a['arrived']} "
+            f"pos=({a['north']:6.2f},{a['east']:6.2f},{a['height']:4.2f}) agl={a['agl_m']} "
+            f"vel=({a['velocity_north']:5.2f},{a['velocity_east']:5.2f},{a['velocity_up']:5.2f}) "
+            f"goal=({a['goal'][0]:6.2f},{a['goal'][1]:6.2f}) verdict={cur.get('verdict')}"
+        )
+        if cur.get("verdict") is not None or cur.get("phase") != "flying" or a.get("arrived") or a.get("state") == "landed":
+            break
+        subprocess.check_output(["ht-role", "step", "--seconds", "0.25"])
+        cur = run_json(["ht-role", "aircraft"])
+        append_telemetry(cur)
+
+    return cur
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--phase", choices=["approach", "land"], required=True)
+    parser.add_argument("--lead-s", type=float, default=0.85)
+    parser.add_argument("--target-agl", type=float, default=1.15)
+    args = parser.parse_args()
+
+    if args.phase == "approach":
+        run_approach(lead_s=args.lead_s, target_agl=args.target_agl)
+    elif args.phase == "land":
+        run_land()
+
+
+if __name__ == "__main__":
+    main()

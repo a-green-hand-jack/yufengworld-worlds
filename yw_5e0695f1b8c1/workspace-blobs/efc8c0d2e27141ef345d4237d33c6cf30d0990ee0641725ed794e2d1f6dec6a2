@@ -1,0 +1,90 @@
+import os,json,urllib.request,subprocess,time,math,heapq,pathlib
+import numpy as np
+P=pathlib.Path('/hutian/repo'); (P/'records').mkdir(exist_ok=True)
+URL=subprocess.check_output(['ht-resource','url','airspace'],text=True).strip()
+op=urllib.request.build_opener(urllib.request.ProxyHandler({}))
+def req(path,body=None,raw=False):
+ r=urllib.request.Request(URL+path,data=None if body is None else json.dumps(body).encode(),headers={'Authorization':'Bearer '+os.environ.get('HT_RESOURCE_TOKEN',''),'Content-Type':'application/json'})
+ with op.open(r,timeout=3) as x:
+  b=x.read(); return b if raw else json.loads(b)
+def cmd(action,**kw): return req('/member/command',dict(aircraft='A1',action=action,**kw))
+S=.5; N0=-8; E0=-24; shape=(164,97); occ=np.zeros(shape,dtype=np.int16)
+def cell(n,e): return (int(round((n-N0)/S)),int(round((e-E0)/S)))
+def inside(p): return 0<=p[0]<shape[0] and 0<=p[1]<shape[1]
+def xy(p): return np.array([N0+p[0]*S,E0+p[1]*S])
+def scan(a,k):
+ d=np.frombuffer(req('/member/camera/A1.depth',raw=True),dtype='<f4').reshape(360,640)
+ if k%10==0:
+  np.save(P/'records'/f'depth-{k}.npy',d)
+  (P/'records'/f'rgb-{k}.jpg').write_bytes(req('/member/camera/A1.jpg',raw=True))
+ yaw=math.radians(a['heading_deg']); pitch=math.radians(a['pitch_deg']); roll=math.radians(a['roll_deg'])
+ f=np.array([math.cos(yaw)*math.cos(pitch),math.sin(yaw)*math.cos(pitch),math.sin(pitch)])
+ r0=np.array([-math.sin(yaw),math.cos(yaw),0]); u0=np.cross(f,r0)
+ r=r0*math.cos(roll)-u0*math.sin(roll); u=r0*math.sin(roll)+u0*math.cos(roll)
+ for col in range(4,636,4):
+  z=float(np.median(d[174:187,col][d[174:187,col]>0])) if np.any(d[174:187,col]>0) else 0
+  if not 1<z<49: continue
+  pt=np.array([a['north'],a['east'],a['height']])+(z+.25)*f+(col-320)/320*z*r-.05*u
+  if pt[2]<1: continue
+  q=cell(*pt[:2])
+  if inside(q): occ[q]=min(100,int(occ[q])+1)
+def plan(a):
+ blocked=np.zeros(shape,dtype=bool)
+ for di in range(-4,5):
+  for dj in range(-4,5):
+   if di*di+dj*dj>16:continue
+   src=occ>0
+   aa=max(0,di);bb=min(shape[0],shape[0]+di);cc=max(0,dj);dd=min(shape[1],shape[1]+dj)
+   blocked[aa:bb,cc:dd]|=src[aa-di:bb-di,cc-dj:dd-dj]
+ start=cell(a['north'],a['east']);goal=cell(64,0); blocked[start]=False
+ queue=[(0,start)]; dist={start:0};prev={}; end=None
+ while queue:
+  _,p=heapq.heappop(queue)
+  if p==goal: end=p;break
+  for di,dj in [(1,0),(-1,0),(0,1),(0,-1),(1,1),(1,-1),(-1,1),(-1,-1)]:
+   q=(p[0]+di,p[1]+dj)
+   if not inside(q) or blocked[q]:continue
+   if di and dj and (blocked[p[0]+di,p[1]] or blocked[p[0],p[1]+dj]):continue
+   cost=dist[p]+math.hypot(di,dj)
+   if cost<dist.get(q,1e9):
+    dist[q]=cost;prev[q]=p;heapq.heappush(queue,(cost+math.hypot(q[0]-goal[0],q[1]-goal[1]),q))
+ if end is None:return None
+ path=[end]
+ while path[-1]!=start:path.append(prev[path[-1]])
+ path.reverse();return [xy(p) for p in path]
+log=open(P/'records'/'telemetry.jsonl','a',buffering=1)
+try:
+ req('/member/gimbal',{'aircraft':'A1','pitch_deg':0,'yaw_deg':0})
+ print('HUTIAN_WAKE: starting sensor-driven flight',flush=True)
+ cmd('takeoff',height=4)
+ k=0; land=False; path=None; integral=np.zeros(2)
+ while True:
+  tick=time.monotonic(); st=req('/member/status');a=st['aircraft'][0]
+  log.write(json.dumps(st)+'\n')
+  if st.get('verdict') or st.get('phase')!='flying':
+   (P/'records'/'verdict.json').write_text(json.dumps(st,ensure_ascii=False,indent=2));print('HUTIAN_WAKE: '+json.dumps(st),flush=True);break
+  pos=np.array([a['north'],a['east']]);vel=np.array([a['velocity_north'],a['velocity_east']])
+  if a['height']<2 and k<15: k+=1;time.sleep(.15);continue
+  if np.linalg.norm(pos-[64,0])<1.2 and np.linalg.norm(vel)<.8:
+   cmd('land');land=True
+  if not land:
+   if k%2==0 or path is None:
+    scan(a,k);path=plan(a)
+   if path:
+    target=path[min(7,len(path)-1)]; delta=target-pos
+    desired=delta*.95
+    speed=np.linalg.norm(desired)
+    if speed>3.3:desired*=3.3/speed
+    integral=np.clip(integral+(desired-vel)*.04,-.7,.7)
+    vc=desired+.3*(desired-vel)+integral
+    up=float(np.clip((4-a['height'])*1.1-a['velocity_up']*.25,-1.5,1.5))
+    cmd('velocity',north=float(vc[0]),east=float(vc[1]),up=up,seconds=.7)
+   else:cmd('hover')
+  if k%5==0:print(json.dumps({'t':st['sim_time'],'n':a['north'],'e':a['east'],'h':a['height'],'path':len(path) if path else 0,'land':land}),flush=True)
+  k+=1;time.sleep(max(.01,.2-(time.monotonic()-tick)))
+except Exception as e:
+ print('HUTIAN_WAKE: control error '+repr(e),flush=True)
+ try:cmd('hover')
+ except:pass
+finally:
+ np.save(P/'records'/'occupancy.npy',occ)

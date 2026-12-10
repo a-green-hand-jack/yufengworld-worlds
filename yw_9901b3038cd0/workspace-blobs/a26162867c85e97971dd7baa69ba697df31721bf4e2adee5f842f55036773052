@@ -1,0 +1,18 @@
+"""Infer a frontal wall and its traversable intervals from observed depth rays."""
+from control import *
+def discover(s):
+ a=s['aircraft'][0];origin=np.array([a['north']+.25,a['east']]);cloud=np.vstack([scan(s,yaw_world=y) for y in [-50,0,50]])
+ # Frontal planes produce peaks in endpoint north coordinate. Side walls do not.
+ bins=np.arange(origin[0]+3,origin[0]+25,.25)
+ hist,edges=np.histogram(cloud[:,0],bins)
+ candidates=np.flatnonzero(hist>max(35,float(hist.max())*.25))
+ idx=int(candidates[0] if len(candidates) else np.argmax(hist));wall=float((edges[idx]+edges[idx+1])/2)
+ near=cloud[np.abs(cloud[:,0]-wall)<.5]
+ # Only positively observed long rays certify free space, not absent returns.
+ far=cloud[cloud[:,0]>wall+2.2]
+ e=origin[1]+(far[:,1]-origin[1])*(wall-origin[0])/(far[:,0]-origin[0])
+ e=np.sort(e);groups=np.split(e,np.where(np.diff(e)>.3)[0]+1)
+ intervals=[[float(g[0]),float(g[-1])] for g in groups if len(g)>4 and g[-1]-g[0]>1.6]
+ result={'time':s['sim_time'],'wall_north':wall,'free_intervals_east':intervals,'observed_wall_east_extent':[float(np.min(near[:,1])),float(np.max(near[:,1]))],'method':'median depth, endpoint-plane histogram, certified free ray intersections'}
+ log('opening_inference',result);print(json.dumps(result),flush=True);return result
+if __name__=='__main__':discover(status())

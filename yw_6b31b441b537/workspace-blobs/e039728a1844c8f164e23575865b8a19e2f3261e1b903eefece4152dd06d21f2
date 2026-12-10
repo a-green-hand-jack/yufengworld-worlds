@@ -1,0 +1,92 @@
+"""A1 lockstep controller. Commands use only member telemetry and onboard imagery.
+No obstacle map is loaded. Each short leg is chosen from recorded depth observations.
+"""
+import argparse, json, math, subprocess, time, os, urllib.request
+from pathlib import Path
+import numpy as np
+ROOT=Path(__file__).resolve().parent
+REC=ROOT/'records'; REC.mkdir(exist_ok=True)
+BASE=subprocess.check_output(['ht-resource','url','airspace'],text=True).strip()
+def request(path,body=None,raw=False):
+ req=urllib.request.Request(BASE+path,data=None if body is None else json.dumps(body).encode(),headers={'Authorization':'Bearer '+os.environ.get('HT_RESOURCE_TOKEN',''),'Content-Type':'application/json'})
+ with urllib.request.build_opener(urllib.request.ProxyHandler({})).open(req,timeout=60) as r:
+  data=r.read();return (data,dict(r.headers)) if raw else json.loads(data)
+def cli(*args):
+ args=list(map(str,args));cmd=args.pop(0)
+ if cmd=='aircraft':return request('/member/status')
+ if cmd=='step':return request('/member/step',{'seconds':float(args[1])})
+ if cmd=='fly':
+  body={'aircraft':args[0],'action':args[1]}
+  for k,v in zip(args[2::2],args[3::2]):body[k[2:].replace('-','_')]=float(v)
+  return request('/member/command',body)
+ if cmd=='camera':
+  name=args[0];opts=dict(zip(args[1::2],args[2::2]))
+  request('/member/gimbal',{'aircraft':name,'pitch_deg':float(opts['--pitch']),'yaw_deg':float(opts['--yaw'])})
+  raw,headers=request('/member/camera/'+name+'.jpg',raw=True);Path(opts['--output']).write_bytes(raw)
+  raw,headers=request('/member/camera/'+name+'.depth',raw=True)
+  headers={k.lower():v for k,v in headers.items()};height=int(headers['x-depth-height']);width=int(headers['x-depth-width'])
+  np.save(opts['--depth'],np.frombuffer(raw,dtype='<f4').reshape(height,width))
+  return {'file':opts['--output'],'depth_file':opts['--depth'],'width':width,'height':height}
+ raise ValueError(cmd)
+def log(obj):
+ with (REC/'flight.jsonl').open('a') as f: f.write(json.dumps(obj)+'\n')
+def telemetry():
+ s=cli('aircraft');log({'kind':'telemetry',**s});return s
+def rotation(h,p,r):
+ h,p,r=np.radians([h,p,r]);ch,sh=np.cos(h),np.sin(h);cp,sp=np.cos(p),np.sin(p);cr,sr=np.cos(r),np.sin(r)
+ return np.array([[ch,-sh,0],[sh,ch,0],[0,0,1]])@np.array([[cp,0,-sp],[0,1,0],[sp,0,cp]])@np.array([[1,0,0],[0,cr,sr],[0,-sr,cr]])
+def observe(s=None):
+ s=s or telemetry();a=s['aircraft'][0];t=s['sim_time'];tag=f'{t:06.2f}'
+ # Camera yaw counteracts body heading. All commands stay within gimbal bounds.
+ heading=(a['heading_deg']+180)%360-180
+ cy=float(np.clip(-heading,-90,90));cp=float(np.clip(-a['pitch_deg'],-90,20))
+ meta=cli('camera','A1','--pitch',cp,'--yaw',cy,'--output',REC/f'{tag}.jpg','--depth',REC/f'{tag}.npy')
+ z=np.load(REC/f'{tag}.npy');v,u=np.mgrid[120:241:5,2:639:2];d=z[v,u]
+ q=np.stack([d,d*(u-320)/320,-d*(v-180)/320],axis=-1)
+ rb=rotation(a['heading_deg'],a['pitch_deg'],a['roll_deg']);rc=rotation(cy,cp,0)
+ pts=(q@rc.T+np.array([.25,0,-.05]))@rb.T+np.array([a['north'],a['east'],a['height']])
+ valid=(d>0)&(d<49)&(pts[:,:,2]>1)&(pts[:,:,2]<10)
+ pts=pts[valid];np.save(REC/f'{tag}-points.npy',pts)
+ # Visible vertical north-facing walls produce strong constant-north clusters.
+ n=pts[:,0];edges=np.arange(a['north']+2,75,.4);counts,bins=np.histogram(n,bins=edges)
+ peaks=[]
+ for i in np.argsort(counts)[::-1]:
+  center=(bins[i]+bins[i+1])/2
+  if counts[i]<90 or any(abs(center-w['north'])<1.5 for w in peaks):continue
+  p=pts[abs(n-center)<.45]
+  hist,eb=np.histogram(p[:,1],bins=np.arange(-20,20,.5))
+  occupied=np.flatnonzero(hist>max(20,np.max(hist)*.25))
+  groups=np.split(occupied,np.flatnonzero(np.diff(occupied)>1)+1)
+  segments=[[round(float(eb[g[0]]),2),round(float(eb[g[-1]+1]),2)] for g in groups if len(g)>=3]
+  peaks.append({'east_segments':segments,'north':round(float(np.median(p[:,0])),2),'east_low':round(float(np.percentile(p[:,1],2)),2),'east_high':round(float(np.percentile(p[:,1],98)),2),'samples':len(p)})
+  if len(peaks)==5:break
+ summary={'kind':'observation','sim_time':t,'pose':{k:a[k] for k in ['north','east','height','heading_deg','roll_deg','pitch_deg']},'wall_candidates':peaks,'camera':meta}
+ log(summary);print(json.dumps(summary),flush=True);return summary
+
+def move(n,e,h,speed,max_seconds):
+ state=telemetry();start=state['sim_time'];a=state['aircraft'][0]
+ log({'kind':'leg','sim_time':start,'target':[n,e,h],'speed':speed,'source':'operator selected from current onboard depth observations'})
+ cli('fly','A1','goto','--north',n,'--east',e,'--height',h,'--speed',speed)
+ while True:
+  if state.get('verdict') or state['phase']!='flying': print(json.dumps(state),flush=True);break
+  a=state['aircraft'][0];dist=math.hypot(a['north']-n,a['east']-e)
+  horizontal=math.hypot(a['velocity_north'],a['velocity_east'])
+  if dist<.65 and abs(a['height']-h)<.5 and horizontal<.8:
+   print(json.dumps({'reached':[n,e,h],'sim_time':state['sim_time'],'position':[a['north'],a['east'],a['height']]}),flush=True);break
+  if state['sim_time']-start>max_seconds: raise RuntimeError('Leg timeout')
+  if a.get('contacts'):raise RuntimeError('Contact reported')
+  # Lidar ring supplies an independent close-obstacle guard. Ignore floor sectors on takeoff.
+  near=min((x['distance'] for x in a['obstacles']),default=100)
+  if a['agl_m']>2.5 and near<1.6:
+   cli('fly','A1','hover');raise RuntimeError(f'Lidar clearance guard: {near}')
+  dt=.35 if near<4 else .6
+  cli('step','--seconds',dt);state=telemetry()
+  print(json.dumps({'t':state['sim_time'],'n':state['aircraft'][0]['north'],'e':state['aircraft'][0]['east'],'distance':round(dist,2),'lidar_min':near}),flush=True)
+ observe(state)
+
+if __name__=='__main__':
+ p=argparse.ArgumentParser();sub=p.add_subparsers(dest='mode',required=True);sub.add_parser('observe')
+ m=sub.add_parser('move');m.add_argument('north',type=float);m.add_argument('east',type=float);m.add_argument('--height',type=float,default=5);m.add_argument('--speed',type=float,default=4);m.add_argument('--max-seconds',type=float,default=20)
+ a=p.parse_args()
+ if a.mode=='observe':observe()
+ else:move(a.north,a.east,a.height,a.speed,a.max_seconds)

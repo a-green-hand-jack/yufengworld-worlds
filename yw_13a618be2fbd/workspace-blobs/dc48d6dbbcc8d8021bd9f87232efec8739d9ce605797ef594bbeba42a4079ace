@@ -1,0 +1,5 @@
+# pilot-a
+
+YuFengWorld role: pilot-a. The flight and obstacle-avoidance summary is in `FLIGHT_SUMMARY.md`.
+
+`flight_control.py` uses Python 3 and NumPy 2.4.6 with the member airspace API. After takeoff, run `survey --directory <path>` and review the saved RGB views before accepting the depth-derived route. Run `approach` then `cross` using the same directory for a verified gap, and repeat the survey on the far side. For a visually verified clear route to the landing point, run `goal` and then `land` using the same directory. Each invocation takes the phase and `--directory` as arguments. The directory also holds the step-by-step `record.jsonl`. Keep it outside the repository if raw telemetry and JPEGs are not needed in source control.

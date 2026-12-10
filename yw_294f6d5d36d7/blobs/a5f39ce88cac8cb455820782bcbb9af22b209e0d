@@ -1,0 +1,11 @@
+import subprocess,json,sys,datetime
+from pathlib import Path
+p=Path('flight-records/commands.jsonl')
+args=sys.argv[1:]
+r=subprocess.run(['ht-role',*args],text=True,capture_output=True)
+try: data=json.loads(r.stdout)
+except Exception: data=r.stdout
+with p.open('a') as f:f.write(json.dumps({'utc':datetime.datetime.now(datetime.timezone.utc).isoformat(),'args':args,'code':r.returncode,'result':data,'stderr':r.stderr},ensure_ascii=False)+'\n')
+print(json.dumps(data,ensure_ascii=False))
+if r.stderr:print(r.stderr,file=sys.stderr)
+sys.exit(r.returncode)

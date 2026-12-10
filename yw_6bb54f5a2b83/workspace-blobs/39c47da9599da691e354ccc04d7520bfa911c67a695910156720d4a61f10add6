@@ -1,0 +1,116 @@
+import json
+import math
+import numpy as np
+from airspace_client import AirspaceClient
+from corridor_controller import load_or_init_state, save_state, wrap_deg, BIAS_N, BIAS_E, BIAS_H, BIAS_YAW, TRACE_PATH
+
+
+def execute_smooth_landing(target_n=44.0, target_e=0.0, dt=0.04):
+    client = AirspaceClient()
+    s, ac, st = load_or_init_state(client)
+    prev_t = st["sim_time"]
+    trace_rows = []
+
+    print(f"[final_touchdown] starting at t={prev_t:.2f}s est=({s['est_n']:.2f},{s['est_e']:.2f},{s['est_h']:.2f}) agl={ac['agl_m']}")
+
+    # Phase A: Recenter horizontally over (44.0, 0.0) while descending gently from 0.50m -> 0.26m at -0.22 m/s
+    # Note: disable horizontal obstacle repulsion at low AGL (<1.0m) because -25 deg lidar beams strike the floor.
+    for step_i in range(85):  # up to 3.4s max
+        if ac.get("arrived") or ac.get("state") == "landed" or st.get("verdict") is not None:
+            break
+
+        agl = float(ac["agl_m"])
+        err_n = target_n - s["est_n"]
+        err_e = target_e - s["est_e"]
+        horiz_err = math.hypot(err_n, err_e)
+
+        v_des_n = float(np.clip(1.30 * err_n, -1.2, 1.2))
+        v_des_e = float(np.clip(1.45 * err_e, -1.2, 1.2))
+
+        # Only descend once within 0.8m of goal center; keep vertical descent gentle (-0.25 m/s << 2.5 m/s crash limit)
+        if horiz_err > 0.85 and agl < 0.55:
+            v_des_u = float(np.clip(0.8 * (0.50 - agl), -0.15, 0.30))
+        else:
+            v_des_u = -0.26 if agl > 0.30 else -0.20
+
+        # Once right on the deck (agl <= 0.26m) and centered, issue `land` to cut motors cleanly on contact
+        if agl <= 0.25 and horiz_err < 1.2:
+            resp = client.command("land", step_seconds=0.10)
+        else:
+            u_n = float(np.clip(v_des_n + 0.55 * (v_des_n - s["est_vn"]) - s["d_n"], -3.5, 3.5))
+            u_e = float(np.clip(v_des_e + 0.65 * (v_des_e - s["est_ve"]) - s["d_e"], -4.0, 4.0))
+            u_u = float(np.clip(v_des_u + 0.30 * (v_des_u - s["est_vu"]) - s["d_u"], -0.6, 0.8))
+
+            yaw_deg = wrap_deg(ac["heading_deg"] - BIAS_YAW)
+            yaw_rad = math.radians(yaw_deg)
+            fwd = u_n * math.cos(yaw_rad) + u_e * math.sin(yaw_rad)
+            rgt = -u_n * math.sin(yaw_rad) + u_e * math.cos(yaw_rad)
+            yaw_rate = float(np.clip(-2.5 * yaw_deg, -40.0, 40.0))
+
+            resp = client.command(
+                "stick",
+                forward=round(fwd, 4),
+                right=round(rgt, 4),
+                up=round(u_u, 4),
+                yaw_rate=round(yaw_rate, 3),
+                seconds=0.25,
+                step_seconds=dt,
+            )
+
+        ac, st = client.aircraft("A1")
+        now_t = st["sim_time"]
+        real_dt = max(0.02, now_t - prev_t)
+        prev_t = now_t
+
+        raw_n = ac["north"] - BIAS_N - s["bias_n_extra"]
+        raw_e = ac["east"] - BIAS_E - s["bias_e_extra"]
+        raw_h = float(ac["agl_m"])
+
+        s["est_n"] = 0.72 * (s["est_n"] + s["est_vn"] * real_dt) + 0.28 * raw_n
+        s["est_e"] = 0.72 * (s["est_e"] + s["est_ve"] * real_dt) + 0.28 * raw_e
+        s["est_h"] = 0.60 * (s["est_h"] + s["est_vu"] * real_dt) + 0.40 * raw_h
+        s["est_vn"] = 0.55 * s["est_vn"] + 0.45 * ac["velocity_north"]
+        s["est_ve"] = 0.55 * s["est_ve"] + 0.45 * ac["velocity_east"]
+        s["est_vu"] = 0.55 * s["est_vu"] + 0.45 * ac["velocity_up"]
+        s["sim_time"] = now_t
+
+        trace_rows.append({
+            "t": round(now_t, 3),
+            "phase": "final_touchdown",
+            "est": [round(s["est_n"], 3), round(s["est_e"], 3), round(s["est_h"], 3)],
+            "vel": [round(s["est_vn"], 3), round(s["est_ve"], 3), round(s["est_vu"], 3)],
+            "agl_m": ac.get("agl_m"),
+            "state": ac.get("state"),
+            "arrived": ac.get("arrived"),
+            "verdict": st.get("verdict"),
+        })
+
+        if step_i % 10 == 0 or ac.get("arrived") or st.get("verdict") is not None:
+            print(
+                f"  t={now_t:5.2f}s | est=({s['est_n']:5.2f},{s['est_e']:+5.2f},{s['est_h']:4.2f}) "
+                f"agl={ac['agl_m']:.2f} vel=({s['est_vn']:+4.2f},{s['est_ve']:+4.2f},{s['est_vu']:+4.2f}) "
+                f"state={ac['state']} arrived={ac['arrived']} verdict={st.get('verdict')}"
+            )
+        if ac.get("arrived") or st.get("verdict") is not None:
+            break
+
+    # If close to ground and not yet transitioned to landed, command land and step gently
+    for _ in range(25):
+        if ac.get("arrived") or st.get("verdict") is not None:
+            break
+        client.command("land", step_seconds=0.10)
+        ac, st = client.aircraft("A1")
+        print(
+            f"  [land] t={st['sim_time']:5.2f}s agl={ac['agl_m']:.2f} "
+            f"dist_goal={ac['distance_to_goal']:.2f} state={ac['state']} arrived={ac['arrived']} verdict={st.get('verdict')}"
+        )
+
+    save_state(s)
+    with open(TRACE_PATH, "a") as f:
+        for r in trace_rows:
+            f.write(json.dumps(r) + "\n")
+    return ac, st
+
+
+if __name__ == "__main__":
+    execute_smooth_landing()

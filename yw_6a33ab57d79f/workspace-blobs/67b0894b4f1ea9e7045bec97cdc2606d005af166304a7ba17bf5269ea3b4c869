@@ -1,0 +1,273 @@
+#!/usr/bin/env python3
+"""Closed-loop lockstep controller for A1 (pilot-a) in s5-capped-throat-crossflow."""
+
+import json
+import math
+import subprocess
+import sys
+
+
+LOG_PATH = "/hutian/repo/flight_log_a1.jsonl"
+
+
+def clamp(val: float, lo: float, hi: float) -> float:
+    return max(lo, min(hi, val))
+
+
+def run_json(cmd: list[str], timeout: float = 180.0) -> dict:
+    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+    out = (proc.stdout or "").strip()
+    err = (proc.stderr or "").strip()
+    if proc.returncode != 0:
+        raise RuntimeError(f"Command {' '.join(cmd)} failed ({proc.returncode}): stdout={out} stderr={err}")
+    for line in reversed(out.splitlines()):
+        line = line.strip()
+        if line.startswith("{") and line.endswith("}"):
+            return json.loads(line)
+    return {"raw": out}
+
+
+def get_aircraft_state() -> dict:
+    return run_json(["ht-role", "aircraft"])
+
+
+def fly_step(args: list[str], step_s: float = 0.5) -> dict:
+    cmd = ["ht-role", "fly", "A1"] + args + ["--step-seconds", f"{step_s:.2f}"]
+    return run_json(cmd)
+
+
+def step_only(step_s: float = 0.5) -> dict:
+    return run_json(["ht-role", "step", "--seconds", f"{step_s:.2f}"])
+
+
+def main() -> int:
+    step_dt = 0.5
+    phase_mode = "TAKEOFF"
+    wp_stage = 0  # 0: align (-9.8, 3.8), 1: throat transit (8.6, 3.8), 2: clear NW (13.5, 0.0), 3: goal (19.0, 0.0)
+
+    east_int = 0.0
+    goal_trim_n = 0.0
+    goal_trim_e = -0.25  # initial upwind bias against +1.55 m/s east wind
+    land_sent = False
+
+    with open(LOG_PATH, "w", encoding="utf-8") as logf:
+        for iter_idx in range(220):
+            try:
+                snap = get_aircraft_state()
+            except Exception as exc:
+                print(f"[iter {iter_idx}] aircraft query ended/failed: {exc}", flush=True)
+                break
+
+            sim_t = float(snap.get("sim_time", 0.0))
+            world_phase = snap.get("phase")
+            verdict = snap.get("verdict")
+
+            ac_list = snap.get("aircraft", [])
+            a1 = next((a for a in ac_list if a.get("aircraft") == "A1"), ac_list[0] if ac_list else None)
+            peers = [a for a in ac_list if a.get("aircraft") != "A1"]
+            other_contacts = a1.get("contacts", []) if a1 else []
+
+            rec = {
+                "iter": iter_idx,
+                "sim_time": sim_t,
+                "world_phase": world_phase,
+                "verdict": verdict,
+                "mode": phase_mode,
+                "wp_stage": wp_stage,
+                "a1": a1,
+                "peers_in_list": peers,
+            }
+            logf.write(json.dumps(rec) + "\n")
+            logf.flush()
+
+            if verdict is not None or (world_phase is not None and world_phase != "flying"):
+                print(f"[t={sim_t:.2f}s] Flight finished! phase={world_phase} verdict={json.dumps(verdict)}", flush=True)
+                break
+
+            if a1 is None:
+                print(f"[t={sim_t:.2f}s] No A1 data, stepping...", flush=True)
+                step_only(step_dt)
+                continue
+
+            n = float(a1["north"])
+            e = float(a1["east"])
+            h = float(a1["height"])
+            vn = float(a1["velocity_north"])
+            ve = float(a1["velocity_east"])
+            vu = float(a1["velocity_up"])
+            vh = math.hypot(vn, ve)
+            v3d = math.sqrt(vn * vn + ve * ve + vu * vu)
+            ac_state = a1.get("state", "")
+            arrived = bool(a1.get("arrived", False))
+            dist_goal = math.hypot(n - 19.0, e - 0.0)
+
+            print(
+                f"[t={sim_t:5.2f}s] mode={phase_mode}:{wp_stage} state={ac_state} arrived={arrived} "
+                f"pos=({n:6.2f}, {e:6.2f}, {h:4.2f}) vel=({vn:5.2f}, {ve:5.2f}, {vu:5.2f}) |v|={v3d:4.2f} "
+                f"d_goal={dist_goal:5.2f} contacts={len(other_contacts)}",
+                flush=True,
+            )
+
+            # Once arrived & landed, keep advancing lockstep barrier until verdict!
+            if arrived and ac_state == "landed":
+                phase_mode = "DONE_WAIT_PEER"
+                try:
+                    step_only(step_dt)
+                except Exception as exc:
+                    print(f"[t={sim_t:.2f}s] post-arrival step ended: {exc}", flush=True)
+                    break
+                continue
+
+            # Speed safety factor against 8.0 m/s ceiling
+            speed_cap = 4.9
+            if v3d > 5.8:
+                speed_cap = 3.8
+            elif v3d > 5.3:
+                speed_cap = 4.3
+
+            try:
+                if phase_mode == "TAKEOFF":
+                    if ac_state == "landed" or (h < 1.0 and sim_t < 1.5):
+                        fly_step(["takeoff"], step_dt)
+                    else:
+                        phase_mode = "TRANSIT"
+                        wp_stage = 0
+                        fly_step(
+                            [
+                                "goto",
+                                "--north", "-9.80",
+                                "--east", "3.60",
+                                "--height", "3.30",
+                                "--speed", f"{min(4.7, speed_cap):.2f}",
+                            ],
+                            step_dt,
+                        )
+
+                elif phase_mode == "TRANSIT":
+                    if wp_stage == 0:
+                        # Safe throat entry band [2.2, 5.8] well inside [0.8, 7.4]
+                        if n >= -11.2 and 2.2 <= e <= 5.8:
+                            wp_stage = 1
+                    if wp_stage == 1:
+                        # Must completely exit central barrier (north >= 6.9 > 6.0) before turning NW
+                        if n >= 6.9:
+                            wp_stage = 2
+                    if wp_stage == 2:
+                        # Clear NW handoff point (north >= 11.7, east <= 2.9) so B1 enters throat safely
+                        if (n >= 11.7 and e <= 2.9) or n >= 13.0:
+                            wp_stage = 3
+                            phase_mode = "APPROACH"
+
+                    if phase_mode == "TRANSIT":
+                        if wp_stage == 0:
+                            e_err = (e - 3.8) if n > -13.0 else 0.0
+                            if n > -13.0:
+                                east_int = clamp(east_int + 0.15 * e_err, -1.1, 1.1)
+                            cmd_n = -9.60
+                            cmd_e = clamp(3.70 - 0.30 * e_err - east_int, 2.3, 4.9)
+                            cmd_h = 3.30
+                            cmd_spd = min(4.7, speed_cap)
+                        elif wp_stage == 1:
+                            # Straight north through throat [0.8, 7.4] along east = 3.8
+                            e_err = e - 3.8
+                            east_int = clamp(east_int + 0.18 * e_err, -1.1, 1.1)
+                            cmd_n = 8.60
+                            cmd_e = clamp(3.80 - 0.35 * e_err - east_int, 2.3, 4.9)
+                            cmd_h = 3.30
+                            cmd_spd = min(4.9, speed_cap)
+                        else:  # wp_stage == 2
+                            # Northwest lane away from B1's NE bay [11.0, 9.5]
+                            cmd_n = 13.50
+                            cmd_e = -0.15
+                            cmd_h = 3.00
+                            cmd_spd = min(4.8, speed_cap)
+
+                        fly_step(
+                            [
+                                "goto",
+                                "--north", f"{cmd_n:.2f}",
+                                "--east", f"{cmd_e:.2f}",
+                                "--height", f"{cmd_h:.2f}",
+                                "--speed", f"{cmd_spd:.2f}",
+                            ],
+                            step_dt,
+                        )
+                        continue
+
+                if phase_mode == "APPROACH":
+                    dn = n - 19.0
+                    de = e - 0.0
+                    if dist_goal < 2.8:
+                        goal_trim_n = clamp(goal_trim_n - 0.18 * dn, -1.2, 1.2)
+                        goal_trim_e = clamp(goal_trim_e - 0.22 * de, -1.6, 1.2)
+
+                    ready_primary = (dist_goal <= 0.65 and vh <= 0.45 and h <= 1.35)
+                    ready_secondary = (sim_t >= 21.0 and dist_goal <= 1.05 and vh <= 0.65 and h <= 1.60)
+                    ready_fallback = (sim_t >= 27.0 and dist_goal <= 1.55 and vh <= 1.00)
+
+                    if ready_primary or ready_secondary or ready_fallback:
+                        phase_mode = "LAND"
+                        land_sent = True
+                        fly_step(["land"], step_dt)
+                    else:
+                        if dist_goal > 4.0:
+                            tgt_h = 2.40
+                            tgt_spd = min(4.2, speed_cap)
+                        elif dist_goal > 1.6:
+                            tgt_h = 1.55
+                            tgt_spd = 2.40
+                        else:
+                            tgt_h = 1.05
+                            tgt_spd = 1.35
+
+                        cmd_n = 19.0 + goal_trim_n - 0.20 * clamp(dn, -1.5, 1.5)
+                        cmd_e = 0.0 + goal_trim_e - 0.25 * clamp(de, -1.5, 1.5)
+                        fly_step(
+                            [
+                                "goto",
+                                "--north", f"{cmd_n:.2f}",
+                                "--east", f"{cmd_e:.2f}",
+                                "--height", f"{tgt_h:.2f}",
+                                "--speed", f"{tgt_spd:.2f}",
+                            ],
+                            step_dt,
+                        )
+
+                elif phase_mode == "LAND":
+                    if dist_goal > 1.45 and h > 0.55 and sim_t < 42.0:
+                        phase_mode = "APPROACH"
+                        land_sent = False
+                        cmd_n = 19.0 + goal_trim_n
+                        cmd_e = 0.0 + goal_trim_e
+                        fly_step(
+                            [
+                                "goto",
+                                "--north", f"{cmd_n:.2f}",
+                                "--east", f"{cmd_e:.2f}",
+                                "--height", "1.05",
+                                "--speed", "1.40",
+                            ],
+                            step_dt,
+                        )
+                    else:
+                        if not land_sent:
+                            land_sent = True
+                            fly_step(["land"], step_dt)
+                        else:
+                            step_only(step_dt)
+
+            except Exception as exc:
+                print(f"[t={sim_t:.2f}s] command/step exception (likely flight verdict reached): {exc}", flush=True)
+                break
+
+    try:
+        final_snap = get_aircraft_state()
+        print("FINAL_SNAPSHOT:", json.dumps(final_snap), flush=True)
+    except Exception as exc:
+        print(f"Final snapshot read ended: {exc}", flush=True)
+
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

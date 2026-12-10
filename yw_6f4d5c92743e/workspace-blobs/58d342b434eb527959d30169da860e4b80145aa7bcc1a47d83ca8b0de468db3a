@@ -1,0 +1,19 @@
+import os,sys,json,numpy as np,urllib.request
+U=os.environ['HT_RESOURCE_URL'].split(',')[0]
+T=os.environ['HT_RESOURCE_TOKEN']
+def get(p):
+    r=urllib.request.Request(U+p,headers={'Authorization':'Bearer '+T})
+    return urllib.request.urlopen(r,timeout=10).read()
+def status():
+    return json.loads(get('/member/status'))
+def depth():
+    r=urllib.request.Request(U+'/member/camera/A1.depth',headers={'Authorization':'Bearer '+T})
+    resp=urllib.request.urlopen(r,timeout=10)
+    h=int(resp.headers.get('X-Depth-Height',360)); w=int(resp.headers.get('X-Depth-Width',640))
+    d=np.frombuffer(resp.read(),dtype='<f4').reshape(h,w)
+    return d,float(resp.headers.get('X-Sim-Time',-1)),w,h
+if __name__=='__main__':
+    d,t,w,h=depth()
+    st=status(); a=st['aircraft'][0]
+    print('t',t,a['north'],a['east'],a['height'],'pitch',a.get('camera_pitch_deg'),'yaw',a.get('camera_yaw_deg'))
+    print('valid frac',(d>0).mean())

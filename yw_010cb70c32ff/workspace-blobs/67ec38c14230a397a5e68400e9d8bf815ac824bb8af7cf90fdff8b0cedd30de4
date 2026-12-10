@@ -1,0 +1,14 @@
+#!/usr/bin/env python3
+"""Step the lockstep clock and print B1's state; stop early on a new contact (--stop-contact) or an event."""
+import json, subprocess, sys
+def sh(*a): return subprocess.run(a, capture_output=True, text=True).stdout
+n = int(sys.argv[1]); dt = sys.argv[2] if len(sys.argv) > 2 else '0.5'
+stop = '--stop-contact' in sys.argv
+for i in range(n):
+    ev = json.loads(sh('ht-role', 'step', '--seconds', dt))
+    s = json.loads(sh('ht-role', 'aircraft')); a = s['aircraft'][0]
+    print(f"t={s['sim_time']:.2f} N={a['north']:.1f} E={a['east']:.1f} h={a['height']:.1f} hd={a['heading_deg']:.0f} v=({a['velocity_north']:.1f},{a['velocity_east']:.1f},{a['velocity_up']:.1f}) cmd={(a['command'] or {}).get('action')}/{(a['command'] or {}).get('status')} state={a['state']} contacts={json.dumps(a['contacts'])}", flush=True)
+    if ev.get('events'): print('EVENTS', json.dumps(ev['events']), flush=True)
+    if s.get('verdict') or ev.get('phase') != 'flying': print(json.dumps(s.get('verdict')), ev.get('phase')); break
+    if stop and a['contacts']: break
+    if any(e.get('kind') != 'command' for e in ev.get('events', [])): break

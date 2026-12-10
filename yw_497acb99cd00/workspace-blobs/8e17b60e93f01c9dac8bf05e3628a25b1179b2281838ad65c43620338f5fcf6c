@@ -1,0 +1,16 @@
+import numpy as np,json,sys
+s=json.load(open(sys.argv[1]))['aircraft'][0]
+def rx(a):
+ c,t=np.cos(a),np.sin(a);return np.array([[1,0,0],[0,c,-t],[0,t,c]])
+def ry(a):
+ c,t=np.cos(a),np.sin(a);return np.array([[c,0,t],[0,1,0],[-t,0,c]])
+def rz(a):
+ c,t=np.cos(a),np.sin(a);return np.array([[c,-t,0],[t,c,0],[0,0,1]])
+r,p,y=np.deg2rad([s['roll_deg'],s['pitch_deg'],s['heading_deg']]);g=float(sys.argv[2]); R=rz(y)@ry(p)@rx(r); C=R@rz(np.deg2rad(g))
+pos=np.array([s['north'],s['east'],-s['height']])+R@np.array([.25,0,.05])
+d=np.load('scan.npy');v,u=np.indices(d.shape);q=np.array([d,(u-320)*d/320,(v-180)*d/320]).reshape(3,-1);w=(C@q+pos[:,None]).T;w[:,2]*=-1
+np.save('flight-record/cloud.npy',w)
+for uv in [(348,152),(401,147),(393,225),(340,218)]:
+ u,v=uv;a=C@np.array([1,(u-320)/320,(v-180)/320]);pt=pos+a*((21.3-pos[0])/a[0]);pt[2]*=-1;print(uv,'plane',pt,'depth',d[v,u])
+for n in [10.5,21.3,22]:
+ z=w[(abs(w[:,0]-n)<.3)&(w[:,2]>1)&(w[:,2]<6)];print(n,'count',len(z),'bounds',np.percentile(z,[1,50,99],axis=0) if len(z) else [])

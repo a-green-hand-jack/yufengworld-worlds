@@ -1,0 +1,6 @@
+import json,sys
+s=json.load(sys.stdin)
+with open('/hutian/repo/a1-flight-observations.jsonl','a') as f:f.write(json.dumps(s)+'\n')
+a=s['aircraft'][0]
+print(json.dumps({k:s[k] for k in ['sim_time','phase','verdict']}))
+print(json.dumps({k:a[k] for k in ['north','east','height','heading_deg','pitch_deg','roll_deg','velocity_north','velocity_east','velocity_up','command','obstacles','contacts']}))

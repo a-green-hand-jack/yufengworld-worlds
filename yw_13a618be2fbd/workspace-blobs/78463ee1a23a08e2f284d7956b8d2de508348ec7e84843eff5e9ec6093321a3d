@@ -1,0 +1,305 @@
+import argparse
+import json
+import os
+import subprocess
+import urllib.request
+from pathlib import Path
+
+import numpy as np
+
+
+NAME = 'A1'
+HEIGHT = 2.3
+STEP = 0.40
+LIDAR_RANGE = 4.0
+
+
+def clip(value, lower, upper):
+    return float(np.clip(value, lower, upper))
+
+
+class Airspace:
+    def __init__(self):
+        self.url = subprocess.check_output(['ht-resource', 'url', 'airspace'], text=True).strip()
+        self.opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        self.headers = {'Authorization': 'Bearer ' + os.environ['HT_RESOURCE_TOKEN'],
+                        'Content-Type': 'application/json'}
+        brief = self.read('brief')
+        if brief['clock'] != 'lockstep':
+            raise RuntimeError('This controller requires a lockstep flight')
+        self.goal = np.array(brief['your_aircraft'][NAME]['goal'])
+        self.rules = brief['rules']
+        self.camera = brief['your_aircraft'][NAME]['sensors']['camera']
+
+    def request(self, path, body=None):
+        payload = None if body is None else json.dumps(body).encode()
+        request = urllib.request.Request(f'{self.url}/member/{path}', payload, self.headers)
+        with self.opener.open(request, timeout=45) as response:
+            return response.read(), response.headers
+
+    def read(self, path, body=None):
+        return json.loads(self.request(path, body)[0])
+
+    def status(self):
+        status = self.read('status')
+        return status, next(row for row in status['aircraft'] if row['aircraft'] == NAME)
+
+    def aim(self, yaw):
+        self.read('gimbal', {'aircraft': NAME, 'pitch_deg': 0, 'yaw_deg': yaw})
+
+    def command(self, action, **values):
+        return self.read('command', {'aircraft': NAME, 'action': action, **values})
+
+    def frame(self, aircraft, yaw, rgb_path=None):
+        if rgb_path is not None:
+            rgb_path.write_bytes(self.request(f'camera/{NAME}.jpg')[0])
+        data, headers = self.request(f'camera/{NAME}.depth')
+        width, height = (int(headers[f'X-Depth-{dim}']) for dim in ('Width', 'Height'))
+        depth = np.frombuffer(data, '<f4').reshape(height, width)
+        rows, cols = np.mgrid[18:height-18:4, 2:width-2:4]
+        intrinsic = np.array(self.camera['intrinsic_cv'])
+        sample = depth[rows, cols]
+        rays = sample[..., None] * np.stack((np.ones_like(sample),
+            (cols + .5 - intrinsic[0, 2]) / intrinsic[0, 0],
+            (intrinsic[1, 2] - rows - .5) / intrinsic[1, 1]), axis=-1)
+        body = rotation(aircraft['heading_deg'], aircraft['pitch_deg'], aircraft['roll_deg'])
+        origin = position(aircraft) + body @ np.array(self.camera['mount_xyz'])
+        endpoints = rays[sample > 0] @ (body @ rotation(yaw, 0, 0)).T + origin
+        return origin, endpoints
+
+
+def rotation(yaw, pitch, roll):
+    yaw, pitch, roll = np.deg2rad([yaw, pitch, roll])
+    forward = np.array((np.cos(pitch)*np.cos(yaw), np.cos(pitch)*np.sin(yaw), np.sin(pitch)))
+    right = np.array((-np.sin(yaw), np.cos(yaw), 0))
+    up = np.cross(forward, right)
+    return np.column_stack((forward, np.cos(roll)*right-np.sin(roll)*up,
+                            np.sin(roll)*right+np.cos(roll)*up))
+
+
+def position(row):
+    return np.array([row['north'], row['east'], row['height']])
+
+
+def velocity(row):
+    return np.array([row['velocity_north'], row['velocity_east'], row['velocity_up']])
+
+
+def groups(values, resolution=.25):
+    bins = np.rint(values / resolution).astype(int)
+    return ((number * resolution, int(count)) for number, count in zip(*np.unique(bins, return_counts=True)))
+
+
+def identify_sides(cloud, east):
+    sides = []
+    for direction in (-1, 1):
+        candidates = []
+        for center, count in groups(cloud[:, 1]):
+            if direction * (center - east) < 1.4 or count < 45:
+                continue
+            patch = cloud[np.abs(cloud[:, 1] - center) < .22]
+            spans = np.quantile(patch[:, 0], [.05, .95])
+            span = spans[1] - spans[0]
+            if span > 4:
+                candidates.append((count * span, float(np.median(patch[:, 1]))))
+        if not candidates:
+            raise RuntimeError('RGB-D sweep did not resolve both corridor sides')
+        sides.append(max(candidates)[1])
+    if sides[1] - sides[0] < 5:
+        raise RuntimeError('Inconsistent corridor width')
+    return sides
+
+
+def project_free(frames, north, extra=.65):
+    projected = []
+    for origin, points in frames:
+        if origin[0] >= north:
+            continue
+        beyond = points[points[:, 0] > north + extra]
+        fraction = (north - origin[0]) / (beyond[:, 0] - origin[0])
+        intersections = origin + fraction[:, None] * (beyond - origin)
+        projected.append(intersections[(intersections[:, 2] > .9) & (intersections[:, 2] < 3.3), 1])
+    return np.concatenate(projected) if projected else np.empty(0)
+
+
+def survey(airspace, directory):
+    status, row = airspace.status()
+    frames = []
+    for yaw in (0, -55, 55):
+        airspace.aim(yaw)
+        frames.append(airspace.frame(row, yaw, directory / f'look-{status["step"]}-{yaw:+d}.jpg'))
+    airspace.aim(0)
+    cloud = np.concatenate([points for _, points in frames])
+    cloud = cloud[(cloud[:, 2] > .75) & (cloud[:, 2] < 3.55)]
+    west, east = identify_sides(cloud, row['east'])
+    looking = cloud[(cloud[:, 1] > west + .38) & (cloud[:, 1] < east - .38) &
+                    (cloud[:, 0] > row['north'] + 1.7) & (cloud[:, 0] < airspace.goal[0] + .5)]
+    plan = {'step': status['step'], 'sides': [west, east], 'from': position(row).tolist()}
+    for center, count in sorted(groups(looking[:, 0])):
+        if count < 60:
+            continue
+        face = looking[np.abs(looking[:, 0] - center) < .21]
+        left, right = np.quantile(face[:, 1], [.003, .997])
+        if right - left < 2.5:
+            continue
+        wall = float(np.median(face[:, 0]))
+        evidence = project_free(frames, wall)
+        openings = []
+        for lower, upper in ((west, left), (right, east)):
+            if upper - lower < 3.6:
+                continue
+            midpoint = (lower + upper) / 2
+            support = evidence[(evidence > midpoint - .7) & (evidence < midpoint + .7)]
+            if len(support) > 18 and np.ptp(support) > .75:
+                openings.append((upper - lower, float(midpoint), [float(lower), float(upper)], len(support)))
+        if not openings:
+            raise RuntimeError(f'Wall observed at N={wall:.2f} but opening is not verified by through-rays')
+        width, midpoint, edges, support = max(openings)
+        plan.update(wall=wall, center=midpoint, edges=edges, width=float(width), through_rays=support)
+        break
+    else:
+        goal_n, goal_e = airspace.goal
+        evidence = project_free(frames, goal_n)
+        span = goal_n - row['north']
+        if span <= 1:
+            raise RuntimeError('Survey only starts south of the goal')
+        expected_east = row['east'] + (cloud[:, 0] - row['north']) / span * (goal_e - row['east'])
+        blocking = cloud[(cloud[:, 0] > row['north'] + 1) & (cloud[:, 0] < goal_n + .4) &
+                         (np.abs(cloud[:, 1] - expected_east) < .8)]
+        if np.count_nonzero(np.abs(evidence - goal_e) < .8) < 30 or len(blocking) > 12:
+            raise RuntimeError('No gate found and visual approach to goal is unverified')
+        plan['goal'] = airspace.goal.tolist()
+    return plan
+
+
+def lidar_sides(row):
+    distances = [None, None]
+    for obstacle in row['obstacles']:
+        distance = obstacle['distance']
+        if obstacle['rises_to'] < row['height'] - .5 or distance > LIDAR_RANGE:
+            continue
+        bearing = np.deg2rad(obstacle['bearing_deg'])
+        if abs(np.sin(bearing)) < .66:
+            continue
+        side = int(np.sin(bearing) > 0)
+        lateral = abs(distance * np.sin(bearing))
+        if distances[side] is None or lateral < distances[side]:
+            distances[side] = lateral
+    return distances
+
+
+def log(directory, event):
+    with (directory / 'record.jsonl').open('a') as handle:
+        handle.write(json.dumps(event) + '\n')
+
+
+def move(airspace, directory, phase, target, max_speed, plan=None):
+    integral = np.zeros(3)
+    counter = 0
+    while counter < 70:
+        status, row = airspace.status()
+        if status['phase'] != 'flying':
+            log(directory, {'terminal_status': status})
+            return
+        current, measured = position(row), velocity(row)
+        error = target - current
+        sides = lidar_sides(row)
+        event = {'phase': phase, 'time': status['sim_time'], 'step': status['step'],
+                 'position': current.tolist(), 'velocity': measured.tolist(), 'lidar_sides': sides,
+                 'battery': row['battery_percent']}
+        log(directory, event)
+        if np.max(np.abs(error)) <= .22 and np.linalg.norm(measured) <= .24:
+            print(json.dumps(event), flush=True)
+            return
+        if current[2] < 1.4 or current[2] > 3.35 or status['sim_time'] > airspace.rules['time_limit_s'] - 5:
+            raise RuntimeError(f'Flight envelope guard: {event}')
+        wanted = .86 * error - .28 * measured + integral
+        integral = np.clip(integral + .065 * STEP * error, [-.19, -.26, -.13], [.19, .26, .13])
+        if phase == 'approach' and plan['wall'] - current[0] < 3.15 and wanted[0] > 0:
+            wanted[0] = 0
+        if phase == 'cross':
+            if abs(error[1]) > .65:
+                wanted[0] = min(wanted[0], .3)
+            west, east = sides
+            if west is not None and east is not None:
+                balance = clip(.55 * (east - west), -.6, .6)
+                wanted[1] = .48 * wanted[1] + balance
+            if counter % 3 == 0 and wanted[0] > .3:
+                _, depth = airspace.frame(row, 0)
+                immediate = depth[(depth[:, 0] > current[0] + .4) & (depth[:, 0] < current[0] + 2.6) &
+                                  (np.abs(depth[:, 1] - current[1]) < .8) &
+                                  (np.abs(depth[:, 2] - current[2]) < .7)]
+                if len(immediate) > 14:
+                    raise RuntimeError(f'Forward stereo corridor not clear: {event}')
+        for side, clearance in enumerate(sides):
+            if clearance is not None and clearance < 1.85:
+                direction = 1 if side == 0 else -1
+                wanted[1] = direction * max(.38, direction * wanted[1])
+                wanted[0] = min(wanted[0], .55)
+        speed = np.linalg.norm(wanted[:2])
+        if speed > max_speed:
+            wanted[:2] *= max_speed / speed
+        response = airspace.command('velocity', north=float(wanted[0]), east=float(wanted[1]),
+                                    up=clip(wanted[2], -.65, .65), seconds=1.0, step_seconds=STEP)
+        if response['phase'] != 'flying':
+            log(directory, {'terminal_command': response})
+            return
+        counter += 1
+    raise RuntimeError(f'{phase}: did not settle within control iteration budget')
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument('phase', choices=['survey', 'approach', 'cross', 'goal', 'land'])
+    parser.add_argument('--directory', type=Path, required=True)
+    parser.add_argument('--summary', type=Path)
+    args = parser.parse_args()
+    directory = args.directory
+    directory.mkdir(parents=True, exist_ok=True)
+    plan_path = directory / 'survey.json'
+    airspace = Airspace()
+    if args.phase == 'survey':
+        plan = survey(airspace, directory)
+        plan_path.write_text(json.dumps(plan) + '\n')
+        log(directory, {'survey': plan})
+        print(json.dumps(plan), flush=True)
+        return
+    plan = json.loads(plan_path.read_text())
+    status, row = airspace.status()
+    if args.phase == 'approach':
+        if plan['step'] != status['step']:
+            raise RuntimeError('Survey must be contemporaneous at start of approach')
+        move(airspace, directory, 'approach', np.array([plan['wall'] - 3.7, plan['center'], HEIGHT]), 3.15, plan)
+    elif args.phase == 'cross':
+        if abs(row['east'] - plan['center']) > .28 or not 3.3 < plan['wall'] - row['north'] < 4.2:
+            raise RuntimeError('Gate entry pose is not aligned and settled')
+        move(airspace, directory, 'cross', np.array([plan['wall'] + 4.35, plan['center'], HEIGHT]), 3.0, plan)
+    elif args.phase == 'goal':
+        if plan['step'] != status['step']:
+            raise RuntimeError('Survey must be contemporaneous at start of final approach')
+        move(airspace, directory, 'goal', np.array([*plan['goal'], HEIGHT]), 2.75)
+    else:
+        if row['distance_to_goal'] > .45 or np.linalg.norm(velocity(row)) > .25:
+            raise RuntimeError('Landing interlock: not settled directly above the goal')
+        log(directory, {'before_landing': status})
+        result = airspace.command('land', step_seconds=4.0)
+        log(directory, {'landing_command_result': result})
+        print(json.dumps(result), flush=True)
+        status, landed = airspace.status()
+        log(directory, {'landing_status': status})
+        if status['phase'] == 'flying' and not landed['arrived']:
+            result = airspace.read('step', {'seconds': 2.0})
+            log(directory, {'landing_step_result': result})
+            status, landed = airspace.status()
+            log(directory, {'landing_status': status})
+        if args.summary is not None and status.get('verdict') is not None:
+            with args.summary.open('a') as handle:
+                handle.write(f'\n**环境最终记录（第 {status["step"]} 步）**：'
+                             f'仿真 {status["sim_time"]:.1f} s，`A1` 状态 `{landed["state"]}`，'
+                             f'距目标 {landed["distance_to_goal"]:.1f} m。环境裁定：'
+                             f'`{json.dumps(status["verdict"], ensure_ascii=False)}`。\n')
+        print(json.dumps(status), flush=True)
+
+
+if __name__ == '__main__':
+    main()

@@ -1,0 +1,35 @@
+import sys,json,subprocess,numpy as np
+sys.path.insert(0,'/hutian/repo')
+from st import state
+def scan(yaws=(-90,-45,0,45,90),hmin=2.0,hmax=6.0):
+    d=state(); a=d['aircraft'][0]
+    n0,e0,h0,hdg=a['north'],a['east'],a['height'],a['heading_deg']
+    pts=[]
+    for y in yaws:
+        f=f'/tmp/cam/d{y}.npy'
+        for k in range(3):
+            r=subprocess.run(['ht-role','camera','A2','--pitch','0','--yaw',str(y),'--depth',f],capture_output=True,text=True)
+            if 'error' not in r.stdout: break
+        z=np.load(f)
+        v,u=np.mgrid[0:360:4,0:640:4]; z=z[::4,::4]
+        ok=z>0.3
+        right=(u-320)/320*z; up=-(v-180)/320*z+h0
+        ok&=(up>hmin)&(up<hmax)
+        ang=np.radians(hdg+y)
+        N=n0+z*np.cos(ang)-right*np.sin(ang)
+        E=e0+z*np.sin(ang)+right*np.cos(ang)
+        pts.append(np.c_[N[ok],E[ok],up[ok]])
+    return np.vstack(pts),(n0,e0,h0,hdg)
+def show(P,pos):
+    g=np.zeros((80,52),int)
+    for n,e,_ in P:
+        i=int(round(39-n)); j=int(round(e+25))
+        if 0<=i<80 and 0<=j<52: g[i,j]+=1
+    pi,pj=int(round(39-pos[0])),int(round(pos[1]+25))
+    print('     E-25'+' '*17+'E0'+' '*22+'E+26')
+    for i in range(80):
+        row=''.join('A' if (i==pi and j==pj) else ('#' if g[i,j]>3 else ('.' if g[i,j]>0 else ' ')) for j in range(52))
+        if row.strip(): print(f'N{39-i:+3d} '+row)
+if __name__=='__main__':
+    P,pos=scan(); np.save('/tmp/cam/pts_%s.npy'%sys.argv[1] if len(sys.argv)>1 else '/tmp/cam/pts.npy',P)
+    print(pos); show(P,pos)

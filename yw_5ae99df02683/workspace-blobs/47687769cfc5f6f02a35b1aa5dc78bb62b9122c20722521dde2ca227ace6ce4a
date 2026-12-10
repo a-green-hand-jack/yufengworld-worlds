@@ -1,0 +1,508 @@
+import subprocess
+import json
+import os
+import numpy as np
+
+OBS_DIR = "/tmp/flight_obs"
+os.makedirs(OBS_DIR, exist_ok=True)
+
+
+def run_json(cmd):
+    out = subprocess.check_output(cmd, text=True)
+    return json.loads(out)
+
+
+def rot_wb(roll_deg, pitch_deg, heading_deg):
+    psi = np.radians(heading_deg)
+    th = np.radians(pitch_deg)
+    phi = np.radians(roll_deg)
+    fwd0 = np.array([np.cos(psi), np.sin(psi), 0.0])
+    right0 = np.array([-np.sin(psi), np.cos(psi), 0.0])
+    up0 = np.array([0.0, 0.0, 1.0])
+    fwd1 = np.cos(th) * fwd0 + np.sin(th) * up0
+    up1 = -np.sin(th) * fwd0 + np.cos(th) * up0
+    right1 = right0
+    right2 = np.cos(phi) * right1 - np.sin(phi) * up1
+    up2 = np.sin(phi) * right1 + np.cos(phi) * up1
+    fwd2 = fwd1
+    return np.column_stack([fwd2, right2, up2])
+
+
+def rot_bc(cam_pitch_deg, cam_yaw_deg):
+    a = np.radians(cam_pitch_deg)
+    b = np.radians(cam_yaw_deg)
+    zc = np.array([np.cos(a) * np.cos(b), np.cos(a) * np.sin(b), np.sin(a)])
+    xc = np.array([-np.sin(b), np.cos(b), 0.0])
+    yc = np.array([-np.sin(a) * np.cos(b), -np.sin(a) * np.sin(b), np.cos(a)])
+    return np.column_stack([xc, yc, zc])
+
+
+def capture_depth(cam_pitch_deg, cam_yaw_deg, path="/tmp/flight_obs/live_depth.npy", rgb_path=None):
+    cmd = [
+        "ht-role", "camera", "A1",
+        "--pitch", f"{cam_pitch_deg:.2f}",
+        "--yaw", f"{cam_yaw_deg:.2f}",
+        "--depth", path,
+    ]
+    if rgb_path:
+        cmd.extend(["--output", rgb_path])
+    run_json(cmd)
+    return np.load(path)
+
+
+def estimate_corridor_pose(
+    depth,
+    telem_aircraft,
+    pos_prior,
+    cam_pitch_deg,
+    cam_yaw_deg,
+    north_walls=None,
+):
+    """
+    Estimate drift-free 3D body position [North, East, Height] and R_wb in the
+    corridor (Ground H=0, West wall E=-8, East wall E=+8, and known north_walls
+    [(wall_north, east_min, east_max), ...]).
+    """
+    R_wb0 = rot_wb(
+        telem_aircraft["roll_deg"],
+        telem_aircraft["pitch_deg"],
+        telem_aircraft["heading_deg"],
+    )
+    R_bc = rot_bc(cam_pitch_deg, cam_yaw_deg)
+    R_wc0 = R_wb0 @ R_bc
+    cam_pos0 = np.asarray(pos_prior, dtype=float) + R_wb0 @ np.array([0.25, 0.0, -0.05])
+
+    Z = depth[::2, ::2]
+    u, v = np.meshgrid(np.arange(0, 640, 2), np.arange(0, 360, 2))
+    valid = (Z > 0.40) & (Z < 47.0)
+    zv = Z[valid]
+    if len(zv) < 300:
+        return np.asarray(pos_prior, dtype=float), R_wb0, {"fallback": True}
+
+    pc = np.column_stack([
+        (u[valid] - 320.0) / 320.0 * zv,
+        -(v[valid] - 180.0) / 320.0 * zv,
+        zv,
+    ])
+    pw0 = pc @ R_wc0.T + cam_pos0
+
+    e_north0, e_east0, e_up0 = R_wc0[0], R_wc0[1], R_wc0[2]
+
+    # 1. Ground plane fit -> exact e_up and cam_h
+    gm = (np.abs(pw0[:, 2]) < 0.40) & (np.abs(pw0[:, 1]) < 7.2) & (zv < 24.0)
+    if north_walls:
+        for wn, _, _ in north_walls:
+            gm = gm & (np.abs(pw0[:, 0] - wn) > 0.9)
+
+    cam_h = cam_pos0[2]
+    e_up = e_up0.copy()
+    used_ground = False
+    if np.sum(gm) > 180:
+        pg = pc[gm]
+        n_raw, _, _, _ = np.linalg.lstsq(pg, -np.ones(len(pg)), rcond=None)
+        if np.linalg.norm(n_raw) > 1e-6:
+            eu = n_raw / np.linalg.norm(n_raw)
+            if np.dot(eu, e_up0) < 0:
+                eu = -eu
+            if np.dot(eu, e_up0) > 0.92:  # sanity check (< ~23 deg attitude bias)
+                dg = pg @ eu
+                inl = np.abs(dg - np.median(dg)) < 0.07
+                if np.sum(inl) > 100:
+                    n_raw2, _, _, _ = np.linalg.lstsq(pg[inl], -np.ones(np.sum(inl)), rcond=None)
+                    eu2 = n_raw2 / np.linalg.norm(n_raw2)
+                    if np.dot(eu2, e_up0) < 0:
+                        eu2 = -eu2
+                    if np.dot(eu2, e_up0) > 0.92:
+                        e_up = eu2
+                        cam_h = float(-np.median(pg[inl] @ e_up))
+                        used_ground = True
+
+    if not used_ground and telem_aircraft.get("agl_m") is not None:
+        cam_h = float(telem_aircraft["agl_m"]) - 0.05
+
+    U_w = pc @ e_up + cam_h
+
+    # 2. Side walls (West=-8.0, East=+8.0) -> exact e_east and cam_e
+    wm = (np.abs(pw0[:, 1] - (-8.0)) < 0.80) & (U_w > 0.6) & (U_w < 8.5) & (zv < 28.0)
+    em = (np.abs(pw0[:, 1] - (+8.0)) < 0.80) & (U_w > 0.6) & (U_w < 8.5) & (zv < 28.0)
+    if north_walls:
+        for wn, _, _ in north_walls:
+            wm = wm & (np.abs(pw0[:, 0] - wn) > 0.8)
+            em = em & (np.abs(pw0[:, 0] - wn) > 0.8)
+
+    e_east = e_east0 - np.dot(e_east0, e_up) * e_up
+    e_east /= np.linalg.norm(e_east)
+
+    best_cnt = 0
+    for mask, sign in [(wm, -1.0), (em, +1.0)]:
+        cnt = int(np.sum(mask))
+        if cnt > best_cnt and cnt > 150:
+            pw = pc[mask]
+            n_raw, _, _, _ = np.linalg.lstsq(pw, np.ones(len(pw)), rcond=None)
+            ee = sign * n_raw
+            ee = ee - np.dot(ee, e_up) * e_up
+            if np.linalg.norm(ee) > 1e-6:
+                ee /= np.linalg.norm(ee)
+                if np.dot(ee, e_east0) < 0:
+                    ee = -ee
+                if np.dot(ee, e_east0) > 0.92:
+                    de = pw @ ee
+                    inl = np.abs(de - np.median(de)) < 0.08
+                    if np.sum(inl) > 100:
+                        n_raw2, _, _, _ = np.linalg.lstsq(pw[inl], np.ones(np.sum(inl)), rcond=None)
+                        ee2 = sign * n_raw2
+                        ee2 = ee2 - np.dot(ee2, e_up) * e_up
+                        ee2 /= np.linalg.norm(ee2)
+                        if np.dot(ee2, e_east0) < 0:
+                            ee2 = -ee2
+                        if np.dot(ee2, e_east0) > 0.92:
+                            e_east = ee2
+                            best_cnt = cnt
+
+    e_north = np.cross(e_east, e_up)
+    e_north /= np.linalg.norm(e_north)
+
+    E_rel = pc @ e_east
+    N_rel = pc @ e_north
+
+    east_ests = []
+    weights = []
+    if np.sum(wm) > 80:
+        east_ests.append(-8.0 - float(np.median(E_rel[wm])))
+        weights.append(float(np.sum(wm)))
+    if np.sum(em) > 80:
+        east_ests.append(+8.0 - float(np.median(E_rel[em])))
+        weights.append(float(np.sum(em)))
+
+    if east_ests:
+        cam_e = float(np.average(east_ests, weights=weights))
+        used_east = True
+    else:
+        # Fallback to LiDAR 90/270 if clear of partition walls
+        obs = {int(round(o["bearing_deg"])): o["distance"] for o in telem_aircraft.get("obstacles", [])}
+        if 90 in obs and 270 in obs and abs((obs[90] + obs[270]) - 16.0) < 1.2:
+            cam_e = 0.5 * (obs[270] - obs[90])
+            used_east = True
+        else:
+            cam_e = cam_pos0[1]
+            used_east = False
+
+    E_w = E_rel + cam_e
+
+    # 3. North walls -> exact cam_n
+    cam_n = cam_pos0[0]
+    used_north = False
+    if north_walls:
+        north_ests = []
+        n_weights = []
+        for wn, emin, emax in north_walls:
+            exp_d = wn - cam_pos0[0]
+            if exp_d < 1.2 or exp_d > 42.0:
+                continue
+            pm = (
+                (U_w > 0.8) & (U_w < 8.2)
+                & (E_w > emin) & (E_w < emax)
+                & (np.abs(N_rel - exp_d) < 1.4)
+            )
+            cnt = int(np.sum(pm))
+            if cnt > 90:
+                north_ests.append(wn - float(np.median(N_rel[pm])))
+                n_weights.append(float(cnt))
+        if north_ests:
+            cam_n = float(np.average(north_ests, weights=n_weights))
+            used_north = True
+
+    R_wc = np.vstack([e_north, e_east, e_up])
+    R_wb = R_wc @ R_bc.T
+    body_pos = np.array([cam_n, cam_e, cam_h]) - R_wb @ np.array([0.25, 0.0, -0.05])
+    info = {
+        "ground_px": int(np.sum(gm)),
+        "west_px": int(np.sum(wm)),
+        "east_px": int(np.sum(em)),
+        "used_ground": used_ground,
+        "used_east": used_east,
+        "used_north": used_north,
+    }
+    return body_pos, R_wb, info
+
+
+def refine_north_from_gate_plane(depth, R_wb, body_pos, cam_pitch_deg, cam_yaw_deg, gate_cfg):
+    """
+    Directly lock body North coordinate to the physical 3D gate frame plane
+    North = a*East + b*Height + c when 2.0m <= dist <= 15.0m.
+    """
+    if "plane_abc" not in gate_cfg:
+        return body_pos[0], False
+    a_g, b_g, c_g = gate_cfg["plane_abc"]
+    Cg = np.asarray(gate_cfg["center"], dtype=float)
+    dist_est = float(np.linalg.norm(Cg[:2] - body_pos[:2]))
+    if dist_est < 2.0 or dist_est > 15.5:
+        return body_pos[0], False
+
+    R_bc = rot_bc(cam_pitch_deg, cam_yaw_deg)
+    R_wc = R_wb @ R_bc
+    cam_offset = R_wb @ np.array([0.25, 0.0, -0.05])
+    cam_pos = body_pos + cam_offset
+
+    Z = depth[::2, ::2]
+    u, v = np.meshgrid(np.arange(0, 640, 2), np.arange(0, 360, 2))
+    valid = (Z > 1.5) & (Z < dist_est + 3.5)
+    zv = Z[valid]
+    if len(zv) < 100:
+        return body_pos[0], False
+    pc = np.column_stack([
+        (u[valid] - 320.0) / 320.0 * zv,
+        -(v[valid] - 180.0) / 320.0 * zv,
+        zv,
+    ])
+    rel_w = pc @ R_wc.T
+    E_w = cam_pos[1] + rel_w[:, 1]
+    H_w = cam_pos[2] + rel_w[:, 2]
+    N_gate_world = a_g * E_w + b_g * H_w + c_g
+    N_meas_cam = N_gate_world - rel_w[:, 0]
+
+    # Select points inside the outer gate frame box [E_g+-1.6, H_g+-1.6] near the gate plane
+    box = (
+        (np.abs(E_w - Cg[1]) < 1.65)
+        & (np.abs(H_w - Cg[2]) < 1.65)
+        & (np.abs(N_meas_cam - cam_pos[0]) < 1.1)
+    )
+    if np.sum(box) >= 75:
+        cam_n_gate = float(np.median(N_meas_cam[box]))
+        return cam_n_gate - cam_offset[0], True
+    return body_pos[0], False
+
+
+def fly_gate_stage(
+    gate_cfg,
+    north_walls,
+    dt=0.20,
+    sigma_align=-4.2,
+    sigma_exit=2.20,
+    v_cruise=4.4,
+    v_gate=3.35,
+    exit_east_pull=0.0,
+    max_steps=45,
+    stage_name="G1",
+):
+    """
+    Closed-loop lockstep visual-inertial gate traversal along gate normal.
+    gate_cfg: {
+      "center": [N_g, E_g, H_g],
+      "yaw_deg": normal_heading_deg,
+      "plane_abc": [a, b, c],
+    }
+    """
+    Cg = np.asarray(gate_cfg["center"], dtype=float)
+    psi = np.radians(gate_cfg["yaw_deg"])
+    n_hat = np.array([np.cos(psi), np.sin(psi), 0.0])
+    t_hat = np.array([-np.sin(psi), np.cos(psi), 0.0])  # right of gate normal
+
+    # Initial observation at current frozen sim_time
+    st = run_json(["ht-role", "aircraft", "A1"])
+    a = st["aircraft"][0]
+    cam_pitch = float(np.clip(-a["pitch_deg"], -18.0, 20.0))
+    bearing_g = np.degrees(np.arctan2(Cg[1] - a["east"], max(0.5, Cg[0] - a["north"])))
+    h_wrap = ((a["heading_deg"] + 180.0) % 360.0) - 180.0
+    cam_yaw = float(np.clip(bearing_g - h_wrap, -24.0, 24.0))
+
+    depth = capture_depth(cam_pitch, cam_yaw, f"{OBS_DIR}/{stage_name}_init.npy")
+    pos_est, R_wb, info = estimate_corridor_pose(
+        depth, a, [a["north"], a["east"], a["height"]], cam_pitch, cam_yaw, north_walls
+    )
+    n_ref, used_gp = refine_north_from_gate_plane(depth, R_wb, pos_est, cam_pitch, cam_yaw, gate_cfg)
+    if used_gp:
+        pos_est[0] = 0.65 * n_ref + 0.35 * pos_est[0] if info["used_north"] else n_ref
+
+    sigma0 = float(np.dot(pos_est - Cg, n_hat))
+    eperp0 = float(np.dot(pos_est - Cg, t_hat))
+    H0 = float(pos_est[2])
+
+    v_cmd_prev = np.array([a["velocity_north"], a["velocity_east"], a["velocity_up"]], dtype=float)
+    v_true_est = v_cmd_prev.copy()
+    b_trim = np.zeros(3, dtype=float)  # learned wind + velocity-sensor bias trim
+    pos_prev = pos_est.copy()
+    t_prev = float(st["sim_time"])
+
+    logs = []
+    min_gate_plane_err = None
+
+    print(
+        f"[{stage_name} START] t={t_prev:.2f}s true_pos=({pos_est[0]:.2f},{pos_est[1]:+.2f},{pos_est[2]:.2f}) "
+        f"sigma0={sigma0:.2f}m eperp0={eperp0:+.2f}m target=({Cg[0]:.2f},{Cg[1]:+.2f},{Cg[2]:.2f} @ {gate_cfg['yaw_deg']:+.1f}deg)"
+    )
+
+    for step_idx in range(max_steps):
+        sigma = float(np.dot(pos_est - Cg, n_hat))
+        eperp = float(np.dot(pos_est - Cg, t_hat))
+        H_cur = float(pos_est[2])
+
+        if abs(sigma) < 0.8:
+            err_3d = np.array([sigma, eperp, H_cur - Cg[2]])
+            if min_gate_plane_err is None or abs(sigma) < abs(min_gate_plane_err[0]):
+                min_gate_plane_err = (sigma, eperp, H_cur - Cg[2], pos_est.copy(), float(st["sim_time"]))
+
+        if sigma >= sigma_exit:
+            print(f"[{stage_name} CLEARED] t={st['sim_time']:.2f}s sigma={sigma:+.2f}m pos=({pos_est[0]:.2f},{pos_est[1]:+.2f},{pos_est[2]:.2f})")
+            break
+
+        # Compute smooth reference curve p_ref(sigma) and tangent dp_ref/dsigma
+        denom = max(1.5, sigma_align - sigma0)
+        if sigma < sigma_align:
+            w = float(np.clip((sigma - sigma0) / denom, 0.0, 1.0))
+            s3 = 3.0 * w * w - 2.0 * w * w * w
+            ds3_dw = 6.0 * w * (1.0 - w)
+            eperp_ref = eperp0 * (1.0 - s3)
+            deperp_ds = -eperp0 * ds3_dw / denom
+            H_ref = H0 + (Cg[2] - H0) * s3
+            dH_ds = (Cg[2] - H0) * ds3_dw / denom
+        else:
+            eperp_ref = 0.0
+            deperp_ds = 0.0
+            H_ref = Cg[2]
+            dH_ds = 0.0
+
+        # Safety clamp reference East inside corridor [-6.3, +6.3]
+        p_ref_xy = Cg[:2] + sigma * n_hat[:2] + eperp_ref * t_hat[:2]
+        if abs(p_ref_xy[1]) > 6.3:
+            p_ref_xy[1] = np.clip(p_ref_xy[1], -6.3, 6.3)
+            eperp_ref = float(np.dot(np.append(p_ref_xy - Cg[:2], 0.0), t_hat))
+
+        # Target 3D speed profile along curve
+        if sigma < sigma_align - 1.2:
+            spd_des = v_cruise
+        elif sigma < sigma_align + 0.4:
+            alpha_s = (sigma - (sigma_align - 1.2)) / 1.6
+            spd_des = v_cruise + (v_gate - v_cruise) * np.clip(alpha_s, 0.0, 1.0)
+        elif sigma <= 1.3:
+            spd_des = v_gate
+        else:
+            # Post-gate gentle deceleration & turn preparation (already >1.3m past gate plane!)
+            alpha_e = np.clip((sigma - 1.3) / max(0.5, sigma_exit - 1.3), 0.0, 1.0)
+            spd_des = v_gate * (1.0 - 0.30 * alpha_e)
+
+        tang = n_hat + deperp_ds * t_hat + np.array([0.0, 0.0, dH_ds])
+        tang_norm = float(np.linalg.norm(tang))
+        v_ff = spd_des * (tang / max(1e-6, tang_norm))
+
+        # Post-gate lateral pull back toward center once safely past sigma > 1.5m
+        if sigma > 1.5 and exit_east_pull != 0.0:
+            pull_w = np.clip((sigma - 1.5) / max(0.4, sigma_exit - 1.5), 0.0, 1.0)
+            v_ff[1] = (1.0 - pull_w) * v_ff[1] + pull_w * exit_east_pull
+
+        # Stiff cross-track and height feedback (stiffer inside pre-gate + gate corridor!)
+        kp_perp = 2.05 if sigma > sigma_align - 1.5 else 1.55
+        kp_z = 2.10
+        v_fb = (
+            -kp_perp * (eperp - eperp_ref) * t_hat
+            + np.array([0.0, 0.0, -kp_z * (H_cur - H_ref)])
+        )
+
+        v_des = v_ff + v_fb
+        v_cmd = v_des + b_trim
+
+        # Corridor boundary repulsive safety barrier on velocity
+        if pos_est[1] > 6.4 and v_cmd[1] > 0.0:
+            v_cmd[1] = min(v_cmd[1], -1.2 * (pos_est[1] - 6.4))
+        elif pos_est[1] < -6.4 and v_cmd[1] < 0.0:
+            v_cmd[1] = max(v_cmd[1], -1.2 * (pos_est[1] + 6.4))
+        if pos_est[2] > 7.8 and v_cmd[2] > 0.0:
+            v_cmd[2] = -1.0
+        elif pos_est[2] < 1.0 and v_cmd[2] < 0.0:
+            v_cmd[2] = +1.0
+
+        # Smooth acceleration limiter (prevents violent pitch spikes & turn overshoot!)
+        max_dv = 4.2 * dt
+        dv = v_cmd - v_cmd_prev
+        dv_norm = float(np.linalg.norm(dv))
+        if dv_norm > max_dv:
+            v_cmd = v_cmd_prev + dv * (max_dv / dv_norm)
+
+        # Strict 3D speed clamp well below 8.0 m/s limit
+        spd_cmd = float(np.linalg.norm(v_cmd))
+        if spd_cmd > 5.4:
+            v_cmd = v_cmd * (5.4 / spd_cmd)
+
+        # Send world-frame velocity command & advance lockstep by dt
+        res = run_json([
+            "ht-role", "fly", "A1", "velocity",
+            "--north", f"{v_cmd[0]:.3f}",
+            "--east", f"{v_cmd[1]:.3f}",
+            "--up", f"{v_cmd[2]:.3f}",
+            "--seconds", "1.2",
+            "--step-seconds", f"{dt:.3f}",
+        ])
+
+        st = run_json(["ht-role", "aircraft", "A1"])
+        a = st["aircraft"][0]
+        t_now = float(st["sim_time"])
+        dt_actual = max(1e-3, t_now - t_prev)
+
+        if st.get("phase") != "flying" or a.get("contacts"):
+            print(f"[{stage_name} ABORT] t={t_now:.2f} phase={st.get('phase')} contacts={a.get('contacts')} verdict={st.get('verdict')}")
+            break
+
+        # Dead-reckoning prior from previous true pos + debiased velocity
+        v_telem = np.array([a["velocity_north"], a["velocity_east"], a["velocity_up"]], dtype=float)
+        pos_prior = pos_prev + 0.5 * (v_true_est + v_telem) * dt_actual
+
+        # Aim camera gimbal at horizon & upcoming gate (switch forward at sigma > -1.6m!)
+        cam_pitch = float(np.clip(-a["pitch_deg"], -18.0, 20.0))
+        if sigma < -1.6:
+            bearing_g = np.degrees(np.arctan2(Cg[1] - pos_prior[1], max(0.8, Cg[0] - pos_prior[0])))
+            h_wrap = ((a["heading_deg"] + 180.0) % 360.0) - 180.0
+            cam_yaw = float(np.clip(bearing_g - h_wrap, -24.0, 24.0))
+        else:
+            cam_yaw = 0.0
+
+        depth = capture_depth(cam_pitch, cam_yaw)
+        pos_vis, R_wb, info = estimate_corridor_pose(depth, a, pos_prior, cam_pitch, cam_yaw, north_walls)
+        n_gp, used_gp = refine_north_from_gate_plane(depth, R_wb, pos_vis, cam_pitch, cam_yaw, gate_cfg)
+        if used_gp:
+            pos_vis[0] = 0.65 * n_gp + 0.35 * pos_vis[0] if info["used_north"] else n_gp
+
+        # Blend visual measurement (high trust when walls/ground visible) with dead-reckoning prior
+        pos_est = pos_vis.copy()
+        if not info["used_north"] and not used_gp:
+            pos_est[0] = pos_prior[0]
+
+        v_meas = (pos_est - pos_prev) / dt_actual
+        v_true_est = 0.55 * v_meas + 0.45 * v_true_est
+
+        # Non-windup steady velocity-bias & wind-sag estimator (only when accel is moderate)
+        if step_idx >= 1 and dt_actual >= 0.10 and np.linalg.norm(v_cmd - v_cmd_prev) < 0.45:
+            inst_bias = np.clip(0.5 * (v_cmd + v_cmd_prev) - v_meas, -0.75, 0.75)
+            b_trim = np.clip(0.82 * b_trim + 0.18 * inst_bias, -0.65, 0.65)
+
+        logs.append({
+            "t": round(t_now, 2),
+            "pos": [round(float(x), 3) for x in pos_est],
+            "telem_pos": [a["north"], a["east"], a["height"]],
+            "sigma": round(float(np.dot(pos_est - Cg, n_hat)), 3),
+            "eperp": round(float(np.dot(pos_est - Cg, t_hat)), 3),
+            "dz": round(float(pos_est[2] - Cg[2]), 3),
+            "v_cmd": [round(float(x), 2) for x in v_cmd],
+            "v_meas": [round(float(x), 2) for x in v_meas],
+            "b_trim": [round(float(x), 2) for x in b_trim],
+            "vis": [info["used_north"] or used_gp, info["used_east"], info["used_ground"]],
+        })
+        print(
+            f"  t={t_now:5.2f}s pos=({pos_est[0]:5.2f},{pos_est[1]:+5.2f},{pos_est[2]:4.2f}) "
+            f"sig={logs[-1]['sigma']:+6.2f} ep={logs[-1]['eperp']:+5.2f} dz={logs[-1]['dz']:+5.2f} "
+            f"vcmd=({v_cmd[0]:+4.2f},{v_cmd[1]:+4.2f},{v_cmd[2]:+4.2f}) trim=({b_trim[0]:+4.2f},{b_trim[1]:+4.2f},{b_trim[2]:+4.2f}) "
+            f"vis={logs[-1]['vis']}"
+        )
+
+        v_cmd_prev = v_cmd.copy()
+        pos_prev = pos_est.copy()
+        t_prev = t_now
+
+    with open(f"{OBS_DIR}/{stage_name}_log.json", "w") as f:
+        json.dump(logs, f, indent=2)
+    if min_gate_plane_err is not None:
+        s_m, ep_m, dz_m, p_m, t_m = min_gate_plane_err
+        print(
+            f"[{stage_name} GATE CROSSING SUMMARY] t={t_m:.2f}s sigma={s_m:+.3f}m "
+            f"cross_track_err={ep_m:+.3f}m height_err={dz_m:+.3f}m pos=({p_m[0]:.2f},{p_m[1]:+.2f},{p_m[2]:.2f})"
+        )
+    return pos_est, logs

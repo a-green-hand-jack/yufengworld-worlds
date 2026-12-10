@@ -1,0 +1,43 @@
+"""Write an auditable summary from recorded observations and verdict events."""
+import json,math
+from pathlib import Path
+ROOT=Path(__file__).resolve().parent
+
+def write_summary():
+    rows=[json.loads(x) for x in (ROOT/'telemetry.jsonl').read_text().splitlines()]
+    states=[r['data'] for r in rows if r['kind']=='state']
+    aircraft=[s['aircraft'][0] for s in states]
+    gates=[r for r in rows if r['kind']=='stereo_gate']
+    cfg=json.loads((ROOT/'config.json').read_text())
+    speed=max(math.sqrt(sum(a[k]**2 for k in ('velocity_north','velocity_east','velocity_up'))) for a in aircraft)
+    margin=min(math.hypot(max(o['north'][0]-a['north'],0,a['north']-o['north'][1]),max(o['east'][0]-a['east'],0,a['east']-o['east'][1])) for a in aircraft for o in cfg['obstacles'])
+    last=states[-1];a=aircraft[-1]
+    verdict_files=[p for p in (ROOT/'verdict.json',ROOT/'landing-result.json') if p.exists()]
+    text=f'''# A1 飞行与避障总结
+
+本次为特权锁步飞行。控制在 `controller.py`，逐步记录在 `telemetry.jsonl`，RGB/双目深度在 `observations/`；环境公开配置在 `config.json`。最终成败只依据环境 verdict，作业 exit 0 仅代表程序阶段正常结束。
+
+## 当时观测与执行
+
+起飞事件由环境在 t=1.38 s 报告完成。控制程序每 0.3 s 读取机体位置、速度及 4 m 近距激光雷达，限制朝近障碍的闭合速度，用有界速度误差估计补偿侧风；巡航高度设为 3 m，水平指令上限 3.2 m/s。每道墙前采集偏航 -45/0/+45 度的 RGB 与双目深度，反投影测量墙边并决定豁口通行中心；公开墙面位置和走廊边界用于筛选与安全校验。转向发生在挡墙前后保留距离的位置，未采用越顶或走廊外绕飞。
+
+实际配置为持续风 [-0.7,-1.8,0] m/s，阵风幅度 0，质量倍率 1.0，电机时间常数 0.02 s，传感器额外噪声关闭；没有把任务叙述中的重载、阵风或随机噪声当成本次观测事实。
+
+| 挡墙 | 深度通行侧 | 观测墙边 E/m | 指令通行中心 E/m |
+|---|---|---:|---:|
+'''
+    for g in gates:text+=f"| {g['gate']} | {g['side']} | {g['edge_east']:.3f} | {g['target_east']:.3f} |\n"
+    text+=f'''
+记录共 {len(states)} 个状态样本，最近样本仿真时间 {last['sim_time']:.2f} s。采样最大高度 {max(x['height'] for x in aircraft):.2f} m，最大三维速度 {speed:.2f} m/s；公开地图与采样位置计算的最小机体中心到墙面距离 {margin:.2f} m（不是机体表面余量，也不是连续时刻最小值）。采样接触报告数 {sum(bool(x.get('contacts')) for x in aircraft)}。
+
+最近观测位置 N={a['north']:.2f}, E={a['east']:.2f}, H={a['height']:.2f} m，距目标 {a['distance_to_goal']:.2f} m，状态 `{a['state']}`。起飞后首次墙后检查点 t=9.5 s、N=16.3,E=6.0,H=3.0，来自当时传感器读数。
+
+## 环境记录与判定
+
+'''
+    if verdict_files:
+        for p in verdict_files:text+=f'环境返回记录 `{p.name}`：\n\n```json\n{p.read_text().strip()}\n```\n\n'
+    else:text+='尚未收到最终 verdict；已完成的观测不代替环境最终判定。后续着陆事件由程序保存至 `landing-result.json`，若状态接口可用则另存 `verdict.json`，本文件据返回内容更新。\n'
+    text+='\n## 复盘与限制\n\n两次资源作业在读取状态前因命令行世界上下文缺失退出，未推进仿真；随后改用公开 HTTP 接口。余下航段作业在 t=25.4 s、第三道墙后因 HTTP 超时停止；另行读取状态确认仿真未推进且无接触，再从当前位置继续目标对准。视觉识别使用度量深度，RGB 用于人工核验；本次使用公开几何约束，不能将结果宣称为完全无地图的自主感知能力验证。上述飞行数值来自当时采样观测，最终成败来自环境后续判定，二者分开记录。\n'
+    (ROOT/'SUMMARY.md').write_text(text)
+if __name__=='__main__':write_summary()

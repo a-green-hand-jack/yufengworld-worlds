@@ -1,0 +1,602 @@
+#!/usr/bin/env python3
+"""Closed-loop lockstep guidance, sensor verification, and wind-compensated controller for A1."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import math
+import os
+import subprocess
+from typing import Any
+
+import numpy as np
+
+from corridor_plan import min_wall_clearance_2d
+
+SPEED_HARD_CAP = 6.6  # Strictly below 8.5 m/s rule with ~1.9 m/s gust/transient margin
+HEIGHT_HARD_CAP = 5.6  # Strictly <= 6.0 m ATC LOW LAYER ceiling and < 13.5 m rule
+GOAL_NORTH = 26.0
+GOAL_EAST = 0.0
+GOAL_RADIUS = 2.5
+
+
+def clamp(val: float, lo: float, hi: float) -> float:
+    return max(lo, min(hi, val))
+
+
+def build_segments(
+    cruise_height: float,
+    south_east: float,
+    mid_north: float,
+    north_east: float,
+) -> list[dict[str, Any]]:
+    """Construct right-hand northbound waypoint list for A1."""
+    h = clamp(cruise_height, 3.0, HEIGHT_HARD_CAP)
+    return [
+        {
+            "name": "south_throat_entry",
+            "n": -16.2,
+            "e": south_east,
+            "h": h,
+            "v_max": 5.8,
+            "v_end": 4.4,
+            "r_accept": 1.6,
+            "brake_a": 2.2,
+            "camera_check": True,
+            "cam_yaw": 0.0,
+        },
+        {
+            "name": "bend1_sw_apex",
+            "n": mid_north,
+            "e": south_east,
+            "h": h,
+            "v_max": 5.4,
+            "v_end": 0.60,
+            "r_accept": 0.95,
+            "brake_a": 2.0,
+            "camera_check": True,
+            "cam_yaw": 45.0,
+        },
+        {
+            "name": "bend2_ne_apex",
+            "n": mid_north,
+            "e": north_east,
+            "h": h,
+            "v_max": 5.4,
+            "v_end": 0.50,
+            "r_accept": 0.95,
+            "brake_a": 1.75,  # Extra early braking against +1.35 m/s eastward tailwind
+            "camera_check": True,
+            "cam_yaw": 0.0,
+        },
+        {
+            "name": "north_throat_exit",
+            "n": 16.2,
+            "e": north_east,
+            "h": h,
+            "v_max": 5.8,
+            "v_end": 4.4,
+            "r_accept": 1.6,
+            "brake_a": 2.2,
+            "camera_check": False,
+            "cam_yaw": 0.0,
+        },
+        {
+            "name": "north_basin_descent",
+            "n": 22.6,
+            "e": 3.6,
+            "h": 2.3,
+            "v_max": 5.4,
+            "v_end": 2.0,
+            "r_accept": 1.5,
+            "brake_a": 2.0,
+            "camera_check": False,
+            "cam_yaw": -25.0,
+        },
+        {
+            "name": "goal_stabilize_hover",
+            "n": GOAL_NORTH + 0.05,
+            "e": GOAL_EAST - 0.15,
+            "h": 0.95,
+            "v_max": 3.4,
+            "v_end": 0.0,
+            "r_accept": 0.55,
+            "brake_a": 1.8,
+            "camera_check": True,
+            "cam_yaw": 0.0,
+        },
+    ]
+
+
+class ClosedLoopController:
+    def __init__(
+        self,
+        cruise_height: float = 4.8,
+        south_east: float = -9.0,
+        mid_north: float = -1.8,
+        north_east: float = 11.6,
+        state_path: str = "/hutian/repo/a1_controller_state.json",
+    ) -> None:
+        self.cruise_height = cruise_height
+        self.south_east = south_east
+        self.mid_north = mid_north
+        self.north_east = north_east
+        self.state_path = state_path
+        self.waypoints = build_segments(cruise_height, south_east, mid_north, north_east)
+
+        self.wp_idx = 0
+        self.anchor_n = -26.0
+        self.anchor_e = 0.0
+        self.anchor_h = 1.8
+        self.int_ct = 0.0
+        self.int_n = 0.0
+        self.int_e = 0.0
+        self.int_h = 0.0
+        self.hover_stable_count = 0
+        self.landing_started = False
+        self.camera_checked: list[str] = []
+        self.reported_mid = False
+        self.reported_arrival = False
+        self.history: list[dict[str, Any]] = []
+
+    def load(self) -> bool:
+        if not os.path.exists(self.state_path):
+            return False
+        with open(self.state_path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        self.wp_idx = data.get("wp_idx", 0)
+        self.anchor_n = data.get("anchor_n", -26.0)
+        self.anchor_e = data.get("anchor_e", 0.0)
+        self.anchor_h = data.get("anchor_h", 1.8)
+        self.int_ct = data.get("int_ct", 0.0)
+        self.int_n = data.get("int_n", 0.0)
+        self.int_e = data.get("int_e", 0.0)
+        self.int_h = data.get("int_h", 0.0)
+        self.hover_stable_count = data.get("hover_stable_count", 0)
+        self.landing_started = data.get("landing_started", False)
+        self.camera_checked = data.get("camera_checked", [])
+        self.reported_mid = data.get("reported_mid", False)
+        self.reported_arrival = data.get("reported_arrival", False)
+        self.history = data.get("history", [])
+        return True
+
+    def save(self) -> None:
+        data = {
+            "cruise_height": self.cruise_height,
+            "south_east": self.south_east,
+            "mid_north": self.mid_north,
+            "north_east": self.north_east,
+            "wp_idx": self.wp_idx,
+            "anchor_n": self.anchor_n,
+            "anchor_e": self.anchor_e,
+            "anchor_h": self.anchor_h,
+            "int_ct": self.int_ct,
+            "int_n": self.int_n,
+            "int_e": self.int_e,
+            "int_h": self.int_h,
+            "hover_stable_count": self.hover_stable_count,
+            "landing_started": self.landing_started,
+            "camera_checked": self.camera_checked,
+            "reported_mid": self.reported_mid,
+            "reported_arrival": self.reported_arrival,
+            "history": self.history[-200:],
+        }
+        with open(self.state_path, "w", encoding="utf-8") as f:
+            json.dump(data, f, indent=2)
+
+    def compute_velocity_command(
+        self,
+        ac: dict[str, Any],
+        dt: float,
+        sim_time: float,
+    ) -> tuple[str, tuple[float, float, float] | None, dict[str, Any]]:
+        n = float(ac["north"])
+        e = float(ac["east"])
+        h = float(ac["height"])
+        vn = float(ac["velocity_north"])
+        ve = float(ac["velocity_east"])
+        vu = float(ac["velocity_up"])
+        speed_2d = math.hypot(vn, ve)
+        speed_3d = math.sqrt(vn * vn + ve * ve + vu * vu)
+        dist_goal = math.hypot(GOAL_NORTH - n, GOAL_EAST - e)
+        wall_clr = min_wall_clearance_2d(n, e)
+
+        if ac.get("arrived") or (self.landing_started and ac.get("state") == "landed" and dist_goal < GOAL_RADIUS):
+            return "done", None, {"wp": "arrived", "dist_goal": round(dist_goal, 2), "wall_clr": round(wall_clr, 2), "speed_3d": round(speed_3d, 2)}
+
+        if ac.get("state") == "landed" and self.wp_idx == 0 and not self.landing_started:
+            return "takeoff", None, {"wp": "takeoff", "dist_goal": round(dist_goal, 2), "wall_clr": round(wall_clr, 2), "speed_3d": round(speed_3d, 2)}
+
+        if self.landing_started:
+            return "land", None, {"wp": "landing", "dist_goal": round(dist_goal, 2), "wall_clr": round(wall_clr, 2), "speed_3d": round(speed_3d, 2)}
+
+        while self.wp_idx < len(self.waypoints) - 1:
+            wp = self.waypoints[self.wp_idx]
+            d_wp = math.hypot(wp["n"] - n, wp["e"] - e)
+            speed_ok = True if wp["v_end"] >= 1.5 else (speed_2d <= wp["v_end"] + 1.45)
+            if d_wp <= wp["r_accept"] and speed_ok:
+                self.anchor_n = wp["n"]
+                self.anchor_e = wp["e"]
+                self.anchor_h = wp["h"]
+                self.wp_idx += 1
+                self.int_ct = 0.0
+            else:
+                break
+
+        wp = self.waypoints[self.wp_idx]
+        is_final_hover = self.wp_idx == len(self.waypoints) - 1
+        d_wp = math.hypot(wp["n"] - n, wp["e"] - e)
+
+        if is_final_hover and d_wp < 2.4:
+            err_n = wp["n"] - n
+            err_e = wp["e"] - e
+            err_h = wp["h"] - h
+            if abs(err_n) < 1.6:
+                self.int_n = clamp(self.int_n + 0.45 * err_n * dt, -1.8, 1.8)
+            if abs(err_e) < 1.6:
+                self.int_e = clamp(self.int_e + 0.45 * err_e * dt, -1.8, 1.8)
+            if abs(err_h) < 1.0:
+                self.int_h = clamp(self.int_h + 0.35 * err_h * dt, -0.8, 0.8)
+
+            vn_cmd = clamp(1.25 * err_n + self.int_n, -2.8, 2.8)
+            ve_cmd = clamp(1.25 * err_e + self.int_e, -2.8, 2.8)
+            vu_cmd = clamp(1.25 * err_h + self.int_h, -1.6, 1.4)
+
+            if dist_goal <= 1.05 and speed_2d <= 0.28 and abs(vu) <= 0.32 and h <= 1.45:
+                self.hover_stable_count += 1
+            else:
+                self.hover_stable_count = 0
+
+            if self.hover_stable_count >= 2 or (sim_time >= 42.0 and dist_goal <= 1.75 and speed_2d <= 0.55):
+                self.landing_started = True
+                return "land", None, {
+                    "wp": wp["name"],
+                    "dist_goal": round(dist_goal, 2),
+                    "wall_clr": round(wall_clr, 2),
+                    "speed_3d": round(speed_3d, 2),
+                }
+        else:
+            seg_dn = wp["n"] - self.anchor_n
+            seg_de = wp["e"] - self.anchor_e
+            seg_len = math.hypot(seg_dn, seg_de)
+            if seg_len < 1e-3:
+                un, ue = 1.0, 0.0
+            else:
+                un, ue = seg_dn / seg_len, seg_de / seg_len
+
+            rel_n = n - self.anchor_n
+            rel_e = e - self.anchor_e
+            s_along = clamp(rel_n * un + rel_e * ue, 0.0, seg_len)
+            proj_n = self.anchor_n + s_along * un
+            proj_e = self.anchor_e + s_along * ue
+
+            ct_n = proj_n - n
+            ct_e = proj_e - e
+            nn, ne = -ue, un
+            signed_ct_err = ct_n * nn + ct_e * ne
+            if abs(signed_ct_err) < 1.8:
+                self.int_ct = clamp(self.int_ct + 0.45 * signed_ct_err * dt, -1.8, 1.8)
+            v_perp_mag = clamp(1.35 * signed_ct_err + self.int_ct, -2.6, 2.6)
+
+            d_rem = max(0.0, (wp["n"] - n) * un + (wp["e"] - e) * ue)
+            v_brake = math.sqrt(wp["v_end"] ** 2 + 2.0 * wp["brake_a"] * d_rem)
+            if wp["v_end"] < 1.0 and d_rem < 1.8:
+                v_brake = min(v_brake, max(wp["v_end"], 1.35 * d_rem))
+            v_along = clamp(v_brake, 0.0, wp["v_max"])
+
+            if d_wp < 1.3:
+                dir_n = (wp["n"] - n) / max(d_wp, 1e-3)
+                dir_e = (wp["e"] - e) / max(d_wp, 1e-3)
+                vn_cmd = v_along * dir_n + 0.5 * self.int_ct * nn
+                ve_cmd = v_along * dir_e + 0.5 * self.int_ct * ne
+            else:
+                vn_cmd = v_along * un + v_perp_mag * nn
+                ve_cmd = v_along * ue + v_perp_mag * ne
+
+            frac = clamp(s_along / max(seg_len, 1e-3), 0.0, 1.0)
+            if self.wp_idx == 0:
+                h_target = wp["h"]
+            else:
+                h_target = self.anchor_h + frac * (wp["h"] - self.anchor_h)
+            err_h = h_target - h
+            if abs(err_h) < 0.9:
+                self.int_h = clamp(self.int_h + 0.30 * err_h * dt, -0.7, 0.7)
+            else:
+                self.int_h *= 0.7
+            vu_cmd = clamp(1.35 * err_h + self.int_h, -2.2, 2.4)
+
+        # LiDAR sector safety barrier repulsion
+        for obs in ac.get("obstacles", []):
+            dist = float(obs.get("distance", 99.0))
+            rises = float(obs.get("rises_to", 0.0))
+            if rises >= max(1.0, h - 1.0) and dist < 1.85:
+                brg_rad = math.radians(float(obs["bearing_deg"]))
+                push = 1.65 * (1.85 - dist)
+                vn_cmd -= push * math.cos(brg_rad)
+                ve_cmd -= push * math.sin(brg_rad)
+
+        # Inter-aircraft vertical Low-Layer safeguard if contact detected close vertically
+        for c in ac.get("contacts", []):
+            c_h = c.get("height")
+            c_dist = float(c.get("distance", 99.0))
+            if c_h is not None and c_dist < 6.0 and (float(c_h) - h) < 2.6 and h > 3.2:
+                vu_cmd = min(vu_cmd, -0.6)
+
+        if h >= 5.25 and vu_cmd > 0.0:
+            vu_cmd = min(vu_cmd, max(0.0, 1.2 * (HEIGHT_HARD_CAP - h)))
+        if h >= HEIGHT_HARD_CAP and vu_cmd > 0.0:
+            vu_cmd = -0.8 * (h - HEIGHT_HARD_CAP) - 0.15
+
+        cmd_3d = math.sqrt(vn_cmd * vn_cmd + ve_cmd * ve_cmd + vu_cmd * vu_cmd)
+        if cmd_3d > SPEED_HARD_CAP:
+            scale = SPEED_HARD_CAP / cmd_3d
+            vn_cmd *= scale
+            ve_cmd *= scale
+            vu_cmd *= scale
+
+        return (
+            "velocity",
+            (round(vn_cmd, 3), round(ve_cmd, 3), round(vu_cmd, 3)),
+            {
+                "wp_idx": self.wp_idx,
+                "wp": wp["name"],
+                "d_wp": round(d_wp, 2),
+                "dist_goal": round(dist_goal, 2),
+                "wall_clr": round(wall_clr, 2),
+                "speed_3d": round(speed_3d, 2),
+            },
+        )
+
+
+def run_cli_json(cmd: list[str]) -> dict[str, Any]:
+    proc = subprocess.run(cmd, capture_output=True, text=True, check=True)
+    return json.loads(proc.stdout)
+
+
+def post_radio_report(body: str) -> None:
+    try:
+        subprocess.run(
+            ["forge", "issue", "comment", "2", "-R", "world/tower", "-b", body],
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+    except Exception as exc:
+        print(f"[RADIO WARN] {exc}", flush=True)
+
+
+def check_urgent_atc_issues(known_tower_issues: set[int]) -> list[int]:
+    """Check if tower opened a new problem/directive issue (> #3)."""
+    try:
+        proc = subprocess.run(
+            ["forge", "api", "repos/world/tower/issues?state=open"],
+            capture_output=True,
+            text=True,
+            timeout=8,
+        )
+        if proc.returncode != 0:
+            return []
+        issues = json.loads(proc.stdout)
+        urgent = []
+        for iss in issues:
+            num = int(iss["number"])
+            if num not in known_tower_issues:
+                urgent.append(num)
+        return urgent
+    except Exception:
+        return []
+
+
+def check_depth_camera(yaw_deg: float, tag: str) -> dict[str, Any]:
+    depth_path = f"/tmp/a1_depth_{tag}.npy"
+    subprocess.run(
+        [
+            "ht-role",
+            "camera",
+            "A1",
+            "--pitch",
+            "-5.0",
+            "--yaw",
+            f"{yaw_deg:.1f}",
+            "--depth",
+            depth_path,
+        ],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    arr = np.load(depth_path)
+    h, w = arr.shape
+    roi = arr[h // 3 : 2 * h // 3, w // 3 : 2 * w // 3]
+    valid = roi[roi > 0.1]
+    min_d = float(np.min(valid)) if valid.size > 0 else 50.0
+    med_d = float(np.median(valid)) if valid.size > 0 else 50.0
+    return {"tag": tag, "yaw_deg": yaw_deg, "center_min_m": round(min_d, 2), "center_median_m": round(med_d, 2)}
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--altitude", type=float, default=4.8)
+    parser.add_argument("--south-east", type=float, default=-9.0)
+    parser.add_argument("--mid-north", type=float, default=-1.8)
+    parser.add_argument("--north-east", type=float, default=11.6)
+    parser.add_argument("--step-dt", type=float, default=0.5)
+    parser.add_argument("--until-sim-time", type=float, default=54.0)
+    parser.add_argument("--reset-state", action="store_true")
+    args = parser.parse_args()
+
+    ctrl = ClosedLoopController(
+        cruise_height=args.altitude,
+        south_east=args.south_east,
+        mid_north=args.mid_north,
+        north_east=args.north_east,
+    )
+    if not args.reset_state:
+        ctrl.load()
+        ctrl.cruise_height = args.altitude
+        ctrl.south_east = args.south_east
+        ctrl.mid_north = args.mid_north
+        ctrl.north_east = args.north_east
+        ctrl.waypoints = build_segments(args.altitude, args.south_east, args.mid_north, args.north_east)
+
+    known_tower_issues = {1, 2, 3}
+    zero_advance_streak = 0
+
+    while True:
+        snap = run_cli_json(["ht-role", "aircraft"])
+        sim_time = float(snap.get("sim_time", 0.0))
+        phase = snap.get("phase")
+        verdict = snap.get("verdict")
+        if verdict is not None or phase not in ("flying", "ready", None):
+            print(f"[END] sim_time={sim_time:.2f}s phase={phase} verdict={json.dumps(verdict)}", flush=True)
+            ctrl.save()
+            break
+        if sim_time >= args.until_sim_time - 1e-6:
+            print(f"[CHECKPOINT] Reached target sim_time={sim_time:.2f}s", flush=True)
+            ctrl.save()
+            break
+
+        ac_list = snap.get("aircraft", [])
+        ac = next(a for a in ac_list if a["aircraft"] == "A1")
+
+        # Radio callouts at key blind-corridor & arrival milestones
+        if not ctrl.reported_mid and ctrl.wp_idx >= 2 and ac["north"] > -4.0:
+            ctrl.reported_mid = True
+            post_radio_report(
+                f"**To:** `tower` (copied `pilot-b`)\n**From:** `pilot-a` (`A1`)\n"
+                f"**Position Report (`t = {sim_time:.1f} s`)**: `A1` established in Mid-Corridor South/Right lane at "
+                f"`(North = {ac['north']:.2f} m, East = {ac['east']:.2f} m, Height = {ac['height']:.2f} m)`, "
+                f"LOW LAYER `4.8 m`, contacts={json.dumps(ac.get('contacts', []))}."
+            )
+
+        if not ctrl.reported_arrival and ac.get("arrived"):
+            ctrl.reported_arrival = True
+            post_radio_report(
+                f"**To:** `tower` (copied `pilot-b`)\n**From:** `pilot-a` (`A1`)\n"
+                f"**Arrival Report (`t = {sim_time:.1f} s`)**: `A1` landed and arrived safely inside North goal at "
+                f"`(North = {ac['north']:.2f} m, East = {ac['east']:.2f} m, Height = {ac['height']:.2f} m, "
+                f"dist_to_goal = {ac['distance_to_goal']:.2f} m)`."
+            )
+
+        if ctrl.wp_idx < len(ctrl.waypoints):
+            wp = ctrl.waypoints[ctrl.wp_idx]
+            if wp["camera_check"] and wp["name"] not in ctrl.camera_checked and ac.get("state") != "landed":
+                try:
+                    cam_info = check_depth_camera(wp["cam_yaw"], wp["name"])
+                    ctrl.camera_checked.append(wp["name"])
+                    print(f"[CAMERA t={sim_time:.2f}s] {json.dumps(cam_info)}", flush=True)
+                except Exception as exc:
+                    print(f"[CAMERA WARN] {exc}", flush=True)
+
+        dt = min(args.step_dt, max(0.2, args.until_sim_time - sim_time))
+        action, v_cmd, diag = ctrl.compute_velocity_command(ac, dt, sim_time)
+
+        contacts = ac.get("contacts", [])
+        ctrl.history.append(
+            {
+                "t": round(sim_time, 2),
+                "pos": [round(ac["north"], 2), round(ac["east"], 2), round(ac["height"], 2)],
+                "vel": [
+                    round(ac["velocity_north"], 2),
+                    round(ac["velocity_east"], 2),
+                    round(ac["velocity_up"], 2),
+                ],
+                "action": action,
+                "v_cmd": v_cmd,
+                "contacts": contacts,
+                "diag": diag,
+            }
+        )
+        ctrl.save()
+
+        print(
+            f"[t={sim_time:5.2f}s] pos=({ac['north']:6.2f},{ac['east']:6.2f},{ac['height']:4.2f}) "
+            f"vel=({ac['velocity_north']:5.2f},{ac['velocity_east']:5.2f},{ac['velocity_up']:5.2f}) "
+            f"act={action} cmd={v_cmd} wp={diag.get('wp')} clr={diag.get('wall_clr')} contacts={len(contacts)}",
+            flush=True,
+        )
+
+        if action == "done":
+            # Once arrived, advance in 1.0s steps if lockstep still expects us, or exit cleanly on verdict/completion
+            step_res = subprocess.run(
+                ["ht-role", "step", "--seconds", "1.00"],
+                capture_output=True,
+                text=True,
+            )
+            if step_res.returncode != 0:
+                print(f"[STEP DONE EXIT] {step_res.stdout.strip()} {step_res.stderr.strip()}", flush=True)
+                break
+        elif action == "takeoff":
+            t_dt = min(1.0, max(dt, 1.0))
+            subprocess.run(
+                ["ht-role", "fly", "A1", "takeoff", "--step-seconds", f"{t_dt:.2f}"],
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+        elif action == "land":
+            subprocess.run(
+                ["ht-role", "fly", "A1", "land", "--step-seconds", f"{dt:.2f}"],
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+        elif action == "velocity":
+            assert v_cmd is not None
+            hold_s = max(1.5, dt * 2.5)
+            subprocess.run(
+                [
+                    "ht-role",
+                    "fly",
+                    "A1",
+                    "velocity",
+                    "--north",
+                    f"{v_cmd[0]:.3f}",
+                    "--east",
+                    f"{v_cmd[1]:.3f}",
+                    "--up",
+                    f"{v_cmd[2]:.3f}",
+                    "--seconds",
+                    f"{hold_s:.2f}",
+                    "--step-seconds",
+                    f"{dt:.2f}",
+                ],
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+
+        snap_after = run_cli_json(["ht-role", "aircraft"])
+        new_t = float(snap_after.get("sim_time", sim_time))
+        if snap_after.get("verdict") is not None:
+            print(
+                f"[END] sim_time={new_t:.2f}s phase={snap_after.get('phase')} "
+                f"verdict={json.dumps(snap_after.get('verdict'))}",
+                flush=True,
+            )
+            ctrl.save()
+            break
+
+        if new_t - sim_time < 1e-4:
+            zero_advance_streak += 1
+        else:
+            zero_advance_streak = 0
+
+        expected_dt = 1.0 if action in ("takeoff", "done") else dt
+        if (new_t - sim_time) < 0.75 * expected_dt:
+            # Acknowledge execution state and inspect whether tower opened a new problem issue
+            subprocess.run(["ht-role", "execution"], capture_output=True, text=True)
+            urgent = check_urgent_atc_issues(known_tower_issues)
+            if urgent:
+                print(f"[URGENT-ATC] New tower issue(s) {urgent} at t={new_t:.2f}s; breaking to inspect!", flush=True)
+                ctrl.save()
+                break
+            if zero_advance_streak >= 3:
+                print(f"[ZERO-ADVANCE] Clock held at t={new_t:.2f}s for 3 attempts; breaking to inspect.", flush=True)
+                ctrl.save()
+                break
+
+
+if __name__ == "__main__":
+    main()

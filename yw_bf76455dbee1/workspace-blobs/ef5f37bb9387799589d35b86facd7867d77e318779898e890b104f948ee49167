@@ -1,0 +1,58 @@
+import subprocess, json, math, time, sys
+import numpy as np
+A='A1'; GOAL=(48.0,0.0); H=3.0
+def sh(*a):
+    return subprocess.run(['ht-role',*a],capture_output=True,text=True).stdout
+def state():
+    d=json.loads(sh('aircraft')); return d, d['aircraft'][0]
+def depth(yaw):
+    f='/tmp/d%d.npy'%int(yaw)
+    sh('camera',A,'--pitch','0','--yaw',str(yaw),'--depth',f)
+    z=np.load(f); z=np.where(z<=0.05,50.0,z)
+    band=z[150:215,:]
+    zc=np.percentile(band,10,axis=0)
+    u=np.arange(z.shape[1]); az=np.degrees(np.arctan((u-320.0)/320.0))
+    r=zc/np.cos(np.radians(az))
+    return az+yaw, r
+def clearance(azs, rs, cand):
+    d=np.radians(azs-cand); m=np.abs(d)<math.radians(75)
+    lat=rs*np.abs(np.sin(d)); fwd=rs*np.cos(d)
+    hit=m&(lat<0.9)
+    return float(fwd[hit].min()) if hit.any() else 0.0
+log=open('/hutian/repo/fly/log.jsonl','a')
+while True:
+    d,a=state()
+    if d.get('verdict') or d.get('phase')!='flying':
+        print('END',d.get('phase'),d.get('verdict'),flush=True); break
+    n,e,h,hd=a['north'],a['east'],a['height'],a['heading_deg']
+    dg=math.hypot(GOAL[0]-n,GOAL[1]-e)
+    if dg<1.0:
+        print('LAND',sh('fly',A,'land'),flush=True)
+        time.sleep(1.0); continue
+    gb=math.degrees(math.atan2(GOAL[1]-e,GOAL[0]-n))
+    azs,rs=depth(0); azs=azs+hd
+    def best(azs,rs,lo,hi):
+        out=None
+        for c in range(lo,hi+1,5):
+            cl=clearance(azs,rs,c)
+            if cl<2.0: continue
+            sc=min(cl,10.0)*(0.3+0.7*math.cos(math.radians(c-gb)))
+            if out is None or sc>out[0]: out=(sc,c,cl)
+        return out
+    b=best(azs,rs,int(hd)-40,int(hd)+40)
+    if b is None or b[2]<4.0 and dg>b[2]:
+        a1,r1=depth(-65); a2,r2=depth(65)
+        azs=np.concatenate([a1+hd,azs,a2+hd]); rs=np.concatenate([r1,rs,r2])
+        b2=best(azs,rs,int(hd)-90,int(hd)+90)
+        if b2 is not None: b=b2
+    up=max(-1.0,min(1.0,0.8*(H-h)))
+    if b is None:
+        cmd=('fly',A,'velocity','--north','0','--east','0','--up','%.2f'%up,'--seconds','1.0'); v=0;c=None;cl=0
+    else:
+        sc,c,cl=b
+        v=max(0.6,min(2.8,0.6*(cl-1.2)))
+        if dg<4: v=min(v,max(0.5,0.7*dg))
+        cmd=('fly',A,'velocity','--north','%.2f'%(v*math.cos(math.radians(c))),'--east','%.2f'%(v*math.sin(math.radians(c))),'--up','%.2f'%up,'--seconds','1.5')
+    sh(*cmd)
+    rec=dict(t=d['sim_time'],n=n,e=e,h=h,hd=hd,dg=round(dg,1),c=c,cl=round(cl,1),v=round(v,2),contacts=a.get('contacts'))
+    print(json.dumps(rec),flush=True); log.write(json.dumps(rec)+'\n'); log.flush()

@@ -1,0 +1,88 @@
+#!/usr/bin/env python3
+"""Closed-loop A1 pilot: reactive depth gap-following toward waypoints, lockstep steps."""
+import os,sys,math,json,subprocess,time
+import numpy as np, urllib.request
+TOKEN=os.environ["HT_RESOURCE_TOKEN"]; BASE=subprocess.check_output(["ht-resource","url","airspace"]).decode().strip()
+FX=FY=320.0; CX,CY=320.0,180.0
+H_CRUISE=4.6
+def get(p):
+    r=urllib.request.Request(BASE+p,headers={"Authorization":"Bearer "+TOKEN}); return json.loads(urllib.request.urlopen(r).read())
+def hv():
+    subprocess.run(["ht-role","fly","A1","hover"],capture_output=True)
+def setcam(p,y): subprocess.run(["ht-role","camera","A1","--pitch",str(p),"--yaw",str(y)],capture_output=True)
+def depth():
+    r=urllib.request.Request(BASE+"/member/camera/A1.depth",headers={"Authorization":"Bearer "+TOKEN})
+    resp=urllib.request.urlopen(r); w=int(resp.headers["X-Depth-Width"]); h=int(resp.headers["X-Depth-Height"])
+    return np.frombuffer(resp.read(),dtype="<f4").reshape(h,w).astype(np.float64)
+def me():
+    st=get("/member/status"); a=[x for x in st["aircraft"] if x["aircraft"]=="A1"][0]; return st,a
+def free_windows(D, dmin=4.0):
+    h,w=D.shape
+    band=D[150:211,:]
+    with np.errstate(invalid='ignore'):
+        md=np.where(band>0.05, band, np.inf).min(axis=0)
+    free=np.isfinite(md)&(md>dmin)
+    runs=[];i=0
+    while i<w:
+        if free[i]:
+            j=i
+            while j+1<w and free[j+1]: j+=1
+            runs.append((i,j)); i=j+1
+        else: i+=1
+    return md,runs
+def bearing_of(c): return math.degrees(math.atan((c-CX)/FX))
+def cmd_goto(n,e,h,sp,step):
+    r=subprocess.run(["ht-role","fly","A1","goto","--north","%.2f"%n,"--east","%.2f"%e,"--height","%.2f"%h,"--speed","%.2f"%sp,"--step-seconds","%.1f"%step],capture_output=True,text=True)
+    try: return json.loads(r.stdout)
+    except Exception: return {"raw":r.stdout+r.stderr}
+WPS=[(-10.0,-1.0),(-8.0,-2.0),(-6.5,-4.5),(-4.0,-5.0),(-2.0,-2.0),(0.0,0.5),(2.0,1.5),(4.0,1.0),(6.0,0.0),(8.0,1.0),(10.0,2.5),(12.5,3.2),(15.0,3.6),(18.0,3.0),(20.5,1.5),(23.0,0.3)]
+log=open("/tmp/opencode/pilot_log.jsonl","a")
+hv(); time.sleep(0.3); setcam(0.0,0.0); time.sleep(0.2)
+wi=0
+for it in range(40):
+    st,a=me()
+    if a.get("arrived"): print("ARRIVED t=%.1f"%st["sim_time"]); break
+    if st["sim_time"]>70.0: print("TIME near limit"); break
+    # advance waypoint
+    while wi<len(WPS)-1:
+        tn,te=WPS[wi]
+        if math.hypot(tn-a["north"],te-a["east"])<2.0: wi+=1
+        else: break
+    tn,te=WPS[wi]
+    des=math.degrees(math.atan2(te-a["east"], tn-a["north"]))
+    rel=(des-a["heading_deg"]+180)%360-180
+    D=depth(); md,runs=free_windows(D,4.0)
+    best=None
+    for (i,j) in runs:
+        span=bearing_of(j)-bearing_of(i)
+        if span<14.0 and not (i<=5 or j>=634): continue
+        cen=(bearing_of(i)+bearing_of(j))/2.0
+        dist=abs(cen-rel)
+        if des_c:=True: pass
+        if best is None or dist<best[0]: best=(dist,cen,span,i,j)
+    chosen=rel
+    if best is None:
+        chosen=rel; note="NOLANE"
+    else:
+        _,cen,span,i,j=best
+        note="lane %.0f..%.0f span%.0f"%(bearing_of(i),bearing_of(j),span)
+        if not (bearing_of(i)<=rel<=bearing_of(j)): chosen=cen
+    # blend: limit deflection per iteration to 22 deg
+    d=(chosen+180)%360-180
+    d=max(-22.0,min(22.0,d))
+    rng=3.6*math.cos(math.radians(min(55,abs(d))))+1.2
+    hd=math.radians(a["heading_deg"]+d)
+    tn2=a["north"]+rng*math.cos(hd); te2=a["east"]+rng*math.sin(hd)
+    res=cmd_goto(tn2,te2,H_CRUISE,2.0,1.2)
+    st2,b=me()
+    rec=dict(it=it,t=round(st2["sim_time"],2),n=round(b["north"],2),e=round(b["east"],2),h=round(b["height"],2),
+             hdg=round(b["heading_deg"],1),wp=wi,des=round(des,1),rel=round(rel,1),chosen=round(d,1),
+             cmd_h=round(float(md[320]),2) if np.isfinite(md[320]) else None,note=note,
+             step=res.get("sim_time") if isinstance(res,dict) else None,wf=res.get("waiting_for") if isinstance(res,dict) else None)
+    log.write(json.dumps(rec)+"\n"); log.flush()
+    print(json.dumps(rec))
+    if st2["sim_time"]<=st["sim_time"]+1e-6:
+        # nothing advanced: other member not ready; wait for an event then continue
+        r=subprocess.run(["ht-resource","wait","--timeout","60"],capture_output=True,text=True)
+        print("WAIT",r.stdout.strip()[:200])
+log.close()

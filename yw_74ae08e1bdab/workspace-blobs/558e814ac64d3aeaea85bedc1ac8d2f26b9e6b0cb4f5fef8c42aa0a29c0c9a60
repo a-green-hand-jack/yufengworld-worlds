@@ -1,0 +1,8 @@
+import subprocess,json,sys,pathlib
+args=['ht-role']+sys.argv[1:]
+p=subprocess.run(args,text=True,capture_output=True)
+with open('flight-records/flight.jsonl','a') as f:
+ f.write(json.dumps({'argv':args,'returncode':p.returncode,'output':p.stdout,'stderr':p.stderr},ensure_ascii=False)+'\n')
+print(p.stdout,end='')
+if p.stderr: print(p.stderr,file=sys.stderr)
+sys.exit(p.returncode)

@@ -1,0 +1,359 @@
+#!/usr/bin/env python3
+"""Closed-loop lockstep trajectory tracker for A1 through s2-narrow-pillar-chicane."""
+import json
+import math
+import subprocess
+import sys
+import time
+import numpy as np
+
+
+def run_json(cmd):
+    out = subprocess.check_output(cmd, text=True)
+    return json.loads(out)
+
+
+def min_obs_dist_and_grad(n, e, obstacles):
+    best_d = 1e9
+    best_gn, best_ge = 0.0, 0.0
+    for o in obstacles:
+        cn = min(max(n, o["north"][0]), o["north"][1])
+        ce = min(max(e, o["east"][0]), o["east"][1])
+        dn = n - cn
+        de = e - ce
+        d = math.hypot(dn, de)
+        if d < best_d:
+            best_d = d
+            if d > 1e-6:
+                best_gn, best_ge = dn / d, de / d
+            else:
+                best_gn, best_ge = 0.0, 0.0
+    return best_d, best_gn, best_ge
+
+
+def build_smooth_path(waypoints, ds=0.1, fillet_radius=1.8):
+    """Build a densely sampled C1-smooth path with circular fillets at corners."""
+    pts_in = [np.array(w, dtype=float) for w in waypoints]
+    dense = []
+
+    def append_segment(p0, p1):
+        seg_len = float(np.linalg.norm(p1 - p0))
+        n_steps = max(1, int(math.ceil(seg_len / ds)))
+        for k in range(n_steps):
+            p = p0 + (k / n_steps) * (p1 - p0)
+            if not dense or np.linalg.norm(p - dense[-1]) > 1e-6:
+                dense.append(p)
+
+    curr = pts_in[0]
+    for i in range(1, len(pts_in) - 1):
+        p_prev = pts_in[i - 1]
+        p_curr = pts_in[i]
+        p_next = pts_in[i + 1]
+        v1 = p_curr - p_prev
+        v2 = p_next - p_curr
+        l1 = float(np.linalg.norm(v1))
+        l2 = float(np.linalg.norm(v2))
+        u1 = v1 / l1
+        u2 = v2 / l2
+        dot = float(np.clip(np.dot(-u1, u2), -1.0, 1.0))
+        angle = math.acos(dot)  # interior angle between segments
+        if angle > math.radians(175.0) or angle < math.radians(5.0):
+            append_segment(curr, p_curr)
+            curr = p_curr
+            continue
+        # Tangent trim distance for fillet radius R
+        half_ang = angle / 2.0
+        trim = fillet_radius / math.tan(half_ang)
+        max_trim = 0.42 * min(l1, l2)
+        if trim > max_trim:
+            trim = max_trim
+            r_eff = trim * math.tan(half_ang)
+        else:
+            r_eff = fillet_radius
+
+        t_in = p_curr - u1 * trim
+        t_out = p_curr + u2 * trim
+        append_segment(curr, t_in)
+
+        # Quadratic Bezier arc through (t_in, p_curr, t_out) is smooth, convex, and stays strictly inside triangle
+        arc_len = trim * (math.pi - angle)
+        n_arc = max(4, int(math.ceil(arc_len / ds)))
+        for k in range(n_arc + 1):
+            t = k / n_arc
+            p = ((1 - t) ** 2) * t_in + 2 * (1 - t) * t * p_curr + (t ** 2) * t_out
+            if not dense or np.linalg.norm(p - dense[-1]) > 1e-6:
+                dense.append(p)
+        curr = t_out
+
+    append_segment(curr, pts_in[-1])
+    dense.append(pts_in[-1])
+    arr = np.array(dense, dtype=float)
+
+    # Compute cumulative arc length and discrete curvature
+    diffs = np.diff(arr, axis=0)
+    seg_lens = np.linalg.norm(diffs, axis=1)
+    s = np.concatenate([[0.0], np.cumsum(seg_lens)])
+
+    curv = np.zeros(len(arr), dtype=float)
+    win = 5  # ~0.5m window
+    for i in range(win, len(arr) - win):
+        v_back = arr[i] - arr[i - win]
+        v_fwd = arr[i + win] - arr[i]
+        lb = np.linalg.norm(v_back)
+        lf = np.linalg.norm(v_fwd)
+        if lb > 1e-6 and lf > 1e-6:
+            c = np.clip(np.dot(v_back, v_fwd) / (lb * lf), -1.0, 1.0)
+            dtheta = math.acos(c)
+            curv[i] = dtheta / (0.5 * (lb + lf))
+
+    # Build curvature-aware speed profile with forward/backward acceleration limits
+    v_straight = 4.2
+    a_lat_max = 1.6   # conservative lateral acceleration -> slow smooth turns
+    a_acc = 2.0       # forward accel limit
+    a_dec = 1.8       # braking decel limit
+
+    v_prof = np.full(len(arr), v_straight, dtype=float)
+    for i in range(len(arr)):
+        if curv[i] > 1e-4:
+            v_prof[i] = min(v_prof[i], math.sqrt(a_lat_max / curv[i]))
+    v_prof[-1] = 0.0
+
+    # Backward braking pass
+    for i in range(len(arr) - 2, -1, -1):
+        ds_i = s[i + 1] - s[i]
+        v_prof[i] = min(v_prof[i], math.sqrt(v_prof[i + 1] ** 2 + 2.0 * a_dec * ds_i))
+
+    # Forward accel pass (start around current speed ~2.0)
+    v_prof[0] = min(v_prof[0], 2.5)
+    for i in range(1, len(arr)):
+        ds_i = s[i] - s[i - 1]
+        v_prof[i] = min(v_prof[i], math.sqrt(v_prof[i - 1] ** 2 + 2.0 * a_acc * ds_i))
+
+    # Clamp minimum transit speed until near goal
+    for i in range(len(arr)):
+        rem = s[-1] - s[i]
+        if rem > 4.0:
+            v_prof[i] = max(v_prof[i], 2.0)
+
+    return arr, s, v_prof
+
+
+WAYPOINTS = [
+    (0.0, 0.0),
+    (5.5, 5.6),
+    (12.4, 5.6),
+    (12.4, -5.6),
+    (33.6, -5.6),
+    (33.6, 3.8),
+    (39.0, 3.8),
+    (48.0, 0.0),
+]
+
+
+def check_plan():
+    flight = run_json(["ht-role", "flight"])
+    obs = flight["obstacles"]
+    path, s, v_prof = build_smooth_path(WAYPOINTS, ds=0.1, fillet_radius=1.8)
+    min_d = 1e9
+    min_pt = None
+    for p in path:
+        d, _, _ = min_obs_dist_and_grad(p[0], p[1], obs)
+        if d < min_d:
+            min_d = d
+            min_pt = p
+    # Estimate transit time
+    est_t = 0.0
+    for i in range(len(path) - 1):
+        vm = max(0.5, 0.5 * (v_prof[i] + v_prof[i + 1]))
+        est_t += (s[i + 1] - s[i]) / vm
+    print(f"Plan: {len(path)} pts, length={s[-1]:.2f} m, min_clearance={min_d:.3f} m at ({min_pt[0]:.2f}, {min_pt[1]:.2f}), est_transit={est_t:.2f} s")
+    print(f"Speed profile: min_mid={v_prof[10:-40].min():.2f} m/s, max={v_prof.max():.2f} m/s")
+
+
+def fly():
+    flight = run_json(["ht-role", "flight"])
+    obs = flight["obstacles"]
+    goal = np.array(flight["your_aircraft"]["A1"]["goal"], dtype=float)
+    path, s, v_prof = build_smooth_path(WAYPOINTS, ds=0.1, fillet_radius=1.8)
+
+    z_cruise = 3.0
+    dt_step = 0.25
+    progress_idx = 0
+    ct_int = np.zeros(2, dtype=float)
+    log_rows = []
+    min_clearance_seen = 1e9
+    max_speed_seen = 0.0
+    max_height_seen = 0.0
+    phase_mode = "transit"
+
+    print(f"Starting closed-loop flight to goal={goal.tolist()} (path len={s[-1]:.2f} m)", flush=True)
+
+    while True:
+        st = run_json(["ht-role", "aircraft"])
+        sim_time = st["sim_time"]
+        phase = st["phase"]
+        verdict = st.get("verdict")
+        ac = st["aircraft"][0]
+
+        pos = np.array([ac["north"], ac["east"]], dtype=float)
+        z = float(ac["height"])
+        agl = float(ac["agl_m"])
+        vel = np.array([ac["velocity_north"], ac["velocity_east"]], dtype=float)
+        vz = float(ac["velocity_up"])
+        spd_3d = math.sqrt(vel[0] ** 2 + vel[1] ** 2 + vz ** 2)
+        spd_2d = float(np.linalg.norm(vel))
+        clr, gn, ge = min_obs_dist_and_grad(pos[0], pos[1], obs)
+        dist_goal = float(np.linalg.norm(goal - pos))
+
+        min_clearance_seen = min(min_clearance_seen, clr)
+        max_speed_seen = max(max_speed_seen, spd_3d)
+        max_height_seen = max(max_height_seen, z)
+
+        log_rows.append({
+            "t": sim_time,
+            "mode": phase_mode,
+            "n": pos[0], "e": pos[1], "z": z, "agl": agl,
+            "vn": vel[0], "ve": vel[1], "vz": vz, "spd": round(spd_3d, 3),
+            "clr": round(clr, 3), "dist_goal": round(dist_goal, 3),
+            "contacts": ac["contacts"], "state": ac["state"], "arrived": ac["arrived"],
+        })
+
+        print(
+            f"t={sim_time:5.2f} [{phase_mode:7s}] pos=({pos[0]:5.1f},{pos[1]:5.1f},{z:4.1f}) "
+            f"vel=({vel[0]:4.1f},{vel[1]:4.1f},{vz:4.1f}) spd={spd_3d:4.2f} clr={clr:4.2f} "
+            f"dGoal={dist_goal:5.2f} state={ac['state']} contacts={len(ac['contacts'])}",
+            flush=True,
+        )
+
+        if verdict is not None or phase != "flying" or ac["arrived"]:
+            print(f"FLIGHT ENDED: phase={phase}, arrived={ac['arrived']}, verdict={verdict}", flush=True)
+            break
+
+        if sim_time >= 59.5:
+            print("Near time limit, stopping loop.", flush=True)
+            break
+
+        if phase_mode == "transit":
+            # Search locally ahead of progress_idx for closest path point
+            lo = max(0, progress_idx - 5)
+            hi = min(len(path), progress_idx + 80)
+            dists = np.linalg.norm(path[lo:hi] - pos, axis=1)
+            progress_idx = lo + int(np.argmin(dists))
+
+            # Switch to hover/descend when close to goal
+            if dist_goal < 1.2 and progress_idx > len(path) - 30:
+                phase_mode = "align"
+
+            if phase_mode == "transit":
+                # Lookahead point along path
+                v_des = float(v_prof[progress_idx])
+                look_dist = max(1.6, min(2.8, 0.65 * v_des + 0.5))
+                s_target = min(s[-1], s[progress_idx] + look_dist)
+                look_idx = int(np.searchsorted(s, s_target))
+                look_idx = min(look_idx, len(path) - 1)
+                p_look = path[look_idx]
+                p_near = path[progress_idx]
+
+                # Direction to lookahead
+                to_look = p_look - pos
+                d_look = float(np.linalg.norm(to_look))
+                u_look = to_look / d_look if d_look > 1e-4 else np.zeros(2)
+
+                # Cross-track error vector (from pos to closest centerline point)
+                e_ct = p_near - pos
+                ct_int = np.clip(ct_int + e_ct * dt_step * 0.35, -0.8, 0.8)
+
+                v_cmd_2d = v_des * u_look + 0.9 * e_ct + ct_int
+
+                # Safety barrier if clearance drops below 1.6m
+                if clr < 1.6:
+                    push = 2.0 * (1.6 - clr)
+                    v_cmd_2d += push * np.array([gn, ge])
+
+                # Cap 2D speed safely below 6.0 m/s limit
+                max_cmd = 4.4
+                if spd_3d > 4.6:
+                    max_cmd = max(2.5, 4.4 - 1.5 * (spd_3d - 4.6))
+                nrm = float(np.linalg.norm(v_cmd_2d))
+                if nrm > max_cmd:
+                    v_cmd_2d = v_cmd_2d * (max_cmd / nrm)
+
+                vu = float(np.clip(1.4 * (z_cruise - z) - 0.25 * vz, -1.2, 1.2))
+                res = run_json([
+                    "ht-role", "fly", "A1", "velocity",
+                    "--north", f"{v_cmd_2d[0]:.3f}",
+                    "--east", f"{v_cmd_2d[1]:.3f}",
+                    "--up", f"{vu:.3f}",
+                    "--seconds", "1.0",
+                    "--step-seconds", f"{dt_step:.2f}",
+                ])
+                if res.get("phase") != "flying":
+                    print("Step response:", res, flush=True)
+                continue
+
+        if phase_mode == "align":
+            # Precisely center over goal (48.0, 0.0) and descend gently to agl=0.65m
+            err = goal - pos
+            ct_int = np.clip(ct_int + err * dt_step * 0.4, -0.8, 0.8)
+            v_cmd_2d = np.clip(1.2 * err + ct_int - 0.35 * vel, -1.8, 1.8)
+            # Only descend once horizontally well inside goal radius (< 0.6 m)
+            if dist_goal < 0.6:
+                z_tgt = 0.55
+                vu = float(np.clip(1.2 * (z_tgt - agl) - 0.2 * vz, -1.1, 0.8))
+            else:
+                vu = float(np.clip(1.2 * (2.0 - agl) - 0.2 * vz, -1.0, 1.0))
+
+            if dist_goal < 0.35 and spd_2d < 0.35 and agl <= 0.75:
+                phase_mode = "land"
+            else:
+                res = run_json([
+                    "ht-role", "fly", "A1", "velocity",
+                    "--north", f"{v_cmd_2d[0]:.3f}",
+                    "--east", f"{v_cmd_2d[1]:.3f}",
+                    "--up", f"{vu:.3f}",
+                    "--seconds", "1.0",
+                    "--step-seconds", f"{dt_step:.2f}",
+                ])
+                if res.get("phase") != "flying":
+                    print("Step response:", res, flush=True)
+                continue
+
+        if phase_mode == "land":
+            if ac.get("command", {}).get("action") != "land":
+                res = run_json([
+                    "ht-role", "fly", "A1", "land",
+                    "--step-seconds", "0.5",
+                ])
+            else:
+                res = run_json([
+                    "ht-role", "step", "--seconds", "0.5",
+                ])
+            print("Land step response:", res, flush=True)
+            if res.get("phase") != "flying":
+                st_end = run_json(["ht-role", "aircraft"])
+                print("FINAL AIRCRAFT:", json.dumps(st_end), flush=True)
+                break
+
+    with open("/hutian/repo/flight_log.json", "w") as f:
+        json.dump({
+            "summary": {
+                "min_clearance_m": round(min_clearance_seen, 3),
+                "max_speed_m_s": round(max_speed_seen, 3),
+                "max_height_m": round(max_height_seen, 3),
+                "steps_logged": len(log_rows),
+            },
+            "telemetry": log_rows,
+        }, f, indent=2)
+
+    print(
+        f"SUMMARY: min_clearance={min_clearance_seen:.3f} m, "
+        f"max_speed={max_speed_seen:.3f} m/s, max_height={max_height_seen:.3f} m",
+        flush=True,
+    )
+
+
+if __name__ == "__main__":
+    if len(sys.argv) > 1 and sys.argv[1] == "--check":
+        check_plan()
+    else:
+        fly()

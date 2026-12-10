@@ -1,0 +1,21 @@
+#!/usr/bin/env python3
+"""Save environment-owned landing verdict, then refresh the measured debrief."""
+import json, subprocess
+from pathlib import Path
+ROOT=Path(__file__).resolve().parent
+# Run only after the online pilot has stopped at the final approach checkpoint.
+# Land is already active; these are 0.2 s lockstep advances, not an open-loop transit.
+for i in range(30):
+    step=subprocess.run(['ht-role','step','--seconds','0.2'],capture_output=True,text=True,check=True)
+    reply=json.loads(step.stdout)
+    with (ROOT/'landing_steps.jsonl').open('a') as f: f.write(json.dumps(reply)+'\n')
+    state=subprocess.run(['ht-role','aircraft'],capture_output=True,text=True,check=True)
+    s=json.loads(state.stdout)
+    with (ROOT/'telemetry.jsonl').open('a') as f: f.write(json.dumps({'kind':'state',**s})+'\n')
+    (ROOT/'final_verdict.json').write_text(json.dumps(s,indent=2))
+    subprocess.run(['python3',str(ROOT/'analyze.py')],check=True)
+    if s['phase']!='flying' or s.get('verdict') is not None:
+        print(json.dumps(s),flush=True)
+        break
+else:
+    raise RuntimeError('landing not complete within 6 seconds')

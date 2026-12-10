@@ -1,0 +1,53 @@
+"""Closed-loop stepping of A1 under the lockstep clock: issue a command, advance in
+short steps, log every state to flight/log.jsonl, stop on a wake event or a guard."""
+import json, subprocess, sys
+
+WALLS = [  # (n0, n1, e0, e1) from `ht-role flight` obstacles
+    (-7.5, 49.5, -12, -10), (-7.5, 49.5, 10, 12), (-7.5, -5.5, -12, 12), (47.5, 49.5, -12, 12),
+    (9, 11, -10, 3.8), (20, 22, -3.8, 10), (31, 33, -10, 3.8)]
+LOG = '/hutian/repo/flight/log.jsonl'
+
+def sh(*a):
+    r = subprocess.run(['ht-role', *a], capture_output=True, text=True)
+    try:
+        return json.loads(r.stdout)
+    except Exception:
+        return {'raw': r.stdout + r.stderr}
+
+def state():
+    a = sh('aircraft'); c = a['aircraft'][0]
+    s = {k: c[k] for k in ['north', 'east', 'height', 'velocity_north', 'velocity_east', 'velocity_up',
+                           'state', 'distance_to_goal', 'roll_deg', 'pitch_deg', 'arrived']}
+    s['t'] = a['sim_time']; s['verdict'] = a['verdict']; s['cmd'] = (c['command'] or {}).get('action'), (c['command'] or {}).get('status')
+    s['clear'] = round(min(max(n0 - s['north'], s['north'] - n1, e0 - s['east'], s['east'] - e1, 0) if not
+                           (n0 <= s['north'] <= n1 and e0 <= s['east'] <= e1) else 0 for n0, n1, e0, e1 in WALLS) if False else
+                       min((max(n0 - s['north'], 0, s['north'] - n1) ** 2 + max(e0 - s['east'], 0, s['east'] - e1) ** 2) ** .5
+                           for n0, n1, e0, e1 in WALLS), 2)
+    with open(LOG, 'a') as f:
+        f.write(json.dumps(s) + '\n')
+    return s
+
+def run(cmd, max_s, dt=0.5, min_clear=1.0, vmax=6.0, until=None):
+    r = sh('fly', 'A1', *cmd)
+    print('CMD', cmd, r)
+    t = 0
+    while t < max_s:
+        r = sh('step', '--seconds', str(dt)); t += dt
+        s = state()
+        sp = (s['velocity_north'] ** 2 + s['velocity_east'] ** 2 + s['velocity_up'] ** 2) ** .5
+        print(f"t={s['t']:.2f} N={s['north']:.1f} E={s['east']:.1f} H={s['height']:.1f} v=({s['velocity_north']:.1f},{s['velocity_east']:.1f},{s['velocity_up']:.1f}) sp={sp:.1f} clr={s['clear']} dg={s['distance_to_goal']:.1f} {s['state']} {s['cmd']} {s['verdict']}")
+        ev = r.get('events') or []
+        if ev or 'raw' in r:
+            print('EVENTS', r)
+        if s['verdict'] or s['clear'] < min_clear or sp > vmax or s['height'] > 7.5:
+            if not s['verdict']:
+                print('GUARD -> hover', sh('fly', 'A1', 'hover'))
+            return s
+        if any(e.get('wake') for e in ev) or (until and until(s)):
+            return s
+    return s
+
+if __name__ == '__main__':
+    args = sys.argv[1:]
+    max_s = float(args[0]); dt = float(args[1])
+    run(args[2:], max_s, dt)

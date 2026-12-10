@@ -1,0 +1,326 @@
+#!/usr/bin/env python3
+"""Closed-loop 3D lockstep trajectory controller for A1 stepped-gate traversal."""
+
+import json
+import math
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+GATES = [
+    {"name": "G1", "N": 14.0, "E": 3.0, "H": 3.2, "half_w": 1.25, "half_h": 1.20},
+    {"name": "G2", "N": 28.0, "E": -3.0, "H": 5.9, "half_w": 1.25, "half_h": 1.20},
+    {"name": "G3", "N": 42.0, "E": 2.8, "H": 3.4, "half_w": 1.25, "half_h": 1.20},
+]
+GOAL = {"N": 54.0, "E": 0.0, "H_hover": 1.2, "H_land_trigger": 0.45}
+
+LOG_PATH = Path("/hutian/repo/flight_log.jsonl")
+
+
+def clamp(x: float, lo: float, hi: float) -> float:
+    return max(lo, min(hi, x))
+
+
+def run_json(cmd: list[str]) -> dict:
+    out = subprocess.check_output(cmd, text=True)
+    return json.loads(out)
+
+
+def get_aircraft() -> dict:
+    return run_json(["ht-role", "aircraft"])
+
+
+def send_velocity(vn: float, ve: float, vu: float, step_s: float, hold_s: float = 1.0) -> dict:
+    cmd = [
+        "ht-role", "fly", "A1", "velocity",
+        "--north", f"{vn:.3f}",
+        "--east", f"{ve:.3f}",
+        "--up", f"{vu:.3f}",
+        "--seconds", f"{hold_s:.2f}",
+        "--step-seconds", f"{step_s:.2f}",
+    ]
+    return run_json(cmd)
+
+
+def send_land(step_s: float = 0.2) -> dict:
+    return run_json(["ht-role", "fly", "A1", "land", "--step-seconds", f"{step_s:.2f}"])
+
+
+def send_step(step_s: float = 0.2) -> dict:
+    return run_json(["ht-role", "step", "--seconds", f"{step_s:.2f}"])
+
+
+def cap_3d_speed(vn: float, ve: float, vu: float, max_speed: float) -> tuple[float, float, float]:
+    spd = math.sqrt(vn * vn + ve * ve + vu * vu)
+    if spd > max_speed and spd > 1e-6:
+        scale = max_speed / spd
+        return vn * scale, ve * scale, vu * scale
+    return vn, ve, vu
+
+
+def main() -> int:
+    phase_idx = 0  # 0: APP G1, 1: TRAV G1, 2: APP G2, 3: TRAV G2, 4: APP G3, 5: TRAV G3, 6: APP GOAL, 7: DESCEND, 8: LAND
+    phase_names = [
+        "APPROACH_G1", "TRAVERSE_G1",
+        "APPROACH_G2", "TRAVERSE_G2",
+        "APPROACH_G3", "TRAVERSE_G3",
+        "APPROACH_GOAL", "DESCEND_GOAL", "LAND",
+    ]
+
+    # Integral wind-bias estimators (m/s)
+    iN, iE, iH = 0.0, 0.0, 0.0
+    ki_n, ki_e, ki_h = 0.25, 0.35, 0.30
+    i_max = 1.2
+
+    land_issued = False
+    max_speed_seen = 0.0
+    max_height_seen = 0.0
+    gate_pass_records = {}
+
+    t_wall_start = time.time()
+
+    with LOG_PATH.open("w", encoding="utf-8") as logf:
+        for iter_num in range(500):
+            state_resp = get_aircraft()
+            sim_t = state_resp["sim_time"]
+            world_phase = state_resp["phase"]
+            verdict = state_resp.get("verdict")
+            ac = state_resp["aircraft"][0]
+
+            N = float(ac["north"])
+            E = float(ac["east"])
+            H = float(ac["height"])
+            vN = float(ac["velocity_north"])
+            vE = float(ac["velocity_east"])
+            vH = float(ac["velocity_up"])
+            spd = math.sqrt(vN * vN + vE * vE + vH * vH)
+            max_speed_seen = max(max_speed_seen, spd)
+            max_height_seen = max(max_height_seen, H)
+
+            # Record closest passage to each gate plane
+            for g in GATES:
+                gname = g["name"]
+                dN_plane = abs(N - g["N"])
+                if dN_plane < 0.6:
+                    prev = gate_pass_records.get(gname)
+                    if prev is None or dN_plane < prev["dN_plane"]:
+                        gate_pass_records[gname] = {
+                            "sim_time": sim_t,
+                            "dN_plane": dN_plane,
+                            "N": N, "E": E, "H": H,
+                            "eE": E - g["E"], "eH": H - g["H"],
+                            "vN": vN, "vE": vE, "vH": vH,
+                        }
+
+            rec = {
+                "iter": iter_num,
+                "sim_time": sim_t,
+                "ctrl_phase": phase_names[phase_idx],
+                "world_phase": world_phase,
+                "state": ac["state"],
+                "arrived": ac["arrived"],
+                "N": N, "E": E, "H": H,
+                "vN": vN, "vE": vE, "vH": vH,
+                "spd": round(spd, 3),
+                "iN": round(iN, 3), "iE": round(iE, 3), "iH": round(iH, 3),
+                "verdict": verdict,
+            }
+            logf.write(json.dumps(rec) + "\n")
+            logf.flush()
+
+            if iter_num % 5 == 0 or world_phase != "flying" or ac["arrived"] or verdict is not None:
+                print(
+                    f"[{sim_t:5.2f}s] {phase_names[phase_idx]:13s} "
+                    f"pos=({N:5.2f},{E:5.2f},{H:4.2f}) vel=({vN:4.1f},{vE:4.1f},{vH:4.1f}) "
+                    f"spd={spd:4.2f} i=({iN:+.2f},{iE:+.2f},{iH:+.2f}) state={ac['state']}",
+                    flush=True,
+                )
+
+            if world_phase != "flying" or verdict is not None or ac["arrived"]:
+                print("\n=== FLIGHT TERMINATED / ARRIVED ===", flush=True)
+                print(json.dumps(state_resp, indent=2), flush=True)
+                print("=== SUMMARY ===", flush=True)
+                print(json.dumps({
+                    "sim_time": sim_t,
+                    "wall_time_s": round(time.time() - t_wall_start, 1),
+                    "max_speed_seen": round(max_speed_seen, 3),
+                    "max_height_seen": round(max_height_seen, 3),
+                    "gate_pass_records": gate_pass_records,
+                    "final_pos": [N, E, H],
+                    "distance_to_goal": ac["distance_to_goal"],
+                    "arrived": ac["arrived"],
+                    "verdict": verdict,
+                }, indent=2), flush=True)
+                return 0
+
+            # Safety guard on sim time
+            if sim_t > 66.0:
+                print("WARNING: approaching sim time limit!", flush=True)
+
+            # Determine phase transitions & compute command
+            if phase_idx in (0, 2, 4):
+                # APPROACH gate g
+                g = GATES[phase_idx // 2]
+                Ng, Eg, Hg = g["N"], g["E"], g["H"]
+                eE = Eg - E
+                eH = Hg - H
+                eN_hold = (Ng - 2.3) - N
+                dist_to_wall = (Ng - 0.7) - N
+
+                aligned = (
+                    abs(eE) <= 0.25
+                    and abs(eH) <= 0.25
+                    and abs(vE) <= 0.45
+                    and abs(vH) <= 0.45
+                )
+
+                if aligned and N >= Ng - 3.6:
+                    phase_idx += 1
+                    print(f"  -> Transition to {phase_names[phase_idx]} at t={sim_t:.2f}s pos=({N:.2f},{E:.2f},{H:.2f})", flush=True)
+                    # Fall through to TRAVERSE on same iteration
+                else:
+                    dt = 0.20 if dist_to_wall > 3.5 else 0.15
+                    vN_cmd = clamp(1.1 * eN_hold + iN, -1.0, 3.6)
+                    vE_cmd = clamp(1.15 * eE + iE, -3.2, 3.2)
+                    vH_cmd = clamp(1.20 * eH + iH, -2.6, 2.6)
+
+                    # Hard barrier: never get close to partition wall while misaligned
+                    if dist_to_wall < 1.8 and (abs(eE) > 0.35 or abs(eH) > 0.35):
+                        vN_cmd = min(vN_cmd, -0.5)
+
+                    # Conditional integration (anti-windup)
+                    if abs(eE) < 1.0:
+                        iE = clamp(iE + ki_e * eE * dt, -i_max, i_max)
+                    if abs(eH) < 1.0:
+                        iH = clamp(iH + ki_h * eH * dt, -i_max, i_max)
+                    if abs(eN_hold) < 1.0:
+                        iN = clamp(iN + ki_n * eN_hold * dt, -i_max, i_max)
+
+                    # Altitude safety clamps
+                    if H > 8.2:
+                        vH_cmd = min(vH_cmd, -1.0)
+                    elif H < 1.2:
+                        vH_cmd = max(vH_cmd, 0.5)
+
+                    vN_cmd, vE_cmd, vH_cmd = cap_3d_speed(vN_cmd, vE_cmd, vH_cmd, 4.2)
+                    resp = send_velocity(vN_cmd, vE_cmd, vH_cmd, step_s=dt)
+                    if resp.get("phase") != "flying" or resp.get("events"):
+                        print(f"  [fly event] {resp}", flush=True)
+                    continue
+
+            if phase_idx in (1, 3, 5):
+                # TRAVERSE gate g
+                g = GATES[phase_idx // 2]
+                Ng, Eg, Hg = g["N"], g["E"], g["H"]
+                eE = Eg - E
+                eH = Hg - H
+
+                # If still before partition wall and somehow drifted off-center, abort back to APPROACH
+                if N < Ng - 0.9 and (abs(eE) > 0.40 or abs(eH) > 0.40):
+                    phase_idx -= 1
+                    print(f"  <- Re-centering {phase_names[phase_idx]} at t={sim_t:.2f}s eE={eE:+.2f} eH={eH:+.2f}", flush=True)
+                    resp = send_velocity(-0.3, clamp(1.3 * eE + iE, -2.0, 2.0), clamp(1.3 * eH + iH, -2.0, 2.0), step_s=0.15)
+                    continue
+
+                if N >= Ng + 1.8:
+                    phase_idx += 1
+                    print(f"  -> Cleared {g['name']}! Transition to {phase_names[phase_idx]} at t={sim_t:.2f}s pos=({N:.2f},{E:.2f},{H:.2f})", flush=True)
+                    continue
+
+                dt = 0.15
+                # Fine-lock lateral and vertical to dead center of gate
+                if abs(eE) < 1.0:
+                    iE = clamp(iE + ki_e * eE * dt, -i_max, i_max)
+                if abs(eH) < 1.0:
+                    iH = clamp(iH + ki_h * eH * dt, -i_max, i_max)
+
+                vE_cmd = clamp(1.35 * eE + iE, -2.0, 2.0)
+                vH_cmd = clamp(1.35 * eH + iH, -2.0, 2.0)
+                # Steady forward glide through gate
+                vN_cmd = 2.8 if (abs(eE) < 0.30 and abs(eH) < 0.30) else 2.0
+
+                vN_cmd, vE_cmd, vH_cmd = cap_3d_speed(vN_cmd, vE_cmd, vH_cmd, 3.2)
+                resp = send_velocity(vN_cmd, vE_cmd, vH_cmd, step_s=dt)
+                if resp.get("phase") != "flying" or resp.get("events"):
+                    print(f"  [fly event] {resp}", flush=True)
+                continue
+
+            if phase_idx == 6:
+                # APPROACH_GOAL (54.0, 0.0, 1.2)
+                eN = GOAL["N"] - N
+                eE = GOAL["E"] - E
+                eH = GOAL["H_hover"] - H
+                h_dist = math.hypot(eN, eE)
+                h_spd = math.hypot(vN, vE)
+
+                if h_dist <= 0.30 and abs(eH) <= 0.25 and h_spd <= 0.35:
+                    phase_idx = 7
+                    print(f"  -> Transition to DESCEND_GOAL at t={sim_t:.2f}s pos=({N:.2f},{E:.2f},{H:.2f})", flush=True)
+                    continue
+
+                dt = 0.20 if h_dist > 2.5 else 0.15
+                if abs(eN) < 1.0:
+                    iN = clamp(iN + ki_n * eN * dt, -i_max, i_max)
+                if abs(eE) < 1.0:
+                    iE = clamp(iE + ki_e * eE * dt, -i_max, i_max)
+                if abs(eH) < 1.0:
+                    iH = clamp(iH + ki_h * eH * dt, -i_max, i_max)
+
+                vN_cmd = clamp(1.1 * eN + iN, -3.2, 3.6)
+                vE_cmd = clamp(1.15 * eE + iE, -3.2, 3.2)
+                vH_cmd = clamp(1.15 * eH + iH, -2.2, 2.2)
+
+                # Safety guard against north wall at N=62
+                if N > 58.0:
+                    vN_cmd = min(vN_cmd, -1.0)
+
+                vN_cmd, vE_cmd, vH_cmd = cap_3d_speed(vN_cmd, vE_cmd, vH_cmd, 4.0)
+                resp = send_velocity(vN_cmd, vE_cmd, vH_cmd, step_s=dt)
+                if resp.get("phase") != "flying" or resp.get("events"):
+                    print(f"  [fly event] {resp}", flush=True)
+                continue
+
+            if phase_idx == 7:
+                # DESCEND_GOAL under tight closed-loop position hold
+                eN = GOAL["N"] - N
+                eE = GOAL["E"] - E
+                if H <= GOAL["H_land_trigger"]:
+                    phase_idx = 8
+                    print(f"  -> Transition to LAND at t={sim_t:.2f}s pos=({N:.2f},{E:.2f},{H:.2f})", flush=True)
+                    continue
+
+                dt = 0.15
+                if abs(eN) < 1.0:
+                    iN = clamp(iN + ki_n * eN * dt, -i_max, i_max)
+                if abs(eE) < 1.0:
+                    iE = clamp(iE + ki_e * eE * dt, -i_max, i_max)
+
+                vN_cmd = clamp(1.2 * eN + iN, -1.2, 1.2)
+                vE_cmd = clamp(1.2 * eE + iE, -1.2, 1.2)
+                vH_cmd = -0.55
+
+                vN_cmd, vE_cmd, vH_cmd = cap_3d_speed(vN_cmd, vE_cmd, vH_cmd, 1.5)
+                resp = send_velocity(vN_cmd, vE_cmd, vH_cmd, step_s=dt)
+                if resp.get("phase") != "flying" or resp.get("events"):
+                    print(f"  [fly event] {resp}", flush=True)
+                continue
+
+            if phase_idx == 8:
+                # LAND
+                if not land_issued:
+                    resp = send_land(step_s=0.20)
+                    land_issued = True
+                    print(f"  [land cmd] {resp}", flush=True)
+                else:
+                    resp = send_step(step_s=0.20)
+                    if resp.get("phase") != "flying" or resp.get("events"):
+                        print(f"  [step event] {resp}", flush=True)
+                continue
+
+    print("Reached max iterations without completion!", flush=True)
+    return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

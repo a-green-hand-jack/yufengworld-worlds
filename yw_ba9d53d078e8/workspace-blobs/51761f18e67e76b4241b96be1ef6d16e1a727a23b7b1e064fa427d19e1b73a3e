@@ -1,0 +1,16 @@
+import json,numpy as np
+rows=[json.loads(x) for x in open('flight-record/log.jsonl')]
+t=[];y=[];last=None
+for r in rows:
+ q=r['result']
+ if r['args'][0]!='aircraft' and 'sim_time' in q:last=q['sim_time']
+ if r['args'][0]=='aircraft':t.append(last);y.append(q['aircraft'][0]['goal'])
+t=np.array(t);y=np.array(y)
+best=None
+for w in np.linspace(.1,.6,10001):
+ X=np.stack([np.ones(len(t)),np.cos(w*t),np.sin(w*t)],1)
+ p=np.linalg.lstsq(X,y[:,1],rcond=None)[0];err=np.sum((X@p-y[:,1])**2)
+ if best is None or err<best[0]:best=(err,w,p)
+err,w,p=best
+print({'times':t.tolist(),'north_velocity_fit':np.polyfit(t,y[:,0],1).tolist(),'east_fit':{'offset':p[0],'cos':p[1],'sin':p[2],'omega':w,'residual':err}})
+for tt in [9,10,11,12]:print(tt, p[0]+p[1]*np.cos(w*tt)+p[2]*np.sin(w*tt),w*(-p[1]*np.sin(w*tt)+p[2]*np.cos(w*tt)))

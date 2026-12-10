@@ -1,0 +1,22 @@
+import numpy as np,json,pathlib
+p=pathlib.Path(__file__).resolve().parent
+samples={}
+for l in (p/'telemetry.jsonl').read_text().splitlines():
+ r=json.loads(l)
+ if 'status' in r:
+  s=r['status'];samples[s['step']*.02]=s['aircraft'][0]['goal']
+t=np.array(sorted(samples)); y=np.array([samples[x] for x in t]); fits=[]
+for axis in range(2):
+ best=None
+ for w in np.linspace(.1,1.5,2801):
+  X=np.stack([np.ones_like(t),t,np.sin(w*t),np.cos(w*t)],axis=1)
+  c=np.linalg.lstsq(X,y[:,axis],rcond=None)[0];err=np.mean((X@c-y[:,axis])**2)
+  if best is None or err<best[0]:best=(err,w,c)
+ fits.append(best)
+print(json.dumps({'fit_based_on_observations_through':float(t[-1]),'fits':[{'axis':a,'rms_m':float(np.sqrt(e)),'omega':float(w),'coefs':c.tolist()} for a,(e,w,c) in enumerate(fits)]},indent=2))
+for q in np.arange(10,31,.5):
+ vs=[]; ac=[]
+ for e,w,c in fits:
+  vs.append(c[1]+w*c[2]*np.cos(w*q)-w*c[3]*np.sin(w*q))
+  ac.append(-w*w*c[2]*np.sin(w*q)-w*w*c[3]*np.cos(w*q))
+ if np.linalg.norm(vs)<1.5:print(round(q,2),'forecast_v',np.round(vs,2).tolist(),'forecast_a',np.round(ac,2).tolist())

@@ -1,0 +1,29 @@
+"""Reduce current stereo observations to approximate horizontal wall sections."""
+import json,sys,pathlib,numpy as np
+root=pathlib.Path('/hutian/repo')
+rows=[json.loads(x) for x in (root/'flight/record.jsonl').read_text().splitlines()]
+rec=[x['data'] for x in rows if x['kind']=='camera'][-1]
+a=rec['telemetry']['aircraft'][0];c=rec['capture']
+z=np.load(c['depth_file'])
+y,p,r,g=np.radians([a['heading_deg'],a['pitch_deg'],a['roll_deg'],c['camera_yaw_deg']])
+f=np.array([np.cos(y)*np.cos(p),np.sin(y)*np.cos(p),np.sin(p)])
+right=np.array([-np.sin(y)*np.cos(r)+np.cos(y)*np.sin(p)*np.sin(r),np.cos(y)*np.cos(r)+np.sin(y)*np.sin(p)*np.sin(r),-np.cos(p)*np.sin(r)])
+down=-np.cross(f,right);fc=np.cos(g)*f+np.sin(g)*right;rc=-np.sin(g)*f+np.cos(g)*right
+origin=np.array([a['north'],a['east'],a['height']])+.25*f
+cloud=[]
+for u in range(5,635,5):
+ vv,uu=np.meshgrid(np.arange(60,260,2),np.arange(u-2,u+3),indexing='ij');zz=z[vv,uu]
+ points=origin+zz[:,:,None]*(fc+(uu[:,:,None]-320)/320*rc+(vv[:,:,None]-180)/320*down)
+ valid=(zz>1)&(points[:,:,2]>2)&(points[:,:,2]<10)
+ if valid.sum()>20:cloud.append(np.median(points[valid],axis=0))
+cloud=np.array(cloud)
+print('telemetry', {k:a[k] for k in ['north','east','height','heading_deg','pitch_deg','roll_deg']})
+print('camera',c)
+for axis in [0,1]:
+ bins=np.arange(-25,85,.5);hist,_=np.histogram(cloud[:,axis],bins)
+ for i in np.argsort(hist)[-6:][::-1]:
+  if hist[i]<6:continue
+  sel=cloud[(cloud[:,axis]>=bins[i])&(cloud[:,axis]<bins[i+1])]
+  print('N plane' if axis==0 else 'E plane', np.round(np.median(sel[:,axis]),2),'span',np.round([np.min(sel[:,1-axis]),np.max(sel[:,1-axis])],2),'points',len(sel))
+np.savetxt(root/'flight/latest-cloud.csv',cloud,delimiter=',',header='north,east,height')
+print('sampled contour',np.round(cloud[::4,:2],1).tolist())

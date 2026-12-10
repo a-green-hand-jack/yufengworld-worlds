@@ -1,0 +1,47 @@
+import numpy as np
+import json
+
+# Flight info
+obstacles = [
+    {"bottom": 0.0, "east": [-40.0, -7.0], "north": [-14.0, 86.0], "top": 15.0},
+    {"bottom": 0.0, "east": [7.0, 40.0], "north": [-14.0, 86.0], "top": 15.0},
+    {"bottom": 0.0, "east": [-40.0, 40.0], "north": [-18.0, -10.0], "top": 15.0},
+    {"bottom": 0.0, "east": [-40.0, 40.0], "north": [82.0, 90.0], "top": 15.0},
+    {"bottom": 0.0, "east": [-1.2, 7.2], "north": [14.2, 15.8], "top": 15.0},
+    {"bottom": 0.0, "east": [-7.2, 1.2], "north": [29.2, 30.8], "top": 15.0},
+    {"bottom": 0.0, "east": [-1.2, 7.2], "north": [44.2, 45.8], "top": 15.0},
+    {"bottom": 0.0, "east": [-7.2, 1.2], "north": [59.2, 60.8], "top": 15.0}
+]
+
+gates = [
+    {"heading_deg": -18.0, "height_m": 2.2, "name": "G1", "position": [15.0, -3.6, 2.8], "thickness_m": 0.3, "width_m": 2.4},
+    {"heading_deg": 20.0, "height_m": 2.2, "name": "G2", "position": [30.0, 3.6, 4.8], "thickness_m": 0.3, "width_m": 2.4},
+    {"heading_deg": -22.0, "height_m": 2.2, "name": "G3", "position": [45.0, -3.6, 3.2], "thickness_m": 0.3, "width_m": 2.4},
+    {"heading_deg": 20.0, "height_m": 2.2, "name": "G4", "position": [60.0, 3.6, 5.6], "thickness_m": 0.3, "width_m": 2.4}
+]
+
+# Current drone position
+cur_pos = [17.9, -4.6, 2.8]
+
+# Plan points to G2
+# G2 is [30.0, 3.6, 4.8], heading 20.0
+# normal: cos(20 deg), sin(20 deg)
+theta2 = np.deg2rad(20.0)
+n2 = np.array([np.cos(theta2), np.sin(theta2), 0.0])
+
+pts_to_g2 = [
+    [20.5, -2.5, 3.4],
+    [23.0, 0.0, 4.0],
+    [25.5, 2.0, 4.6],
+    # align with G2 normal
+    list(np.array([30.0, 3.6, 4.8]) - 3.0 * n2),
+    list(np.array([30.0, 3.6, 4.8]) - 1.5 * n2),
+    [30.0, 3.6, 4.8],
+    list(np.array([30.0, 3.6, 4.8]) + 1.5 * n2),
+    list(np.array([30.0, 3.6, 4.8]) + 3.0 * n2),
+]
+
+print("Points to and through G2:")
+for p in pts_to_g2:
+    print(f"[{p[0]:.2f}, {p[1]:.2f}, {p[2]:.2f}]")
+

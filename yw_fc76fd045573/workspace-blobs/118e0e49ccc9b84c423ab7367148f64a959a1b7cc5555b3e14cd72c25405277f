@@ -1,0 +1,221 @@
+#!/usr/bin/env python3
+"""
+Online Lockstep Closed-Loop Guidance & Perception Controller for Quadrotor A1
+Scene: s7-walled-px4-corridor (PX4 + EKF2 + Crosswind)
+"""
+import argparse
+import json
+import math
+import os
+import sys
+from typing import Dict, List, Tuple
+
+import corridor_nav as nav
+
+PERCEPTION_LOG = "/hutian/repo/perception_scans.json"
+
+
+def append_perception_log(entry: Dict) -> None:
+    scans = []
+    if os.path.exists(PERCEPTION_LOG):
+        with open(PERCEPTION_LOG, "r", encoding="utf-8") as f:
+            scans = json.load(f)
+    scans.append(entry)
+    with open(PERCEPTION_LOG, "w", encoding="utf-8") as f:
+        json.dump(scans, f, indent=2)
+
+
+def fly_to_waypoint(
+    stage: str,
+    target_n: float,
+    target_e: float,
+    target_h: float,
+    speed: float = 2.8,
+    tol_xy: float = 0.45,
+    tol_z: float = 0.25,
+    tol_speed: float = 0.6,
+    max_steps: int = 40,
+    dt: float = 0.5,
+    prev_wp: Tuple[float, float] = None,
+) -> Dict:
+    """
+    Closed-loop lockstep waypoint guidance with cross-track drift monitoring &
+    lead correction under strong crosswind.
+    """
+    nav.run_json([
+        "ht-role", "fly", "A1", "goto",
+        "--north", f"{target_n:.3f}",
+        "--east", f"{target_e:.3f}",
+        "--height", f"{target_h:.3f}",
+        "--speed", f"{speed:.2f}",
+    ])
+    last_cmd_e = target_e
+    last_cmd_n = target_n
+
+    for i in range(max_steps):
+        nav.step_sim(dt)
+        ac, world = nav.get_aircraft("A1")
+        rec = nav.log_step(ac, world, stage)
+        err_xy = math.hypot(rec["north"] - target_n, rec["east"] - target_e)
+        err_z = abs(rec["height"] - target_h)
+
+        # Cross-track wind drift monitor if traversing a straight corridor gap
+        if prev_wp is not None and err_xy > 1.2:
+            pn, pe = prev_wp
+            seg_dn = target_n - pn
+            seg_de = target_e - pe
+            seg_len = math.hypot(seg_dn, seg_de)
+            if seg_len > 1.0:
+                # Signed cross-track error relative to segment
+                t_proj = max(0.0, min(1.0, ((rec["north"] - pn) * seg_dn + (rec["east"] - pe) * seg_de) / (seg_len ** 2)))
+                ref_e = pe + t_proj * seg_de
+                cte_e = rec["east"] - ref_e
+                # If crosswind pushes aircraft > 0.65m off centerline in a straight north gap, apply gentle bias
+                if abs(seg_de) < 0.2 and abs(cte_e) > 0.65:
+                    corr_e = max(-11.0, min(11.0, target_e - 0.5 * cte_e))
+                    if abs(corr_e - last_cmd_e) > 0.25:
+                        nav.run_json([
+                            "ht-role", "fly", "A1", "goto",
+                            "--north", f"{target_n:.3f}",
+                            "--east", f"{corr_e:.3f}",
+                            "--height", f"{target_h:.3f}",
+                            "--speed", f"{speed:.2f}",
+                        ])
+                        last_cmd_e = corr_e
+                elif abs(last_cmd_e - target_e) > 0.05 and err_xy < 2.0:
+                    nav.run_json([
+                        "ht-role", "fly", "A1", "goto",
+                        "--north", f"{target_n:.3f}",
+                        "--east", f"{target_e:.3f}",
+                        "--height", f"{target_h:.3f}",
+                        "--speed", f"{speed:.2f}",
+                    ])
+                    last_cmd_e = target_e
+
+        print(
+            f"[{stage} #{i:02d}] t={rec['sim_time']:5.2f}s "
+            f"pos=({rec['north']:6.2f}, {rec['east']:6.2f}, {rec['height']:4.2f}) "
+            f"vel=({rec['vn']:5.2f}, {rec['ve']:5.2f}, {rec['vu']:5.2f}) |v|={rec['speed_3d']:4.2f} "
+            f"roll={rec['roll_deg']:5.2f} clr={rec['min_clearance_m']:4.2f}m lidar={rec['lidar_min_m']:4.2f}m"
+        )
+
+        if rec["verdict"] is not None:
+            print(f"Verdict reached: {rec['verdict']}")
+            return rec
+
+        if err_xy <= tol_xy and err_z <= tol_z and rec["speed_3d"] <= tol_speed:
+            print(f"--> Reached {stage} ({target_n}, {target_e}, {target_h}) err_xy={err_xy:.3f}m")
+            return rec
+
+    return rec
+
+
+def run_depth_scan(label: str, pitch_deg: float, yaw_deg: float, target_wall_north: float) -> Dict:
+    ac, world = nav.get_aircraft("A1")
+    os.makedirs("/tmp/scans", exist_ok=True)
+    jpg_path = f"/tmp/scans/{label}.jpg"
+    npy_path = f"/tmp/scans/{label}.npy"
+    # Aim gimbal first, then capture depth map
+    nav.run_json([
+        "ht-role", "camera", "A1",
+        "--pitch", f"{pitch_deg:.1f}",
+        "--yaw", f"{yaw_deg:.1f}",
+        "--output", jpg_path,
+        "--depth", npy_path,
+    ])
+    # Capture once more after gimbal update to ensure updated pitch/yaw
+    nav.run_json([
+        "ht-role", "camera", "A1",
+        "--pitch", f"{pitch_deg:.1f}",
+        "--yaw", f"{yaw_deg:.1f}",
+        "--output", jpg_path,
+        "--depth", npy_path,
+    ])
+    ac2, world2 = nav.get_aircraft("A1")
+    res = nav.detect_gap_from_depth(
+        npy_path,
+        ac_north=float(ac2["north"]),
+        ac_east=float(ac2["east"]),
+        ac_heading_deg=float(ac2["heading_deg"]),
+        cam_yaw_deg=float(ac2["camera_yaw_deg"]),
+        target_wall_north=target_wall_north,
+    )
+    res["label"] = label
+    res["sim_time"] = round(float(world2["sim_time"]), 3)
+    res["aircraft_pose"] = [round(float(ac2["north"]), 3), round(float(ac2["east"]), 3), round(float(ac2["height"]), 3)]
+    res["camera_gimbal_deg"] = [round(float(ac2["camera_pitch_deg"]), 1), round(float(ac2["camera_yaw_deg"]), 1)]
+    append_perception_log(res)
+    print(f"[Depth Scan {label}] {json.dumps(res)}")
+    return res
+
+
+def cmd_phase1() -> None:
+    ac, world = nav.get_aircraft("A1")
+    if world["sim_time"] == 0.0:
+        nav.log_step(ac, world, "init")
+    nav.run_json(["ht-role", "fly", "A1", "takeoff", "--step-seconds", "1.0"])
+    for i in range(4):
+        ac, world = nav.get_aircraft("A1")
+        rec = nav.log_step(ac, world, "takeoff")
+        print(f"[takeoff #{i}] t={rec['sim_time']:.2f}s pos=({rec['north']:.2f}, {rec['east']:.2f}, {rec['height']:.2f}) roll={rec['roll_deg']:.2f}")
+        if rec["height"] >= 1.5:
+            break
+        nav.step_sim(1.0)
+
+    fly_to_waypoint("wp0_hover_3.5m", 0.0, 0.0, 3.5, speed=2.5, tol_xy=0.35, tol_z=0.2, tol_speed=0.45, max_steps=16, dt=0.5)
+    run_depth_scan("scan_gap1_from_wp0", pitch_deg=0.0, yaw_deg=25.0, target_wall_north=16.0)
+
+
+def cmd_phase2() -> None:
+    # Align East in front of Gap 1 (north=10.0, east=9.5), then fly straight North through Gap 1 to (north=26.0, east=9.5)
+    fly_to_waypoint("wp1_align_gap1", 10.0, 9.5, 3.5, speed=2.8, tol_xy=0.45, tol_z=0.25, tol_speed=0.65, max_steps=25, dt=0.5, prev_wp=(0.0, 0.0))
+    run_depth_scan("scan_gap1_entry", pitch_deg=0.0, yaw_deg=0.0, target_wall_north=16.0)
+    fly_to_waypoint("wp2_pass_gap1", 26.0, 9.5, 3.5, speed=3.0, tol_xy=0.45, tol_z=0.25, tol_speed=0.65, max_steps=25, dt=0.5, prev_wp=(10.0, 9.5))
+    # Scan Baffle 2 & Gap 2 (west side) from middle bay
+    run_depth_scan("scan_gap2_from_midbay", pitch_deg=0.0, yaw_deg=-55.0, target_wall_north=36.0)
+
+
+def cmd_phase3() -> None:
+    # Traverse middle bay West to align with Gap 2 (north=30.0, east=-9.5)
+    fly_to_waypoint("wp3_align_gap2", 30.0, -9.5, 3.5, speed=2.8, tol_xy=0.45, tol_z=0.25, tol_speed=0.65, max_steps=30, dt=0.5, prev_wp=(26.0, 9.5))
+    run_depth_scan("scan_gap2_entry", pitch_deg=0.0, yaw_deg=0.0, target_wall_north=36.0)
+    # Fly straight North through Gap 2 to (north=45.0, east=-9.5)
+    fly_to_waypoint("wp4_pass_gap2", 45.0, -9.5, 3.5, speed=3.0, tol_xy=0.45, tol_z=0.25, tol_speed=0.65, max_steps=25, dt=0.5, prev_wp=(30.0, -9.5))
+    # Reset gimbal forward and fly to Goal overhead (north=56.0, east=0.0, height=3.5)
+    nav.run_json(["ht-role", "camera", "A1", "--pitch", "-15.0", "--yaw", "0.0"])
+    fly_to_waypoint("wp5_goal_overhead", 56.0, 0.0, 3.5, speed=2.8, tol_xy=0.40, tol_z=0.25, tol_speed=0.55, max_steps=25, dt=0.5, prev_wp=(45.0, -9.5))
+    # Descend cleanly to low pre-touchdown hover (north=56.0, east=0.0, height=0.85)
+    fly_to_waypoint("wp6_pre_land_hover", 56.0, 0.0, 0.85, speed=1.5, tol_xy=0.30, tol_z=0.15, tol_speed=0.35, max_steps=20, dt=0.5, prev_wp=(56.0, 0.0))
+
+
+def cmd_land() -> None:
+    nav.run_json(["ht-role", "fly", "A1", "land"])
+    for i in range(25):
+        out = nav.step_sim(0.5)
+        ac, world = nav.get_aircraft("A1")
+        rec = nav.log_step(ac, world, "final_land")
+        print(
+            f"[final_land #{i:02d}] t={rec['sim_time']:5.2f}s "
+            f"pos=({rec['north']:6.2f}, {rec['east']:6.2f}, {rec['height']:4.2f}) "
+            f"vu={rec['vu']:5.2f} state={rec['state']} arrived={rec['arrived']} verdict={rec['verdict']}"
+        )
+        if rec["arrived"] or rec["state"] == "landed" or rec["verdict"] is not None:
+            break
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser()
+    parser.add_argument("phase", choices=["phase1", "phase2", "phase3", "land"])
+    args = parser.parse_args()
+    if args.phase == "phase1":
+        cmd_phase1()
+    elif args.phase == "phase2":
+        cmd_phase2()
+    elif args.phase == "phase3":
+        cmd_phase3()
+    elif args.phase == "land":
+        cmd_land()
+
+
+if __name__ == "__main__":
+    main()

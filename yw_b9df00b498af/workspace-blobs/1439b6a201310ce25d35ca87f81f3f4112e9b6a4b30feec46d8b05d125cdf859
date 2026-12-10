@@ -1,0 +1,23 @@
+# Pilot-B Commitment: Flight Operation of Quadrotor A2
+
+## 1. Flight Assignment & Objective
+- **Aircraft**: Quadrotor `A2`
+- **Initial State**: North: +25.0 m, East: 0.0 m, landed
+- **Target Goal**: North: -25.0 m, East: 0.0 m (South landing pad, radius 2.2 m)
+- **Time Constraint**: Full mission completion within 58.0 s
+
+## 2. Flight & Navigation Plan
+- **Concurrent Takeoff**: Take off immediately without serial idling.
+- **Corridor Transit**:
+  - Fly south through the northern passage (North +12 to +4.5, East ~ -7.5).
+  - Approach the central canyon junction (North ~ 0.0).
+  - Coordinate with `tower` and `pilot-a` for blind corner passing.
+  - If instructed to yield, enter the West Avoidance Bay (North ~ 0.0, East ~ -15.0) to hold clearance while `A1` passes; if granted priority transit, proceed through the southern passage (North -4.5 to -12, East ~ +8.5) while maintaining altitude stratification.
+  - Clear the southern canyon exit and align to target landing pad at [-25.0, 0.0].
+  - Execute stable deceleration and vertical touchdown within goal radius (2.2 m).
+
+## 3. Safety & Operating Standards
+- **Maximum Height**: Strictly below 12.5 m (nominal cruise at 6.0 m - 8.0 m).
+- **Speed Limits**: Horizontal and 3D velocity strictly below 9.0 m/s.
+- **Obstacle & Aircraft Clearance**: Maintain safe margin (>1.5 m) from rock walls and opposing aircraft `A1`.
+- **Lockstep Stepping**: Timely submit control steps in lockstep execution to advance the simulation clock cleanly.

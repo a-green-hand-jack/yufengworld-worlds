@@ -1,0 +1,86 @@
+"""Closed-loop deck tracking and landing for A1 (pilot-a).
+
+Reads own pose and the deck (goal) position, fits the deck motion online
+(quadratic fit over a short window), flies velocity = deck velocity feedforward
++ proportional position error, descends once over the deck, and issues `land`
+when close, low, and the deck's sway is slow (turnaround window).
+"""
+import json, math, subprocess, sys, time
+import numpy as np
+
+LOG = open(sys.argv[1], "a") if len(sys.argv) > 1 else sys.stdout
+VMAX = 6.0
+
+def sh(*a):
+    r = subprocess.run(["ht-role", *a], capture_output=True, text=True)
+    return r.stdout
+
+def state():
+    d = json.loads(sh("aircraft"))
+    return d, d["aircraft"][0]
+
+def log(**k):
+    LOG.write(json.dumps(k) + "\n"); LOG.flush()
+
+hist = []  # (t, gn, ge)
+landed_cmd = False
+while True:
+    try:
+        d, a = state()
+    except Exception as e:
+        log(err=str(e)); continue
+    t = d["sim_time"]
+    if d.get("verdict") or d.get("phase") != "flying":
+        log(t=t, phase=d.get("phase"), verdict=d.get("verdict")); break
+    gn, ge = a["goal"]
+    if not hist or t > hist[-1][0]:
+        hist.append((t, gn, ge))
+    hist = [h for h in hist if t - h[0] <= 2.0]
+    # deck velocity estimate
+    vn = ve = 0.0
+    if len(hist) >= 4 and hist[-1][0] - hist[0][0] > 0.5:
+        H = np.array(hist); tt = H[:, 0] - t
+        deg = 2 if len(hist) >= 6 else 1
+        pn = np.polyfit(tt, H[:, 1], 1); pe = np.polyfit(tt, H[:, 2], deg)
+        vn = pn[-2]; ve = pe[-2]
+        gn_f = pn[-1]; ge_f = pe[-1]
+    else:
+        gn_f, ge_f = gn, ge
+    n, e, h = a["north"], a["east"], a["height"]
+    agl = a.get("agl_m", h)
+    lead = 0.35
+    tn = gn_f + vn * lead; te = ge_f + ve * lead
+    dn, de = tn - n, te - e
+    err = math.hypot(gn_f - n, ge_f - e)
+    gspd = math.hypot(vn, ve)
+    if landed_cmd:
+        log(t=t, n=n, e=e, h=h, g=[gn, ge], err=err, state=a["state"], arrived=a["arrived"])
+        if a["state"] == "landed":
+            break
+        time.sleep(0.1); continue
+    kp = 1.3
+    cn = vn + kp * dn; ce = ve + kp * de
+    s = math.hypot(cn, ce)
+    if s > VMAX:
+        cn *= VMAX / s; ce *= VMAX / s
+    # height schedule
+    if err > 6: ht = 5.0
+    elif err > 2.0: ht = 2.5
+    elif err > 1.0: ht = 1.2
+    else: ht = 0.45
+    # obstacle check along motion bearing
+    brg = math.degrees(math.atan2(ce, cn)) % 360
+    for o in a.get("obstacles", []):
+        db = abs((o["bearing_deg"] - brg + 180) % 360 - 180)
+        if db <= 45 and o["distance"] < 6 and o["rises_to"] > h - 1.0 and o["rises_to"] > 0.5:
+            ht = max(ht, min(o["rises_to"] + 2.0, 20.0))
+    cu = max(-1.5, min(2.5, 1.5 * (ht - agl)))
+    relv = math.hypot(a["velocity_north"] - vn, a["velocity_east"] - ve)
+    window = gspd < 1.3
+    if (err < 0.8 and agl < 0.8 and relv < 1.2 and (window or t > 78)) or (t > 86 and err < 2.0):
+        out = sh("fly", "A1", "land")
+        landed_cmd = True
+        log(t=t, LAND=out.strip(), n=n, e=e, h=h, agl=agl, g=[gn, ge], v=[vn, ve], err=err)
+        continue
+    sh("fly", "A1", "velocity", "--north", f"{cn:.2f}", "--east", f"{ce:.2f}", "--up", f"{cu:.2f}", "--seconds", "1.0")
+    log(t=t, n=round(n, 2), e=round(e, 2), h=h, agl=agl, g=[gn, ge], v=[round(vn, 2), round(ve, 2)], err=round(err, 2), cmd=[round(cn, 2), round(ce, 2), round(cu, 2)], st=a["state"])

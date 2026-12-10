@@ -1,0 +1,46 @@
+#!/usr/bin/env python3
+"""Land promptly and preserve the environment's terminal report."""
+import json
+import math
+from pathlib import Path
+import subprocess
+
+root = Path(__file__).resolve().parent
+
+def call(*args):
+    result = subprocess.run(['python3', str(root / 'flight_ops.py'), *args], capture_output=True, text=True)
+    print(result.stdout, end='', flush=True)
+    if result.stderr:
+        print(result.stderr, end='', flush=True)
+    result.check_returncode()
+    return json.loads(result.stdout)
+
+landing = call('step', '--seconds', '1.5')
+state = call('aircraft')
+rows = [json.loads(line) for line in (root / 'records/flight.jsonl').read_text().splitlines()]
+observations = [r['response'] for r in rows if isinstance(r.get('response'), dict) and 'aircraft' in r['response']]
+aircraft = state['aircraft'][0]
+max_height = max(a['height'] for o in observations for a in o['aircraft'])
+max_speed = max(math.sqrt(sum(a.get(k, 0)**2 for k in ['velocity_north','velocity_east','velocity_up'])) for o in observations for a in o['aircraft'])
+verdict = state.get('verdict') or landing.get('verdict')
+report = f'''# A1 移动驳船跟踪着舰记录
+
+任务：s3-gentle-drifting-barge；执行者 pilot-a；物理时钟 lockstep；无重置。
+
+## 当时直接观测与操作
+
+- 连续读取目标坐标，北向漂移估计约 0.5 m/s；横向位移随时间变化，依据新观测反复修正航迹。
+- 以约 3 m 高度、4 m/s 指令速度出航；在距目标约 15.5 m 时开始下降，随后降低接近速度并缩短控制步长。
+- t=15.18 s 时，状态报告目标约 (41.59, -4.102) m，A1 约 (41.9, -4.2) m、高度 1.2 m、水平距离 0.3 m，北向预留约 0.31 m 提前量；随即下发 land。
+- 保存观测中最高高度 {max_height:.2f} m、最大三维速度 {max_speed:.2f} m/s。限高 16 m、限速 5.5 m/s、时限 120 s。上述极值仅代表保存的观测样本。
+
+## 环境报告
+
+- 最后报告时刻：{state.get('sim_time')} s，phase：{state.get('phase')}。
+- 环境 verdict：`{json.dumps(verdict, ensure_ascii=False)}`。
+- A1 state：`{aircraft.get('state')}`；arrived：`{aircraft.get('arrived')}`；距当时目标：{aircraft.get('distance_to_goal')} m。
+- 原始传感器状态、指令、step 结果及环境事件均见 [records/flight.jsonl](records/flight.jsonl)。环境判定为最终依据。
+'''
+(root / 'FLIGHT_SUMMARY.md').write_text(report)
+(root / 'records/landing_result.json').write_text(json.dumps({'landing':landing,'final_state':state}, ensure_ascii=False, indent=2)+'\n')
+print(report, flush=True)

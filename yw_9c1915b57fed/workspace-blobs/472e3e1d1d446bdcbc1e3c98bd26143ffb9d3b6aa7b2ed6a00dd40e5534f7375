@@ -1,0 +1,35 @@
+import json, numpy as np, api, scan
+from follow import follow, STATE, LOG
+
+s, a = follow([[20.5, -9.4], [23.0, -8.3], [31.5, -8.3]], speed=3.2, tol=1.0)
+a, p = scan.scan(yaws=(0, 45, 90))
+pos = np.array([a['north'], a['east']]); goal = np.array([41.0, 0.0])
+d = goal - pos; L = np.hypot(*d); t = d / L
+rel = p[:, 2:4] - pos
+along = rel @ t; cross = rel[:, 0] * t[1] - rel[:, 1] * t[0]
+blk = (along > 0) & (along < L + 1.5) & (np.abs(cross) < 1.8)
+print('scan pos', pos, 'points near goal segment:', int(blk.sum()), 'north-most N', np.percentile(p[:, 2], 95),
+      'min N of points with E>-4:', p[p[:, 3] > -4][:, 2].min() if (p[:, 3] > -4).any() else None)
+if blk.sum() > 20:
+    print('BLOCKED', p[blk][:10]); api.cmd('hover', step_seconds=0.1); raise SystemExit(1)
+s, a = follow([list(map(float, pos)), [41.0, 0.0]], speed=3.2, tol=0.4, settle=True)
+print('at goal', a['north'], a['east'], a['height'], s['sim_time'], a['distance_to_goal'])
+# descend holding position with the same PI loop, then land
+I = STATE['I']
+while a['agl_m'] > 0.45 and a['state'] == 'flying' and not s.get('verdict'):
+    err = goal - np.array([a['north'], a['east']])
+    I = np.clip(I + 0.35 * err * 0.1, -3, 3)
+    vc = 1.1 * err + I
+    up = -0.9 if a['agl_m'] > 1.0 else -0.5
+    api.cmd('velocity', north=float(vc[0]), east=float(vc[1]), up=up, seconds=1.0, step_seconds=0.1)
+    s, a = api.status()
+    LOG.write(json.dumps(dict(t=s['sim_time'], n=a['north'], e=a['east'], h=a['height'], agl=a['agl_m'], phase='descent')) + '\n')
+print('pre-land', s['sim_time'], a['north'], a['east'], a['agl_m'], a['distance_to_goal'])
+r = api.cmd('land', step_seconds=0.5)
+for _ in range(20):
+    s, a = api.status()
+    print(s['sim_time'], a['state'], a['north'], a['east'], a['agl_m'], a['arrived'], s.get('verdict'), r.get('events'))
+    if a['state'] != 'flying' or s.get('verdict') or s['phase'] != 'flying':
+        break
+    r = api.step(0.5)
+print(json.dumps(s))

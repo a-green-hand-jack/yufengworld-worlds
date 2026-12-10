@@ -1,0 +1,50 @@
+import json, math, subprocess, sys, pathlib
+out=pathlib.Path('/hutian/repo/b1-flight.jsonl')
+import os, urllib.request
+base=subprocess.check_output(['ht-resource','url','airspace'],text=True).strip().rstrip('/')
+opener=urllib.request.build_opener(urllib.request.ProxyHandler({}))
+def cmd(*args):
+    name=args[0]
+    if name=='aircraft':
+        path='/member/status'; body=None
+    elif name=='step':
+        path='/member/step'; body={'seconds':float(args[2])}
+    else:
+        path='/member/command'; body={'aircraft':args[1],'action':args[2]}
+        for k,v in zip(args[3::2],args[4::2]): body[k.lstrip('-').replace('-','_')]=float(v)
+    req=urllib.request.Request(base+path,data=None if body is None else json.dumps(body).encode(),headers={'Authorization':'Bearer '+os.environ['HT_RESOURCE_TOKEN'],'Content-Type':'application/json'})
+    with opener.open(req,timeout=180) as response: obj=json.load(response)
+    if 'error' in obj: raise RuntimeError(obj['error'])
+    return obj
+def log(x):
+    with out.open('a') as f: f.write(json.dumps(x)+'\n')
+    print(json.dumps(x),flush=True)
+route=[(15,5.6,4),(-5.5,5.6,4),(-5.5,-5.6,4),(-15,-5.6,4),(-23.5,0,4)]
+stage=0
+cmd('fly','B1','goto','--north',route[0][0],'--east',route[0][1],'--height',4,'--speed',3.5)
+for iteration in range(170):
+    result=cmd('step','--seconds',.5)
+    state=cmd('aircraft')
+    log({'stage':stage,'advance':result,'observation':state})
+    if state.get('phase')!='flying':
+        print('HUTIAN_WAKE: B1 environment ended '+json.dumps(state),flush=True); break
+    a=state['aircraft'][0]
+    if a.get('arrived'):
+        print('HUTIAN_WAKE: B1 arrived '+json.dumps(state),flush=True); break
+    if a['height']>10.5 or math.sqrt(sum(a.get(k,0)**2 for k in ['velocity_north','velocity_east','velocity_up']))>7.5:
+        cmd('fly','B1','hover'); print('HUTIAN_WAKE: B1 safety threshold, hovering',flush=True); break
+    if stage<len(route):
+        n,e,h=route[stage]
+        d=math.hypot(a['north']-n,a['east']-e)
+        v=math.hypot(a['velocity_north'],a['velocity_east'])
+        if d<.65 and abs(a['height']-h)<.65 and v<.8:
+            stage+=1
+            if stage==len(route):
+                cmd('fly','B1','land')
+            else:
+                n,e,h=route[stage]
+                cmd('fly','B1','goto','--north',n,'--east',e,'--height',h,'--speed',3.5)
+    if state['sim_time']>=72:
+        print('HUTIAN_WAKE: B1 time limit approaching '+json.dumps(state),flush=True);break
+else:
+    print('HUTIAN_WAKE: B1 controller iteration limit',flush=True)

@@ -1,0 +1,26 @@
+import json, subprocess, sys, numpy as np
+from scan import sh, state, show
+def scan(yaws=(-90, -45, 0, 45, 90)):
+    pts = []
+    for y in yaws:
+        sh('ht-role', 'camera', 'A1', '--pitch', '0', '--yaw', str(y), '--depth', '/tmp/d.npy')
+        d, a = state()
+        zz = np.load('/tmp/d.npy')[172:188]
+        zz = np.where(zz > 0.3, zz, np.nan)
+        z = np.nanmedian(zz, axis=0)
+        b = np.radians(a['heading_deg'] + y)
+        u = (np.arange(640) - 320) / 320.0
+        ok = np.isfinite(z) & (z < 48)
+        x = u * z
+        N = a['north'] + z * np.cos(b) - x * np.sin(b)
+        E = a['east'] + z * np.sin(b) + x * np.cos(b)
+        pts.append(np.stack([N[ok], E[ok]], 1))
+    return np.concatenate(pts), a, d
+if __name__ == '__main__':
+    yaws = [int(v) for v in sys.argv[1:]] or (-90, -45, 0, 45, 90)
+    P, a, d = scan(yaws)
+    print(d['sim_time'], a['state'], a['north'], a['east'], a['height'], a['heading_deg'], a['command'])
+    print(' '.join('%d:%.0f' % (o['bearing_deg'], o['distance']) for o in a['obstacles']))
+    np.save('/tmp/P.npy', P)
+    g = P
+    show(np.repeat(P, 40, axis=0), a, n0=int(a['north']) - 10, n1=int(a['north']) + 45, e0=-16, e1=16)

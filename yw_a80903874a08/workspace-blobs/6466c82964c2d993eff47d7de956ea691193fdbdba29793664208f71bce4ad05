@@ -1,0 +1,70 @@
+import urllib.request, json, os, time, sys
+import numpy as np
+
+URL = os.environ.get('HT_RESOURCE_AIRSPACE_URL') or 'http://172.17.0.1:40309/r/airspace'
+TOKEN = os.environ.get('HT_RESOURCE_TOKEN', '')
+
+def ask(path, body=None):
+    data = None if body is None else json.dumps(body).encode()
+    req = urllib.request.Request(
+        URL.rstrip('/') + path,
+        data=data,
+        headers={'Authorization': 'Bearer ' + TOKEN, 'Content-Type': 'application/json'}
+    )
+    with urllib.request.urlopen(req) as resp:
+        return json.loads(resp.read().decode())
+
+theta4 = np.deg2rad(20.0)
+n4 = np.array([np.cos(theta4), np.sin(theta4), 0.0])
+
+pts_to_g4 = [
+    [50.5, -2.5, 4.0],
+    [53.0, 0.0, 4.7],
+    [55.5, 2.0, 5.3],
+    list(np.round(np.array([60.0, 3.6, 5.6]) - 3.0 * n4, 2)),
+    list(np.round(np.array([60.0, 3.6, 5.6]) - 1.5 * n4, 2)),
+    [60.0, 3.6, 5.6],
+    list(np.round(np.array([60.0, 3.6, 5.6]) + 1.5 * n4, 2)),
+    list(np.round(np.array([60.0, 3.6, 5.6]) + 3.0 * n4, 2)),
+]
+
+cmd = {
+    'aircraft': 'A1',
+    'action': 'path',
+    'speed': 3.5,
+    'points': pts_to_g4
+}
+
+res = ask('/member/command', cmd)
+print("Command result:", res)
+
+while True:
+    step_res = ask('/member/step', {'seconds': 0.5})
+    sim_time = step_res.get('sim_time')
+    events = step_res.get('events', [])
+    phase = step_res.get('phase')
+    
+    status = ask('/member/status')
+    a1 = status['aircraft'][0]
+    pos = [round(a1['north'], 2), round(a1['east'], 2), round(a1['height'], 2)]
+    vel = [round(a1['velocity_north'], 2), round(a1['velocity_east'], 2), round(a1['velocity_up'], 2)]
+    contacts = a1.get('contacts', [])
+    
+    print(f"t={sim_time:.2f}s | pos={pos} | vel={vel} | contacts={contacts} | events={events}")
+    
+    if contacts:
+        print("WARNING: Contact detected!", contacts)
+        break
+    if phase != 'flying':
+        print("Phase changed:", phase)
+        break
+    
+    finished = False
+    for ev in events:
+        if ev.get('kind') == 'command' and 'finished path' in ev.get('text', ''):
+            finished = True
+            break
+    if finished:
+        print("Path to G4 finished successfully!")
+        break
+

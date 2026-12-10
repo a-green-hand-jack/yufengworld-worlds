@@ -1,0 +1,155 @@
+#!/usr/bin/env python3
+"""Closed-loop velocity chase and telemetry logger for A1 in lockstep mode."""
+
+import argparse
+import json
+import math
+import subprocess
+import sys
+from pathlib import Path
+
+
+LOG_PATH = Path("/hutian/repo/flight_log.jsonl")
+
+
+def get_aircraft_state():
+    out = subprocess.check_output(["ht-role", "aircraft"], text=True)
+    return json.loads(out)
+
+
+def send_velocity_and_step(vn: float, ve: float, vu: float, cmd_s: float, step_s: float):
+    cmd = [
+        "ht-role", "fly", "A1", "velocity",
+        "--north", f"{vn:.3f}",
+        "--east", f"{ve:.3f}",
+        "--up", f"{vu:.3f}",
+        "--seconds", f"{cmd_s:.2f}",
+        "--step-seconds", f"{step_s:.3f}",
+    ]
+    out = subprocess.check_output(cmd, text=True)
+    return json.loads(out)
+
+
+def clamp(val: float, lo: float, hi: float) -> float:
+    return max(lo, min(hi, val))
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--steps", type=int, default=4)
+    parser.add_argument("--dt", type=float, default=0.25)
+    parser.add_argument("--target-height", type=float, default=3.0)
+    parser.add_argument("--max-speed", type=float, default=5.0)
+    parser.add_argument("--kp-h", type=float, default=0.9)
+    parser.add_argument("--kp-z", type=float, default=1.0)
+    parser.add_argument("--stop-dist", type=float, default=0.0,
+                        help="Stop early if dist < stop-dist for 4 consecutive steps")
+    parser.add_argument("--vn-bias", type=float, default=0.0)
+    parser.add_argument("--ve-bias", type=float, default=0.0)
+    args = parser.parse_args()
+
+    state = get_aircraft_state()
+    a = state["aircraft"][0]
+    prev_t = state["sim_time"]
+    prev_goal = list(a["goal"])
+
+    # Seed prev_goal velocity from log if available
+    v_goal_n, v_goal_e = 1.0, -1.4
+    if LOG_PATH.exists():
+        lines = LOG_PATH.read_text().strip().splitlines()
+        if lines:
+            last = json.loads(lines[-1])
+            dt_prev = prev_t - last["sim_time"]
+            if dt_prev > 1e-3:
+                v_goal_n = (prev_goal[0] - last["goal"][0]) / dt_prev
+                v_goal_e = (prev_goal[1] - last["goal"][1]) / dt_prev
+
+    close_count = 0
+
+    with LOG_PATH.open("a") as logf:
+        for i in range(args.steps):
+            a = state["aircraft"][0]
+            t = state["sim_time"]
+            if state["phase"] != "flying" or a["arrived"]:
+                print(f"Stopping: phase={state['phase']} arrived={a['arrived']} verdict={state['verdict']}")
+                break
+
+            gn, ge = a["goal"]
+            pn, pe, pz = a["north"], a["east"], a["height"]
+            vn_cur, ve_cur, vu_cur = a["velocity_north"], a["velocity_east"], a["velocity_up"]
+            err_n = gn - pn
+            err_e = ge - pe
+            dist = math.hypot(err_n, err_e)
+
+            # Desired velocity = deck velocity + P feedback + wind bias compensation
+            vn_des = v_goal_n + args.kp_h * err_n + args.vn_bias
+            ve_des = v_goal_e + args.kp_h * err_e + args.ve_bias
+            vu_des = clamp(args.kp_z * (args.target_height - pz), -1.0, 1.5)
+
+            # Speed limit (3D)
+            spd_h = math.hypot(vn_des, ve_des)
+            if spd_h > args.max_speed:
+                scale = args.max_speed / spd_h
+                vn_des *= scale
+                ve_des *= scale
+            spd_3d = math.sqrt(vn_des**2 + ve_des**2 + vu_des**2)
+            if spd_3d > args.max_speed + 0.3:
+                scale = (args.max_speed + 0.3) / spd_3d
+                vn_des *= scale
+                ve_des *= scale
+                vu_des *= scale
+
+            res = send_velocity_and_step(vn_des, ve_des, vu_des, cmd_s=max(1.0, args.dt * 4), step_s=args.dt)
+            new_state = get_aircraft_state()
+            na = new_state["aircraft"][0]
+            nt = new_state["sim_time"]
+            dt_actual = nt - t
+            if dt_actual > 1e-3:
+                v_goal_n = (na["goal"][0] - gn) / dt_actual
+                v_goal_e = (na["goal"][1] - ge) / dt_actual
+
+            rec = {
+                "sim_time": nt,
+                "step": new_state["step"],
+                "pos": [na["north"], na["east"], na["height"]],
+                "agl_m": na["agl_m"],
+                "vel": [na["velocity_north"], na["velocity_east"], na["velocity_up"]],
+                "cmd_vel": [round(vn_des, 3), round(ve_des, 3), round(vu_des, 3)],
+                "goal": na["goal"],
+                "goal_ground_m": na["goal_ground_m"],
+                "v_goal": [round(v_goal_n, 4), round(v_goal_e, 4)],
+                "dist": round(math.hypot(na["goal"][0] - na["north"], na["goal"][1] - na["east"]), 3),
+                "speed_3d": round(math.sqrt(na["velocity_north"]**2 + na["velocity_east"]**2 + na["velocity_up"]**2), 3),
+                "roll": na["roll_deg"],
+                "pitch": na["pitch_deg"],
+                "battery": na["battery_percent"],
+                "state": na["state"],
+                "events": res.get("events", []),
+                "phase": new_state["phase"],
+                "verdict": new_state["verdict"],
+            }
+            logf.write(json.dumps(rec) + "\n")
+            logf.flush()
+            print(
+                f"t={nt:6.2f} pos=({na['north']:5.1f},{na['east']:5.1f},{na['height']:4.1f}) "
+                f"vel=({na['velocity_north']:5.2f},{na['velocity_east']:5.2f},{na['velocity_up']:5.2f}) "
+                f"cmd=({vn_des:5.2f},{ve_des:5.2f},{vu_des:5.2f}) "
+                f"goal=({na['goal'][0]:6.3f},{na['goal'][1]:6.3f}) "
+                f"vg=({v_goal_n:5.2f},{v_goal_e:5.2f}) dist={rec['dist']:5.2f} spd={rec['speed_3d']:4.2f}"
+            )
+            state = new_state
+
+            if args.stop_dist > 0 and rec["dist"] < args.stop_dist:
+                close_count += 1
+                if close_count >= 4:
+                    print(f"Reached stop_dist < {args.stop_dist}m for 4 steps!")
+                    break
+            else:
+                close_count = 0
+
+            if res.get("events"):
+                print("Events:", res["events"])
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,99 @@
+"""Thin client for the airspace flight API (member endpoints).
+
+Everything goes through the resource URL and the member token the world hands
+this execution. No proxy (the CLI does the same): the airspace is reached
+directly at its docker address.
+"""
+import json
+import os
+import struct
+import urllib.request
+import urllib.error
+
+TIMEOUT = 60
+
+
+def _base():
+    url = os.environ.get('HT_RESOURCE_URL') or ''
+    if url:
+        return url.rstrip('/')
+    # fall back to the resource context written by the world
+    ctx = json.load(open(os.path.join(os.path.expanduser('~'), '.hutian/resource_context.json')))
+    for item in ctx.get('resources', ctx if isinstance(ctx, list) else []):
+        if isinstance(item, dict) and item.get('id') == 'airspace':
+            return item['url'].rstrip('/')
+    raise RuntimeError('no airspace url')
+
+
+def _token():
+    return os.environ.get('HT_RESOURCE_TOKEN', '')
+
+
+def request(path, body=None, raw=False):
+    req = urllib.request.Request(
+        _base() + path,
+        data=None if body is None else json.dumps(body).encode(),
+        headers={'Authorization': 'Bearer ' + _token(),
+                 'Content-Type': 'application/json'})
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    try:
+        with opener.open(req, timeout=TIMEOUT) as answer:
+            data = answer.read()
+            headers = {k.lower(): v for k, v in answer.headers.items()}
+    except urllib.error.HTTPError as error:
+        said = error.read().decode('utf-8', 'replace')
+        raise RuntimeError('airspace %s -> %s: %s' % (path, error.code, said)) from None
+    if raw:
+        return data, headers
+    return json.loads(data)
+
+
+def status():
+    return request('/member/status')
+
+
+def command(**body):
+    return request('/member/command', body)
+
+
+def step(seconds):
+    return request('/member/step', {'seconds': seconds})
+
+
+def gimbal(pitch=None, yaw=None):
+    body = {'aircraft': 'A1'}
+    if pitch is not None:
+        body['pitch_deg'] = pitch
+    if yaw is not None:
+        body['yaw_deg'] = yaw
+    return request('/member/gimbal', body)
+
+
+def depth(pitch=None, yaw=None, aircraft='A1'):
+    if pitch is not None or yaw is not None:
+        gimbal(pitch, yaw)
+    raw, headers = request('/member/camera/%s.depth' % aircraft, raw=True)
+    w = int(headers.get('x-depth-width', 0))
+    h = int(headers.get('x-depth-height', 0))
+    return raw, w, h, headers
+
+
+def depth_array(pitch=None, yaw=None, aircraft='A1'):
+    import numpy as np
+    raw, w, h, headers = depth(pitch, yaw, aircraft)
+    d = np.frombuffer(raw, dtype='<f4')
+    if w * h != d.size:
+        raise RuntimeError('depth size mismatch %d != %d' % (d.size, w * h))
+    return d.reshape(h, w).astype(np.float64), headers
+
+
+def rgb(pitch=None, yaw=None, aircraft='A1'):
+    if pitch is not None or yaw is not None:
+        gimbal(pitch, yaw)
+    data, headers = request('/member/camera/%s.jpg' % aircraft, raw=True)
+    return data, headers
+
+
+def me(state=None):
+    state = state or status()
+    return state['aircraft'][0]

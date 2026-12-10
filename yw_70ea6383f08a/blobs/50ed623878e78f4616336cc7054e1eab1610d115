@@ -1,0 +1,9 @@
+import json,numpy as np,sys
+p=sys.argv[1];a=json.loads(open('flight/telemetry.jsonl').readlines()[-1])['aircraft'][0]
+z=np.load(p);r,pit,y=np.deg2rad([a['roll_deg'],a['pitch_deg'],a['heading_deg']]);gy=np.deg2rad(float(sys.argv[2]) if len(sys.argv)>2 else 0)
+Rx=np.array([[1,0,0],[0,np.cos(r),-np.sin(r)],[0,np.sin(r),np.cos(r)]])
+Ry=np.array([[np.cos(pit),0,np.sin(pit)],[0,1,0],[-np.sin(pit),0,np.cos(pit)]])
+def Rz(y):return np.array([[np.cos(y),-np.sin(y),0],[np.sin(y),np.cos(y),0],[0,0,1]])
+R=Rz(y)@Ry@Rx@Rz(gy)
+for x in range(10,640,20):
+ d=float(np.median(z[175:185,x-5:x+5]));v=R@np.array([d,(x-320)*d/320,0]);print(x,round(d,2),'NEH',np.round(np.array([a['north'],a['east'],a['height']])+v*np.array([1,1,-1]),2))

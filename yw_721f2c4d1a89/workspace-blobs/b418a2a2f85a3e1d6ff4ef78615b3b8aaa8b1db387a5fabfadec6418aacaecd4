@@ -1,0 +1,42 @@
+"""Project an A1 depth frame into a coarse top-down map (world north/east) around flight height."""
+import json, sys, subprocess, numpy as np
+
+def snap(tag, pitch=0.0, yaw=0.0):
+    out = subprocess.run(["ht-role", "camera", "A1", "--pitch", str(pitch), "--yaw", str(yaw),
+                          "--depth", f"/tmp/cam/{tag}.npy", "--output", f"/tmp/cam/{tag}.jpg"],
+                         capture_output=True, text=True).stdout
+    a = json.loads(subprocess.run(["ht-role", "aircraft"], capture_output=True, text=True).stdout)["aircraft"][0]
+    return np.load(f"/tmp/cam/{tag}.npy"), a
+
+def points(d, a, pitch=0.0, yaw=0.0):
+    H, W = d.shape
+    v, u = np.mgrid[0:H, 0:W]
+    ok = d > 0.1
+    z = d[ok]; x = (u[ok] - 320) / 320 * z; y = (v[ok] - 180) / 320 * z
+    # camera frame: x right, y down, z forward; apply gimbal pitch (up positive) then heading+yaw
+    p = np.radians(pitch); h = np.radians(a["heading_deg"] + yaw)
+    fwd = z * np.cos(p) - y * np.sin(p)
+    up = z * np.sin(p) + (-y) * np.cos(p)
+    n = a["north"] + 0.25 * np.cos(h) + fwd * np.cos(h) - x * np.sin(h)
+    e = a["east"] + 0.25 * np.sin(h) + fwd * np.sin(h) + x * np.cos(h)
+    hgt = a["height"] - 0.05 + up
+    return n, e, hgt
+
+if __name__ == "__main__":
+    tag = sys.argv[1]; pitch = float(sys.argv[2]) if len(sys.argv) > 2 else 0.0
+    yaw = float(sys.argv[3]) if len(sys.argv) > 3 else 0.0
+    d, a = snap(tag, pitch, yaw)
+    n, e, h = points(d, a, pitch, yaw)
+    print("pos", a["north"], a["east"], a["height"], "hdg", a["heading_deg"], "t?", a.get("state"))
+    # horizontal slices
+    for lo, hi in [(0.5, 1.5), (1.5, 2.5), (2.5, 3.5), (3.5, 5.0), (5.0, 8.5)]:
+        m = (h > lo) & (h < hi)
+        grid = {}
+        for nn, ee in zip(np.round(n[m]).astype(int), np.round(e[m]).astype(int)):
+            grid[(nn, ee)] = grid.get((nn, ee), 0) + 1
+        print(f"-- slice {lo}-{hi} m: rows north, cols east -12..12")
+        if not grid: continue
+        ns = sorted({k[0] for k in grid})
+        for nn in range(max(ns), min(ns) - 1, -1):
+            row = "".join("#" if grid.get((nn, ee), 0) > 3 else "." for ee in range(-12, 13))
+            if "#" in row: print(f"{nn:4d} {row}")

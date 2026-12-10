@@ -1,0 +1,271 @@
+import argparse
+import json
+import math
+import os
+from pathlib import Path
+import subprocess
+import urllib.request
+
+import numpy as np
+
+
+AIRCRAFT = "A1"
+PERIOD = 0.5
+RECORD = Path("flight-record.jsonl")
+
+
+class Airspace:
+    def __init__(self):
+        self.url = subprocess.check_output(["ht-resource", "url", "airspace"], text=True).strip()
+        self.auth = {"Authorization": "Bearer " + os.environ["HT_RESOURCE_TOKEN"]}
+
+    def request(self, route, body=None, raw=False):
+        request = urllib.request.Request(
+            self.url + "/member/" + route,
+            data=None if body is None else json.dumps(body).encode(),
+            headers={**self.auth, "Content-Type": "application/json"},
+        )
+        with urllib.request.urlopen(request, timeout=60) as response:
+            if raw:
+                return response.read(), response.headers
+            return json.load(response)
+
+    def command(self, action, **fields):
+        answer = self.request("command", {"aircraft": AIRCRAFT, "action": action, **fields})
+        if not answer.get("accepted", False):
+            raise RuntimeError(answer)
+        if answer.get("events") or answer.get("phase") != "flying":
+            record("event", **answer)
+        return answer
+
+    def status(self):
+        status = self.request("status")
+        return status, next(row for row in status["aircraft"] if row["aircraft"] == AIRCRAFT)
+
+
+def record(kind, **fields):
+    with RECORD.open("a", encoding="utf-8") as stream:
+        print(json.dumps({"kind": kind, **fields}, ensure_ascii=False), file=stream)
+
+
+def rotation(heading, pitch, roll):
+    yaw, pitch, roll = np.radians([heading, pitch, roll])
+    north = np.array([np.cos(yaw), np.sin(yaw), 0.0])
+    right = np.array([-np.sin(yaw), np.cos(yaw), 0.0])
+    up = np.array([0.0, 0.0, 1.0])
+    forward = np.cos(pitch) * north + np.sin(pitch) * up
+    raised = -np.sin(pitch) * north + np.cos(pitch) * up
+    return np.column_stack((forward, np.cos(roll) * right - np.sin(roll) * raised,
+                            np.sin(roll) * right + np.cos(roll) * raised))
+
+
+def runs(cells):
+    bounds = np.flatnonzero(np.diff(np.r_[False, cells, False]))
+    return list(zip(bounds[::2], bounds[1::2]))
+
+
+def opening(depth, camera, row, slab):
+    body = rotation(row["heading_deg"], row["pitch_deg"], row["roll_deg"])
+    gimbal = rotation(row["camera_yaw_deg"], row["camera_pitch_deg"], 0)
+    basis = body @ gimbal
+    origin = np.array([row["north"], row["east"], row["height"]]) + body @ camera["mount_xyz"]
+    front, back = slab
+    east = np.arange(-9, 9.01, 0.10)
+    height = np.arange(0.10, 6.51, 0.10)
+    mesh_e, mesh_h = np.meshgrid(east, height)
+    probes = np.stack((np.full_like(mesh_e, front), mesh_e, mesh_h), axis=-1)
+    forward, right, up = ((probes - origin) @ basis).transpose(2, 0, 1)
+    intrinsic = np.asarray(camera["intrinsic_cv"])
+    col = np.rint(intrinsic[0, 0] * right / forward + intrinsic[0, 2] - 0.5).astype(int)
+    pixrow = np.rint(-intrinsic[1, 1] * up / forward + intrinsic[1, 2] - 0.5).astype(int)
+    height_px, width_px = depth.shape
+    in_view = (forward > 0) & (col >= 1) & (col < width_px - 1) & (pixrow >= 1) & (pixrow < height_px - 1)
+    distances = depth[np.clip(pixrow, 0, height_px - 1), np.clip(col, 0, width_px - 1)]
+    fraction = distances / forward
+    hit_north = origin[0] + fraction * (front - origin[0])
+    clear = in_view & (distances > 0) & (hit_north > back + 0.25)
+    hit_front = in_view & (distances > 0) & (np.abs(hit_north - front) < 0.32)
+    # Use a horizontal band above the floor and below the expected crossing height.
+    clear_e = np.count_nonzero(clear[(height >= 1.1) & (height <= 2.1)], axis=0) >= 7
+    intervals = runs(clear_e)
+    if not intervals:
+        raise RuntimeError("Depth did not establish a through-opening at the wall")
+    left, right = max(intervals, key=lambda interval: interval[1] - interval[0])
+    cross = (left + right - 1) // 2
+    center = float((east[left] + east[right - 1]) / 2)
+    lower, upper = next((low, high) for low, high in runs(clear[:, cross]) if height[low] <= 1.8 <= height[high - 1])
+    ceiling = None
+    if upper < len(height) and hit_front[upper:min(upper + 4, len(height)), cross].sum() >= 2:
+        ceiling = float(height[upper])
+    return {
+        "east_band_m": np.round([east[left], east[right - 1]], 2).tolist(),
+        "east_center_m": round(center, 2),
+        "clear_height_band_m": np.round([height[lower], height[upper - 1]], 2).tolist(),
+        "beam_bottom_m": None if ceiling is None else round(ceiling, 2),
+    }
+
+
+class Pilot:
+    def __init__(self, space, brief):
+        self.space = space
+        self.brief = brief
+        self.rules = brief["rules"]
+        self.camera = brief["your_aircraft"][AIRCRAFT]["sensors"]["camera"]
+        self.walls = brief["obstacles"]
+
+    def position(self, row):
+        height = row["height"]
+        for sensor, weight in [("agl_m", 0.20), ("clearance_down_m", 0.35)]:
+            reading = row.get(sensor)
+            if reading is not None and abs(reading - row["height"]) <= 0.35:
+                height += weight * (reading - row["height"])
+        return np.array([row["north"], row["east"], height])
+
+    def lidar(self, row, direction):
+        sectors = row["obstacles"]
+        bearing = math.degrees(math.atan2(direction[1], direction[0]))
+        return min(sectors, key=lambda sector: abs((sector["bearing_deg"] - bearing + 180) % 360 - 180))
+
+    def margin(self, position):
+        return float(min(np.linalg.norm(np.maximum(0, np.maximum(lower - position, position - upper)))
+                         for wall in self.walls
+                         for lower, upper in [(np.array([wall["north"][0], wall["east"][0], wall["bottom"]]),
+                                               np.array([wall["north"][1], wall["east"][1], wall["top"]]))]))
+
+    def waypoint(self, label, target, speed, tolerance=0.39):
+        target = np.asarray(target, dtype=float)
+        record("waypoint", label=label, target=target.tolist(), speed_limit=speed)
+        integral = np.zeros(3)
+        forward = None
+        for _ in range(27):
+            status, row = self.space.status()
+            if status["phase"] != "flying" or row["state"] != "flying":
+                raise RuntimeError(status)
+            position = self.position(row)
+            velocity = np.array([row["velocity_north"], row["velocity_east"], row["velocity_up"]])
+            error = target - position
+            horizontal = float(np.linalg.norm(error[:2]))
+            record("sample", sim_time=status["sim_time"], step=status["step"], label=label,
+                   position=position.round(3).tolist(), velocity=velocity.tolist(), margin_m=round(self.margin(position), 3),
+                   height_m=row["height"], agl_m=row["agl_m"], lidar_down_m=row["clearance_down_m"],
+                   lidar_up_m=row["clearance_up_m"])
+            if horizontal <= tolerance and abs(error[2]) <= 0.23 and np.linalg.norm(velocity) < 0.72:
+                print(f'{status["sim_time"]:5.1f}s  {label:14} {position.round(2).tolist()}', flush=True)
+                return position
+            if self.margin(position) < 0.85 or np.linalg.norm(velocity) > self.rules["speed_limit_m_s"] - 0.9:
+                self.space.command("hover")
+                raise RuntimeError("Safety margin or speed guard")
+            if row["height"] > self.rules["height_limit_m"] - 1.0:
+                self.space.command("hover")
+                raise RuntimeError("Height guard")
+            if forward is None:
+                forward = error[:2] / max(horizontal, 0.01)
+            cross_error = error.copy()
+            cross_error[:2] -= np.dot(error[:2], forward) * forward
+            integral = np.clip(integral + 0.24 * PERIOD * cross_error, -0.28, 0.28)
+            requested = 1.30 * error + integral
+            sector = self.lidar(row, error) if horizontal > 0.1 else None
+            if sector and sector["rises_to"] > position[2] - 0.15:
+                speed_cap = min(speed, max(0.4, 1.40 * (sector["distance"] - 0.70)))
+            else:
+                speed_cap = speed
+            requested[:2] *= min(1.0, speed_cap / max(np.linalg.norm(requested[:2]), 1e-8))
+            requested[2] = np.clip(requested[2], -1.25, 1.25)
+            if row["clearance_up_m"] is not None and row["clearance_up_m"] < 1.20:
+                requested[2] = min(0.0, requested[2])
+            projected = position + PERIOD * (0.25 * velocity + 0.75 * requested)
+            if self.margin(projected) < 0.95:
+                self.space.command("hover")
+                raise RuntimeError(f"Predicted clearance guard at {projected}")
+            self.space.command("velocity", north=float(requested[0]), east=float(requested[1]),
+                               up=float(requested[2]), seconds=PERIOD + 0.30, step_seconds=PERIOD)
+        self.space.command("hover")
+        raise RuntimeError(f"No convergence: {label}")
+
+    def survey(self, label, slab):
+        status, row = self.space.status()
+        rgb, _ = self.space.request(f"camera/{AIRCRAFT}.jpg", raw=True)
+        raw, headers = self.space.request(f"camera/{AIRCRAFT}.depth", raw=True)
+        depth_time = float(headers.get("X-Sim-Time", status["sim_time"]))
+        if abs(depth_time - status["sim_time"]) > 0.26:
+            raise RuntimeError("Stale depth observation")
+        shape = (int(headers["X-Depth-Height"]), int(headers["X-Depth-Width"]))
+        depth = np.frombuffer(raw, dtype="<f4").reshape(shape)
+        Path(f"{label}.jpg").write_bytes(rgb)
+        result = opening(depth, self.camera, row, slab)
+        center = np.array([slab[0] - row["north"], result["east_center_m"] - row["east"]])
+        lidar_ahead = self.lidar(row, center)
+        lidar_flanks = [self.lidar(row, rotation(turn, 0, 0)[:2, :2] @ center) for turn in [-30, 30]]
+        record("survey", label=label, sim_time=status["sim_time"], wall_north_m=slab,
+               pose=[row["north"], row["east"], row["height"]], lidar_ahead=lidar_ahead,
+               lidar_flanks=lidar_flanks, **result)
+        print(label, result, "lidar", lidar_ahead, lidar_flanks, flush=True)
+        if result["east_band_m"][1] - result["east_band_m"][0] < 3.2:
+            raise RuntimeError("Opening is too narrow or its edges have not been observed")
+        return result
+
+    def cross(self, label, slab, nominal_east, cruise, portal=False):
+        result = self.survey(label, slab)
+        east = result["east_center_m"]
+        if abs(east - nominal_east) > 0.8:
+            raise RuntimeError("Depth and privileged route disagree")
+        height = cruise
+        if portal:
+            ceiling = result["beam_bottom_m"]
+            if ceiling is None or not 3.3 <= ceiling <= 4.2:
+                raise RuntimeError("Beam underside not confirmed")
+            height = ceiling / 2.0
+        elif result["clear_height_band_m"][1] < cruise + 0.25:
+            raise RuntimeError("Desired crossing height not observed clear")
+        self.waypoint(label + "-align", [slab[0] - 2.0, east, height], 2.4)
+        self.waypoint(label + "-exit", [slab[1] + 2.2, east, height], 2.45 if portal else 3.0)
+
+    def land(self):
+        status, row = self.space.status()
+        if row["distance_to_goal"] > 0.65 or abs(row["velocity_up"]) > 0.6:
+            raise RuntimeError("Not established over the landing zone")
+        record("landing_start", sim_time=status["sim_time"], pose=self.position(row).tolist(),
+               distance_to_goal_m=row["distance_to_goal"])
+        for attempt in range(3):
+            outcome = (self.space.command("land", step_seconds=2.5) if attempt == 0
+                       else self.space.request("step", {"seconds": 1.5}))
+            record("landing_step", **outcome)
+            print(outcome, flush=True)
+            if outcome.get("phase") != "flying":
+                return
+            status, row = self.space.status()
+            if row["arrived"] or status.get("verdict") is not None:
+                record("landing_status", **status)
+                print(status, flush=True)
+                return
+        raise RuntimeError("Landing did not complete")
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("stage", choices=["approach", "wall1", "portal", "wall2", "land"])
+    stage = parser.parse_args().stage
+    space = Airspace()
+    pilot = Pilot(space, space.request("brief"))
+    if stage == "approach":
+        space.request("gimbal", {"aircraft": AIRCRAFT, "pitch_deg": 0, "yaw_deg": 0})
+        pilot.waypoint("wall1-view", [7.0, 5.8, 4.25], 3.65)
+        pilot.survey("wall1", (12.0, 14.0))
+    elif stage == "wall1":
+        pilot.cross("wall1", (12.0, 14.0), 6.0, 4.25)
+        pilot.waypoint("portal-view", [21.0, -3.5, 1.95], 3.55)
+        pilot.survey("portal", (25.1, 26.9))
+    elif stage == "portal":
+        pilot.cross("portal", (25.1, 26.9), -3.5, 1.95, portal=True)
+        pilot.waypoint("wall2-view", [33.1, 5.8, 4.25], 3.55)
+        pilot.survey("wall2", (38.0, 40.0))
+    elif stage == "wall2":
+        pilot.cross("wall2", (38.0, 40.0), 6.0, 4.25)
+        north, east = pilot.brief["your_aircraft"][AIRCRAFT]["goal"]
+        pilot.waypoint("landing-zone", [north, east, 1.95], 3.7, tolerance=0.32)
+    else:
+        pilot.land()
+
+
+if __name__ == "__main__":
+    main()

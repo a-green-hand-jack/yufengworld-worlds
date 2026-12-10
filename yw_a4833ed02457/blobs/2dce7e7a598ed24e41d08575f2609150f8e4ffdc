@@ -1,0 +1,22 @@
+import json
+import numpy as np
+from pathlib import Path
+raw=[json.loads(x)['observation'] for x in Path('/hutian/repo/flight_logs/control.jsonl').read_text().splitlines() if 'observation' in json.loads(x)]
+d={x['sim_time']:x['aircraft'][0]['goal'] for x in raw}
+t=np.array(sorted(d)); p=np.array([d[x] for x in t])
+models=[]
+for axis in range(2):
+    best=None
+    for w in np.linspace(.1,1.5,14001):
+        X=np.column_stack([np.ones(len(t)),t,np.sin(w*t),np.cos(w*t)])
+        co=np.linalg.lstsq(X,p[:,axis],rcond=None)[0]
+        rmse=float(np.sqrt(np.mean((X@co-p[:,axis])**2)))
+        if best is None or rmse<best[0]: best=(rmse,w,co)
+    models.append(best)
+    print(json.dumps({'axis':axis,'rmse':best[0],'omega':best[1],'coefficients':best[2].tolist()}))
+for T in np.arange(np.ceil(t[-1]),min(47,t[-1]+22),1):
+    vs=[]; ps=[]
+    for rmse,w,c in models:
+        vs.append(float(c[1]+w*c[2]*np.cos(w*T)-w*c[3]*np.sin(w*T)))
+        ps.append(float(c[0]+c[1]*T+c[2]*np.sin(w*T)+c[3]*np.cos(w*T)))
+    print(json.dumps({'t':T,'target_position':ps,'target_velocity':vs,'target_speed':float(np.linalg.norm(vs))}))

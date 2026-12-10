@@ -1,0 +1,39 @@
+import os
+import json
+import urllib.request
+import urllib.error
+
+class AirspaceClient:
+    def __init__(self):
+        self.base_url = 'http://172.17.0.1:38285/r/airspace'
+        self.token = os.environ.get('HT_RESOURCE_TOKEN', '')
+        self.opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+    def _request(self, path, body=None):
+        url = self.base_url + path
+        data = None if body is None else json.dumps(body).encode('utf-8')
+        headers = {
+            'Authorization': 'Bearer ' + self.token,
+            'Content-Type': 'application/json'
+        }
+        req = urllib.request.Request(url, data=data, headers=headers)
+        try:
+            with self.opener.open(req, timeout=30) as resp:
+                content = resp.read()
+                return json.loads(content.decode('utf-8'))
+        except urllib.error.HTTPError as e:
+            err_msg = e.read().decode('utf-8')
+            print(f'HTTPError {e.code} on {path} with body {body}: {err_msg}')
+            raise
+
+    def get_status(self):
+        return self._request('/member/status')
+
+    def send_command(self, aircraft, action, **kwargs):
+        payload = {'aircraft': aircraft, 'action': action}
+        payload.update(kwargs)
+        return self._request('/member/command', payload)
+
+    def step(self, seconds=0.1):
+        return self._request('/member/step', {'seconds': seconds})
+

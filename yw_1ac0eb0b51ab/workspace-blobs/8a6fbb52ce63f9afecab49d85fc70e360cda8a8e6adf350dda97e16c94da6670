@@ -1,0 +1,122 @@
+import json, math, os, subprocess, time, urllib.request
+import numpy as np
+
+base = subprocess.check_output(['ht-resource', 'url', 'airspace'], text=True).strip() + '/member/'
+headers = {'Authorization': 'Bearer ' + os.environ['HT_RESOURCE_TOKEN'], 'Content-Type': 'application/json'}
+opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+def read(path, data=None):
+    request = urllib.request.Request(base + path, None if data is None else json.dumps(data).encode(), headers)
+    with opener.open(request, timeout=.7) as response:
+        return response.read()
+
+def get(path):
+    return json.loads(read(path))
+
+def command(action, **values):
+    return json.loads(read('command', dict(aircraft='A1', action=action, **values)))
+
+read('gimbal', dict(aircraft='A1', pitch_deg=0, yaw_deg=0))
+status = get('status')
+brief = get('brief')
+if status['verdict'] is not None:
+    print(json.dumps(status), flush=True)
+    raise SystemExit
+command('takeoff')
+next_view = 0
+next_log = 0
+plane = None
+center = 0.
+last_plane = -10.
+target_height = 1.9
+bias = 0.
+settled = 0
+land_sent = False
+columns = np.arange(2,640,4)
+for tick in range(4500):
+    begin = time.monotonic()
+    try:
+        status = get('status')
+        if status['verdict'] is not None or status['phase'] != 'flying':
+            print('VERDICT',json.dumps(status),flush=True)
+            break
+        craft = status['aircraft'][0]
+        north,east,height,vn,ve = [craft[key] for key in ('north','east','height','velocity_north','velocity_east')]
+        now = status['sim_time']
+        if now >= next_view and not land_sent:
+            next_view = now + .18
+            depth = np.frombuffer(read('camera/A1.depth'),'<f4').reshape(360,640)
+            profile = np.median(depth[120:164:4, columns], axis=0)
+            angle = math.radians(craft['heading_deg'])
+            lateral = (columns-320)*profile/320
+            px = north + (.25+profile)*np.cos(angle)-lateral*np.sin(angle)
+            py = east + (.25+profile)*np.sin(angle)+lateral*np.cos(angle)
+            if plane is not None and north > plane+.9:
+                print('GATE',round(now,2),round(plane,2),round(east,2),flush=True)
+                last_plane,plane = plane,None
+            for index in np.argsort(px):
+                candidate = px[index]
+                if candidate < max(north+.45,last_plane+2) or candidate > north+13 or candidate > 41:
+                    continue
+                if plane is not None and abs(candidate-plane) > 1.25:
+                    continue
+                on = (abs(px-candidate)<.48)&(profile>0)
+                if on.sum()<12 or np.ptp(py[on])<1.4:
+                    continue
+                open_cols = np.flatnonzero((px>candidate+1.05)&(profile>0))
+                runs = np.split(open_cols, np.flatnonzero(np.diff(open_cols)>1)+1)
+                options=[]
+                crossing_e = east + ((columns-320)/320 * (candidate-north-.25))
+                for run in runs:
+                    if len(run)<4:
+                        continue
+                    low,high=run[0],run[-1]
+                    left=low>1 and on[max(0,low-4):low].any()
+                    right=high<len(on)-2 and on[high+1:high+5].any()
+                    if not (left or right):
+                        continue
+                    lo,hi=crossing_e[low],crossing_e[high]
+                    desired=(lo+hi)/2 if left and right else lo+1.15 if left else hi-1.15
+                    options.append((int(left)+int(right),hi-lo,desired))
+                if options:
+                    quality,width,desired=max(options)
+                    if plane is None:
+                        plane=candidate
+                        center=desired
+                    else:
+                        plane=.92*plane+.08*candidate
+                        center += np.clip(desired-center,-.45,.45)*(.4 if quality==2 else .18)
+                    break
+        if land_sent:
+            time.sleep(.06)
+            continue
+        if north>40.5 and plane is None:
+            desired_n=float(np.clip(1.2*(44-north),-2,3))
+            desired_e=float(np.clip(-1.6*east,-3,3))
+            target_height=1.5
+            ready=math.hypot(north-44,east)<1.35 and math.hypot(vn,ve)<.55 and height<2.1
+            settled=settled+1 if ready else 0
+            if settled>=4:
+                print('LAND',now,north,east,vn,ve,flush=True)
+                command('land')
+                land_sent=True
+                continue
+        elif plane is not None:
+            error=center-east
+            gap=plane-north
+            desired_e=float(np.clip(1.65*error-.23*ve,-3.7,3.7))
+            desired_n=float(np.clip((gap-.8)*.95+.45,0,3.7)) if abs(error)>.62 else 3.5
+            if height<.8:
+                desired_n=min(desired_n,1.3)
+                desired_e*=.65
+        else:
+            desired_n=2.0
+            desired_e=float(np.clip(1.1*(center-east)-.2*ve,-2,2))
+        bias=float(np.clip(bias+.025*(desired_e-ve),-1.2,1.2))
+        if now>=next_log:
+            print('OBS',now,north,east,height,vn,ve,plane,round(center,2),round(desired_n,2),round(desired_e+bias,2),flush=True)
+            next_log=now+.5
+        command('velocity',north=desired_n,east=desired_e+bias,up=float(np.clip(1.45*(target_height-height),-1,1.8)),seconds=.35)
+    except Exception as error:
+        print('IO',repr(error),flush=True)
+    time.sleep(max(0,.045-(time.monotonic()-begin)))

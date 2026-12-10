@@ -1,0 +1,168 @@
+#!/usr/bin/env python3
+"""Closed-loop gate flight for A1 (lockstep). State persists in state.json so it can be run in segments.
+usage: ctl.py [--until SIMTIME] [--cycles N] [--ff N E]"""
+import json, subprocess, sys, math, os, numpy as np
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import jpg
+D=os.path.dirname(os.path.abspath(__file__)); W='/hutian/work'
+SF=D+'/state.json'; LOG=D+'/log.txt'
+def sh(args):
+    return subprocess.run(['ht-role']+args,capture_output=True,text=True).stdout
+def log(*a):
+    s=' '.join(str(x) for x in a); print(s,flush=True); open(LOG,'a').write(s+'\n')
+def aircraft():
+    j=json.loads(sh(['aircraft'])); return j['aircraft'][0], j
+def unit(v):
+    n=np.linalg.norm(v); return v/n if n>1e-9 else v*0
+VV,UU=np.mgrid[0:360,0:640]
+def rot(ac,cp,cy):
+    ps,th,ph=[math.radians(ac[k]) for k in ('heading_deg','pitch_deg','roll_deg')]
+    cps,sps,cth,sth,cph,sph=math.cos(ps),math.sin(ps),math.cos(th),math.sin(th),math.cos(ph),math.sin(ph)
+    Rwb=np.array([[cps,-sps,0],[sps,cps,0],[0,0,1]])@np.array([[cth,0,sth],[0,1,0],[-sth,0,cth]])@np.array([[1,0,0],[0,cph,-sph],[0,sph,cph]])
+    a=math.radians(cp); b=math.radians(cy)
+    fwd=np.array([math.cos(a)*math.cos(b),math.cos(a)*math.sin(b),-math.sin(a)]); right=np.array([-math.sin(b),math.cos(b),0.]); down=np.cross(fwd,right)
+    return Rwb,Rwb@np.stack([right,down,fwd],1)
+def gaim(ac,bearing_deg,el_deg):
+    Rwb,_=rot(ac,0,0); b=math.radians(bearing_deg); e=math.radians(el_deg)
+    d=Rwb.T@np.array([math.cos(e)*math.cos(b),math.cos(e)*math.sin(b),-math.sin(e)])
+    return float(np.clip(math.degrees(math.asin(np.clip(-d[2],-1,1))),-89,20)),float(np.clip(math.degrees(math.atan2(d[1],d[0])),-88,88))
+def capture(pitch,yaw):
+    o=json.loads(sh(['camera','A1','--pitch',f'{pitch:.1f}','--yaw',f'{yaw:.1f}','--output',W+'/c.jpg','--depth',W+'/c.npy']))
+    return jpg.decode(open(W+'/c.jpg','rb').read()), np.load(W+'/c.npy'), o['camera_pitch_deg'], o['camera_yaw_deg']
+def perceive(S,ac,pitch,yaw,est=None):
+    rgb,d,cp,cy=capture(pitch,yaw)
+    P=np.stack([(UU-320)/320*d,(VV-180)/320*d,d],-1)
+    Rwb,Rwc=rot(ac,cp,cy); u=-Rwc[2,:].copy(); u0=u.copy(); h0=max(ac['agl_m'],0.05)-0.05; fit=0
+    Pf=P[200::2,::2].reshape(-1,3); Pf=Pf[(Pf[:,2]>0.3)&(Pf[:,2]<12)]
+    if len(Pf)>2000 and h0>0.5:
+        uu,hh=u,h0
+        for tol in (0.5,0.25,0.15):
+            In=Pf[np.abs(Pf@uu+hh)<tol]
+            if len(In)<2500: break
+            cen=In.mean(0); nv=np.linalg.svd(In-cen,full_matrices=False)[2][2]
+            if nv@u<0: nv=-nv
+            uu=nv; hh=-nv@cen
+        else:
+            if uu@u>math.cos(math.radians(14)) and abs(hh-h0)<1.2:
+                u,h0,fit=uu,hh,1
+    if fit:
+        v=np.cross(u,u0); c_=float(u@u0); K=np.array([[0,-v[2],v[1]],[v[2],0,-v[0]],[-v[1],v[0],0]])
+        Rwc=Rwc@(np.eye(3)+K+K@K/(1+c_))
+    R,G,B=rgb[...,0],rgb[...,1],rgb[...,2]
+    m=(R>165)&(G>60)&(G<175)&(B<100)&(R-B>90)&(d>0.6)
+    info=dict(fit=fit,h0=round(float(h0),2),poff=0,cp=cp,cy=cy,npx=int(m.sum()))
+    if m.sum()<30: return [],info
+    Pm=P[m]; um=UU[m]; vm=VV[m]
+    Wd=Pm@Rwc.T; mo=Rwb@np.array([0.25,0,0.05])
+    N=ac['north']+mo[0]+Wd[:,0]; E=ac['east']+mo[1]+Wd[:,1]
+    Hh=ac['height']-mo[2]-Wd[:,2]; Hf=h0-Wd[:,2]
+    rho=np.hypot(Wd[:,0],Wd[:,1])
+    groups=[]
+    if est is not None:
+        sel=np.hypot(N-est['c'][0],E-est['c'][1])<3.2
+        if sel.sum()>=30: groups=[np.nonzero(sel)[0]]
+    else:
+        o=np.argsort(rho); cuts=np.nonzero(np.diff(rho[o])>2.5)[0]
+        groups=[gidx for gidx in np.split(o,cuts+1) if len(gidx)>=40]
+    out=[]
+    for gidx in groups:
+        n_,e_,h_,hf_=N[gidx],E[gidx],Hh[gidx],Hf[gidx]
+        X=np.stack([n_,e_],1); rr=float(np.median(rho[gidx]))
+        for _ in range(2):
+            c0=np.median(X,0); tv=np.linalg.svd(X-c0,full_matrices=False)[2][0]
+            nv=np.array([tv[1],-tv[0]])
+            if nv[0]<0: nv=-nv
+            keep=np.abs((X-c0)@nv)<0.5+0.004*rr*rr
+            if keep.sum()<25: break
+            X,h_,hf_,gk=X[keep],h_[keep],hf_[keep],gidx[keep]; gidx=gk
+        tv=np.array([-nv[1],nv[0]]); a=(X-c0)@tv
+        lo,hi=np.percentile(a,[3,97]); hlo,hhi=np.percentile(h_,[3,97]); flo,fhi=np.percentile(hf_,[3,97])
+        c=c0+tv*(lo+hi)/2
+        part=int(((um[gidx]<4)|(um[gidx]>635)|(vm[gidx]<4)|(vm[gidx]>355)).sum()>5)
+        out.append(dict(c=[float(c[0]),float(c[1])],H=float((hlo+hhi)/2),Hf=float((flo+fhi)/2),n=[float(nv[0]),float(nv[1])],
+                        w=float(hi-lo),hs=float(hhi-hlo),cnt=int(len(gidx)),rho=rr,part=part))
+    out.sort(key=lambda g:g['rho'])
+    return out,info
+def fmt(g): return f"c=({g['c'][0]:.2f},{g['c'][1]:.2f}) H={g['H']:.2f} Hf={g['Hf']:.2f} nang={math.degrees(math.atan2(g['n'][1],g['n'][0])):.1f} w={g['w']:.2f} hs={g['hs']:.2f} cnt={g['cnt']} rho={g['rho']:.1f} part={g['part']}"
+def main():
+    a=sys.argv[1:]; until=1e9; cycles=10**6
+    S=json.load(open(SF)) if os.path.exists(SF) else dict(phase='start',gi=0,gates=[],poff=0.0,ux=0.0,ff=[0.0,0.0])
+    if '--until' in a: until=float(a[a.index('--until')+1])
+    if '--cycles' in a: cycles=int(a[a.index('--cycles')+1])
+    if '--ff' in a: i=a.index('--ff'); S['ff']=[float(a[i+1]),float(a[i+2])]
+    GOAL=np.array([64.0,0.0])
+    for cyc in range(cycles):
+        ac,full=aircraft(); t=full['sim_time']
+        if full.get('verdict') is not None or full.get('phase')!='flying':
+            log('END',json.dumps(full)[:1500]); break
+        if t>=until: break
+        p=np.array([ac['north'],ac['east']]); hgt=ac['height']; psi=ac['heading_deg']
+        base=f"t={t:.2f} {S['phase']}{S['gi']} p=({p[0]:.2f},{p[1]:.2f}) h={hgt:.2f} agl={ac['agl_m']:.2f} hd={psi:.1f} v=({ac['velocity_north']:.2f},{ac['velocity_east']:.2f},{ac['velocity_up']:.2f}) att=({ac['roll_deg']:.1f},{ac['pitch_deg']:.1f}) st={ac['state']} cu={ac.get('clearance_up_m')}"
+        if S['phase']=='start':
+            log(base); log('takeoff:',sh(['fly','A1','takeoff','--step-seconds','0.8'])[:600]); S['phase']='gates'
+            json.dump(S,open(SF,'w')); continue
+        dt=0.3; vh=np.zeros(2); up=0.0; note=''
+        if S['phase']=='gates':
+            gi=S['gi']; g=S['gates'][gi] if gi<len(S['gates']) else None
+            prev=S['gates'][gi-1] if gi>0 else None
+            if g is None:
+                best=None
+                for yw in (0,-50,50):
+                    pt_,yw_=gaim(ac,psi+yw,-10); cl,info=perceive(S,ac,pt_,yw_)
+                    for c_ in cl:
+                        if prev is not None and (np.array(c_['c'])-np.array(prev['c']))@np.array(prev['n'])<5: continue
+                        if c_['rho']>32: continue
+                        if best is None or c_['rho']<best['rho']: best=c_
+                        break
+                    if gi==0 and best is not None: break
+                if best is not None:
+                    g=dict(best); g['k']=1; S['gates'].append(g); note+=' NEW '+fmt(best)
+                else: note+=' NOGATE '+json.dumps(info)
+            else:
+                d_=np.array(g['c'])-p; rho=np.linalg.norm(d_); s_now=-(d_@np.array(g['n']))
+                if s_now<-1.7:
+                    el=math.degrees(math.atan2(g['H']-hgt,max(rho,0.5)))
+                    pt,yw=gaim(ac,math.degrees(math.atan2(d_[1],d_[0])),el-(8 if rho>6 else 2))
+                    cl,info=perceive(S,ac,pt,yw,est=g)
+                    note+=f" fit={info['fit']} h0={info['h0']} poff={info['poff']}"
+                    if cl and not cl[0]['part']:
+                        m_=cl[0]; al=0.5 if m_['rho']<9 else 0.35
+                        g['c']=[(1-al)*g['c'][0]+al*m_['c'][0],(1-al)*g['c'][1]+al*m_['c'][1]]
+                        g['H']=(1-al)*g['H']+al*m_['H']; g['Hf']=(1-al)*g['Hf']+al*m_['Hf']
+                        if m_['cnt']>=80 and m_['w']>1.5:
+                            nn=unit((1-al)*np.array(g['n'])+al*np.array(m_['n'])); g['n']=[float(nn[0]),float(nn[1])]
+                        g['w']=m_['w']; g['hs']=m_['hs']; g['k']+=1; note+=' M '+fmt(m_)
+                    else: note+=' nomeas '+(fmt(cl[0]) if cl else str(info['npx']))
+            if g is None:
+                vh=np.array([0.8,-0.1*p[1]]); up=float(np.clip(1.5*(2.5-hgt),-1,1.5))
+            else:
+                c=np.array(g['c']); n=np.array(g['n']); tv=np.array([-n[1],n[0]])
+                s=(p-c)@n; e=(p-c)@tv; dh=g['H']-hgt
+                L=float(np.clip(1.5+0.6*abs(e),2.0,5.0)); aim=c+n*min(s+L,3.5)
+                sp=3.5 if s<-6 else (2.8 if s<-3 else 2.2)
+                if s>-3.5 and abs(e)>0.7: sp=1.2
+                if -2.2<s<-0.4 and (abs(e)>0.75 or abs(dh)>0.6):
+                    aim=c-n*3.2; sp=1.2; note+=' BACKOFF'
+                if ac['agl_m']<1.0 and s<-3: sp=min(sp,1.0)
+                vh=sp*unit(aim-p); up=float(np.clip(1.5*dh,-1.2,1.5))
+                if -4<s<3: dt=0.25
+                note=f" s={s:.2f} e={e:.2f} dh={dh:.2f} G:c=({c[0]:.2f},{c[1]:.2f}) H={g['H']:.2f} Hf={g['Hf']:.2f} na={math.degrees(math.atan2(n[1],n[0])):.1f}"+note
+                if s>3.0:
+                    S['gi']+=1; note+=' PASSED'
+                    if S['gi']>=3: S['phase']='goal'
+        elif S['phase']=='goal':
+            d_=GOAL-p; dist=np.linalg.norm(d_)
+            sp=min(3.5,0.9*dist+0.3); vh=sp*unit(d_)
+            up=float(np.clip(1.2*((2.0 if dist>5 else 1.3)-hgt),-1.0,1.0))
+            note=f' dist={dist:.2f}'
+            if dist<0.5: S['phase']='land'
+        if S['phase']=='land':
+            out=sh(['fly','A1','land','--step-seconds','0.5']); log(base,'LAND',out[:300].replace('\n',' '))
+            json.dump(S,open(SF,'w')); continue
+        ff=np.array(S['ff']); vc=vh+ff
+        out=sh(['fly','A1','velocity','--north',f'{vc[0]:.2f}','--east',f'{vc[1]:.2f}','--up',f'{up:.2f}','--seconds','1.0','--step-seconds',f'{dt}'])
+        log(base,f'cmd=({vc[0]:.2f},{vc[1]:.2f},{up:.2f})',note)
+        if cyc<2 or 'error' in out.lower(): log('flyout:',out[:500].replace('\n',' '))
+        json.dump(S,open(SF,'w'))
+    json.dump(S,open(SF,'w'))
+main()

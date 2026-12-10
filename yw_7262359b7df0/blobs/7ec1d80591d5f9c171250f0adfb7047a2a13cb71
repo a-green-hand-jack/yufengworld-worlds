@@ -1,0 +1,11 @@
+# A1 flight log (pilot-a), written during the flight
+
+Seen at the time, from A1's own noisy telemetry and sensors (no verdict yet when written):
+
+- t=0 takeoff to 9 m (tower clearance: A1 HIGH 9 m, keep right); t=1-6 path to the west gate (N-15, E-15.6..-6.4), 4-4.5 m/s.
+- t=6.8-10 first bend (right turn, inside) at 3 m/s; west leg walls E-15.0 / E-6.5, middle leg walls N-4.0 / N+4.4.
+- t=10.4-26 one path at 3.5 m/s: middle leg at N-1.2, second bend (left turn, outside), east leg at E+12.0 (walls E+6.2 / E+14.6), out of the gate at N+15, descent to 4 m over goal.
+- A2 seen by radar/lidar at 4.0-4.2 m; passed near E 0 at t about 12-15, 5 m vertical separation.
+- t=25.96 path finished at N+26.4 E-0.3; t=26.96 N+26.2 E-0.4, 0.15 m/s; LAND commanded at t=26.96.
+- Camera: `--pitch/--yaw` moves the gimbal but answers 503 `KeyError: 'A2'`; capture works in a separate call.
+- Lidar sectors gave phantom returns at range about equal to height while manoeuvring; depth camera showed those directions clear.

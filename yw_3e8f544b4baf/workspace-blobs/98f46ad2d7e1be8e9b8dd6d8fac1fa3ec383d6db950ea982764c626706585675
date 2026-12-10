@@ -1,0 +1,214 @@
+import argparse
+import json
+import math
+import os
+from pathlib import Path
+import subprocess
+import urllib.request
+
+import numpy as np
+
+
+AIRCRAFT = 'A1'
+OUTPUT = Path('flight-record')
+HORIZON = 0.5
+
+
+class Airspace:
+    def __init__(self):
+        self.base = subprocess.check_output(['ht-resource', 'url', 'airspace'], text=True).strip()
+        self.opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+    def request(self, path, body=None):
+        request = urllib.request.Request(
+            self.base.rstrip('/') + '/member/' + path,
+            data=None if body is None else json.dumps(body).encode(),
+            headers={'Authorization': 'Bearer ' + os.environ.get('HT_RESOURCE_TOKEN', ''),
+                     'Content-Type': 'application/json'},
+        )
+        with self.opener.open(request, timeout=30) as response:
+            return response.read(), response.headers
+
+    def json(self, path, body=None):
+        return json.loads(self.request(path, body)[0])
+
+    def state(self):
+        status = self.json('status')
+        return status, next(row for row in status['aircraft'] if row['aircraft'] == AIRCRAFT)
+
+    def command(self, action, **kwargs):
+        result = self.json('command', {'aircraft': AIRCRAFT, 'action': action, **kwargs})
+        if not result.get('accepted', True):
+            raise RuntimeError(result)
+        return result
+
+    def aim(self, yaw):
+        return self.json('gimbal', {'aircraft': AIRCRAFT, 'yaw_deg': yaw, 'pitch_deg': 0})
+
+    def observe(self, aircraft, yaw):
+        gimbal = self.aim(yaw)
+        raw, headers = self.request(f'camera/{AIRCRAFT}.depth')
+        image = np.frombuffer(raw, dtype='<f4').reshape(int(headers['X-Depth-Height']),
+                                                       int(headers['X-Depth-Width']))
+        return project(image, {**aircraft, **gimbal}), headers.get('X-Sim-Time')
+
+
+def project(image, aircraft):
+    rows, cols = np.mgrid[12:350:6, 8:632:4]
+    depth = image[rows, cols]
+    valid = (depth > 0.12) & (depth < 47)
+    depth = depth[valid]
+    vectors = np.stack((depth, (cols[valid] - 320) * depth / 320,
+                        (rows[valid] - 180) * depth / 320))
+    yaw, pitch, roll, pan = np.radians([aircraft[key] for key in
+        ('heading_deg', 'pitch_deg', 'roll_deg', 'camera_yaw_deg')])
+    pan_matrix = np.array([[np.cos(pan), -np.sin(pan), 0],
+                           [np.sin(pan), np.cos(pan), 0], [0, 0, 1]])
+    roll_matrix = np.array([[1, 0, 0], [0, np.cos(roll), -np.sin(roll)],
+                            [0, np.sin(roll), np.cos(roll)]])
+    pitch_matrix = np.array([[np.cos(pitch), 0, np.sin(pitch)], [0, 1, 0],
+                             [-np.sin(pitch), 0, np.cos(pitch)]])
+    yaw_matrix = np.array([[np.cos(yaw), -np.sin(yaw), 0],
+                           [np.sin(yaw), np.cos(yaw), 0], [0, 0, 1]])
+    ned = yaw_matrix @ pitch_matrix @ roll_matrix @ (pan_matrix @ vectors + [[0.25], [0], [0.05]])
+    ned += np.array([[aircraft['north']], [aircraft['east']], [-aircraft['height']]])
+    ned[2] *= -1
+    return ned.T
+
+
+def record(**fields):
+    OUTPUT.mkdir(exist_ok=True)
+    with (OUTPUT / 'pilot.jsonl').open('a') as log:
+        log.write(json.dumps(fields, separators=(',', ':')) + '\n')
+
+
+def position(aircraft):
+    return np.array([aircraft['north'], aircraft['east']])
+
+
+def velocity(aircraft):
+    return np.array([aircraft['velocity_north'], aircraft['velocity_east']])
+
+
+def angle_difference(angle, reference):
+    return (angle - reference + 180) % 360 - 180
+
+
+def scan(airspace):
+    status, aircraft = airspace.state()
+    step = status['step']
+    OUTPUT.mkdir(exist_ok=True)
+    views = []
+    for yaw in (-48, 0, 48):
+        cloud, frame_time = airspace.observe(aircraft, yaw)
+        raw, _ = airspace.request(f'camera/{AIRCRAFT}.jpg')
+        (OUTPUT / f'{step:04d}-{yaw:+03d}.jpg').write_bytes(raw)
+        views.append(cloud)
+        record(kind='camera', step=step, yaw=yaw, frame_time=frame_time)
+    airspace.aim(0)
+    cloud = np.concatenate(views)
+    np.save(OUTPUT / f'{step:04d}-scan.npy', cloud)
+    horizontal = cloud[(cloud[:, 2] > 1.0) & (cloud[:, 2] < 8.0)
+                       & (np.abs(cloud[:, 1]) < 13.1)]
+    bands = []
+    for centre in np.arange(aircraft['north'] + 2, aircraft['north'] + 42, 0.25):
+        lateral = horizontal[abs(horizontal[:, 0] - centre) < 0.27, 1]
+        if len(lateral) < 45:
+            continue
+        low, high = np.quantile(lateral, [0.015, 0.985])
+        width = high - low
+        if width >= 2 and len(np.unique(np.floor(lateral * 2))) >= 0.9 * width:
+            bands.append((len(lateral), centre, low, high))
+    peaks = []
+    for count, centre, low, high in sorted(bands, reverse=True):
+        if all(abs(centre - peak['north']) > 1.35 for peak in peaks):
+            peaks.append(dict(north=round(centre, 2), east_span=[round(low, 2), round(high, 2)], hits=count))
+    summary = dict(kind='scan', sim_time=status['sim_time'], position=position(aircraft).tolist(),
+                   height=aircraft['height'], lidar=aircraft['obstacles'],
+                   surfaces=sorted(peaks, key=lambda peak: peak['north']))
+    record(**summary)
+    print(json.dumps(summary), flush=True)
+
+
+def clearance(cloud, aircraft, direction):
+    range_bearing = math.degrees(math.atan2(direction[1], direction[0])) % 360
+    nearest = min(aircraft['obstacles'], key=lambda row: abs(angle_difference(row['bearing_deg'], range_bearing)))
+    lidar = nearest['distance']
+    delta = cloud[:, :2] - position(aircraft)
+    forward = delta @ direction
+    lateral = delta @ np.array([-direction[1], direction[0]])
+    sample = forward[(forward > 0.25) & (abs(lateral) < 1.35)
+                     & (cloud[:, 2] > aircraft['height'] - 0.8)
+                     & (cloud[:, 2] < aircraft['height'] + 0.8)]
+    depth = float(np.quantile(sample, 0.08)) if len(sample) >= 8 else 50.0
+    return lidar, depth
+
+
+def move(airspace, target, cruise, height):
+    record(kind='leg', target=target.tolist(), cruise=cruise, height=height)
+    for index in range(48):
+        status, aircraft = airspace.state()
+        current = position(aircraft)
+        ground_speed = float(np.linalg.norm(velocity(aircraft)))
+        error = target - current
+        distance = float(np.linalg.norm(error))
+        height_error = height - aircraft['height']
+        if status['phase'] != 'flying' or status['sim_time'] >= 96:
+            raise RuntimeError(status)
+        if distance < 0.45 and ground_speed < 0.48 and abs(height_error) < 0.35:
+            airspace.command('hover')
+            record(kind='leg_done', sim_time=status['sim_time'], aircraft=aircraft)
+            print(json.dumps(dict(sim_time=status['sim_time'], position=current.tolist(),
+                                  height=aircraft['height'], speed=ground_speed)), flush=True)
+            return
+        direction = error / max(distance, 0.001)
+        bearing = math.degrees(math.atan2(direction[1], direction[0]))
+        pan = float(np.clip(angle_difference(bearing, aircraft['heading_deg']), -90, 90))
+        cloud, frame_time = airspace.observe(aircraft, pan)
+        lidar, depth = clearance(cloud, aircraft, direction)
+        if lidar < 0.95 or (frame_time and abs(float(frame_time) - status['sim_time']) > 0.32):
+            airspace.command('hover')
+            raise RuntimeError(f'unsafe or stale sensor at {current}: lidar={lidar}, frame={frame_time}')
+        stopping_room = max(0.0, min(lidar, depth) - 1.6)
+        safe_speed = math.sqrt((2.5 * 0.55) ** 2 + 5 * stopping_room) - 2.5 * 0.55
+        speed = min(cruise, 0.85 * distance, safe_speed)
+        vector = direction * speed
+        up = float(np.clip(0.9 * height_error, -0.8, 1.0))
+        record(kind='control', sim_time=status['sim_time'], step=status['step'],
+               position=current.tolist(), height=aircraft['height'], velocity=velocity(aircraft).tolist(),
+               lidar=lidar, depth=round(depth, 2), pan=round(pan, 1),
+               command=[float(vector[0]), float(vector[1]), up])
+        if index % 6 == 0 or speed < 0.4 and distance > 1.2:
+            print(f"t={status['sim_time']:.2f} p={current} h={aircraft['height']:.2f} "
+                  f'v={ground_speed:.2f} lidar={lidar:.1f} depth={depth:.1f} cmd={vector}', flush=True)
+        if speed < 0.22 and distance > 1.2 and ground_speed < 0.4:
+            airspace.command('hover')
+            raise RuntimeError(f'blocked at {current}: lidar={lidar}, depth={depth}')
+        result = airspace.command('velocity', north=float(vector[0]), east=float(vector[1]),
+                                  up=up, seconds=1.5, step_seconds=HORIZON)
+        if result.get('phase') not in (None, 'flying'):
+            record(kind='flight_event', result=result)
+            raise RuntimeError(result)
+    airspace.command('hover')
+    raise RuntimeError('leg horizon exhausted')
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    sub = parser.add_subparsers(dest='mode', required=True)
+    sub.add_parser('scan')
+    leg = sub.add_parser('move')
+    leg.add_argument('north', type=float)
+    leg.add_argument('east', type=float)
+    leg.add_argument('--speed', type=float, default=3.2)
+    leg.add_argument('--height', type=float, default=3.2)
+    args = parser.parse_args()
+    airspace = Airspace()
+    if args.mode == 'scan':
+        scan(airspace)
+    else:
+        move(airspace, np.array([args.north, args.east]), args.speed, args.height)
+
+
+if __name__ == '__main__':
+    main()

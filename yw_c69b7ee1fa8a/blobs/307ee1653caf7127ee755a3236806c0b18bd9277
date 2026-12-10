@@ -1,0 +1,20 @@
+import json, pathlib, subprocess
+p=pathlib.Path('records/final-state.json')
+r=subprocess.run(['ht-role','aircraft'],capture_output=True,text=True)
+p.write_text(r.stdout)
+print(r.stdout)
+try: state=json.loads(r.stdout)
+except Exception: raise SystemExit('No parseable final sensor state; no verdict claimed.')
+step=json.loads(pathlib.Path('records/final-step.json').read_text())
+if state.get('verdict') is not None or step.get('phase') not in ('flying',None):
+ report=pathlib.Path('flight-summary.md')
+ t=report.read_text().replace('环境判决尚待最后着陆推进；不得由以下观测自行推定成功。','环境最终返回值见下方及原始记录；飞行当时的观测仅作过程证据。')
+ t+='\n## 环境最终记录\n\n`records/final-step.json` 与 `records/final-state.json` 保存最后推进与状态返回。\n\n```json\n'+json.dumps({'step':step,'state':state},ensure_ascii=False,indent=2)+'\n```\n'
+ report.write_text(t)
+ subprocess.run(['git','add','flight-summary.md','records/final-step.json','records/final-state.json'],check=True)
+ subprocess.run(['git','commit','-m','Record environment flight verdict and final landing state'],check=True)
+ subprocess.run(['git','push','origin','HEAD'],check=True)
+ body='A1 最终环境记录已保存于仓库 records/final-step.json、records/final-state.json；跨栈控制与抗风总结见 flight-summary.md。\n\n环境返回：\n'+json.dumps({'step':step,'verdict':state.get('verdict'),'sim_time':state.get('sim_time'),'aircraft':[{k:a.get(k) for k in ['aircraft','state','arrived','north','east','height','distance_to_goal']} for a in state.get('aircraft',[])]},ensure_ascii=False,indent=2)
+ subprocess.run(['forge','issue','comment','1','-b',body],check=True)
+ subprocess.run(['forge','issue','comment','2','-b',body],check=True)
+ subprocess.run(['forge','issue','close','2'],check=True)

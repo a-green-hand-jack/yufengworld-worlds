@@ -1,0 +1,5 @@
+import json,subprocess,sys
+n=int(sys.argv[1]) if len(sys.argv)>1 else 3
+c=json.loads(subprocess.check_output(["forge","api","-R","world/tower","repos/world/tower/issues/2/comments"]))
+for x in c[-n:]:
+    print("[%s #%s] %s"%(x["user"]["login"],x["id"],x["body"][:600]))

@@ -1,0 +1,5 @@
+import json,subprocess
+from pathlib import Path
+r=json.loads(subprocess.check_output(['ht-role','aircraft'],text=True))
+with Path('flight-records/b1-observations.ndjson').open('a') as f:f.write(json.dumps(r,ensure_ascii=False)+'\n')
+print(json.dumps(r,ensure_ascii=False))

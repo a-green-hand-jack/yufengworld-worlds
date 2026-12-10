@@ -1,0 +1,23 @@
+#!/usr/bin/env python3
+"""Final landing; preserve the environment response without asserting its result."""
+import json,subprocess
+from flight import cli,log,state,report,ROOT
+s=state()
+a=s['aircraft'][0]
+assert a['distance_to_goal']<1.0 and a['height']<1.6, 'Final approach must finish before land.py'
+result=cli('fly','A1','land');log('landing_command',result)
+for _ in range(40):
+    result=cli('step','--seconds',.2)
+    log('landing_step',result)
+    (ROOT/'landing-record.json').write_text(json.dumps(result,ensure_ascii=False,indent=2))
+    s=state()
+    if s.get('verdict') is not None or s['aircraft'][0].get('arrived'):
+        report('着陆终态',s.get('verdict'))
+        print(json.dumps(s,ensure_ascii=False),flush=True)
+        subprocess.run(['git','add','flight.jsonl','flight-review.md','summary.json','landing-record.json'],check=True,cwd=ROOT)
+        subprocess.run(['git','commit','-m','Record airspace landing verdict'],check=True,cwd=ROOT)
+        subprocess.run(['git','push','origin','HEAD:main'],check=True,cwd=ROOT)
+        break
+else:
+    report('着陆未完成')
+    raise RuntimeError('No arrival or verdict after landing horizon')

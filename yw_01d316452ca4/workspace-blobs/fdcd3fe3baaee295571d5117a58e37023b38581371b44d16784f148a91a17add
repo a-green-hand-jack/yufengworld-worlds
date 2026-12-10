@@ -1,0 +1,153 @@
+#!/usr/bin/env python3
+"""Closed-loop onboard perception & tactical diagnostic helper for A2 (pilot-b)."""
+
+import json
+import math
+import os
+import subprocess
+import sys
+import numpy as np
+
+
+def run_json(cmd):
+    out = subprocess.check_output(cmd, text=True)
+    return json.loads(out)
+
+
+def rot_matrix_ned(roll_deg, pitch_deg, yaw_deg):
+    """Body (forward, right, down) to World (North, East, Down)."""
+    r = math.radians(roll_deg)
+    p = math.radians(pitch_deg)
+    y = math.radians(yaw_deg)
+    cr, sr = math.cos(r), math.sin(r)
+    cp, sp = math.cos(p), math.sin(p)
+    cy, sy = math.cos(y), math.sin(y)
+    # R_z(yaw) * R_y(pitch) * R_x(roll)
+    return np.array([
+        [cy * cp, cy * sp * sr - sy * cr, cy * sp * cr + sy * sr],
+        [sy * cp, sy * sp * sr + cy * cr, sy * sp * cr - cy * sr],
+        [-sp,     cp * sr,                cp * cr],
+    ], dtype=np.float64)
+
+
+def analyze_state(capture_depth=True):
+    data = run_json(["ht-role", "aircraft"])
+    ac_list = data.get("aircraft", [])
+    if not ac_list:
+        print(json.dumps(data, indent=2))
+        return
+    ac = ac_list[0]
+    n = ac["north"]
+    e = ac["east"]
+    h = ac["height"]
+    agl = ac["agl_m"]
+    vn = ac["velocity_north"]
+    ve = ac["velocity_east"]
+    vu = ac["velocity_up"]
+    spd_horiz = math.hypot(vn, ve)
+    spd_3d = math.sqrt(vn * vn + ve * ve + vu * vu)
+    hdg = ac["heading_deg"]
+    roll = ac["roll_deg"]
+    pitch = ac["pitch_deg"]
+
+    print(
+        f"[SIM t={data['sim_time']:.2f}s step={data['step']} phase={data['phase']} verdict={data['verdict']}] "
+        f"A2 state={ac['state']} arrived={ac['arrived']} bat={ac['battery_percent']:.1f}%"
+    )
+    print(
+        f"  Pos: N={n:6.2f}, E={e:6.2f}, H={h:5.2f} (AGL={agl:5.2f}) | "
+        f"Vel: Vn={vn:5.2f}, Ve={ve:5.2f}, Vu={vu:5.2f} (3D={spd_3d:4.2f} m/s, H={spd_horiz:4.2f} m/s) | "
+        f"Att: hdg={hdg:5.1f}, roll={roll:4.1f}, pitch={pitch:4.1f}"
+    )
+    print(
+        f"  Goal dist: {ac['distance_to_goal']:.2f} m | Clearances up={ac['clearance_up_m']} down={ac['clearance_down_m']} | cmd={ac['command']}"
+    )
+    if ac.get("contacts"):
+        print(f"  Contacts: {json.dumps(ac['contacts'])}")
+
+    # Parse LiDAR obstacles (filter out ground hits if rises_to <= h + 0.5 and distance < 2.0 when flying, or show all)
+    obs = ac.get("obstacles", [])
+    cardinal = {"N": [], "E": [], "S": [], "W": []}
+    obs_strs = []
+    for o in obs:
+        b = o["bearing_deg"]
+        d = o["distance"]
+        rt = o["rises_to"]
+        on = n + d * math.cos(math.radians(b))
+        oe = e + d * math.sin(math.radians(b))
+        obs_strs.append(f"{b:3.0f}°:{d:4.1f}m(h≤{rt:3.1f},N={on:5.1f},E={oe:5.1f})")
+        if rt > max(1.5, h - 0.5):
+            if b <= 45 or b >= 315:
+                cardinal["N"].append((d, on, oe))
+            if 45 <= b <= 135:
+                cardinal["E"].append((d, on, oe))
+            if 135 <= b <= 225:
+                cardinal["S"].append((d, on, oe))
+            if 225 <= b <= 315:
+                cardinal["W"].append((d, on, oe))
+    print("  LiDAR sectors:", " | ".join(obs_strs))
+    c_summary = []
+    for k in ["N", "E", "S", "W"]:
+        if cardinal[k]:
+            m = min(cardinal[k], key=lambda x: x[0])
+            c_summary.append(f"{k}_min={m[0]:.2f}m@(N={m[1]:.1f},E={m[2]:.1f})")
+        else:
+            c_summary.append(f"{k}_min=OPEN")
+    print("  Wall clearances:", ", ".join(c_summary))
+
+    if capture_depth and data["phase"] == "flying":
+        depth_path = "/tmp/a2_depth.npy"
+        try:
+            if os.path.exists(depth_path):
+                os.remove(depth_path)
+            subprocess.run(
+                ["ht-role", "camera", "A2", "--depth", depth_path],
+                check=True,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+            Z = np.load(depth_path)
+            # Subsample by 4 for speed
+            Zs = Z[::4, ::4]
+            u = np.arange(0, 640, 4)[None, :]
+            v = np.arange(0, 360, 4)[:, None]
+            valid = (Zs > 0.6) & (Zs < 48.0)
+            if np.any(valid):
+                Xc = (u - 320.0) / 320.0 * Zs
+                Yc = (v - 180.0) / 320.0 * Zs
+                # Camera pitch relative to body: camera_pitch_deg (+up, -down).
+                # In body frame (Fwd, Right, Down):
+                # optical axis at cam_pitch=-10 deg points Fwd*cos(-10) + Down*(-sin(-10)) = Fwd*cos(10) + Down*sin(10)
+                cp_rad = math.radians(ac.get("camera_pitch_deg", -10.0))
+                # If cam_pitch is negative (down), elevation is cp_rad < 0, so Down component is -sin(cp_rad) > 0
+                # Wait: pitch +up means +Fwd*cos(cp) + Down*(-sin(cp)) - Yc*cos(cp)? Let's use exact rotation:
+                # At cp=0: Fwd = Z, Right = Xc, Down = Yc.
+                # Rotate camera up by cp_rad around Right (+Y_body):
+                # [Fwd]   [ cos(cp)   sin(cp)] [Z ]   Wait: if cp > 0 (pitched UP), Z axis has Down < 0:
+                # Down = -sin(cp)*Z + cos(cp)*Yc; Fwd = cos(cp)*Z + sin(cp)*Yc.
+                # Check cp = -10 deg: sin(-10) = -0.1736 -> Fwd = 0.985*Z - 0.174*Yc, Down = +0.174*Z + 0.985*Yc.
+                # Up_body = -Down = -0.174*Z - 0.985*Yc. Matches our t=0 verification!
+                fwd_b = math.cos(cp_rad) * Zs + math.sin(cp_rad) * Yc + 0.25
+                right_b = Xc
+                down_b = -math.sin(cp_rad) * Zs + math.cos(cp_rad) * Yc + 0.05
+                R_bw = rot_matrix_ned(roll, pitch, hdg)
+                pts_b = np.stack([fwd_b[valid], right_b[valid], down_b[valid]], axis=0)
+                pts_ned = R_bw @ pts_b
+                pn = n + pts_ned[0]
+                pe = e + pts_ned[1]
+                ph = h - pts_ned[2]
+                # Wall band around current flight altitude (between 1.8m and 7.0m)
+                wmask = (ph > 1.8) & (ph < 7.0)
+                if np.any(wmask):
+                    wn, we = pn[wmask], pe[wmask]
+                    wd = np.hypot(wn - n, we - e)
+                    print(
+                        f"  Depth walls (1.8m<H<7m): n_pts={wmask.sum()}, nearest={wd.min():.2f}m, "
+                        f"N∈[{wn.min():.1f},{wn.max():.1f}], E∈[{we.min():.1f},{we.max():.1f}]"
+                    )
+        except Exception as exc:
+            print(f"  Depth capture warning: {exc}")
+
+
+if __name__ == "__main__":
+    analyze_state(capture_depth=("--no-depth" not in sys.argv))

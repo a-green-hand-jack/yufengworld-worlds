@@ -1,0 +1,98 @@
+"""Helpers for flying A2 through `ht-role` (lockstep clock)."""
+import json, subprocess, math, os, time
+import numpy as np
+
+LOG = os.path.join(os.path.dirname(__file__), 'track.jsonl')
+
+
+def sh(*args, timeout=300):
+    out = subprocess.run(list(args), capture_output=True, text=True, timeout=timeout)
+    try:
+        return json.loads(out.stdout)
+    except ValueError:
+        return {'error': out.stdout + out.stderr}
+
+
+def state():
+    a = sh('ht-role', 'aircraft')
+    x = a['aircraft'][0]
+    x['sim_time'] = a['sim_time']
+    x['verdict'] = a.get('verdict')
+    x['phase'] = a.get('phase')
+    with open(LOG, 'a') as f:
+        f.write(json.dumps({k: x[k] for k in ('sim_time', 'north', 'east', 'height', 'heading_deg',
+                'velocity_north', 'velocity_east', 'velocity_up', 'state', 'command', 'contacts', 'obstacles')}) + '\n')
+    return x
+
+
+def fly(action, **kw):
+    args = ['ht-role', 'fly', 'A2', action]
+    for k, v in kw.items():
+        args += ['--' + k.replace('_', '-'), str(v)]
+    return sh(*args)
+
+
+def path(points, speed):
+    args = ['ht-role', 'fly', 'A2', 'path', '--speed', str(speed)]
+    for p in points:
+        args += ['--point'] + [str(v) for v in p]
+    return sh(*args)
+
+
+def step(s=0.5):
+    return sh('ht-role', 'step', '--seconds', str(s))
+
+
+def depth(tag='d'):
+    f = f'/tmp/cam/{tag}.npy'
+    r = sh('ht-role', 'camera', 'A2', '--depth', f, '--output', f'/tmp/cam/{tag}.jpg')
+    if 'error' in r:
+        return None
+    return np.load(f)
+
+
+def scan(d, x, band=1.5):
+    """Horizontal slice of a depth image -> list of (north, east) wall points near the aircraft's height."""
+    h, w = d.shape
+    cp = math.radians(-10.0 + x.get('pitch_deg', 0.0))
+    hd = math.radians(x['heading_deg'])
+    us = np.arange(0, w, 4)
+    vs = np.arange(0, h, 4)
+    uu, vv = np.meshgrid(us, vs)
+    z = d[vv, uu]
+    ok = z > 0.3
+    xr = (uu - 320.0) / 320.0 * z          # right
+    yd = (vv - 180.0) / 320.0 * z          # down in camera frame
+    fwd = z * math.cos(cp) + yd * math.sin(cp)
+    up = z * math.sin(cp) - yd * math.cos(cp)
+    ok &= np.abs(up) < band
+    n = x['north'] + fwd * math.cos(hd) - xr * math.sin(hd)
+    e = x['east'] + fwd * math.sin(hd) + xr * math.cos(hd)
+    return np.stack([n[ok], e[ok]], 1)
+
+
+def tower_calls():
+    out = subprocess.run(['forge', 'api', 'repos/world/tower/issues/2/comments'], capture_output=True, text=True, timeout=60)
+    try:
+        cs = json.loads(out.stdout)
+    except ValueError:
+        return []
+    return [(c['user']['login'], c['body']) for c in cs]
+
+
+def cleared():
+    calls = [b for u, b in tower_calls() if u == 'tower']
+    last = None
+    for b in calls:
+        s = b.strip()
+        if s.startswith('TOWER CLEAR A2'):
+            last = 'clear'
+        elif s.startswith('TOWER HOLD A2'):
+            last = 'hold'
+    return last, (calls[-1][:300] if calls else None)
+
+
+def brief(x):
+    return (f"t={x['sim_time']:.1f} N={x['north']:.1f} E={x['east']:.1f} H={x['height']:.1f} hd={x['heading_deg']:.0f} "
+            f"v=({x['velocity_north']:.1f},{x['velocity_east']:.1f},{x['velocity_up']:.1f}) {x['state']} "
+            f"cmd={(x['command'] or {}).get('action')}/{(x['command'] or {}).get('status')} contacts={x['contacts']}")

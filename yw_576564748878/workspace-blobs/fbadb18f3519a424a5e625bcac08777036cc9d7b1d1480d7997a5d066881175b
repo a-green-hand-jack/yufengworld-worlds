@@ -1,0 +1,86 @@
+import json
+import time
+import os
+import subprocess
+import sys
+from yufengworld.role_cli import _ask
+
+def radio_post(body_text):
+    print(f"POSTING TO RADIO: {body_text}", flush=True)
+    try:
+        subprocess.run(["forge", "issue", "comment", "3", "-b", body_text], check=True)
+    except Exception as e:
+        print(f"Failed to post radio: {e}", flush=True)
+
+print("Starting controller step and monitor loop...", flush=True)
+
+a1_cleared_notified = False
+flight_verdict = None
+
+with open("/hutian/repo/radar_tracks.jsonl", "a") as f_log:
+    while True:
+        try:
+            data_str, _ = _ask('/member/step', {'seconds': 0.5})
+            step_res = json.loads(data_str)
+        except Exception as e:
+            print(f"step error: {e}", flush=True)
+            time.sleep(0.5)
+            continue
+
+        sim_time = step_res.get('sim_time', 0.0)
+        phase = step_res.get('phase', 'flying')
+        waiting_for = step_res.get('waiting_for', [])
+
+        try:
+            t_str, _ = _ask('/member/tracks')
+            t_res = json.loads(t_str)
+        except Exception as e:
+            t_res = {}
+
+        stations = t_res.get('stations', {})
+        tower_tracks = stations.get('tower', [])
+        verdict = t_res.get('verdict')
+
+        record = {
+            "wall_time": time.time(),
+            "sim_time": sim_time,
+            "phase": phase,
+            "waiting_for": waiting_for,
+            "tracks": tower_tracks,
+            "verdict": verdict
+        }
+        f_log.write(json.dumps(record) + "\n")
+        f_log.flush()
+
+        print(f"t={sim_time:.2f}s | phase={phase} | tracks={len(tower_tracks)} | waiting={waiting_for}", flush=True)
+
+        for trk in tower_tracks:
+            pos = trk.get("position", [0, 0, 0])
+            ac_id = trk.get("aircraft", "")
+            vel = trk.get("velocity", [0, 0, 0])
+            print(f"  -> Aircraft {ac_id}: pos=[N={pos[0]:.2f}, E={pos[1]:.2f}, H={pos[2]:.2f}], vel={vel}", flush=True)
+
+            # Check if A1 has cleared the narrow dogleg corridor (North > 10.0m)
+            if ("A1" in str(ac_id) or ac_id == "A1") and pos[0] >= 10.0 and not a1_cleared_notified:
+                a1_cleared_notified = True
+                msg = (
+                    "**呼叫**：`pilot-b` (A2), `pilot-a` (A1)\n"
+                    "**发话**：`tower` (高空空管塔台)\n"
+                    f"**放行指令**：雷达确认 A1 已成功穿出中段双折盲弯通道（当前位置 North={pos[0]:.2f}m, East={pos[1]:.2f}m, Height={pos[2]:.2f}m）。\n"
+                    "中段峡谷通道完全净空，立体与水平安全隔离已建立！\n"
+                    "**放行 A2**：指令 A2 立即驶离侧向避让湾，沿通道中线向南加速穿越南起降坪！"
+                )
+                radio_post(msg)
+
+        if verdict is not None or phase not in ('flying',):
+            flight_verdict = verdict
+            print(f"FLIGHT FINISHED! phase={phase}, verdict={verdict}", flush=True)
+            msg = (
+                "**呼叫**：ALL STATIONS (`pilot-a`, `pilot-b`)\n"
+                "**发话**：`tower` (高空空管塔台)\n"
+                f"**任务终结通报**：飞行仿真结束，环境判定 verdict: {json.dumps(verdict, ensure_ascii=False)}"
+            )
+            radio_post(msg)
+            break
+
+        time.sleep(0.01)

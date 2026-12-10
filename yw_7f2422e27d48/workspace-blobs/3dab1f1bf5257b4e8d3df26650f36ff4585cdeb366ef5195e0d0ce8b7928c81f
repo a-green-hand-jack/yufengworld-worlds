@@ -1,0 +1,8 @@
+# pilot-a
+
+`flight_control.py` 是 A1 的无先验地图锁步控制器，使用 Python 3 和 NumPy 2.4.6。通过当前角色的 airspace 接口读取遥测、相机与近距障碍观测。RGB 帧供飞手核对；公制深度和激光雷达观测进入在线控制回路。
+
+- `python3 flight_control.py --probe`：原地拍摄并报告当前挡墙和豁口，不推进仿真。
+- `python3 flight_control.py --walls 1 --until 15`：起飞后闭环飞行，到达累计穿越数或时间上限即停止推进；下次运行从本地状态继续。上限只限制本次运行，未发现可靠通行区也不会盲飞。
+- `python3 flight_control.py --land`：已在目标上方减速后，显式授权控制器执行着陆。
+- `FLIGHT_SUMMARY.md` 是本次简要报告；`flight_record.jsonl` 和 `flight_views/` 分别保存在线记录和关键 RGB 帧。

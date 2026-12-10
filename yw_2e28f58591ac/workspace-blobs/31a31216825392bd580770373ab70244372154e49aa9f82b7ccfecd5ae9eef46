@@ -1,0 +1,223 @@
+#!/usr/bin/env python3
+"""Phase 3: Critically-damped low-altitude companion flight and calm-window landing."""
+
+import json
+import math
+import numpy as np
+from controller import DeckEstimator, ScalarKF, get_aircraft_state, run_json
+
+
+def clamp_vec2(v: np.ndarray, max_norm: float) -> np.ndarray:
+    n = float(np.linalg.norm(v))
+    if n > max_norm and n > 1e-9:
+        return v * (max_norm / n)
+    return v
+
+
+def target_agl_profile(t: float) -> Tuple[float, float]:
+    """Reference AGL (m) and feedforward vertical rate (m/s) prior to final descent."""
+    if t <= 12.96:
+        return 3.00, 0.0
+    if t <= 18.50:
+        rate = (1.00 - 3.00) / (18.50 - 12.96)  # -0.361 m/s
+        return 3.00 + rate * (t - 12.96), rate
+    if t <= 23.40:
+        rate = (0.55 - 1.00) / (23.40 - 18.50)  # -0.092 m/s
+        return 1.00 + rate * (t - 18.50), rate
+    return 0.55, 0.0
+
+
+def main() -> None:
+    deck = DeckEstimator()
+    deck.add(0.0, [28.0, -2.5])
+    deck.add(0.04, [28.052, -2.491])
+
+    with open("/hutian/repo/telemetry_log.jsonl") as f:
+        hist = [json.loads(line) for line in f]
+
+    kf_n = ScalarKF(hist[0]["N"], hist[0]["vn"], sigma_a=2.2, r_p=0.14, r_v=0.11)
+    kf_e = ScalarKF(hist[0]["E"], hist[0]["ve"], sigma_a=2.2, r_p=0.14, r_v=0.14)
+    kf_z = ScalarKF(hist[0]["agl"], hist[0]["vu"], sigma_a=2.2, r_p=0.05, r_v=0.10)
+
+    prev_t = hist[0]["t"]
+    deck.add(prev_t, hist[0]["goal"])
+    for r in hist[1:]:
+        dt = r["t"] - prev_t
+        if dt > 0:
+            kf_n.predict(dt)
+            kf_e.predict(dt)
+            kf_z.predict(dt)
+            kf_n.update(r["N"], r["vn"])
+            kf_e.update(r["E"], r["ve"])
+            kf_z.update(r["agl"], r["vu"])
+            deck.add(r["t"], r["goal"])
+            prev_t = r["t"]
+
+    deck.update_harmonic_fits(force=True)
+
+    # Fresh anti-windup integral + identified wind trim [+0.03, -0.10] m/s
+    int_err = np.zeros(2, dtype=float)
+    int_z = 0.04  # mild upward trim (+0.01 m/s / 0.25)
+    v_wind_trim = np.array([0.032, -0.103], dtype=float)
+    tau_lead = np.array([0.60, 0.52], dtype=float)
+
+    mode = "COMPANION"  # COMPANION -> FINAL_DESCENT -> LAND_LATCH
+    land_steps = 0
+    dt_step = 0.10
+    max_steps = 220  # up to +22.0s (sim_time ~ 35s)
+
+    for k in range(max_steps):
+        step_idx, sim_t, ac, full = get_aircraft_state()
+        phase = full.get("phase")
+        verdict = full.get("verdict")
+        if verdict is not None or phase != "flying" or ac.get("arrived"):
+            print(f"COMPLETED at t={sim_t:5.2f}: phase={phase}, arrived={ac.get('arrived')}, state={ac.get('state')}, verdict={json.dumps(verdict)}")
+            rec = {
+                "step": step_idx,
+                "t": sim_t,
+                "mode": "DONE",
+                "phase": phase,
+                "verdict": verdict,
+                "ac": ac,
+            }
+            with open("/hutian/repo/telemetry_log.jsonl", "a") as f:
+                f.write(json.dumps(rec) + "\n")
+            return
+
+        dt = sim_t - prev_t
+        if dt > 1e-5:
+            kf_n.predict(dt)
+            kf_e.predict(dt)
+            kf_z.predict(dt)
+            n_hat, vn_hat = kf_n.update(ac["north"], ac["velocity_north"])
+            e_hat, ve_hat = kf_e.update(ac["east"], ac["velocity_east"])
+            z_hat, vz_hat = kf_z.update(ac["agl_m"], ac["velocity_up"])
+            deck.add(sim_t, ac["goal"])
+            prev_t = sim_t
+        else:
+            n_hat, vn_hat = float(kf_n.x[0]), float(kf_n.x[1])
+            e_hat, ve_hat = float(kf_e.x[0]), float(kf_e.x[1])
+            z_hat, vz_hat = float(kf_z.x[0]), float(kf_z.x[1])
+            deck.add(sim_t, ac["goal"])
+
+        g_pos, g_vel, g_acc = deck.current_kinematics()
+        g_spd = float(np.linalg.norm(g_vel))
+        p_hat = np.array([n_hat, e_hat], dtype=float)
+        v_hat = np.array([vn_hat, ve_hat], dtype=float)
+        err_pos = g_pos - p_hat
+        err_vel = g_vel - v_hat
+        dist_hat = float(np.linalg.norm(err_pos))
+        dist_rep = float(ac["distance_to_goal"])
+        agl_raw = float(ac["agl_m"])
+        clr_dn = ac["clearance_down_m"]
+        eff_agl = min(agl_raw, float(clr_dn)) if clr_dn is not None else agl_raw
+
+        # State transitions
+        if mode == "COMPANION":
+            # Wait for low-altitude alignment + deck speed turnaround window (|v_deck| <= 0.85 m/s)
+            if sim_t >= 23.5 and z_hat <= 0.75 and g_spd <= 0.85 and dist_hat <= 0.85 and dist_rep <= 1.25:
+                mode = "FINAL_DESCENT"
+                print(f"--> ENTER FINAL_DESCENT at t={sim_t:5.2f}: g_spd={g_spd:.2f}, dist_hat={dist_hat:.2f}, dist_rep={dist_rep:.2f}, agl={agl_raw:.2f}")
+
+        if mode == "FINAL_DESCENT":
+            if dist_hat > 1.25 and eff_agl > 0.35:
+                mode = "COMPANION"
+                print(f"--> ABORT FINAL_DESCENT to COMPANION at t={sim_t:5.2f}: dist_hat={dist_hat:.2f}")
+            elif (eff_agl <= 0.40 or z_hat <= 0.40) and dist_hat <= 1.05 and dist_rep <= 1.40:
+                mode = "LAND_LATCH"
+                land_steps = 0
+                print(f"--> LATCH LAND COMMAND at t={sim_t:5.2f}: g_spd={g_spd:.2f}, dist_hat={dist_hat:.2f}, dist_rep={dist_rep:.2f}, eff_agl={eff_agl:.2f}")
+
+        # Execute control action for current mode
+        if mode == "LAND_LATCH":
+            if land_steps == 0:
+                step_res = run_json(["ht-role", "fly", "A1", "land", "--step-seconds", f"{dt_step:.2f}"])
+                v_cmd_log = [0.0, 0.0, -0.4]
+            else:
+                if ac["state"] != "landed" and dist_hat > 1.45 and eff_agl > 0.32:
+                    # Safety abort if drifting out of goal radius before touchdown
+                    mode = "COMPANION"
+                    print(f"--> ABORT LAND_LATCH at t={sim_t:5.2f}: dist_hat={dist_hat:.2f}")
+                    step_res = run_json([
+                        "ht-role", "fly", "A1", "velocity",
+                        "--north", f"{g_vel[0]:.3f}", "--east", f"{g_vel[1]:.3f}", "--up", "0.600",
+                        "--seconds", "1.0", "--step-seconds", f"{dt_step:.2f}"
+                    ])
+                    v_cmd_log = [float(g_vel[0]), float(g_vel[1]), 0.6]
+                else:
+                    step_res = run_json(["ht-role", "step", "--seconds", f"{dt_step:.2f}"])
+                    v_cmd_log = [0.0, 0.0, 0.0]
+            land_steps += 1
+        else:
+            # Critically damped horizontal controller: tau_lead + Kp + Kd + bounded Ki + wind trim
+            if dist_hat < 1.3 and np.linalg.norm(err_vel) < 0.9 and dt > 0:
+                int_err += err_pos * dt
+                int_err = clamp_vec2(int_err, 0.40 / 0.18)
+
+            v_ff = g_vel + tau_lead * g_acc + v_wind_trim
+            v_fb = 0.90 * err_pos + 0.50 * err_vel + 0.18 * int_err
+            v_cmd_h = clamp_vec2(v_ff + v_fb, 4.8)
+
+            if mode == "COMPANION":
+                agl_ref, vz_ff = target_agl_profile(sim_t)
+                err_z = agl_ref - z_hat
+                if dt > 0 and abs(err_z) < 0.5:
+                    int_z = max(-1.2, min(1.2, int_z + err_z * dt))
+                vu_cmd = float(np.clip(vz_ff + 1.05 * err_z + 0.20 * (vz_ff - vz_hat) + 0.22 * int_z, -0.60, 0.70))
+            else:
+                # FINAL_DESCENT: steady -0.40 m/s touchdown glide while horizontally locked
+                vu_cmd = -0.40
+
+            step_res = run_json([
+                "ht-role", "fly", "A1", "velocity",
+                "--north", f"{v_cmd_h[0]:.3f}",
+                "--east", f"{v_cmd_h[1]:.3f}",
+                "--up", f"{vu_cmd:.3f}",
+                "--seconds", "1.0",
+                "--step-seconds", f"{dt_step:.2f}",
+            ])
+            v_cmd_log = [round(float(v_cmd_h[0]), 4), round(float(v_cmd_h[1]), 4), round(vu_cmd, 4)]
+
+        rec = {
+            "step": step_idx,
+            "t": sim_t,
+            "mode": mode,
+            "state": ac["state"],
+            "cmd": ac["command"],
+            "N": ac["north"],
+            "E": ac["east"],
+            "H": ac["height"],
+            "agl": ac["agl_m"],
+            "clr_dn": clr_dn,
+            "vn": ac["velocity_north"],
+            "ve": ac["velocity_east"],
+            "vu": ac["velocity_up"],
+            "goal": ac["goal"],
+            "dist_rep": dist_rep,
+            "n_hat": round(n_hat, 4),
+            "e_hat": round(e_hat, 4),
+            "z_hat": round(z_hat, 4),
+            "vn_hat": round(vn_hat, 4),
+            "ve_hat": round(ve_hat, 4),
+            "g_vel": [round(float(g_vel[0]), 4), round(float(g_vel[1]), 4)],
+            "g_spd": round(g_spd, 4),
+            "v_cmd": v_cmd_log,
+            "dist_hat": round(dist_hat, 4),
+            "events": step_res.get("events", []),
+        }
+        with open("/hutian/repo/telemetry_log.jsonl", "a") as f:
+            f.write(json.dumps(rec) + "\n")
+
+        if k % 5 == 0 or mode != "COMPANION" or step_res.get("events"):
+            print(
+                f"t={sim_t:5.2f} [{mode:13s}] state={ac['state']:6s} dist_hat={dist_hat:4.2f} dist_rep={dist_rep:4.2f} "
+                f"agl={agl_raw:4.2f} clr={str(clr_dn):4s} g_spd={g_spd:4.2f} v_cmd=({v_cmd_log[0]:+5.2f},{v_cmd_log[1]:+5.2f},{v_cmd_log[2]:+5.2f}) ev={step_res.get('events', [])}"
+            )
+
+    # Final check if loop reached max_steps
+    step_idx, sim_t, ac, full = get_aircraft_state()
+    print(f"END_LOOP t={sim_t:5.2f} phase={full.get('phase')} state={ac.get('state')} arrived={ac.get('arrived')} verdict={full.get('verdict')}")
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,133 @@
+import json
+import math
+import numpy as np
+from airspace_client import AirspaceClient
+
+# Calibrated stationary biases from t=0.00..0.30s (at true [0, 0]):
+BIAS_N = 0.1306
+BIAS_E = -0.2156
+BIAS_H = 0.0881  # height mean (0.3131) - agl_m mean (0.2250)
+BIAS_YAW = 0.3313
+
+def wrap_deg(a):
+    return ((a + 180.0) % 360.0) - 180.0
+
+client = AirspaceClient()
+ac, st = client.aircraft("A1")
+print(f"Start t={st['sim_time']:.2f}s state={ac['state']} N={ac['north']:.2f} E={ac['east']:.2f} H={ac['height']:.2f} agl={ac['agl_m']:.2f}")
+
+# 1. Initiate takeoff for 0.4s (8 x 0.05s)
+client.command("takeoff")
+trace = []
+for _ in range(8):
+    client.step(0.05)
+    ac, st = client.aircraft("A1")
+    trace.append({"t": st["sim_time"], "phase": "takeoff", "ac": ac})
+
+print(f"After 0.4s takeoff: t={st['sim_time']:.2f}s state={ac['state']} N={ac['north']-BIAS_N:.2f} E={ac['east']-BIAS_E:.2f} H={ac['height']-BIAS_H:.2f} agl={ac['agl_m']:.2f} yaw={wrap_deg(ac['heading_deg']):.1f}")
+
+# 2. Closed-loop 20Hz stick controller with filtered state & wind/drift integral compensation
+# Target: North=1.5, East=4.3 (lined up with Gap 1 center ~4.5m, with extra margin from +7.0 wall), Height=2.6
+target_n, target_e, target_h = 1.5, 4.3, 2.6
+
+est_n = ac["north"] - BIAS_N
+est_e = ac["east"] - BIAS_E
+est_h = ac["height"] - BIAS_H
+est_vn = ac["velocity_north"]
+est_ve = ac["velocity_east"]
+est_vu = ac["velocity_up"]
+
+# Disturbance observer / integral wind offset (world frame velocity offset: v_actual ≈ u_cmd + d_wind)
+d_n, d_e, d_u = 0.0, 0.0, 0.0
+prev_un, prev_ue, prev_uu = 0.0, 0.0, 1.0
+
+dt = 0.05
+for k in range(56):  # 2.8 seconds -> total t ~ 3.5s
+    # Command desired velocity to reach target smoothly
+    err_n = target_n - est_n
+    err_e = target_e - est_e
+    err_h = target_h - est_h
+
+    # Desired true ground velocity (capped well below speed limit)
+    v_des_n = float(np.clip(1.1 * err_n, -2.5, 2.5))
+    v_des_e = float(np.clip(1.1 * err_e, -2.8, 2.8))
+    v_des_u = float(np.clip(1.4 * err_h, -1.8, 2.2))
+
+    # Subtract estimated wind/bias slip and add velocity damping
+    u_n = float(np.clip(v_des_n + 0.35 * (v_des_n - est_vn) - d_n, -4.5, 4.5))
+    u_e = float(np.clip(v_des_e + 0.35 * (v_des_e - est_ve) - d_e, -4.5, 4.5))
+    u_u = float(np.clip(v_des_u + 0.25 * (v_des_u - est_vu) - d_u, -2.5, 3.0))
+
+    yaw_deg = wrap_deg(ac["heading_deg"] - BIAS_YAW)
+    yaw_rad = math.radians(yaw_deg)
+    fwd = u_n * math.cos(yaw_rad) + u_e * math.sin(yaw_rad)
+    rgt = -u_n * math.sin(yaw_rad) + u_e * math.cos(yaw_rad)
+    yaw_rate = float(np.clip(-2.5 * yaw_deg, -45.0, 45.0))
+
+    client.command(
+        "stick",
+        forward=round(fwd, 4),
+        right=round(rgt, 4),
+        up=round(u_u, 4),
+        yaw_rate=round(yaw_rate, 3),
+        seconds=0.25,
+        step_seconds=dt,
+    )
+    ac, st = client.aircraft("A1")
+
+    # Alpha-beta filter update
+    raw_n = ac["north"] - BIAS_N
+    raw_e = ac["east"] - BIAS_E
+    raw_h = 0.7 * (ac["height"] - BIAS_H) + 0.3 * ac["agl_m"]
+    raw_vn = ac["velocity_north"]
+    raw_ve = ac["velocity_east"]
+    raw_vu = ac["velocity_up"]
+
+    pred_n = est_n + est_vn * dt
+    pred_e = est_e + est_ve * dt
+    pred_h = est_h + est_vu * dt
+
+    est_n = 0.72 * pred_n + 0.28 * raw_n
+    est_e = 0.72 * pred_e + 0.28 * raw_e
+    est_h = 0.70 * pred_h + 0.30 * raw_h
+    est_vn = 0.60 * est_vn + 0.40 * raw_vn
+    est_ve = 0.60 * est_ve + 0.40 * raw_ve
+    est_vu = 0.60 * est_vu + 0.40 * raw_vu
+
+    # Update wind/slip disturbance estimate after initial spinup (k >= 6)
+    if k >= 6:
+        # Actual velocity vs previous command (accounting for ~0.15s inner-loop lag)
+        slip_n = est_vn - prev_un
+        slip_e = est_ve - prev_ue
+        slip_u = est_vu - prev_uu
+        d_n = float(np.clip(d_n + 0.06 * (slip_n - d_n), -3.0, 3.0))
+        d_e = float(np.clip(d_e + 0.06 * (slip_e - d_e), -3.5, 3.5))
+        d_u = float(np.clip(d_u + 0.05 * (slip_u - d_u), -1.5, 1.5))
+
+    prev_un = 0.7 * prev_un + 0.3 * u_n
+    prev_ue = 0.7 * prev_ue + 0.3 * u_e
+    prev_uu = 0.7 * prev_uu + 0.3 * u_u
+
+    trace.append({
+        "t": st["sim_time"],
+        "phase": "align_gap1",
+        "est": [round(est_n, 3), round(est_e, 3), round(est_h, 3)],
+        "vel": [round(est_vn, 3), round(est_ve, 3), round(est_vu, 3)],
+        "d_wind": [round(d_n, 3), round(d_e, 3), round(d_u, 3)],
+        "cmd": [round(u_n, 3), round(u_e, 3), round(u_u, 3)],
+        "ac": ac,
+    })
+    if k % 10 == 0 or k == 55:
+        print(
+            f"t={st['sim_time']:5.2f}s | est=({est_n:5.2f}, {est_e:5.2f}, {est_h:4.2f}) "
+            f"vel=({est_vn:+5.2f}, {est_ve:+5.2f}, {est_vu:+5.2f}) "
+            f"d=({d_n:+5.2f}, {d_e:+5.2f}, {d_u:+5.2f}) "
+            f"yaw={wrap_deg(ac['heading_deg']-BIAS_YAW):+5.1f} contacts={ac['contacts']}"
+        )
+    if ac["contacts"] or st.get("verdict"):
+        print("ALERT: contact or verdict!", ac["contacts"], st.get("verdict"))
+        break
+
+with open("/tmp/flight_trace.jsonl", "a") as f:
+    for row in trace:
+        f.write(json.dumps(row) + "\n")

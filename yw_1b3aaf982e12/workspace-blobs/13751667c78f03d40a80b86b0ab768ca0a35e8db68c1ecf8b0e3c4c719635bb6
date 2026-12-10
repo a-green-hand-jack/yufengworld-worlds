@@ -1,0 +1,344 @@
+#!/usr/bin/env python3
+"""Online closed-loop perception + control for A1 (blind-pocket switchback).
+
+Lockstep clock: every tick sends one velocity command and advances TICK
+seconds, then reads the state back. Depth probes cost no simulation time.
+"""
+import csv
+import json
+import math
+import os
+import subprocess
+import sys
+import urllib.error
+import urllib.request
+
+import numpy as np
+
+NAME = 'A1'
+TICK = 0.1
+CRUISE = 4.0          # m/s, limit is 6.8
+CMD_MAX = 4.6
+A_LAT = 1.5
+A_DEC = 1.5
+A_ACC = 2.0
+FILLET_R = 2.0
+H_REF = 3.0
+KP_CT = 1.2
+KI_CT = 0.5
+I_MAX = 2.5
+GUARD_D = 1.6         # lidar anti-scrape distance
+LOG_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'flight_log')
+
+URL = subprocess.check_output(['ht-resource', 'url', 'airspace'], text=True).strip().rstrip('/')
+OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+
+def ask_raw(path, body=None):
+    request = urllib.request.Request(
+        URL + path, data=None if body is None else json.dumps(body).encode(),
+        headers={'Authorization': 'Bearer ' + os.environ.get('HT_RESOURCE_TOKEN', ''),
+                 'Content-Type': 'application/json'})
+    with OPENER.open(request, timeout=60) as answer:
+        return answer.read(), {k.lower(): v for k, v in answer.headers.items()}
+
+
+def ask(path, body=None):
+    return json.loads(ask_raw(path, body)[0])
+
+
+def status():
+    found = ask('/member/status')
+    return found, next(a for a in found['aircraft'] if a['aircraft'] == NAME)
+
+
+def command(action, step=TICK, **fields):
+    body = {'aircraft': NAME, 'action': action, 'step_seconds': step}
+    body.update(fields)
+    return ask('/member/command', body)
+
+
+# ---------------------------------------------------------------- map / route
+def structures(brief):
+    """Central blocks with their plugged (blind) side, from the published obstacles."""
+    obs = brief['obstacles']
+    west = max(o['east'][1] for o in obs if o['east'][1] < 0 and o['east'][0] < -30)
+    east = min(o['east'][0] for o in obs if o['east'][0] > 0 and o['east'][1] > 30)
+    blocks = sorted((o for o in obs if o['east'][0] < 0 < o['east'][1]
+                     and o['east'][0] > west and o['east'][1] < east), key=lambda o: o['north'][0])
+    plugs = [o for o in obs if o not in blocks and west <= o['east'][0] and o['east'][1] <= east
+             and (o['east'][0] >= 0 or o['east'][1] <= 0)]
+    found = []
+    for b in blocks:
+        nf, nb = b['north']
+        sides = {'W': (west, b['east'][0]), 'E': (b['east'][1], east)}
+        blind = None
+        for p in plugs:
+            if p['north'][0] >= nf and p['north'][1] <= nb:
+                blind = 'W' if p['east'][1] <= 0 else 'E'
+        true = 'E' if blind == 'W' else 'W'
+        found.append({'nf': nf, 'nb': nb, 'sides': sides, 'blind': blind, 'true': true,
+                      'centre': sum(sides[true]) / 2.0})
+    return found
+
+
+def route(start, goal, structs):
+    pts = [tuple(start), (structs[0]['nf'] - 2.5, structs[0]['centre'])]
+    for k, s in enumerate(structs):
+        if k + 1 < len(structs):
+            nc = (s['nb'] + structs[k + 1]['nf']) / 2.0
+            pts += [(nc, s['centre']), (nc, structs[k + 1]['centre'])]
+        else:
+            pts.append((s['nb'] + 2.5, s['centre']))
+    pts.append(tuple(goal))
+    return pts
+
+
+def fillet(pts, radius, ds=0.1):
+    """Polyline with rounded corners, sampled every ds; returns points and curvature."""
+    pts = [np.array(p, float) for p in pts]
+    out, curv = [], []
+
+    def line(a, b):
+        n = max(1, int(np.linalg.norm(b - a) / ds))
+        for i in range(n):
+            out.append(a + (b - a) * i / n)
+            curv.append(0.0)
+
+    cur = pts[0]
+    for i in range(1, len(pts) - 1):
+        u1 = (pts[i] - pts[i - 1]) / np.linalg.norm(pts[i] - pts[i - 1])
+        u2 = (pts[i + 1] - pts[i]) / np.linalg.norm(pts[i + 1] - pts[i])
+        phi = math.acos(float(np.clip(u1 @ u2, -1, 1)))
+        t = radius * math.tan(phi / 2)
+        a, b = pts[i] - u1 * t, pts[i] + u2 * t
+        line(cur, a)
+        sign = 1.0 if (u1[0] * u2[1] - u1[1] * u2[0]) > 0 else -1.0
+        normal = sign * np.array([-u1[1], u1[0]])
+        centre = a + normal * radius
+        n = max(2, int(radius * phi / ds))
+        for j in range(n):
+            ang = sign * phi * j / n
+            r0 = a - centre
+            c, s = math.cos(ang), math.sin(ang)
+            out.append(centre + np.array([c * r0[0] - s * r0[1], s * r0[0] + c * r0[1]]))
+            curv.append(1.0 / radius)
+        cur = b
+    line(cur, pts[-1])
+    out.append(pts[-1])
+    curv.append(0.0)
+    return np.array(out), np.array(curv)
+
+
+def speed_profile(path, curv):
+    seg = np.linalg.norm(np.diff(path, axis=0), axis=1)
+    s = np.concatenate([[0.0], np.cumsum(seg)])
+    v = np.minimum(CRUISE, np.sqrt(A_LAT / np.maximum(curv, 1e-6)))
+    v[-1] = 0.0
+    for i in range(len(v) - 2, -1, -1):
+        v[i] = min(v[i], math.sqrt(v[i + 1] ** 2 + 2 * A_DEC * seg[i]))
+    v[0] = max(v[0], 0.8)
+    for i in range(1, len(v) - 1):
+        v[i] = min(v[i], math.sqrt(v[i - 1] ** 2 + 2 * A_ACC * seg[i - 1]))
+    return s, v
+
+
+# ---------------------------------------------------------------- perception
+def depth_probe(ac, structs, fx=320.0, cx=320.0, mount=0.25):
+    """Classify the side openings the forward depth camera looks into head-on."""
+    raw, headers = ask_raw(f'/member/camera/{NAME}.depth')
+    w, h = int(headers['x-depth-width']), int(headers['x-depth-height'])
+    depth = np.frombuffer(raw, dtype='<f4').reshape(h, w)
+    # high percentile over the rows: ground returns only shorten a column, sky reads 0
+    col = np.percentile(depth[60:181], 90, axis=0)
+    hd = math.radians(ac['heading_deg'] + ac.get('camera_yaw_deg', 0.0))
+    cn, ce = ac['north'] + mount * math.cos(hd), ac['east'] + mount * math.sin(hd)
+    t = (np.arange(w) - cx) / fx
+    dn = math.cos(hd) - t * math.sin(hd)
+    de = math.sin(hd) + t * math.cos(hd)
+    seen = []
+    for k, st in enumerate(structs):
+        if not 0.5 < st['nf'] - cn < 15.0:
+            continue
+        for side, (a, b) in st['sides'].items():
+            ok = (dn > 0.3) & (col > 0)
+            with np.errstate(divide='ignore', invalid='ignore'):
+                e_front = ce + (st['nf'] - cn) / dn * de
+                e_back = ce + (st['nb'] + 1.0 - cn) / dn * de
+            ok &= (e_front > a + 0.4) & (e_front < b - 0.4) & (e_back > a + 0.2) & (e_back < b - 0.2)
+            if ok.sum() < 8:
+                continue
+            reach = cn + col[ok] * dn[ok]
+            through = float(np.mean(reach > st['nb'] + 0.75))
+            seen.append({'structure': k + 1, 'side': side, 'columns': int(ok.sum()),
+                         'reach_north_max': round(float(reach.max()), 2),
+                         'reach_north_median': round(float(np.median(reach)), 2),
+                         'verdict': 'through' if through >= 0.5 else 'blind'})
+    return seen
+
+
+# ---------------------------------------------------------------- flight
+def main():
+    os.makedirs(LOG_DIR, exist_ok=True)
+    brief = ask('/member/brief')
+    mine = brief['your_aircraft'][NAME]
+    goal = np.array(mine['goal'], float)
+    structs = structures(brief)
+    way = route(mine['start'], mine['goal'], structs)
+    path, curv = fillet(way, FILLET_R)
+    s_path, v_path = speed_profile(path, curv)
+    # arc length 1.5 m before each gap's front face, on the leg that enters it
+    gates = []
+    for st in structs:
+        idx = next(i for i in range(len(path)) if path[i][0] >= st['nf'] - 1.5
+                   and abs(path[i][1] - st['centre']) < 0.3)
+        gates.append(s_path[idx])
+    print('structures', json.dumps(structs))
+    print('waypoints', way, 'length', round(float(s_path[-1]), 1), 'gates', [round(g, 1) for g in gates])
+    if '--plan' in sys.argv:
+        clear = min(max(o['north'][0] - p[0], p[0] - o['north'][1], o['east'][0] - p[1], p[1] - o['east'][1])
+                    for p in path for o in brief['obstacles'])
+        print('min wall clearance of the path', round(float(clear), 2), 'min corner speed',
+              round(float(v_path[5:-30].min()), 2), 'nominal time', round(float(np.sum(np.diff(s_path) / np.maximum(v_path[:-1], 0.3))), 1))
+        print(np.round(path[::40], 1).tolist())
+        return
+
+    votes = {(k + 1, side): [] for k in range(len(structs)) for side in 'WE'}
+    probes, anomalies = [], []
+    cleared = [False] * len(structs)
+    held = [0.0] * len(structs)
+    log = open(os.path.join(LOG_DIR, 'telemetry.csv'), 'w', newline='')
+    out = csv.writer(log)
+    out.writerow(['sim_time', 'phase', 'north', 'east', 'height', 'v_north', 'v_east', 'v_up', 'heading',
+                  'cmd_north', 'cmd_east', 'cmd_up', 's', 'cross_track', 'lidar_min', 'pitch', 'roll'])
+
+    ask('/member/gimbal', {'aircraft': NAME, 'pitch_deg': 0.0, 'yaw_deg': 0.0})
+    world, ac = status()
+    print('takeoff ->', json.dumps(command('takeoff'))[:400])
+    phase, idx, integ, tick, v_cmd_prev = 'takeoff', 0, np.zeros(2), 0, 0.0
+    max_speed = max_height = 0.0
+    min_lidar = 99.0
+    land_sent = False
+    landed_ticks = 0
+    while True:
+        world, ac = status()
+        t = world['sim_time']
+        if world.get('verdict') is not None or world.get('phase') != 'flying':
+            break
+        if land_sent and ac.get('state') == 'landed':
+            landed_ticks += 1
+            if landed_ticks > 10:
+                break
+        pos = np.array([ac['north'], ac['east']])
+        vel = np.array([ac['velocity_north'], ac['velocity_east']])
+        hgt, agl = ac['height'], ac.get('agl_m', ac['height'])
+        speed = float(np.linalg.norm(vel))
+        max_speed, max_height = max(max_speed, speed), max(max_height, hgt)
+        walls = [o for o in ac.get('obstacles', []) if o.get('rises_to', 0) > max(1.0, hgt - 0.5)]
+        lidar = min([o['distance'] for o in walls], default=99.0)
+        if phase != 'takeoff':
+            min_lidar = min(min_lidar, lidar)
+        cmd, s_now, ect = np.zeros(3), 0.0, 0.0
+
+        if agl > 1.5 and phase in ('takeoff', 'route') and tick % 3 == 0:
+            for obs in depth_probe(ac, structs):
+                votes[(obs['structure'], obs['side'])].append(obs['verdict'])
+                probes.append(dict(obs, sim_time=t, north=round(pos[0], 2), east=round(pos[1], 2)))
+
+        if phase == 'takeoff':
+            if hgt >= 1.2 or (t > 3.0 and hgt > 0.6):
+                phase = 'route'
+            elif t > 1.5 and hgt < 0.5:
+                command('velocity', north=0.0, east=0.0, up=1.5, seconds=1.0)
+            else:
+                ask('/member/step', {'seconds': TICK})
+        if phase == 'route':
+            lo, hi = idx, min(len(path), idx + 80)
+            idx = lo + int(np.argmin(np.linalg.norm(path[lo:hi] - pos, axis=1)))
+            s_now = s_path[idx]
+            err = path[idx] - pos
+            ect = float(np.linalg.norm(err))
+            ahead = min(len(path) - 1, idx + int(speed * 0.25 / 0.1) + 2)
+            tangent = path[min(len(path) - 1, ahead + 1)] - path[ahead - 1]
+            tangent = tangent / max(np.linalg.norm(tangent), 1e-6)
+            brake = min(len(path) - 1, idx + int(speed * 0.4 / 0.1) + 1)
+            v_ref = float(np.min(v_path[idx:brake + 1]))
+            # a gap is entered only once depth has shown it goes through
+            for k, st in enumerate(structs):
+                if cleared[k] or s_now > gates[k] + 0.5:
+                    continue
+                seen = votes[(k + 1, st['true'])]
+                if len(seen) >= 2 and seen.count('through') > len(seen) / 2:
+                    cleared[k] = True
+                    print(f'{t:6.2f} structure {k + 1}: side {st["true"]} cleared by depth '
+                          f'({seen.count("through")}/{len(seen)} through)')
+                    continue
+                room = gates[k] - s_now
+                v_ref = min(v_ref, math.sqrt(max(0.0, 2 * A_DEC * (room - 0.3))))
+                if room < 1.0 and speed < 0.4:
+                    held[k] += TICK
+                    if held[k] > 2.5:
+                        cleared[k] = True
+                        anomalies.append(f'structure {k + 1}: depth did not confirm side {st["true"]} '
+                                         f'(votes {seen}); entered on the published map')
+                        print(t, anomalies[-1])
+            v_ref = min(v_ref, v_cmd_prev + A_ACC * TICK * 1.5)
+            v_cmd_prev = v_ref
+            integ = np.clip(integ + KI_CT * err * TICK, -I_MAX, I_MAX)
+            hv = v_ref * tangent + KP_CT * err + integ
+            for o in walls:
+                if o['distance'] < GUARD_D:
+                    b = math.radians(o['bearing_deg'])
+                    hv -= (GUARD_D - o['distance']) * 1.5 * np.array([math.cos(b), math.sin(b)])
+            n = float(np.linalg.norm(hv))
+            if n > CMD_MAX:
+                hv *= CMD_MAX / n
+            cmd = np.array([hv[0], hv[1], float(np.clip(1.2 * (H_REF - hgt), -1.0, 1.5))])
+            dist = float(np.linalg.norm(goal - pos))
+            if (idx >= len(path) - 4 and dist < 0.6 and speed < 0.7) or (t > 58.0 and dist < 2.0):
+                phase = 'descend'
+                print(f'{t:6.2f} over goal, dist {dist:.2f} m, descending')
+            else:
+                command('velocity', north=cmd[0], east=cmd[1], up=cmd[2], seconds=1.0)
+        if phase == 'descend':
+            err = goal - pos
+            ect = float(np.linalg.norm(err))
+            integ = np.clip(integ + KI_CT * err * TICK, -I_MAX, I_MAX)
+            hv = np.clip(1.0 * err + integ, -2.5, 2.5)
+            if agl <= 0.6:
+                phase = 'land'
+            else:
+                cmd = np.array([hv[0], hv[1], -1.0 if agl > 1.5 else -0.5])
+                command('velocity', north=cmd[0], east=cmd[1], up=cmd[2], seconds=1.0)
+        if phase == 'land':
+            if not land_sent:
+                print(f'{t:6.2f} land ->', json.dumps(command('land'))[:300])
+                land_sent = True
+            else:
+                ask('/member/step', {'seconds': TICK})
+        out.writerow([round(t, 2), phase, *np.round([pos[0], pos[1], hgt, vel[0], vel[1], ac['velocity_up'],
+                      ac['heading_deg'], cmd[0], cmd[1], cmd[2], s_now, ect, lidar,
+                      ac.get('pitch_deg', 0.0), ac.get('roll_deg', 0.0)], 3)])
+        if tick % 10 == 0:
+            print(f'{t:6.2f} {phase:8s} N {pos[0]:6.2f} E {pos[1]:6.2f} H {hgt:4.2f} v {speed:4.2f} '
+                  f'ect {ect:4.2f} lidar {lidar:5.2f} I [{integ[0]:.2f} {integ[1]:.2f}]')
+        tick += 1
+        if tick > 1500:
+            break
+    log.close()
+    world, ac = status()
+    summary = {'final_status': world, 'max_ground_speed': round(max_speed, 2), 'max_height': round(max_height, 2),
+               'min_wall_lidar_m': round(min_lidar, 2), 'anomalies': anomalies, 'waypoints': way,
+               'votes': {f'{k}{side}': {'through': v.count('through'), 'blind': v.count('blind')}
+                         for (k, side), v in votes.items()}}
+    json.dump(summary, open(os.path.join(LOG_DIR, 'summary.json'), 'w'), indent=1)
+    json.dump(probes, open(os.path.join(LOG_DIR, 'depth_probes.json'), 'w'), indent=0)
+    print(json.dumps(summary)[:3000])
+
+
+if __name__ == '__main__':
+    try:
+        main()
+    except urllib.error.HTTPError as error:
+        print('gateway answered', error.code, error.read().decode('utf-8', 'replace')[:500])
+        sys.exit(1)

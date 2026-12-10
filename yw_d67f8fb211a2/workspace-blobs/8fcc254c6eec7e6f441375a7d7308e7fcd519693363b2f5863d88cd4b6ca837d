@@ -1,0 +1,387 @@
+"""Local lockstep stereo navigation for the A1 flight."""
+
+import argparse
+import json
+import math
+import os
+from pathlib import Path
+import subprocess
+import urllib.request
+
+import numpy as np
+
+
+class Airspace:
+    def __init__(self):
+        self.url = subprocess.check_output(['ht-resource', 'url', 'airspace'], text=True).strip()
+        self.token = os.environ['HT_RESOURCE_TOKEN']
+        self.opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        self.brief = self.read('/brief')
+        self.name, self.spec = next(iter(self.brief['your_aircraft'].items()))
+
+    def request(self, route, payload=None):
+        body = None if payload is None else json.dumps(payload).encode()
+        req = urllib.request.Request(self.url + '/member' + route, body, {
+            'Authorization': 'Bearer ' + self.token, 'Content-Type': 'application/json',
+        })
+        with self.opener.open(req, timeout=30) as answer:
+            return answer.read(), answer.headers
+
+    def read(self, route, payload=None):
+        return json.loads(self.request(route, payload)[0])
+
+    def command(self, action, **options):
+        result = self.read('/command', {'aircraft': self.name, 'action': action, **options})
+        if not result.get('accepted', False):
+            raise RuntimeError(result)
+        return result
+
+    def capture(self, yaw, pitch=0, rgb=None):
+        self.read('/gimbal', {'aircraft': self.name, 'yaw_deg': yaw, 'pitch_deg': pitch})
+        if rgb is not None:
+            rgb.write_bytes(self.request(f'/camera/{self.name}.jpg')[0])
+        raw, headers = self.request(f'/camera/{self.name}.depth')
+        shape = int(headers['X-Depth-Height']), int(headers['X-Depth-Width'])
+        return np.frombuffer(raw, dtype='<f4').reshape(shape)
+
+
+class Stereo:
+    def __init__(self, camera):
+        intrinsic = np.array(camera['intrinsic_cv'])
+        self.cols = np.arange(6, camera['width'] - 5, 3)
+        self.rows = np.arange(95, camera['height'] - 90, 12)
+        self.right = (self.cols - intrinsic[0, 2]) / intrinsic[0, 0]
+        self.down = (self.rows - intrinsic[1, 2]) / intrinsic[1, 1]
+        self.mount = np.array(camera['mount_xyz'])
+
+    def project(self, image, craft, pose, yaw=0, pitch=0):
+        heading, tilt, bank, pan, elevation = np.radians([
+            craft['heading_deg'], craft['pitch_deg'], craft['roll_deg'], yaw, pitch,
+        ])
+        level = np.array([np.cos(heading), np.sin(heading), 0.0])
+        world_up = np.array([0.0, 0.0, 1.0])
+        forward = np.cos(tilt) * level + np.sin(tilt) * world_up
+        level_up = -np.sin(tilt) * level + np.cos(tilt) * world_up
+        level_right = np.array([-np.sin(heading), np.cos(heading), 0.0])
+        right = np.cos(bank) * level_right - np.sin(bank) * level_up
+        up = np.sin(bank) * level_right + np.cos(bank) * level_up
+        pivot = pose + self.mount @ np.array([forward, right, up])
+        aimed = np.cos(pan) * forward + np.sin(pan) * right
+        optical = np.cos(elevation) * aimed + np.sin(elevation) * up
+        image_right = -np.sin(pan) * forward + np.cos(pan) * right
+        image_up = -np.sin(elevation) * aimed + np.cos(elevation) * up
+        rays = optical + self.right[None, :, None] * image_right - self.down[:, None, None] * image_up
+        depths = image[self.rows[:, None, None] + np.arange(-3, 4)[None, :, None], self.cols]
+        ordered = np.sort(np.where(depths > 0, depths, np.inf), axis=1)
+        counts = (depths > 0).sum(axis=1)
+        typical = np.take_along_axis(ordered, np.maximum(0, (counts - 1) // 2)[:, None, :], axis=1)[:, 0]
+        valid = (counts >= 4) & (typical < 45)
+        return pivot, rays[valid], typical[valid]
+
+
+def wall_plane(views, pose, minimum=1.0, maximum=24.0):
+    samples = []
+    for origin, rays, depth in views:
+        points = origin + rays * depth[:, None]
+        valid = (points[:, 2] > 0.65) & (points[:, 2] < 8.7) & (rays[:, 0] > 0.16)
+        samples.append(points[valid])
+    points = np.concatenate(samples)
+    centers = np.arange(pose[0] + minimum, pose[0] + maximum, 0.2)
+    if not len(points):
+        return None
+    offsets = (points[:, 0] - centers[0]) / 0.2
+    indices = np.rint(offsets).astype(int)
+    keep = (indices >= 0) & (indices < len(centers))
+    hist = np.bincount(indices[keep], minlength=len(centers))
+    score = np.convolve(hist, [1, 2, 3, 2, 1], 'same')
+    peak = max(score, default=0)
+    for index in range(2, len(score) - 2):
+        if score[index] < max(150, peak * 0.22) or score[index] < max(score[index - 2:index + 3]):
+            continue
+        patch = points[np.abs(points[:, 0] - centers[index]) < 0.45]
+        if np.ptp(np.percentile(patch[:, 1], [10, 90])) < 1.8:
+            continue
+        return float(np.median(patch[:, 0]))
+    return None
+
+
+def aperture(views, plane, pose):
+    spacing = 0.12
+    first = pose[1] - 26.0
+    open_votes = np.zeros(435)
+    wall_votes = np.zeros_like(open_votes)
+    for origin, rays, depth in views:
+        forward = rays[:, 0] > 0.05
+        rays, depth = rays[forward], depth[forward]
+        distance = (plane - origin[0]) / rays[:, 0]
+        at_plane = origin + rays * distance[:, None]
+        indices = np.floor((at_plane[:, 1] - first) / spacing).astype(int)
+        valid = ((distance > 0) & (indices >= 0) & (indices < len(open_votes))
+                 & (np.abs(at_plane[:, 2] - pose[2]) < 0.8))
+        beyond = (depth - distance) * rays[:, 0]
+        tolerance = 0.55 + 0.0025 * distance ** 2 * rays[:, 0]
+        np.add.at(open_votes, indices[valid & (beyond > tolerance)], 1)
+        np.add.at(wall_votes, indices[valid & (np.abs(beyond) <= tolerance)], 1)
+    window = [1, 2, 3, 2, 1]
+    votes = np.convolve(open_votes, window, 'same')
+    walls = np.convolve(wall_votes, window, 'same')
+    is_open = (votes >= 12) & (votes > 1.65 * walls)
+    transitions = np.flatnonzero(np.diff(np.r_[False, is_open, False]))
+    gaps = []
+    for left, right in transitions.reshape(-1, 2):
+        if (right - left) * spacing >= 1.25:
+            gaps.append((first + left * spacing, first + right * spacing))
+    return sorted(gaps, key=lambda gap: gap[1] - gap[0], reverse=True)
+
+
+def refine_jambs(views, plane, pose, gap):
+    points = np.concatenate([origin + rays * depth[:, None] for origin, rays, depth in views])
+    valid = ((points[:, 0] > plane + 0.38) & (points[:, 0] < plane + 2.4)
+             & (np.abs(points[:, 2] - pose[2]) < 0.95))
+    points = points[valid]
+    middle = np.mean(gap)
+    edges = []
+    for index, edge in enumerate(gap):
+        strongest = 0
+        measured = edge
+        for candidate in np.arange(edge - 1.55, edge + 1.55, 0.10):
+            if (candidate - middle) * (2 * index - 1) < 0.63:
+                continue
+            band = points[np.abs(points[:, 1] - candidate) < 0.14]
+            if len(band) < max(32, strongest):
+                continue
+            if np.ptp(np.percentile(band[:, 0], [10, 90])) < 0.27:
+                continue
+            strongest = len(band)
+            measured = float(np.median(band[:, 1]))
+        edges.append(measured)
+    return tuple(edges) if edges[1] - edges[0] >= 1.25 else gap
+
+
+def local_clearance(view, pose, direction, width=0.67):
+    origin, rays, depth = view
+    relative = origin + rays * depth[:, None] - pose
+    along = relative[:, :2] @ direction
+    across = relative[:, :2] @ np.array([-direction[1], direction[0]])
+    usable = (along > 0.25) & (np.abs(across) < width) & (np.abs(relative[:, 2]) < 0.85)
+    selected = along[usable]
+    if len(selected) < 8:
+        return math.inf
+    return float(np.percentile(selected, 12))
+
+
+def near_field(craft, direction, include_contacts=True):
+    distances = []
+    items = [(item, 'lidar') for item in craft['obstacles']
+             if item.get('rises_to', 0) >= craft['height'] - 0.8]
+    if include_contacts:
+        items += [(item, 'radar') for item in craft['contacts']]
+    for item, sensor in items:
+        distance = item.get('distance', item.get('range_m'))
+        if distance is None or 'bearing_deg' not in item:
+            continue
+        angle = math.radians(item['bearing_deg'])
+        delta = distance * np.array([math.cos(angle), math.sin(angle)])
+        along = float(delta @ direction)
+        across = float(delta @ np.array([-direction[1], direction[0]]))
+        if along > 0 and abs(across) < (0.85 if sensor == 'lidar' else 2.0):
+            distances.append(along)
+    return min(distances, default=math.inf)
+
+
+class Pilot:
+    def __init__(self, directory, altitude):
+        self.air = Airspace()
+        if not 1.5 <= altitude <= self.air.brief['rules']['height_limit_m'] - 1.0:
+            raise ValueError('Cruise altitude must leave room for altitude error and avoid ground returns')
+        self.stereo = Stereo(self.air.spec['sensors']['camera'])
+        self.directory = directory
+        directory.mkdir(parents=True, exist_ok=True)
+        self.altitude = altitude
+        self.tick = None
+        self.pose = self.velocity = self.craft = self.status = None
+        self.previous = np.zeros(3)
+        self.trim = np.zeros(3)
+        self.read()
+
+    def log(self, event, **details):
+        payload = dict(event=event, step=self.tick, sim_time=self.status['sim_time'],
+                       pose=self.pose.tolist(), velocity=self.velocity.tolist(), **details)
+        with (self.directory / 'trace.jsonl').open('a') as handle:
+            handle.write(json.dumps(payload, allow_nan=False) + '\n')
+        if event != 'control':
+            print(json.dumps(payload, allow_nan=False), flush=True)
+
+    def read(self):
+        status = self.air.read('/status')
+        craft = status['aircraft'][0]
+        obs = np.array([craft[key] for key in ('north', 'east', 'height')])
+        speed = np.array([craft[key] for key in ('velocity_north', 'velocity_east', 'velocity_up')])
+        tick = status['step']
+        if self.tick is None:
+            self.pose, self.velocity = obs, speed
+        elif tick != self.tick:
+            dt = (tick - self.tick) * self.air.brief['control_dt']
+            self.pose = 0.67 * obs + 0.33 * (self.pose + dt * (speed + self.velocity) / 2)
+            self.velocity = 0.78 * speed + 0.22 * self.velocity
+            self.trim = 0.72 * self.trim + 0.28 * np.clip(self.previous - speed, -0.8, 0.8)
+        self.tick, self.craft, self.status = tick, craft, status
+        if status['verdict'] is not None:
+            (self.directory / 'verdict.json').write_text(json.dumps(status, indent=2) + '\n')
+
+    def view(self, yaw=0, label=None):
+        prefix = self.directory / f'{self.tick:04d}-{label}-{yaw:+03.0f}' if label else None
+        image = self.air.capture(yaw, rgb=prefix.with_suffix('.jpg') if prefix else None)
+        return self.stereo.project(image, self.craft, self.pose, yaw)
+
+    def survey(self, label=None, wide=False, known=None):
+        pans = (-65, -36, 0, 36, 65) if wide else (-47, 0, 47)
+        views = [self.view(yaw, label) for yaw in pans]
+        plane = wall_plane(views, self.pose)
+        if known is not None:
+            plane = known if plane is None or abs(plane - known) > 1.15 else (known + plane) / 2
+        gaps = aperture(views, plane, self.pose) if plane is not None else []
+        if known is not None and self.pose[0] > plane - 4.4:
+            gaps = [refine_jambs(views, plane, self.pose, gap) for gap in gaps]
+        self.log('survey', plane=plane, gaps=gaps, lidar=self.craft['obstacles'], radar=self.craft['contacts'])
+        return plane, gaps
+
+    def travel(self, target, cap, dt=0.52, crossing=False):
+        error = np.array(target) - self.pose
+        desired = (error - 0.19 * self.velocity) * [1.05, 1.28, 1.1] + 0.32 * self.trim
+        if crossing:
+            desired[1] = np.clip(desired[1], -0.85, 0.85)
+        size = np.linalg.norm(desired[:2])
+        if size > cap:
+            desired[:2] *= cap / size
+        desired[2] = np.clip(desired[2], -0.72, 0.9)
+        lidar = stereo = math.inf
+        if size > 0.1:
+            direction = desired[:2] / np.linalg.norm(desired[:2])
+            bearing = math.degrees(math.atan2(direction[1], direction[0]))
+            yaw = (bearing - self.craft['heading_deg'] + 180) % 360 - 180
+            yaw = float(np.clip(yaw, -88, 88))
+            stereo = local_clearance(self.view(yaw), self.pose, direction)
+            lidar = near_field(self.craft, direction)
+            clearance = min(stereo, lidar)
+            stopping_distance = max(0.0, clearance - 1.02)
+            safe = min(cap, math.sqrt(2.6 * stopping_distance), 1.45 * stopping_distance)
+            if safe < np.linalg.norm(desired[:2]):
+                desired[:2] = safe * direction
+        self.log('control', target=target, command=desired.tolist(), dt=dt,
+                 lidar_guard=lidar if math.isfinite(lidar) else None,
+                 stereo_guard=stereo if math.isfinite(stereo) else None,
+                 agl=self.craft['agl_m'], radar_contacts=len(self.craft['contacts']))
+        result = self.air.command('velocity', north=float(desired[0]), east=float(desired[1]),
+                                  up=float(desired[2]), seconds=3.0, step_seconds=dt)
+        self.previous = desired
+        self.read()
+        if result.get('events'):
+            self.log('airspace_events', events=result['events'])
+        if self.craft['state'] != 'flying' or self.status['phase'] != 'flying':
+            raise RuntimeError('Aircraft no longer in flight: ' + json.dumps(self.status))
+
+    def align(self, target, cap, duration, tolerance=0.30, speed=0.58):
+        end = self.tick + round(duration / self.air.brief['control_dt'])
+        while self.tick < end:
+            if np.linalg.norm(self.pose[:2] - target[:2]) < tolerance and np.linalg.norm(self.velocity[:2]) < speed:
+                return True
+            self.travel(target, cap)
+        return False
+
+    def gate(self, index, stage_only=False):
+        plane, gaps = self.survey(f'gate{index}-initial', wide=True)
+        if plane is None:
+            raise RuntimeError('No transverse face confirmed')
+        if not gaps:
+            target = [max(float(self.pose[0]), plane - 4.3), float(self.pose[1]), self.altitude]
+            self.align(target, 2.45, 6)
+            plane, gaps = self.survey(f'gate{index}-search', wide=True, known=plane)
+        if not gaps:
+            raise RuntimeError('No traversable stereo aperture confirmed')
+        center = float(np.mean(gaps[0]))
+        self.align([plane - 2.80, center, self.altitude], 3.5, 9, tolerance=0.75, speed=0.95)
+        plane, gaps = self.survey(f'gate{index}-stage', wide=True, known=plane)
+        if not gaps:
+            raise RuntimeError('Aperture not confirmed from staging location')
+        gap = min(gaps, key=lambda item: abs(np.mean(item) - center))
+        center = float(np.mean(gap))
+        if not self.align([plane - 2.28, center, self.altitude], 1.85, 5):
+            raise RuntimeError('Could not stabilize at the aperture staging point')
+        self.log('stage', gate=index, plane=plane, gap=gap, center=center)
+        if stage_only:
+            return
+        self.cross(index, plane, gap)
+
+    def cross(self, index, plane, gap):
+        center = float(np.mean(gap))
+        start = self.tick
+        north = plane + 2.65
+        self.view(0, f'gate{index}-entry')
+        while self.pose[0] < north - 0.24:
+            if self.tick - start > 7 / self.air.brief['control_dt']:
+                raise RuntimeError('Passage did not make safe progress')
+            if abs(self.pose[1] - center) > min(1.10, (gap[1] - gap[0]) / 2 - 0.68):
+                raise RuntimeError('Lateral error too large to continue crossing')
+            self.travel([north, center, self.altitude], 1.78, dt=0.40, crossing=True)
+        self.view(0, f'gate{index}-exit')
+        self.log('crossed', gate=index, plane=plane, gap=gap, center=center)
+
+    def goal(self):
+        north, east = self.air.spec['goal']
+        if not self.align([north, east, self.altitude], 3.3, 15, tolerance=0.35, speed=0.45):
+            raise RuntimeError('Could not settle over the destination')
+        self.view(0, 'goal')
+        self.log('landing_ready', goal=[north, east], height_agl=self.craft['agl_m'])
+
+    def land(self):
+        north, east = self.air.spec['goal']
+        if (np.linalg.norm(self.pose[:2] - [north, east]) > 0.65
+                or np.linalg.norm(self.velocity) > 0.65):
+            raise RuntimeError('Landing requires a stabilized position above the goal')
+        self.log('land_command')
+        result = self.air.command('land', step_seconds=5)
+        (self.directory / 'landing-response.json').write_text(json.dumps(result, indent=2) + '\n')
+        self.read()
+        self.log('land_response', result=result, verdict=self.status['verdict'])
+        end = self.tick + round(6 / self.air.brief['control_dt'])
+        while self.status['phase'] == 'flying' and not self.craft['arrived'] and self.tick < end:
+            previous_tick = self.tick
+            result = self.air.read('/step', {'seconds': 1})
+            self.read()
+            self.log('landing_step', result=result, verdict=self.status['verdict'])
+            if self.tick == previous_tick:
+                break
+        if self.status['verdict'] is not None:
+            with (self.directory / 'RECAP.md').open('a') as handle:
+                handle.write('\n## 空域终局\n\n'
+                             f'依据 [`verdict.json`](verdict.json) 的空域记录：'
+                             f'仿真时刻 `{self.status["sim_time"]}` s，正式判定为 '
+                             f'`{json.dumps(self.status["verdict"], ensure_ascii=False)}`。\n')
+
+
+def main():
+    cli = argparse.ArgumentParser(description=__doc__)
+    cli.add_argument('action', choices=['survey', 'gate', 'cross', 'goal', 'land'])
+    cli.add_argument('--directory', type=Path, default=Path('flight-record'))
+    cli.add_argument('--altitude', type=float, default=3.25)
+    cli.add_argument('--gate', type=int, default=1)
+    cli.add_argument('--stage-only', action='store_true')
+    cli.add_argument('--plane', type=float)
+    cli.add_argument('--gap', nargs=2, type=float)
+    args = cli.parse_args()
+    pilot = Pilot(args.directory, args.altitude)
+    if args.action == 'survey':
+        pilot.survey('survey', wide=True, known=args.plane)
+    elif args.action == 'gate':
+        pilot.gate(args.gate, args.stage_only)
+    elif args.action == 'cross':
+        if args.plane is None or args.gap is None:
+            cli.error('cross requires --plane and --gap from the staging survey')
+        pilot.cross(args.gate, args.plane, args.gap)
+    else:
+        getattr(pilot, args.action)()
+
+
+if __name__ == '__main__':
+    main()

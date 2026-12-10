@@ -1,0 +1,11 @@
+# Flight review — A1, s2-blind-pocket-switchback
+
+Environment verdict: `arrived`, sim_time 32.2 s of 68 s, 0.7 m from goal (53.5 N, 0 E). No contacts/crash.
+
+Method (lockstep, so perception cost no sim time):
+- Takeoff, then depth-camera scans (pitch 0, yaws -80..80) projected into a top-down map (`tools/mapscan.py`).
+- Layout found: three wall blocks, each with a left and right channel. Pocket = channel whose back wall appeared as a flat depth return
+  (left of #1 closed at N~13, left... right of #2 closed at N~28, left of #3 closed at N~44); true = channel with no back wall in range.
+- Chosen: wall 1 right (E 5..10), transverse corridor N16-24 west, wall 2 left (E -12..-6), corridor N30-39 east, wall 3 right (E 4..10), then west to goal.
+- Observed: `goto` yaws the nose toward the target, so camera scans were taken after `turn --heading 0`; first look at heading ~25 deg misled the pocket reading.
+- Not tuned: no wind-specific compensation was needed; path controller held lanes within ~1 m.

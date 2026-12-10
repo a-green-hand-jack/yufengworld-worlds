@@ -1,0 +1,49 @@
+import subprocess,json,math,time,traceback
+from pathlib import Path
+ROOT=Path('/hutian/repo/flight'); ROOT.mkdir(exist_ok=True)
+log=(ROOT/'a1-telemetry.jsonl').open('a',buffering=1)
+def run(*args):
+    p=subprocess.run(['ht-role',*map(str,args)],text=True,capture_output=True,timeout=300)
+    if p.returncode: raise RuntimeError(p.stdout+p.stderr)
+    return json.loads(p.stdout)
+def obs():
+    o=run('aircraft');log.write(json.dumps(o)+'\n');return o
+waypoints=[(-15,-5.6,8),(5.5,-5.6,8),(5.5,5.6,8),(15,5.6,8),(23.5,0,8)]
+stage=-1
+last_report=-5
+try:
+  for k in range(160):
+    o=obs();a=o['aircraft'][0];t=o['sim_time']
+    if o.get('verdict') is not None or o.get('phase')!='flying':
+      print('HUTIAN_WAKE: flight ended '+json.dumps(o),flush=True);break
+    n,e,h=a['north'],a['east'],a['height']
+    speed=math.sqrt(sum(a[x]**2 for x in ['velocity_north','velocity_east','velocity_up']))
+    if t-last_report>=2:
+      print(json.dumps({'t':t,'stage':stage,'p':[n,e,h],'v':speed,'command':a.get('command'),'contacts':a.get('contacts')}),flush=True);last_report=t
+    if speed>7.5 or h>10.8:
+      run('fly','A1','hover');print('HUTIAN_WAKE: safety hover '+json.dumps(o),flush=True);break
+    if stage==-1 and h>7.2:
+      stage=0
+      w=waypoints[stage];run('fly','A1','goto','--north',w[0],'--east',w[1],'--height',w[2],'--speed',3.5)
+      print('waypoint '+str(stage)+' '+str(w),flush=True)
+    elif 0<=stage<len(waypoints):
+      w=waypoints[stage]
+      distance=math.dist([n,e,h],w)
+      if distance<0.65 and speed<1.0:
+        stage+=1
+        if stage==len(waypoints):
+          run('fly','A1','land');print('landing',flush=True)
+        else:
+          w=waypoints[stage];run('fly','A1','goto','--north',w[0],'--east',w[1],'--height',w[2],'--speed',3.5)
+          print('waypoint '+str(stage)+' '+str(w),flush=True)
+    elif stage==len(waypoints) and a.get('arrived'):
+      print('HUTIAN_WAKE: A1 arrived '+json.dumps(o),flush=True)
+      break
+    if t>=73.5:
+      print('HUTIAN_WAKE: near deadline '+json.dumps(o),flush=True)
+    run('step','--seconds',0.5)
+except Exception:
+  print('HUTIAN_WAKE: controller exception '+traceback.format_exc(),flush=True)
+  raise
+finally:
+  log.close()

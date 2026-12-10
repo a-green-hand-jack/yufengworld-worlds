@@ -1,0 +1,165 @@
+"""Closed-loop gate run for A1 (lockstep clock): velocity commands along a
+polyline through the gate centres, cross-track P+I against the wind."""
+import contextlib, io, json, math, os, sys
+from hutian.repo_graph.worker_cli import main as _cli_main
+
+DT = 0.1
+V_REF = float(os.environ.get("V_REF", 3.0))
+LOOK = 1.0
+KP, KI = 1.4, 0.5
+KZ, KIZ = 1.6, 0.4
+STATE = "/hutian/repo/flight/ctrl_state.json"
+LOG = "/hutian/repo/flight/flight_log.jsonl"
+
+
+def cli(*args):
+    sys.argv = ["ht-role", *map(str, args)]
+    buf = io.StringIO()
+    with contextlib.redirect_stdout(buf):
+        try:
+            _cli_main()
+        except SystemExit:
+            pass
+    return json.loads(buf.getvalue())
+
+
+def gate_pts(g, before=2.5, after=2.0):
+    n, e, h = g["position"]
+    a = math.radians(g["heading_deg"])
+    dn, de = math.cos(a), math.sin(a)
+    return [(n - before * dn, e - before * de, h), (n, e, h), (n + after * dn, e + after * de, h)]
+
+
+def build_path(flight):
+    pts = [(0.0, 0.0, 3.0)]
+    for g in flight["gates"]:
+        pts += gate_pts(g)
+    goal = flight["your_aircraft"]["A1"]["goal"]
+    pts.append((goal[0], goal[1], 2.5))
+    cum = [0.0]
+    for p, q in zip(pts, pts[1:]):
+        cum.append(cum[-1] + math.hypot(q[0] - p[0], q[1] - p[1]))
+    return pts, cum
+
+
+def at(pts, cum, s):
+    s = min(max(s, 0.0), cum[-1])
+    for i in range(len(cum) - 1):
+        if s <= cum[i + 1] or i == len(cum) - 2:
+            f = (s - cum[i]) / max(cum[i + 1] - cum[i], 1e-9)
+            p, q = pts[i], pts[i + 1]
+            return tuple(p[k] + f * (q[k] - p[k]) for k in range(3))
+
+
+def closest_s(pts, cum, s0, n, e):
+    best, bs = 1e9, s0
+    s = s0
+    while s <= min(s0 + 2.0, cum[-1]) + 1e-9:
+        p = at(pts, cum, s)
+        d = (p[0] - n) ** 2 + (p[1] - e) ** 2
+        if d < best:
+            best, bs = d, s
+        s += 0.02
+    return bs
+
+
+def clamp(v, m):
+    return max(-m, min(m, v))
+
+
+def run(mode, hold_s):
+    flight = cli("flight")
+    pts, cum = build_path(flight)
+    total = cum[-1]
+    st = {"s": 0.0, "in": 0.0, "ie": 0.0, "iz": 0.0}
+    if os.path.exists(STATE):
+        st = json.load(open(STATE))
+    log = open(LOG, "a")
+    held = 0.0
+    phase = "takeoff"
+    while True:
+        a = cli("aircraft")
+        ac = a["aircraft"][0]
+        if a.get("verdict") or a.get("phase") != "flying":
+            print("END", json.dumps(a)[:1500])
+            return
+        n, e, h = ac["north"], ac["east"], ac["height"]
+        t = a["sim_time"]
+        if phase == "takeoff":
+            if (ac.get("command") or {}).get("action") != "takeoff" or h > 2.6:
+                phase = "follow"
+            else:
+                r = cli("step", "--seconds", DT)
+                log.write(json.dumps({"t": t, "ph": phase, "n": n, "e": e, "h": h, "ev": r.get("events")}) + "\n")
+                continue
+        st["s"] = closest_s(pts, cum, st["s"], n, e)
+        p = at(pts, cum, st["s"])
+        en, ee = p[0] - n, p[1] - e
+        err = math.hypot(en, ee)
+        remaining = total - st["s"]
+        holding = mode == "hold" or (held < hold_s)
+        if holding:
+            v_al = 0.0
+            held += DT
+        else:
+            v_al = V_REF * max(0.25, 1.0 - err / 1.2)
+            v_al = min(v_al, 1.2 * remaining + 0.1)
+        q = at(pts, cum, st["s"] + LOOK)
+        dn, de = q[0] - p[0], q[1] - p[1]
+        d = math.hypot(dn, de)
+        if d > 1e-6:
+            dn, de = dn / d, de / d
+        st["in"] = clamp(st["in"] + KI * en * DT, 4.0)
+        st["ie"] = clamp(st["ie"] + KI * ee * DT, 4.0)
+        vn = v_al * dn + clamp(KP * en, 2.0) + st["in"]
+        ve = v_al * de + clamp(KP * ee, 2.0) + st["ie"]
+        href = at(pts, cum, st["s"] + 0.5 * v_al)[2]
+        ez = href - h
+        final = remaining < 0.3 and err < 0.5 and not holding
+        if final:
+            phase = "descend"
+            href = 0.5
+            ez = href - h
+            vu = clamp(KZ * ez, 1.0)
+        else:
+            st["iz"] = clamp(st["iz"] + KIZ * ez * DT, 1.0)
+            vu = clamp(KZ * ez + st["iz"], 1.8)
+        sp = math.hypot(vn, ve)
+        if sp > 5.5:
+            vn, ve = vn * 5.5 / sp, ve * 5.5 / sp
+        log.write(json.dumps({"t": t, "ph": phase, "s": round(st["s"], 2), "n": n, "e": e, "h": h,
+                              "err": round(err, 3), "ez": round(ez, 3), "cmd": [round(vn, 2), round(ve, 2), round(vu, 2)],
+                              "vel": [ac["velocity_north"], ac["velocity_east"], ac["velocity_up"]],
+                              "att": [ac["roll_deg"], ac["pitch_deg"]], "I": [round(st["in"], 2), round(st["ie"], 2), round(st["iz"], 2)]}) + "\n")
+        log.flush()
+        json.dump(st, open(STATE, "w"))
+        if mode == "hold" and held >= hold_s:
+            r = cli("fly", "A1", "velocity", "--north", round(st["in"], 2), "--east", round(st["ie"], 2), "--up", 0, "--seconds", 5)
+            print("HOLD DONE", t, n, e, h, st)
+            return
+        if phase == "descend" and h < 0.7:
+            r = cli("fly", "A1", "land", "--step-seconds", DT)
+            print("LAND issued", t, n, e, h, r)
+            while True:
+                a = cli("aircraft")
+                ac = a["aircraft"][0]
+                log.write(json.dumps({"t": a["sim_time"], "ph": "land", "n": ac["north"], "e": ac["east"], "h": ac["height"], "state": ac["state"], "arrived": ac["arrived"]}) + "\n")
+                if a.get("verdict") or a.get("phase") != "flying" or ac["state"] == "landed":
+                    print("END", json.dumps(a)[:1500])
+                    return
+                r = cli("step", "--seconds", 0.2)
+                if r.get("events"):
+                    print("EV", r)
+        if not holding and err > 1.6:
+            print("ABORT large error", t, n, e, h, err)
+            cli("fly", "A1", "hover")
+            return
+        r = cli("fly", "A1", "velocity", "--north", round(vn, 3), "--east", round(ve, 3), "--up", round(vu, 3),
+                "--seconds", 1.0, "--step-seconds", DT)
+        if r.get("events"):
+            print("EV", t, r)
+            log.write(json.dumps({"t": t, "events": r["events"]}) + "\n")
+
+
+if __name__ == "__main__":
+    run(sys.argv[1], float(sys.argv[2]) if len(sys.argv) > 2 else 0.0)

@@ -1,0 +1,37 @@
+import subprocess, json, math, sys, time
+def sh(*a):
+    r = subprocess.run(["ht-role", *a], capture_output=True, text=True)
+    try: return json.loads(r.stdout)
+    except Exception: return {"raw": r.stdout + r.stderr}
+log = open("/hutian/repo/ctl/log.jsonl", "a")
+pg = None; pt = None; vg = [0.0, 0.0]; landed_cmd = False
+while True:
+    d = sh("aircraft")
+    if "aircraft" not in d:
+        print(d); break
+    a = d["aircraft"][0]; t = d["sim_time"]
+    g = a["goal"]; n, e, h = a["north"], a["east"], a["agl_m"]
+    if pg is not None and t > pt:
+        raw = [(g[0]-pg[0])/(t-pt), (g[1]-pg[1])/(t-pt)]
+        vg = [0.5*vg[0]+0.5*raw[0], 0.5*vg[1]+0.5*raw[1]]
+    pg, pt = g, t
+    lead = 0.5
+    en = g[0] + vg[0]*lead - n; ee = g[1] + vg[1]*lead - e
+    err = math.hypot(g[0]-n, g[1]-e)
+    rec = dict(t=t, n=n, e=e, h=h, g=g, vg=vg, err=err, state=a["state"], arrived=a["arrived"], verdict=d.get("verdict"), phase=d.get("phase"))
+    print(json.dumps(rec), flush=True); log.write(json.dumps(rec)+"\n"); log.flush()
+    if d.get("verdict") or a["arrived"] or d.get("phase") != "flying":
+        break
+    if landed_cmd:
+        if a["state"] == "landed": continue
+        continue
+    if err < 1.2 and h < 0.8:
+        print(sh("fly", "A1", "land"), flush=True); landed_cmd = True; continue
+    k = 1.0
+    vn = vg[0] + k*en; ve = vg[1] + k*ee
+    s = math.hypot(vn, ve); vmax = 4.4
+    if s > vmax: vn, ve = vn*vmax/s, ve*vmax/s
+    ht = min(4.0, 0.3 + 0.8*max(0.0, err-1.0))
+    vz = max(-1.6, min(1.5, 1.5*(ht-h)))
+    r = sh("fly", "A1", "velocity", "--north", f"{vn:.2f}", "--east", f"{ve:.2f}", "--up", f"{vz:.2f}", "--seconds", "2")
+    if not r.get("accepted"): print(r, flush=True)

@@ -1,0 +1,236 @@
+#!/usr/bin/env python3
+"""Closed-loop flight of A1 through the Z throat (south -> north), lockstep clock.
+
+Every 0.5 s of simulation: read the aircraft, command a world-frame velocity
+computed from where it really is (carrot on the centreline, wind integrator on
+the cross-track error, wall repulsion), and advance the clock with the command.
+Restart-safe: progress along the path is recovered from the position.
+"""
+import json
+import math
+import subprocess
+import sys
+import time
+
+NAME = "A1"
+H = 4.0            # tower layer for A1: 4.0 m (3-5 m)
+DT = 0.5           # lockstep horizon agreed on the frequency
+FREQ = "3"         # tower frequency issue
+V_MAX = 5.0
+A_DEC = 1.5
+GOAL = (20.0, -3.0)
+# (north, east, speed allowed when passing the point)
+PATH = [(-20.0, -11.0, 0.0), (-12.5, -6.0, 3.5), (0.0, -6.0, 1.8),
+        (0.0, 6.0, 1.8), (12.5, 6.0, 3.0), (GOAL[0], GOAL[1], 0.0)]
+BOXES = [((-10.0, 10.0), (-44.0, -8.7)), ((-10.0, 10.0), (8.7, 44.0)),
+         ((2.7, 10.0), (-8.7, 3.3)), ((-10.0, -2.7), (-3.3, 8.7))]
+LOG = open("/hutian/repo/flight_a1.log", "a")
+
+
+def log(**kw):
+    line = json.dumps(kw)
+    print(line, flush=True)
+    LOG.write(line + "\n")
+    LOG.flush()
+
+
+def run(args, timeout=200):
+    try:
+        p = subprocess.run(args, capture_output=True, text=True, timeout=timeout)
+        return p.returncode, p.stdout.strip(), p.stderr.strip()
+    except subprocess.TimeoutExpired:
+        return 124, "", "timeout"
+
+
+def state():
+    for _ in range(5):
+        rc, out, err = run(["ht-role", "aircraft"], 60)
+        if rc == 0:
+            d = json.loads(out)
+            return d, d["aircraft"][0]
+        log(event="aircraft-read-failed", rc=rc, err=err[:300])
+        time.sleep(1)
+    raise SystemExit("cannot read aircraft")
+
+
+def fly(action, **kw):
+    args = ["ht-role", "fly", NAME, action]
+    for k, v in kw.items():
+        args += ["--" + k.replace("_", "-"), "%.3f" % v]
+    args += ["--step-seconds", str(DT)]
+    rc, out, err = run(args)
+    if rc != 0 or '"accepted": true' not in out:
+        log(event="fly-answer", action=action, rc=rc, out=out[:400], err=err[:400])
+    return rc, out
+
+
+def say(text):
+    subprocess.Popen(["forge", "issue", "comment", FREQ, "-R", "world/tower", "-b", text],
+                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
+SEG = []
+acc = 0.0
+for (a, b) in zip(PATH[:-1], PATH[1:]):
+    L = math.hypot(b[0] - a[0], b[1] - a[1])
+    SEG.append((a, b, L, acc))
+    acc += L
+TOTAL = acc
+
+
+def point_at(s):
+    s = max(0.0, min(TOTAL, s))
+    for a, b, L, s0 in SEG:
+        if s <= s0 + L:
+            t = (s - s0) / L
+            return a[0] + t * (b[0] - a[0]), a[1] + t * (b[1] - a[1])
+    return PATH[-1][0], PATH[-1][1]
+
+
+def project(n, e, s_min):
+    """Arc length of the closest path point, not behind s_min, looking at most 6 m ahead."""
+    best, best_d = s_min, 1e9
+    for a, b, L, s0 in SEG:
+        if s0 + L < s_min or s0 > s_min + 6.0:
+            continue
+        t = ((n - a[0]) * (b[0] - a[0]) + (e - a[1]) * (b[1] - a[1])) / (L * L)
+        t = max(0.0, min(1.0, t))
+        s = max(s_min, s0 + t * L)
+        pn, pe = point_at(s)
+        d = math.hypot(n - pn, e - pe)
+        if d < best_d - 1e-9:
+            best, best_d = s, d
+    return best
+
+
+def speed_limit(s, v_now):
+    v = V_MAX
+    for a, b, L, s0 in SEG:
+        s_end = s0 + L
+        if s_end < s:
+            continue
+        d = max(0.0, s_end - s - 0.5 * v_now)
+        v = min(v, math.sqrt(b[2] ** 2 + 2 * A_DEC * d))
+    return v
+
+
+def repulsion(n, e):
+    rn = re = 0.0
+    dmin = 1e9
+    for (n0, n1), (e0, e1) in BOXES:
+        cn, ce = min(max(n, n0), n1), min(max(e, e0), e1)
+        d = math.hypot(n - cn, e - ce)
+        dmin = min(dmin, d)
+        if 1e-6 < d < 1.4:
+            g = 2.0 * (1.4 - d)
+            rn += g * (n - cn) / d
+            re += g * (e - ce) / d
+    return rn, re, dmin
+
+
+def main():
+    d, a = state()
+    log(event="start", sim_time=d["sim_time"], state=a["state"], north=a["north"], east=a["east"], height=a["height"])
+    # recover progress from the position (restart-safe)
+    s = 0.0
+    if a["state"] != "landed":
+        s = min((math.hypot(a["north"] - point_at(x / 4.0)[0], a["east"] - point_at(x / 4.0)[1]), x / 4.0)
+                for x in range(int(TOTAL * 4) + 1))[1]
+    i_n = i_e = 0.0          # wind integrator, m/s, world frame
+    v_cmd_prev = 0.0
+    said_clear = said_landed = False
+    landing = False
+    t_term = None
+    stalls = 0
+    while True:
+        d, a = state()
+        t = d["sim_time"]
+        n, e, h = a["north"], a["east"], a["height"]
+        vn, ve, vu = a["velocity_north"], a["velocity_east"], a["velocity_up"]
+        v_now = math.hypot(vn, ve)
+        if d.get("verdict") is not None or d.get("phase") != "flying":
+            log(event="end", sim_time=t, phase=d.get("phase"), verdict=d.get("verdict"), state=a["state"],
+                north=n, east=e, arrived=a.get("arrived"))
+            return
+        if n >= 12.0 and not said_clear:
+            said_clear = True
+            say("`tower`, `pilot-a`: **A1-CLEAR** — A1 out of the north mouth at sim t=%.1f s, N %.1f, E %.1f, "
+                "height %.1f m, proceeding west/north-west to goal N 20, E -3 at 4 m." % (t, n, e, h))
+        if a.get("arrived") or (landing and a["state"] == "landed"):
+            if not said_landed:
+                said_landed = True
+                log(event="landed", sim_time=t, north=n, east=e, arrived=a.get("arrived"))
+                say("`tower`, `pilot-a`: A1 landed at sim t=%.1f s, N %.2f, E %.2f (goal N 20, E -3), arrived=%s. "
+                    "I keep stepping 0.5 s so the clock runs for A2." % (t, n, e, a.get("arrived")))
+            rc, out, err = run(["ht-role", "step", "--seconds", str(DT)])
+            if rc != 0:
+                stalls += 1
+                log(event="step-answer", rc=rc, out=out[:300], err=err[:300])
+                if stalls > 20:
+                    return
+                time.sleep(2)
+            continue
+        if a["state"] == "landed" and not landing:
+            fly("takeoff")
+            log(sim_time=t, phase="takeoff", north=n, east=e, height=h)
+            continue
+        cmd = a.get("command") or {}
+        if h < 1.0 and not landing and s < 1.0 and cmd.get("action") == "takeoff" and cmd.get("status") == "running":
+            # still leaving the ground: keep the takeoff command, just advance
+            run(["ht-role", "step", "--seconds", str(DT)])
+            log(sim_time=t, phase="climb-out", north=n, east=e, height=h, state=a["state"])
+            continue
+        if landing:
+            run(["ht-role", "step", "--seconds", str(DT)])
+            log(sim_time=t, phase="land", north=n, east=e, height=h, state=a["state"])
+            continue
+
+        s = project(n, e, s)
+        pn, pe = point_at(s)
+        ct_n, ct_e = pn - n, pe - e
+        rn, re, dmin = repulsion(n, e)
+        dist_goal = math.hypot(GOAL[0] - n, GOAL[1] - e)
+        if dist_goal < 2.5 and s > TOTAL - 4.0:
+            # terminal: position hold on the goal centre with integrator, then descend, then land
+            en, ee = GOAL[0] - n, GOAL[1] - e
+            i_n = max(-1.5, min(1.5, i_n + 0.5 * en * DT))
+            i_e = max(-1.5, min(1.5, i_e + 0.5 * ee * DT))
+            cn, ce = 1.1 * en + i_n, 1.1 * ee + i_e
+            m = math.hypot(cn, ce)
+            if m > 2.0:
+                cn, ce = cn * 2.0 / m, ce * 2.0 / m
+            h_t = 1.2 if dist_goal < 1.0 else H
+            up = max(-1.2, min(1.5, 1.2 * (h_t - h)))
+            t_term = t_term if t_term is not None else t
+            if (dist_goal < 0.45 and v_now < 0.7 and h < 1.6) or (t - t_term > 8.0 and dist_goal < 1.2):
+                landing = True
+                fly("land")
+                log(sim_time=t, phase="land-start", north=n, east=e, height=h, v=v_now)
+                continue
+            fly("velocity", north=cn, east=ce, up=up, seconds=1.0)
+            log(sim_time=t, phase="terminal", north=n, east=e, height=h, v=v_now, cmd=[cn, ce, up], dist=dist_goal)
+            continue
+
+        v_des = min(speed_limit(s, v_now), v_cmd_prev + 1.5)
+        v_des = max(v_des, 0.8)
+        v_cmd_prev = v_des
+        look = max(1.5, min(3.0, 0.8 * v_des))
+        tn, te = point_at(s + look)
+        dn, de = tn - n, te - e
+        m = math.hypot(dn, de) or 1.0
+        i_n = max(-1.2, min(1.2, i_n + 0.4 * ct_n * DT))
+        i_e = max(-1.2, min(1.2, i_e + 0.4 * ct_e * DT))
+        cn = v_des * dn / m + i_n + rn
+        ce = v_des * de / m + i_e + re
+        m = math.hypot(cn, ce)
+        if m > V_MAX + 0.5:
+            cn, ce = cn * (V_MAX + 0.5) / m, ce * (V_MAX + 0.5) / m
+        up = max(-1.5, min(1.5, 1.2 * (H - h)))
+        fly("velocity", north=cn, east=ce, up=up, seconds=1.0)
+        log(sim_time=t, phase="follow", s=round(s, 2), north=n, east=e, height=h, v=round(v_now, 2),
+            ct=round(math.hypot(ct_n, ct_e), 2), wall=round(dmin, 2), cmd=[round(cn, 2), round(ce, 2), round(up, 2)],
+            integ=[round(i_n, 2), round(i_e, 2)], contacts=a.get("contacts"))
+
+
+if __name__ == "__main__":
+    main()

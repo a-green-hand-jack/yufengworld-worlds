@@ -1,0 +1,213 @@
+#!/usr/bin/env python3
+"""Closed-loop depth/lidar avoidance for A1 (lockstep clock).
+
+Each cycle: read telemetry, grab one metric depth frame, project wall hits into a
+world-frame occupancy grid, plan A* over the inflated grid to the goal, command a
+world-frame velocity toward a lookahead point, and advance the clock.
+State (grid, cycle count) persists in STATE so the loop can be resumed.
+"""
+import heapq, json, math, os, pickle, subprocess, sys
+import numpy as np
+
+AC = "A1"
+RES = 0.5
+N0, N1, E0, E1 = -10.0, 66.0, -17.0, 17.0
+NN, NE = int((N1 - N0) / RES), int((E1 - E0) / RES)
+CRUISE_H, V_MAX, DT = 4.0, 3.0, 0.5
+MAX_RANGE, HIT_MIN = 18.0, 3
+WORK = os.environ.get("AVOID_WORK", "/tmp/w")
+STATE = os.path.join(WORK, "state.pkl")
+LOG = os.path.join(WORK, "flight.log")
+
+
+def run(*args):
+    out = subprocess.run(["ht-role", *map(str, args)], capture_output=True, text=True, cwd=WORK)
+    try:
+        return json.loads(out.stdout)
+    except Exception:
+        return {"raw": out.stdout + out.stderr}
+
+
+def log(msg):
+    print(msg, flush=True)
+    with open(LOG, "a") as f:
+        f.write(msg + "\n")
+
+
+def telemetry():
+    r = run("aircraft")
+    return r, r["aircraft"][0]
+
+
+def cell(n, e):
+    return int((n - N0) / RES), int((e - E0) / RES)
+
+
+def integrate_depth(hits, a, gyaw):
+    f = os.path.join(WORK, "d.npy")
+    run("camera", AC, "--pitch", 0, "--yaw", gyaw, "--depth", f)
+    d = np.load(f)
+    band = d[50:165]                      # rows above the horizon: walls, never ground
+    valid = band > 0.3
+    band = np.where(valid, band, np.nan)
+    ok = valid.sum(0) > band.shape[0] // 2
+    z = np.nanmedian(band[:, ok], axis=0)
+    u = np.arange(d.shape[1])[ok]
+    keep = z < MAX_RANGE
+    z, u = z[keep], u[keep]
+    x = (u - 320.0) / 320.0 * z
+    hd = math.radians(a["heading_deg"])
+    b = math.radians(a["heading_deg"] + gyaw)
+    cn = a["north"] + 0.25 * math.cos(hd)
+    ce = a["east"] + 0.25 * math.sin(hd)
+    pn = cn + z * math.cos(b) - x * math.sin(b)
+    pe = ce + z * math.sin(b) + x * math.cos(b)
+    i = ((pn - N0) / RES).astype(int)
+    j = ((pe - E0) / RES).astype(int)
+    m = (i >= 0) & (i < NN) & (j >= 0) & (j < NE)
+    frame = np.zeros_like(hits, dtype=bool)
+    frame[i[m], j[m]] = True              # at most one count per cell per frame
+    hits += frame
+    return int(len(z))
+
+
+def clearance(hits):
+    occ = np.argwhere(hits >= HIT_MIN)
+    if len(occ) == 0:
+        return np.full((NN, NE), 99.0)
+    ii, jj = np.mgrid[0:NN, 0:NE]
+    best = np.full((NN, NE), 1e9)
+    for k in range(0, len(occ), 400):
+        o = occ[k:k + 400]
+        dd = (ii[..., None] - o[:, 0]) ** 2 + (jj[..., None] - o[:, 1]) ** 2
+        best = np.minimum(best, dd.min(-1))
+    return np.sqrt(best) * RES
+
+
+def astar(clr, start, goal):
+    pen = np.where(clr < 2.0, 50.0, np.where(clr < 4.5, (4.5 - clr) * 2.0, 0.0))
+    blocked = clr < 0.8
+    blocked[start] = False
+    blocked[goal] = False
+    h = lambda c: math.hypot(c[0] - goal[0], c[1] - goal[1])
+    openq = [(h(start), 0.0, start)]
+    came, g = {}, {start: 0.0}
+    while openq:
+        _, gc, c = heapq.heappop(openq)
+        if c == goal:
+            path = [c]
+            while c in came:
+                c = came[c]
+                path.append(c)
+            return path[::-1]
+        if gc > g.get(c, 1e18):
+            continue
+        for di in (-1, 0, 1):
+            for dj in (-1, 0, 1):
+                if not (di or dj):
+                    continue
+                n = (c[0] + di, c[1] + dj)
+                if not (0 <= n[0] < NN and 0 <= n[1] < NE) or blocked[n]:
+                    continue
+                ng = gc + math.hypot(di, dj) * (1.0 + pen[n])
+                if ng < g.get(n, 1e18):
+                    g[n] = ng
+                    came[n] = c
+                    heapq.heappush(openq, (ng + h(n), ng, n))
+    return None
+
+
+def along(path, a, dist):
+    """World point `dist` metres along the path from the aircraft."""
+    acc, prev = 0.0, (a["north"], a["east"])
+    for c in path[1:]:
+        p = (N0 + (c[0] + 0.5) * RES, E0 + (c[1] + 0.5) * RES)
+        acc += math.hypot(p[0] - prev[0], p[1] - prev[1])
+        prev = p
+        if acc >= dist:
+            break
+    return prev
+
+
+def main(max_cycles):
+    if os.path.exists(STATE):
+        st = pickle.load(open(STATE, "rb"))
+    else:
+        st = {"hits": np.zeros((NN, NE), dtype=np.int32), "k": 0}
+    hits = st["hits"]
+    full, a = telemetry()
+    goal = tuple(a["goal"])
+    if st["k"] == 0:                      # look around before moving
+        for gy in (-80, -40, 0, 40, 80):
+            for _ in range(2):
+                integrate_depth(hits, a, gy)
+    sweep = (0, -35, 0, 35)
+    for _ in range(max_cycles):
+        full, a = telemetry()
+        if full.get("verdict") or full.get("phase") != "flying" or a.get("state") not in ("flying",):
+            log(f"STOP phase={full.get('phase')} state={a.get('state')} verdict={full.get('verdict')}")
+            return 2
+        n, e, hgt = a["north"], a["east"], a["height"]
+        dg = math.hypot(goal[0] - n, goal[1] - e)
+        spd = math.hypot(a["velocity_north"], a["velocity_east"])
+        if dg < 1.0 and spd < 0.8:
+            r = run("fly", AC, "land", "--step-seconds", 8)
+            log("LAND " + json.dumps(r)[:600])
+            return 1
+        clr = clearance(hits)
+        path = astar(clr, cell(n, e), cell(*goal))
+        if path is None:
+            log(f"k={st['k']} no path: hover and rescan")
+            run("fly", AC, "hover", "--step-seconds", DT)
+            for gy in (-80, -40, 0, 40, 80):
+                integrate_depth(hits, a, gy)
+            st["k"] += 1
+            continue
+        tgt = along(path, a, 3.0) if dg > 3.0 else goal
+        look = along(path, a, 8.0)
+        dn, de = tgt[0] - n, tgt[1] - e
+        dist = math.hypot(dn, de) or 1e-6
+        obs = a.get("obstacles") or []
+        dmin = min([o["distance"] for o in obs], default=99.0)
+        c0 = clr[cell(n, e)]
+        v = min(V_MAX, 0.8 * dg + 0.2)
+        if dmin < 3.0 or c0 < 2.0:
+            v = min(v, 1.5)
+        vn, ve = v * dn / dist, v * de / dist
+        for o in obs:                     # reactive push away from anything the lidar has close
+            if o["distance"] < 2.5:
+                w = (2.5 - o["distance"]) * 1.5
+                ob = math.radians(o["bearing_deg"])
+                vn -= w * math.cos(ob)
+                ve -= w * math.sin(ob)
+        up = max(-1.0, min(1.0, 0.8 * (CRUISE_H - hgt)))
+        gy = math.degrees(math.atan2(look[1] - e, look[0] - n)) - a["heading_deg"]
+        gy = (gy + 180) % 360 - 180
+        gy = max(-80.0, min(80.0, gy + sweep[st["k"] % 4]))
+        r = run("fly", AC, "velocity", "--north", round(vn, 2), "--east", round(ve, 2), "--up", round(up, 2),
+                "--seconds", 1.5, "--step-seconds", DT)
+        full2, a2 = telemetry()
+        npts = integrate_depth(hits, a2, round(gy))
+        ev = [x.get("text") for x in r.get("events", [])]
+        log(f"k={st['k']} t={r.get('sim_time')} pos=({n:.1f},{e:.1f},{hgt:.1f}) dg={dg:.1f} cmd=({vn:.1f},{ve:.1f},{up:.1f}) "
+            f"tgt=({tgt[0]:.1f},{tgt[1]:.1f}) lidar_min={dmin:.1f} clr={c0:.1f} gy={gy:.0f} pts={npts} occ={(hits>=HIT_MIN).sum()} ev={ev}")
+        st["k"] += 1
+        pickle.dump(st, open(STATE, "wb"))
+    return 0
+
+
+def show():
+    st = pickle.load(open(STATE, "rb"))
+    occ = st["hits"] >= HIT_MIN
+    _, a = telemetry()
+    ci = cell(a["north"], a["east"])
+    for i in range(NN - 1, -1, -2):
+        row = "".join("A" if (abs(i - ci[0]) < 2 and j == ci[1]) else "#" if occ[i:i + 2, j].any() else "." for j in range(NE))
+        print(f"{N0 + i * RES:5.0f} {row}")
+
+
+if __name__ == "__main__":
+    if sys.argv[1] == "show":
+        show()
+    else:
+        sys.exit(main(int(sys.argv[1])))

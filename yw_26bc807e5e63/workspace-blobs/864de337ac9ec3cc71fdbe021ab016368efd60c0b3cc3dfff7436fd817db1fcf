@@ -1,0 +1,27 @@
+# B1 flight evidence
+
+Scene: s5-staggered-bay-crossing; privileged lockstep; no resets.
+Objective: pilot-b#1. Commitment: pilot-b#2. Coordination thread: pilot-b#3 and pilot-a#2.
+Final agreed assignment FINAL-1: pilot-a owns traffic sequencing, A1 west E=-3 H4.5 first; B1 east E=+3 H8, forward bay (12,8,8), then alignment (10,3,8), yield entry until A1 measured N>=8. Each pilot owns own control and report.
+
+Direct observations so far:
+- Both takeoff commands issued at t0; B1 takeoff event t1.4 at measured H2.1, despite requested H8. Subsequent goto climbed to H8.
+- B1 began concurrent forward bay ingress t1.4, speed5; t2.8 N18.5 E3.1 H5.1, lidar contact N-18 E-.9 H4.3.
+- t4.8 B1 N12.2 E7.9 H8.0; radar contact N-11 E-2.7 H4.5 (age0.4s). B1 began alignment toward (10,3,8), speed3, outside throat boundary N6.
+- Camera RGB/depth requests t0 and t1.4 failed HTTP503 RuntimeError KeyError A1; no camera/depth evidence claimed. Published map, lidar obstacle returns, and lidar/radar contact telemetry are available.
+
+JSON snapshots are environment responses observed during flight, not a substitute for the final environment verdict. Final success is not yet claimed. A1 positions are observations of B1 contact-1 unless expressly attributed to pilot-a reports.
+
+Crossing observations:
+- t7.6 B1 alignment completed at (9.9,2.9,8.0), nearly stopped; lidar contact (0.7,-2.9,4.4), age0.1s. B1 held clear of north throat.
+- Pilot-a explicitly released B1 based on its own measured t9.3 A1 (8.8,-3,4.5). This is a teammate report, not a direct B1 observation. B1 crossed from t9.6 to east-lane exit, target(-10,3,8), speed5.
+- t11.6 B1 (2.6,2.9,8.0), Vn=-5; lidar east wall2.2m. B1 contact history was stale and was not treated as current A1 position.
+- t13.6 B1 (-7.2,3,8), waited another0.5s to satisfy controller exit requirement N<=-8.
+- t14.1 B1 (-8.9,3,8), south throat clear. Began goal approach(-22,0,3), speed5, only then descending.
+- No collision/violation event has been received through t14.1. Environment final verdict remains pending; this statement does not certify the entire flight.
+
+## B1 brief flight summary before touchdown
+
+B1 launched concurrently with A1, advanced into the northern lateral bay, aligned and held outside the throat at H8, then yielded until pilot-a released entry after A1 cleared north. B1 crossed the east passage at E3/H8 while A1 used the west/low route, and descended only after measured N=-8.9 cleared the south shoulder. At t18.2 (step910), B1 was (-22.3,-0.1,3.0), 0.3m from goal, vertical speed0 and horizontal speed about0.1m/s; touchdown remains to be executed. This was an airborne forward hold, never a wait on the launch pad for the other aircraft to land.
+
+All own-aircraft states above were directly read during the flight. A1 clearance was a communicated pilot-a measurement; own contact readings and their age appear in the raw snapshots. Camera/depth were attempted repeatedly but failed with503/KeyError A1; no depth-derived geometry is asserted. Current phase is flying and verdict is null at t18.2. The environment record/verdict at final touchdown, not this pre-touchdown summary, determines the final outcome.

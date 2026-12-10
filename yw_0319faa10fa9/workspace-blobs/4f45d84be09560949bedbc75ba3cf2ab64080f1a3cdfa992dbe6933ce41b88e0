@@ -1,0 +1,24 @@
+import json,subprocess,math,sys
+def st():
+    a=json.loads(subprocess.check_output(['ht-role','aircraft']))
+    return a['aircraft'][0],a
+wps=[(6,4.5,3.5,1.0),(17,4.5,4.2,0.8),(25,4.5,4.2,0.6),(31,-1,4.2,1.5),(33,-4.5,4.2,1.0),(41,-4.5,3.5,1.5),(47,-0.5,3.0,1.5)]
+VMAX=4.0;i=0;n=0
+while i<len(wps):
+    s,a=st()
+    wn,we,wh,tol=wps[i]
+    en,ee,eh=wn-s['north'],we-s['east'],wh-s['height']
+    d=math.hypot(en,ee)
+    if d<tol: i+=1; continue
+    # slow to 2.5 near the gate
+    vm=2.5 if 12<s['north']<27 else VMAX
+    sp=min(vm,0.8*d+0.5)
+    vn,ve=en/d*sp,ee/d*sp
+    # lateral correction: stronger east gain
+    ve+=0.3*ee if d>2 else 0
+    vu=max(-1,min(1.5,0.8*eh))
+    subprocess.check_output(['ht-role','fly','A1','velocity','--north',f'{vn:.2f}','--east',f'{ve:.2f}','--up',f'{vu:.2f}','--seconds','0.6','--step-seconds','0.4'])
+    n+=1
+    if n%3==0: print(a['sim_time'],round(s['north'],1),round(s['east'],1),round(s['height'],1),i,flush=True)
+    if s['state']=='crashed' or a.get('verdict'): print(a.get('verdict'));break
+    if a['sim_time']>40: break

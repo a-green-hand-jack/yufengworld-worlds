@@ -1,0 +1,197 @@
+#!/usr/bin/env python3
+"""Closed-loop visual-servoing traversal of one gate in lockstep mode."""
+import argparse
+import math
+import sys
+import numpy as np
+from pilot_ctrl import (
+    CAM_MOUNT_U,
+    capture_depth,
+    detect_gate,
+    estimate_corridor_pose,
+    fly_velocity,
+    get_aircraft,
+    print_wall_slice,
+)
+
+
+def clip(x, lo, hi):
+    return max(lo, min(hi, x))
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--label", default="G1")
+    ap.add_argument("--init-cam-pitch", type=float, default=0.0)
+    ap.add_argument("--max-steps", type=int, default=45)
+    ap.add_argument("--exit-margin", type=float, default=2.6)
+    ap.add_argument("--dt", type=float, default=0.35)
+    ap.add_argument("--n-max", type=float, default=18.0)
+    ap.add_argument("--cruise-vn", type=float, default=3.0)
+    args = ap.parse_args()
+
+    cam_pitch = args.init_cam_pitch
+    ie_trim = 0.35  # steady crosswind feedforward (+East against -2.3 m/s wind)
+    iu_trim = 0.0
+
+    last_gate_telem = None  # (n_gate_telem, e_gate_telem, h_gate_telem)
+    committed = False
+    commit_e_telem = None
+    commit_h_telem = None
+    commit_n_exit = None
+
+    for step_idx in range(args.max_steps):
+        ac = get_aircraft()
+        if ac["_verdict"] is not None or ac["_phase"] != "flying":
+            print(f"[{args.label}] Flight ended! phase={ac['_phase']} verdict={ac['_verdict']}")
+            return 1
+        if ac["contacts"]:
+            print(f"[{args.label}] WARNING contacts: {ac['contacts']}")
+
+        depth, _ = capture_depth(pitch_deg=cam_pitch, yaw_deg=0.0, path=f"/tmp/depth_{args.label}.npy")
+        pose = estimate_corridor_pose(depth, ac, cam_pitch_deg=cam_pitch)
+        h_ref = pose["h_est"] if pose["h_est"] is not None else ac["height"]
+        e_ref = pose["e_est"] if pose["e_est"] is not None else ac["east"]
+
+        if not committed:
+            gate = detect_gate(depth, ac, cam_pitch_deg=cam_pitch, n_min=1.5, n_max=args.n_max)
+            use_vis = False
+            if gate["found"]:
+                n_rel_raw = gate["n_gate_rel"]
+                e_err_raw = gate["e_center_rel"]
+                u_err_raw = gate["u_center_rel"] + CAM_MOUNT_U
+                # Reject wild single-frame vertical jump (>1.5m from memory)
+                if last_gate_telem is not None:
+                    u_mem = last_gate_telem[2] - ac["height"]
+                    e_mem = last_gate_telem[1] - ac["east"]
+                    if abs(u_err_raw - u_mem) < 1.5 and abs(e_err_raw - e_mem) < 2.0:
+                        use_vis = True
+                else:
+                    use_vis = True
+
+            if use_vis:
+                n_rel, e_err, u_err = n_rel_raw, e_err_raw, u_err_raw
+                last_gate_telem = (ac["north"] + n_rel, ac["east"] + e_err, ac["height"] + u_err)
+                src = "VIS"
+            elif last_gate_telem is not None:
+                n_rel = last_gate_telem[0] - ac["north"]
+                e_err = last_gate_telem[1] - ac["east"]
+                u_err = last_gate_telem[2] - ac["height"]
+                src = "MEM"
+            else:
+                print(f"[{args.label} step {step_idx}] Gate NOT detected (reason={gate.get('reason')}, bars={gate.get('bars')}). Stopping!")
+                if "n_wall" in gate:
+                    print_wall_slice(depth, ac, gate["n_wall"], cam_pitch_deg=cam_pitch)
+                return 2
+
+            desired_pitch = clip(math.degrees(math.atan2(u_err, max(2.5, n_rel))), -20.0, 20.0)
+            cam_pitch = round(0.5 * cam_pitch + 0.5 * desired_pitch, 1)
+
+            align_err = max(abs(e_err), abs(u_err))
+            print(
+                f"[{args.label} t={ac['_sim_time']:5.2f}s {src}] N={ac['north']:5.2f} E={e_ref:5.2f}(t:{ac['east']:5.2f}) "
+                f"H={h_ref:4.2f}(t:{ac['height']:4.2f}) v=({ac['velocity_north']:+4.2f},{ac['velocity_east']:+4.2f},{ac['velocity_up']:+4.2f}) | "
+                f"gate N_rel={n_rel:5.2f} e_err={e_err:+5.2f} u_err={u_err:+5.2f} cp={cam_pitch:+4.1f}",
+                flush=True,
+            )
+
+            if (n_rel <= 3.3 and align_err <= 0.25 and src == "VIS") or (n_rel <= 2.6 and align_err <= 0.30):
+                committed = True
+                commit_e_telem = ac["east"] + e_err
+                commit_h_telem = ac["height"] + u_err
+                commit_n_exit = ac["north"] + n_rel + args.exit_margin
+                print(
+                    f"[{args.label}] >>> COMMITTING PASSAGE ({src})! N_rel={n_rel:.2f}, e_err={e_err:+.2f}, u_err={u_err:+.2f}, "
+                    f"target_telem=(E={commit_e_telem:.2f}, H={commit_h_telem:.2f}), exit_N={commit_n_exit:.2f}",
+                    flush=True,
+                )
+            else:
+                # Anti-windup: only integrate when reasonably close to center
+                if abs(e_err) < 1.2:
+                    ie_trim = clip(ie_trim + 0.35 * e_err * args.dt, -0.8, 1.4)
+                if abs(u_err) < 1.2:
+                    iu_trim = clip(iu_trim + 0.25 * u_err * args.dt, -0.7, 0.7)
+
+                # Critically damped PD + wind trim (prevents overshoot!)
+                ve_cmd = clip(1.05 * e_err - 0.28 * ac["velocity_east"] + ie_trim, -2.6, 2.8)
+                vu_cmd = clip(1.05 * u_err - 0.22 * ac["velocity_up"] + iu_trim, -2.2, 2.5)
+
+                # Forward speed scheduling: give plenty of time to slew laterally/vertically!
+                if n_rel > 7.5:
+                    if align_err < 1.5:
+                        vn_cmd = args.cruise_vn
+                    elif align_err < 3.5:
+                        vn_cmd = 1.9
+                    else:
+                        vn_cmd = 1.2
+                elif n_rel > 4.5:
+                    if align_err < 0.50:
+                        vn_cmd = min(args.cruise_vn, 2.6)
+                    elif align_err < 1.3:
+                        vn_cmd = 1.4
+                    else:
+                        vn_cmd = 0.5
+                elif n_rel > 3.2:
+                    if align_err < 0.25:
+                        vn_cmd = 2.0
+                    elif align_err < 0.55:
+                        vn_cmd = 0.9
+                    else:
+                        vn_cmd = 0.1
+                else:
+                    vn_cmd = -0.3 if n_rel < 2.6 else 0.0
+
+                if vn_cmd > 0.3:
+                    vn_cmd += 0.20
+
+                # Hard safety envelopes
+                if h_ref > 8.6:
+                    vu_cmd = min(vu_cmd, 0.0)
+                if h_ref < 0.8:
+                    vu_cmd = max(vu_cmd, 0.0)
+                if e_ref < -5.5:
+                    ve_cmd = max(ve_cmd, 0.0)
+                if e_ref > 5.5:
+                    ve_cmd = min(ve_cmd, 0.0)
+
+                fly_velocity(vn_cmd, ve_cmd, vu_cmd, seconds=1.5, step_seconds=args.dt)
+                continue
+
+        # COMMITTED PASSAGE MODE
+        rem_n = commit_n_exit - ac["north"]
+        if rem_n <= 0.0:
+            print(f"[{args.label}] >>> EXITED GATE! t={ac['_sim_time']:.2f}s N={ac['north']:.2f} E={e_ref:.2f} H={h_ref:.2f}", flush=True)
+            d_after, _ = capture_depth(pitch_deg=0.0, yaw_deg=0.0, path=f"/tmp/depth_after_{args.label}.npy")
+            g_next = detect_gate(d_after, ac, cam_pitch_deg=0.0, n_min=2.0, n_max=22.0, verbose=True)
+            if "n_wall" in g_next:
+                print_wall_slice(d_after, ac, g_next["n_wall"], cam_pitch_deg=0.0)
+            return 0
+
+        e_err_p = commit_e_telem - ac["east"]
+        u_err_p = commit_h_telem - ac["height"]
+
+        ie_trim = clip(ie_trim + 0.30 * e_err_p * 0.30, -0.8, 1.4)
+        iu_trim = clip(iu_trim + 0.25 * u_err_p * 0.30, -0.7, 0.7)
+        vn_cmd = 2.8 if rem_n > 1.0 else 1.8
+        ve_cmd = clip(1.15 * e_err_p - 0.20 * ac["velocity_east"] + ie_trim, -1.6, 1.6)
+        vu_cmd = clip(1.15 * u_err_p - 0.20 * ac["velocity_up"] + iu_trim, -1.2, 1.2)
+        if h_ref > 8.6:
+            vu_cmd = min(vu_cmd, 0.0)
+        if h_ref < 0.8:
+            vu_cmd = max(vu_cmd, 0.0)
+
+        print(
+            f"[{args.label} t={ac['_sim_time']:5.2f}s PASS] N={ac['north']:5.2f} rem={rem_n:4.2f} "
+            f"E={e_ref:5.2f}(err {e_err_p:+4.2f}) H={h_ref:4.2f}(err {u_err_p:+4.2f}) "
+            f"cmd=({vn_cmd:+4.2f},{ve_cmd:+4.2f},{vu_cmd:+4.2f})",
+            flush=True,
+        )
+        cam_pitch = 0.0
+        fly_velocity(vn_cmd, ve_cmd, vu_cmd, seconds=1.5, step_seconds=0.30)
+
+    print(f"[{args.label}] Reached max_steps without exit.")
+    return 3
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,0 +1,42 @@
+import json, subprocess, math, sys
+from pathlib import Path
+import numpy as np
+LOG=Path('flight-record.jsonl')
+def call(args):
+    r=subprocess.run(['ht-role']+args, capture_output=True,text=True,check=True)
+    return json.loads(r.stdout)
+def log(obj):
+    with LOG.open('a') as f:f.write(json.dumps(obj,ensure_ascii=False)+'\n')
+history=[]
+if LOG.exists():
+    for line in LOG.read_text().splitlines():
+        x=json.loads(line)
+        if x.get('kind')=='observation':history.append(x['data'])
+for i in range(int(sys.argv[1])):
+    s=call(['aircraft']); log({'kind':'observation','data':s})
+    if s['phase']!='flying':
+        print(json.dumps(s));break
+    a=s['aircraft'][0];t=s['sim_time'];goal=np.array(a['goal']);pos=np.array([a['north'],a['east']]);vel=np.array([a['velocity_north'],a['velocity_east']])
+    history.append(s)
+    samples=[x for x in history if t-1.6<=x['sim_time']<=t]
+    samples={x['sim_time']:x for x in samples}
+    if len(samples)>=3:
+        ts=np.array(list(samples))-t
+        ys=np.array([x['aircraft'][0]['goal'] for x in samples.values()])
+        coef=np.polynomial.polynomial.polyfit(ts,ys,2)
+        gv=coef[1];ga=2*coef[2]
+    elif len(samples)>=2:
+        ss=list(samples.values());gv=(goal-np.array(ss[0]['aircraft'][0]['goal']))/(t-ss[0]['sim_time']);ga=np.zeros(2)
+    else:gv=np.array([.96,.063]);ga=np.zeros(2)
+    error=goal-pos;dist=np.linalg.norm(error)
+    desired=gv+0.45*ga+0.85*error
+    vmax=4.25
+    if np.linalg.norm(desired)>vmax:desired*=vmax/np.linalg.norm(desired)
+    htarget=3.0
+    if dist<9:htarget=1.8
+    if dist<2.0:htarget=1.0
+    up=float(np.clip((htarget-a['height'])*1.0,-0.65,0.9))
+    cmd=['fly','A1','velocity','--north',str(desired[0]),'--east',str(desired[1]),'--up',str(up),'--seconds','0.4','--step-seconds','0.4']
+    out=call(cmd);log({'kind':'command','time':t,'args':cmd,'result':out,'goal_velocity':gv.tolist(),'goal_acceleration':ga.tolist(),'error':error.tolist()})
+    print(json.dumps({'t':t,'pos':pos.tolist(),'h':a['height'],'goal':goal.tolist(),'gv':gv.tolist(),'v':vel.tolist(),'error':round(dist,3),'cmd':[round(x,3) for x in [*desired,up]],'result':out}),flush=True)
+    if out.get('phase')!='flying':break

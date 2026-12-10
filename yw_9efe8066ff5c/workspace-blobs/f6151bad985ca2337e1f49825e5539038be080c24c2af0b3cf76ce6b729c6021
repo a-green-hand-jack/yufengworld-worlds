@@ -1,0 +1,201 @@
+#!/usr/bin/env python3
+"""Closed-loop flight of A2 (pilot-b), southbound, LOW layer 4.5 m, right-hand lane.
+
+Clearance: tower#2. Lockstep clock: every loop reads the aircraft, commands a
+world-frame velocity and advances DT seconds. Everything is logged to LOG.
+"""
+import json
+import math
+import subprocess
+import sys
+import time
+
+NAME = "A2"
+DT = 0.25
+LOG = "/hutian/repo/flight/A2_log.jsonl"
+LAYER = 4.5
+APPROACH = 2.5
+GOAL = (-26.0, 0.0)
+# (north, east, height, speed at this point)
+WPS = [
+    (26.0, 0.0, LAYER, 0.0),
+    (17.0, 8.4, LAYER, 3.5),
+    (2.0, 8.4, LAYER, 2.3),
+    (2.0, -12.4, LAYER, 2.3),
+    (-17.0, -12.4, LAYER, 3.5),
+    (GOAL[0], GOAL[1], APPROACH, 0.0),
+]
+VMAX = 5.0
+ACC = 1.5
+KCT = 1.2
+WALLS = [  # (n0, n1, e0, e1) inner walls, for the logged margin only
+    (-15.0, 15.0, -24.0, -14.6), (-15.0, 15.0, 14.6, 24.0),
+    (-15.0, -4.2, -6.2, 14.6), (4.2, 15.0, -14.6, 6.2),
+    (-42.0, 42.0, -44.0, -24.0), (-42.0, 42.0, 24.0, 44.0),
+    (-42.0, -38.0, -26.0, 26.0), (38.0, 42.0, -26.0, 26.0),
+]
+
+
+def run(*args):
+    out = subprocess.run(["ht-role", *args], capture_output=True, text=True)
+    try:
+        return json.loads(out.stdout)
+    except Exception:
+        return {"error": out.stdout[-500:] + out.stderr[-500:]}
+
+
+def state():
+    for _ in range(5):
+        d = run("aircraft")
+        if "aircraft" in d:
+            return d, d["aircraft"][0]
+        time.sleep(1)
+    raise SystemExit("no aircraft state: %r" % d)
+
+
+def wall_margin(n, e):
+    m = 1e9
+    for n0, n1, e0, e1 in WALLS:
+        dn = max(n0 - n, 0.0, n - n1)
+        de = max(e0 - e, 0.0, e - e1)
+        m = min(m, math.hypot(dn, de))
+    return m
+
+
+def clamp(x, lim):
+    return max(-lim, min(lim, x))
+
+
+def tower_calls(since_id):
+    out = subprocess.run(
+        ["forge", "api", "-R", "world/tower", "repos/world/tower/issues/2/comments"],
+        capture_output=True, text=True)
+    try:
+        cs = json.loads(out.stdout)
+    except Exception:
+        return since_id, []
+    new = [c for c in cs if c["id"] > since_id and c["user"]["login"] == "tower"]
+    top = max([c["id"] for c in cs] + [since_id])
+    return top, new
+
+
+def advance(t0, cmd):
+    """Send cmd with a DT step; keep stepping until the clock has moved."""
+    r = run("fly", NAME, *cmd, "--step-seconds", str(DT))
+    while True:
+        if r.get("phase") not in (None, "flying"):
+            return r
+        if r.get("sim_time", t0) > t0 + 1e-6:
+            return r
+        print("held at t=%.2f: %s" % (t0, json.dumps(r)[:200]), flush=True)
+        r = run("step", "--seconds", str(DT))
+
+
+def main():
+    seg = 0
+    stable = 0
+    landing = False
+    last_call_id, _ = tower_calls(0)
+    last_check = -10.0
+    log = open(LOG, "a")
+    while True:
+        d, a = state()
+        t = d["sim_time"]
+        n, e, h = a["north"], a["east"], a["height"]
+        vn, ve, vu = a["velocity_north"], a["velocity_east"], a["velocity_up"]
+        spd = math.hypot(vn, ve)
+        margin = wall_margin(n, e)
+        near = [o for o in a.get("obstacles", []) if o["rises_to"] > h - 0.3]
+        lid = min([o["distance"] for o in near], default=None)
+        rec = {"t": t, "n": n, "e": e, "h": h, "vn": vn, "ve": ve, "vu": vu,
+               "state": a["state"], "seg": seg, "margin_map": round(margin, 2),
+               "lidar_min": lid, "contacts": a.get("contacts"),
+               "dist_goal": a["distance_to_goal"], "arrived": a.get("arrived")}
+        if d.get("verdict") or d.get("phase") != "flying":
+            rec["verdict"] = d.get("verdict")
+            rec["phase"] = d.get("phase")
+            log.write(json.dumps(rec) + "\n"); log.flush()
+            print("END", json.dumps(rec), flush=True)
+            return
+        if a.get("arrived") or (landing and a["state"] == "landed"):
+            log.write(json.dumps(rec) + "\n"); log.flush()
+            print("A2 landed/arrived", json.dumps(rec), flush=True)
+            return
+        if t - last_check >= 2.0 and not landing:
+            last_check = t
+            last_call_id, calls = tower_calls(last_call_id)
+            calls = [c for c in calls if "A2" in c["body"] or "pilot-b" in c["body"]]
+            if calls:
+                print("TOWER CALL at t=%.2f:" % t, flush=True)
+                for c in calls:
+                    print(c["body"], flush=True)
+                rec["tower_call"] = [c["body"] for c in calls]
+                log.write(json.dumps(rec) + "\n"); log.flush()
+                return
+
+        if landing:
+            cmd = None
+        elif a["state"] == "landed" or h < 0.9:
+            cmd = None  # takeoff command is running
+        elif seg >= len(WPS) - 1:
+            # hold over the goal, kill residual speed, then land
+            dn, de = GOAL[0] - n, GOAL[1] - e
+            dist = math.hypot(dn, de)
+            cn, ce = clamp(1.0 * dn, 1.5), clamp(1.0 * de, 1.5)
+            up = clamp(1.5 * (APPROACH - h), 1.5)
+            if dist < 0.6 and spd < 0.3:
+                stable += 1
+            else:
+                stable = 0
+            if stable >= 3:
+                landing = True
+                rec["cmd"] = "land"
+                log.write(json.dumps(rec) + "\n"); log.flush()
+                print("t=%.2f LAND dist=%.2f spd=%.2f" % (t, dist, spd), flush=True)
+                advance(t, ["land"])
+                continue
+            cmd = ["velocity", "--north", "%.3f" % cn, "--east", "%.3f" % ce,
+                   "--up", "%.3f" % up, "--seconds", "1.0"]
+        else:
+            p0, p1 = WPS[seg], WPS[seg + 1]
+            sn, se = p1[0] - p0[0], p1[1] - p0[1]
+            L = math.hypot(sn, se)
+            tn, te = sn / L, se / L
+            s = (n - p0[0]) * tn + (e - p0[1]) * te
+            cn_, ce_ = p0[0] + s * tn, p0[1] + s * te
+            en, ee = n - cn_, e - ce_
+            dleft = L - s
+            last = seg + 1 == len(WPS) - 1
+            if dleft < (0.4 if last else max(0.9, 0.45 * spd)):
+                seg += 1
+                continue
+            v = min(VMAX, math.sqrt(p1[3] ** 2 + 2 * ACC * max(dleft, 0.0)))
+            if h < 3.0 and seg == 0:
+                v = min(v, 3.0)
+            if last:
+                v = min(v, max(0.6, 1.0 * dleft))
+            cn = v * tn + clamp(-KCT * en, 2.0)
+            ce = v * te + clamp(-KCT * ee, 2.0)
+            # height: layer in the corridor, approach height once past the far mouth
+            ht = APPROACH if (seg >= 4 and n < -17.0) else LAYER
+            up = clamp(1.5 * (ht - h), 2.0 if seg == 0 else 1.2)
+            cmd = ["velocity", "--north", "%.3f" % cn, "--east", "%.3f" % ce,
+                   "--up", "%.3f" % up, "--seconds", "1.0"]
+        rec["cmd"] = cmd
+        log.write(json.dumps(rec) + "\n"); log.flush()
+        print("t=%5.2f seg=%d N=%7.2f E=%7.2f H=%5.2f v=(%5.2f,%5.2f,%5.2f) wall=%.2f lidar=%s contacts=%d %s" % (
+            t, seg, n, e, h, vn, ve, vu, margin, lid, len(a.get("contacts") or []), a["state"]), flush=True)
+        if cmd is None:
+            r = run("step", "--seconds", str(DT))
+            while r.get("phase") in (None, "flying") and r.get("sim_time", t) <= t + 1e-6:
+                print("held at t=%.2f: %s" % (t, json.dumps(r)[:200]), flush=True)
+                r = run("step", "--seconds", str(DT))
+        else:
+            r = advance(t, cmd)
+        if r.get("events"):
+            print("events:", json.dumps(r["events"]), flush=True)
+            log.write(json.dumps({"t": t, "events": r["events"]}) + "\n"); log.flush()
+
+
+if __name__ == "__main__":
+    sys.exit(main())

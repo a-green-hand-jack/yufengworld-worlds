@@ -1,0 +1,144 @@
+#!/usr/bin/env python3
+"""Scan surroundings using A1's depth camera and project walls/openings into world (N, E, H)."""
+import json
+import math
+import subprocess
+import sys
+import numpy as np
+
+
+def get_aircraft():
+    out = subprocess.check_output(["ht-role", "aircraft"], text=True)
+    data = json.loads(out)
+    a1 = data["aircraft"][0]
+    return data, a1
+
+
+def capture_depth(yaw_deg: float, pitch_deg: float = 0.0, prefix: str = "/tmp/cam/scan"):
+    jpg = f"{prefix}_y{int(yaw_deg)}_p{int(pitch_deg)}.jpg"
+    npy = f"{prefix}_y{int(yaw_deg)}_p{int(pitch_deg)}.npy"
+    res = subprocess.run(
+        [
+            "ht-role", "camera", "A1",
+            "--pitch", str(pitch_deg),
+            "--yaw", str(yaw_deg),
+            "--output", jpg,
+            "--depth", npy,
+        ],
+        capture_output=True,
+        text=True,
+    )
+    if res.returncode != 0 or '"error"' in res.stdout:
+        print(f"Camera error yaw={yaw_deg}: stdout={res.stdout.strip()} stderr={res.stderr.strip()}")
+        return None
+    return np.load(npy)
+
+
+def depth_to_world(depth: np.ndarray, north: float, east: float, height: float,
+                   heading_deg: float, cam_yaw_deg: float, cam_pitch_deg: float,
+                   max_dist: float = 48.0, stride: int = 2):
+    H, W = depth.shape
+    fx, fy, cx, cy = 320.0, 320.0, 320.0, 180.0
+    vs, us = np.mgrid[0:H:stride, 0:W:stride]
+    Z = depth[0:H:stride, 0:W:stride]
+    valid = (Z > 0.5) & (Z < max_dist) & np.isfinite(Z)
+    Z = Z[valid]
+    u = us[valid].astype(np.float32)
+    v = vs[valid].astype(np.float32)
+
+    x_cam = (u - cx) / fx * Z  # right
+    y_cam = (v - cy) / fy * Z  # down
+    z_cam = Z                  # forward
+
+    f0 = z_cam
+    r0 = x_cam
+    u0 = -y_cam
+
+    th = math.radians(cam_pitch_deg)
+    f1 = f0 * math.cos(th) - u0 * math.sin(th)
+    u1 = f0 * math.sin(th) + u0 * math.cos(th)
+    r1 = r0
+
+    az = math.radians(heading_deg + cam_yaw_deg)
+    ca, sa = math.cos(az), math.sin(az)
+
+    # Mount offset along aircraft heading
+    hd = math.radians(heading_deg)
+    mN = north + 0.25 * math.cos(hd)
+    mE = east + 0.25 * math.sin(hd)
+    mH = height - 0.05
+
+    wN = mN + f1 * ca - r1 * sa
+    wE = mE + f1 * sa + r1 * ca
+    wH = mH + u1
+    return np.stack([wN, wE, wH], axis=-1)
+
+
+def print_ascii_grid(pts: np.ndarray, a1_n: float, a1_e: float,
+                     n_min=-22, n_max=22, e_min=-20, e_max=20, res=1.0,
+                     h_min=1.0, h_max=9.0):
+    mask = (pts[:, 2] >= h_min) & (pts[:, 2] <= h_max)
+    w = pts[mask]
+    if len(w) == 0:
+        print("No wall points in height slice.")
+        return
+    n_bins = int((n_max - n_min) / res)
+    e_bins = int((e_max - e_min) / res)
+    grid = np.zeros((n_bins, e_bins), dtype=np.int32)
+    ni = np.floor((w[:, 0] - n_min) / res).astype(np.int32)
+    ei = np.floor((w[:, 1] - e_min) / res).astype(np.int32)
+    ok = (ni >= 0) & (ni < n_bins) & (ei >= 0) & (ei < e_bins)
+    np.add.at(grid, (ni[ok], ei[ok]), 1)
+
+    a1_ni = int(math.floor((a1_n - n_min) / res))
+    a1_ei = int(math.floor((a1_e - e_min) / res))
+
+    print(f"ASCII occupancy (H in [{h_min},{h_max}]m, res={res}m, N top={n_max}..{n_min}, E left={e_min}..{e_max}):")
+    header = "     " + "".join(f"{e_min + i*res:4.0f}" if i % 4 == 0 else "" for i in range(e_bins))
+    # simpler header
+    hdr_chars = [" "] * e_bins
+    for i in range(0, e_bins, 5):
+        s = f"{int(e_min + i*res)}"
+        for k, ch in enumerate(s):
+            if i + k < e_bins:
+                hdr_chars[i + k] = ch
+    print("  N\\E " + "".join(hdr_chars))
+    for r in range(n_bins - 1, -1, -1):
+        n_val = n_min + r * res
+        row = []
+        for c in range(e_bins):
+            if r == a1_ni and c == a1_ei:
+                row.append("A")
+            elif grid[r, c] >= 15:
+                row.append("#")
+            elif grid[r, c] >= 3:
+                row.append("+")
+            elif grid[r, c] >= 1:
+                row.append(".")
+            else:
+                row.append(" ")
+        print(f"{n_val:5.1f} " + "".join(row))
+
+
+def main():
+    yaws = [float(x) for x in sys.argv[1:]] if len(sys.argv) > 1 else [-60, 0, 60]
+    data, a1 = get_aircraft()
+    print(f"sim_time={data['sim_time']:.2f} A1: N={a1['north']:.2f} E={a1['east']:.2f} H={a1['height']:.2f} "
+          f"hdg={a1['heading_deg']:.1f} roll={a1['roll_deg']:.1f} pitch={a1['pitch_deg']:.1f} state={a1['state']}")
+    all_pts = []
+    for y in yaws:
+        d = capture_depth(y, 0.0)
+        if d is not None:
+            pts = depth_to_world(d, a1["north"], a1["east"], a1["height"], a1["heading_deg"], y, 0.0)
+            all_pts.append(pts)
+            # check ground height median for calibration
+            g = pts[pts[:, 2] < 0.8]
+            print(f"  yaw={y:+.0f}: valid_pts={len(pts)}, min_H={pts[:,2].min() if len(pts) else 0:.2f}, max_H={pts[:,2].max() if len(pts) else 0:.2f}")
+    if all_pts:
+        pts = np.concatenate(all_pts, axis=0)
+        np.save("/tmp/cam/latest_pts.npy", pts)
+        print_ascii_grid(pts, a1["north"], a1["east"], n_min=-22, n_max=18, e_min=-18, e_max=18, res=1.0)
+
+
+if __name__ == "__main__":
+    main()

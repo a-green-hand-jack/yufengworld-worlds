@@ -1,0 +1,6 @@
+# A1 flight notes (s7-px4-narrow-pillar-corridor)
+Verdict (environment): `arrived`, sim_time 30.5 s, 0.5 m from goal, no contacts.
+
+Sensing/obstacle strategy: privileged run, so `ht-role flight` gave exact obstacle boxes (corridor E ±9.2, pillars E ±3 at N 10.6–13.4 and 34.6–37.4, throat walls N 22.8–25.2 leaving E ±3). Waypoints were planned from those boxes, not from lidar/radar/depth. Observed: no contacts, so no avoidance was needed.
+
+Crosswind control: wind ~2.55 m/s toward west. Path at 5 m height (limit 11), 5 m/s (limit 7): east of pillar 1 (E=6.5), centred in throat (E=0), east of pillar 2 (E=6.5), then goto goal. I checked position every 2 s of sim time; PX4 position loop held E within about ±2 m of the line. I settled 2 s at the goal at 2 m/s, then used `land`.

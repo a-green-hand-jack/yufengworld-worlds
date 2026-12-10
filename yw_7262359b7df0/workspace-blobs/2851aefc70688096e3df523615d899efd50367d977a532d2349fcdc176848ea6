@@ -1,0 +1,50 @@
+#!/usr/bin/env python3
+"""Tower radar watch: submit lockstep steps, log tracks, stop on anything that needs a call."""
+import json, subprocess, sys, time, math
+
+STEP = float(sys.argv[1]) if len(sys.argv) > 1 else 1.0
+BUDGET = float(sys.argv[2]) if len(sys.argv) > 2 else 480.0
+LOG = "/hutian/repo/radar_log.jsonl"
+
+def run(cmd):
+    p = subprocess.run(cmd, capture_output=True, text=True)
+    try:
+        return json.loads(p.stdout)
+    except Exception:
+        return {"raw": p.stdout[-500:], "err": p.stderr[-500:]}
+
+def comments():
+    r = run(["forge", "api", "repos/world/tower/issues/2/comments"])
+    return len(r) if isinstance(r, list) else -1
+
+t0 = time.time()
+n0 = comments()
+last_sim = None
+while time.time() - t0 < BUDGET:
+    s = run(["ht-role", "step", "--seconds", str(STEP)])
+    tr = run(["ht-role", "tracks"])
+    with open(LOG, "a") as f:
+        f.write(json.dumps({"wall": time.time(), "step": s, "tracks": tr}) + "\n")
+    sim = tr.get("sim_time")
+    tk = tr.get("stations", {}).get("tower", [])
+    if sim != last_sim:
+        print("t=%s %s" % (sim, json.dumps(tk)), flush=True)
+        last_sim = sim
+    reason = None
+    if tr.get("verdict") or tr.get("phase") != "flying":
+        reason = "verdict/phase"
+    elif s.get("events"):
+        reason = "event: " + json.dumps(s["events"])[:800]
+    elif "raw" in s or "raw" in tr:
+        reason = "bad output: " + json.dumps([s, tr])[:800]
+    if tk and "--first" in sys.argv:
+        reason = "first track"
+    n = comments()
+    if n != n0:
+        reason = (reason or "") + " new comment on frequency"
+    if reason:
+        print("STOP:", reason, flush=True)
+        print(json.dumps(tr)[:1500])
+        break
+else:
+    print("budget elapsed; last step:", json.dumps(s)[:400])

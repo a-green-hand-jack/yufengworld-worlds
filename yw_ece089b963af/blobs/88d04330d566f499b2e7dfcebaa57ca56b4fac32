@@ -1,0 +1,64 @@
+import numpy as np, io
+from cli import *
+FX,CX,CY=320.,320.,180.
+def _rgb():
+    from PIL import Image
+    d,h=raw('/member/camera/A1.jpg'); return np.asarray(Image.open(io.BytesIO(d)).convert('RGB')).astype(int)
+def cloud(D, s, mask=None):
+    H,W=D.shape; v,u=np.mgrid[0:H,0:W]
+    ok=(D>0)
+    if mask is not None: ok&=mask
+    Z=D[ok]; x=(u[ok]-CX)/FX*Z; y=(v[ok]-CY)/FX*Z
+    # camera: fwd=Z, right=x, up=-y
+    p=np.radians(s['camera_pitch_deg']); yw=np.radians(s['heading_deg']+s['camera_yaw_deg'])
+    # pitch rotate (fwd,up): fwd' = fwd cos p - up sin p ; up' = fwd sin p + up cos p
+    up=-y
+    fw=Z*np.cos(p)-up*np.sin(p); upw=Z*np.sin(p)+up*np.cos(p)
+    N=s['north']+fw*np.cos(yw)-x*np.sin(yw)+0.25*np.cos(np.radians(s['heading_deg']))
+    E=s['east']+fw*np.sin(yw)+x*np.cos(yw)+0.25*np.sin(np.radians(s['heading_deg']))
+    Hh=s['height']+upw-0.05
+    return np.stack([N,E,Hh],1)
+def orange(I):
+    R,G,B=I[...,0],I[...,1],I[...,2]
+    return (R>180)&(G>80)&(G<190)&(B<90)&(R-G>50)
+from collections import deque
+def find_gate(P, n_lo, n_hi, res=0.2):
+    """Find the enclosed opening in the obstacle slab n_lo<N<n_hi. Returns dict or None."""
+    Q=P[(P[:,0]>n_lo)&(P[:,0]<n_hi)&(P[:,1]>-6.6)&(P[:,1]<6.6)&(P[:,2]>0.25)]
+    if len(Q)<50: return None
+    Eb=np.arange(-6.6,6.6+1e-6,res); Hb=np.arange(0,10.0+1e-6,res)
+    G,_,_=np.histogram2d(Q[:,1],Q[:,2],[Eb,Hb]); occ=G>0
+    # dilate once to close small gaps
+    d=occ.copy(); d[1:]|=occ[:-1]; d[:-1]|=occ[1:]; d[:,1:]|=occ[:,:-1]; d[:,:-1]|=occ[:,1:]
+    ne,nh=d.shape; seen=np.zeros_like(d); q=deque()
+    for i in range(ne):
+        for j in range(nh):
+            if (i in (0,ne-1) or j in (0,nh-1)) and not d[i,j]: seen[i,j]=True; q.append((i,j))
+    while q:
+        i,j=q.popleft()
+        for a,b in ((i+1,j),(i-1,j),(i,j+1),(i,j-1)):
+            if 0<=a<ne and 0<=b<nh and not d[a,b] and not seen[a,b]: seen[a,b]=True; q.append((a,b))
+    hole=(~d)&(~seen)
+    if hole.sum()<6: return None
+    # label holes, take the largest
+    lab=np.zeros(hole.shape,int); best=None; k=0
+    for i in range(ne):
+        for j in range(nh):
+            if hole[i,j] and not lab[i,j]:
+                k+=1; cells=[]; q=deque([(i,j)]); lab[i,j]=k
+                while q:
+                    a,b=q.popleft(); cells.append((a,b))
+                    for c,e in ((a+1,b),(a-1,b),(a,b+1),(a,b-1)):
+                        if 0<=c<ne and 0<=e<nh and hole[c,e] and not lab[c,e]: lab[c,e]=k; q.append((c,e))
+                if best is None or len(cells)>len(best): best=cells
+    c=np.array(best); ec=Eb[0]+(c[:,0]+0.5)*res; hc=Hb[0]+(c[:,1]+0.5)*res
+    E0=(ec.min()+ec.max())/2; H0=(hc.min()+hc.max())/2
+    w=ec.max()-ec.min()+res; h=hc.max()-hc.min()+res
+    # frame points around the hole
+    F=Q[(np.abs(Q[:,1]-E0)<w/2+0.8)&(np.abs(Q[:,2]-H0)<h/2+0.8)]
+    N0=np.median(F[:,0])
+    A=np.c_[F[:,1]-E0, np.ones(len(F))]; slope=np.linalg.lstsq(A,F[:,0],rcond=None)[0][0]
+    # gate plane N = N0 + slope*(E-E0): normal direction (1, -slope) in (N,E)
+    yaw=np.degrees(np.arctan2(-slope,1.0))
+    return dict(N=float(N0),E=float(E0),H=float(H0),w=float(w),h=float(h),yaw=float(yaw),npts=len(F),
+                cells=len(best))

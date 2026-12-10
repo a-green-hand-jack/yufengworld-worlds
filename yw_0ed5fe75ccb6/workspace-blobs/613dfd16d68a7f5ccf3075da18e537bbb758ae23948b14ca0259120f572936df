@@ -1,0 +1,63 @@
+"""Depth scans -> world points -> 2D occupancy grid."""
+import numpy as np
+import air
+
+FX = 320.0; CX = 320.0; CY = 180.0
+RES = 0.25
+N0, N1, E0, E1 = -6.0, 56.0, -14.0, 14.0
+NN = int((N1 - N0) / RES); NE = int((E1 - E0) / RES)
+
+
+def _rz(a): c, s = np.cos(a), np.sin(a); return np.array([[c, -s, 0], [s, c, 0], [0, 0, 1]])
+def _ry(a): c, s = np.cos(a), np.sin(a); return np.array([[c, 0, s], [0, 1, 0], [-s, 0, c]])
+def _rx(a): c, s = np.cos(a), np.sin(a); return np.array([[1, 0, 0], [0, c, -s], [0, s, c]])
+
+
+def scan_points(a, yaws=(-90, 0, 90), pitch=0.0, max_r=25.0, stride=4):
+    """World points (north, east, height, depth) from depth images at several gimbal yaws.
+
+    The camera is body-fixed: rays go camera -> gimbal -> body (forward, right, down) -> north, east, down.
+    """
+    out = []
+    rb = _rz(np.radians(a['heading_deg'])) @ _ry(np.radians(a['pitch_deg'])) @ _rx(np.radians(a['roll_deg']))
+    for y in yaws:
+        g = air.gimbal(pitch=pitch, yaw=y)
+        d, t = air.depth()
+        d = d[::stride, ::stride]
+        v, u = np.mgrid[0:360:stride, 0:640:stride]
+        ok = (d > 0.3) & (d < max_r)
+        z = d[ok]; x = (u[ok] - CX) / FX * z; yy = (v[ok] - CY) / FX * z
+        rg = _rz(np.radians(g.get('camera_yaw_deg', y))) @ _ry(np.radians(g.get('camera_pitch_deg', pitch)))
+        body = rg @ np.stack([z, x, yy]) + np.array([[0.25], [0.0], [0.05]])
+        w = rb @ body
+        out.append(np.stack([a['north'] + w[0], a['east'] + w[1], a['height'] - w[2], z], 1))
+    return np.concatenate(out)
+
+
+class Grid:
+    def __init__(self):
+        self.hits = np.zeros((NN, NE), np.float32)
+
+    def add(self, pts, hmin, hmax):
+        m = (pts[:, 2] > hmin) & (pts[:, 2] < hmax)
+        p = pts[m]
+        i = ((p[:, 0] - N0) / RES).astype(int); j = ((p[:, 1] - E0) / RES).astype(int)
+        ok = (i >= 0) & (i < NN) & (j >= 0) & (j < NE)
+        np.add.at(self.hits, (i[ok], j[ok]), 1.0)
+
+    def occ(self, thr=3):
+        return self.hits >= thr
+
+    def ascii(self, thr=3, pos=None, path=None, n_lo=-4, n_hi=54, e_lo=-12, e_hi=12):
+        o = self.occ(thr)
+        rows = []
+        for n in np.arange(n_hi, n_lo, -0.5):
+            r = ''
+            for e in np.arange(e_lo, e_hi, 0.5):
+                i = int((n - N0) / RES); j = int((e - E0) / RES)
+                c = '#' if o[i:i + 2, j:j + 2].any() else '.'
+                if path is not None and any(abs(p[0] - n - 0.25) < 0.26 and abs(p[1] - e - 0.25) < 0.26 for p in path): c = 'o' if c == '.' else 'X'
+                if pos is not None and abs(pos[0] - n - 0.25) < 0.26 and abs(pos[1] - e - 0.25) < 0.26: c = 'A'
+                r += c
+            rows.append(f'{n:5.1f} ' + r)
+        return '\n'.join(rows)

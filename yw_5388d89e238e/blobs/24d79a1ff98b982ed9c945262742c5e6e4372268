@@ -1,0 +1,22 @@
+# A1 Enclosed Corridor 4-Gate Slalom Flight Record (`pilot-a`)
+
+## Real-Time Onboard Observations (Pre-Verdict)
+
+All observations below were recorded onboard `A1` in real time during lockstep execution (`scene: quad_banked_slalom_gates`, `wind: [-1.4, 2.8, 0.0] m/s`, `noisy_telemetry: true`) using stereo metric depth (`640x360`, `fov=90°`), floor-plane / corridor-wall 3D RANSAC localization ([`slalom_nav.py`](slalom_nav.py)), and 360° obstacle range bearings ([`flight_log.jsonl`](flight_log.jsonl)).
+
+| Gate / Phase | `sim_time` (s) | Observed 3D Gate Center `[N, E, U]` (m) | Gate Normal Heading (°) | Onboard Clearances `(down, up)` (m) | Contacts |
+|---|---:|---|---:|---|---:|
+| `G1_approach` | 5.6 | `[15.115, -3.479, 2.796]` | `-16.11°` | — | `[]` |
+| `G1_crossing_mid` | 7.2 | — | — | `(None, 0.4)` | `[]` |
+| `G2_approach` | 11.2 | `[29.975, 3.556, 4.793]` | `+19.66°` | — | `[]` |
+| `G2_crossing_mid` | 12.8 | — | — | `(0.4, 0.4)` | `[]` |
+| `G3_approach` | 16.8 | `[45.112, -3.530, 3.195]` | `-20.90°` | — | `[]` |
+| `G3_crossing_mid` | 18.8 | — | — | `(0.4, 0.4)` | `[]` |
+| `G4_approach` | 23.0 | `[60.071, 3.550, 5.601]` | `+19.36°` | — | `[]` |
+| `G4_crossing_mid` | 24.6 | — | — | `(0.4, 0.4)` | `[]` |
+| `G4_cleared_scan_goal` | 26.0 | — | — | — | `[]` |
+| `goal_hover_stabilized` | 31.1 | Goal `[73.0, 0.0, 0.0]` (`pose=[73.11, -0.256, 1.435]`, `agl=1.4 m`, `vel=[0.12, -0.21, 0.08] m/s`) | — | — | `[]` |
+
+- Observed telemetry biases (`telemetry - visual_pose`): `bias_N ∈ [+0.16, +0.35] m`, `bias_E ∈ [-0.46, +0.12] m`, `bias_H ∈ [-0.17, +0.27] m`.
+- Speed maintained at `≤ 4.0 m/s` (limit `8.0 m/s`); altitude maintained at `≤ 5.75 m` (limit `9.5 m`); zero contacts observed across all phases (`0.0 s – 31.13 s`).
+- Final vertical landing (`ht-role fly A1 land`) initiated from stabilized `1.4 m` AGL hover over goal `(73.0, 0.0)` at `sim_time = 31.13 s`.

@@ -1,0 +1,97 @@
+#!/usr/bin/env python3
+"""Quick situational awareness script for B1: telemetry, LiDAR projection, depth projection, contacts."""
+import json
+import math
+import subprocess
+import sys
+import numpy as np
+
+
+def get_aircraft():
+    out = subprocess.check_output(["ht-role", "aircraft"], text=True)
+    return json.loads(out)
+
+
+def capture_depth(path="/hutian/repo/scratch/latest_depth.npy"):
+    subprocess.check_output(["ht-role", "camera", "B1", "--depth", path], text=True)
+    return np.load(path)
+
+
+def main():
+    do_depth = "--no-depth" not in sys.argv
+    data = get_aircraft()
+    sim_time = data["sim_time"]
+    step = data["step"]
+    ac = data["aircraft"][0]
+    N = ac["north"]
+    E = ac["east"]
+    H = ac["height"]
+    agl = ac["agl_m"]
+    vn = ac["velocity_north"]
+    ve = ac["velocity_east"]
+    vu = ac["velocity_up"]
+    spd = math.hypot(vn, ve)
+    spd3 = math.sqrt(vn*vn + ve*ve + vu*vu)
+    hdg = ac["heading_deg"]
+    roll = ac["roll_deg"]
+    pitch = ac["pitch_deg"]
+    cam_pitch = ac["camera_pitch_deg"]
+    cam_yaw = ac["camera_yaw_deg"]
+
+    print(f"=== t={sim_time:.2f}s (step={step}) state={ac['state']} arrived={ac['arrived']} bat={ac['battery_percent']:.1f}% ===")
+    print(f"Pos(noisy): N={N:6.2f} E={E:6.2f} H={H:5.2f} (agl={agl:5.2f}) | hdg={hdg:6.1f} r={roll:5.1f} p={pitch:5.1f}")
+    print(f"Vel: vN={vn:5.2f} vE={ve:5.2f} vU={vu:5.2f} | horiz_spd={spd:.2f} 3D_spd={spd3:.2f} m/s | dist_goal={ac['distance_to_goal']:.2f}m")
+    print(f"Cmd: {ac['command']} | clearance up={ac['clearance_up_m']} down={ac['clearance_down_m']}")
+
+    contacts = ac.get("contacts", [])
+    if contacts:
+        print(f"CONTACTS ({len(contacts)}):")
+        for c in contacts:
+            print("  ", c)
+    else:
+        print("CONTACTS: none")
+
+    # LiDAR obstacles
+    obs = ac.get("obstacles", [])
+    print(f"LIDAR OBSTACLES ({len(obs)}):")
+    for o in obs:
+        b = math.radians(o["bearing_deg"])
+        dist = o["distance"]
+        oN = N + dist * math.cos(b)
+        oE = E + dist * math.sin(b)
+        print(f"  brg={o['bearing_deg']:5.1f} deg dist={dist:5.2f}m rises={o['rises_to']:5.1f}m -> (N={oN:6.2f}, E={oE:6.2f})")
+
+    if do_depth:
+        d = capture_depth()
+        # Project horizontal slice around camera horizon
+        # Total pitch of camera in world approx cam_pitch + pitch (small roll ignored for quick map)
+        tot_pitch = math.radians(cam_pitch + pitch)
+        tot_yaw = math.radians(hdg + cam_yaw)
+        # Horizon row v_hor where up_world = 0:
+        # up_b = Z * sin(p) - Yc * cos(p) = 0 => (v - 180)/320 = tan(p)
+        v_hor = int(round(180.0 + 320.0 * math.tan(tot_pitch)))
+        v_lo = max(10, v_hor - 25)
+        v_hi = min(350, v_hor + 15)
+        med = np.median(d[v_lo:v_hi, :], axis=0)
+        yc_f = ((v_lo + v_hi) * 0.5 - 180.0) / 320.0
+        print(f"\nDEPTH SCAN (v={v_lo}..{v_hi}, cam_p={cam_pitch:.1f}, ac_p={pitch:.1f}, hdg={hdg:.1f}):")
+        pts = []
+        for u in range(0, 640, 20):
+            Z = float(med[u])
+            if Z <= 0.2 or Z >= 49.5:
+                continue
+            Xc = (u - 320.0) / 320.0 * Z
+            Yc = yc_f * Z
+            fwd_b = Z * math.cos(tot_pitch) + Yc * math.sin(tot_pitch) + 0.25
+            right_b = Xc
+            # World N, E from body fwd/right with heading tot_yaw (clockwise from North)
+            # fwd unit = (cos(yaw), sin(yaw)) in (N, E)
+            # right unit = (-sin(yaw), cos(yaw)) in (N, E)
+            pN = N + fwd_b * math.cos(tot_yaw) - right_b * math.sin(tot_yaw)
+            pE = E + fwd_b * math.sin(tot_yaw) + right_b * math.cos(tot_yaw)
+            pts.append((u, Z, pN, pE))
+            print(f"  u={u:3d}: Z={Z:5.2f} -> (N={pN:6.2f}, E={pE:6.2f})")
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,19 @@
+#!/usr/bin/env python3
+"""360-ish panorama depth scan -> combined world map."""
+import sys, json
+import numpy as np
+from perceive import state, depth_capture, depth_to_world, ascii_map
+
+st = state()
+allsets = []
+for pitch in (-25.0, -5.0, 10.0):
+    for yaw in (-80.0, -40.0, 0.0, 40.0, 80.0):
+        d = depth_capture("/tmp/opencode/scan/p.jpg", pitch, yaw)
+        pts = depth_to_world(d, pitch, yaw, st)
+        allsets.append(pts)
+        print("scan pitch", pitch, "yaw", yaw, "n", len(pts))
+pts = np.concatenate(allsets)
+np.save("/tmp/opencode/scan/pan_pts.npy", pts)
+mask = (pts[:, 2] > 0.5) & (pts[:, 2] < 8.0)
+print(ascii_map(pts[mask], (st["north"], st["east"]), half_n=28, half_e=28,
+                mark=(st["north"], st["east"])))

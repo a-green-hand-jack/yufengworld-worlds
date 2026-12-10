@@ -1,0 +1,14 @@
+#!/bin/bash
+# snap.sh TAG [pitch]: capture depth+rgb, project with current pose
+tag=$1; pitch=${2:-0}
+ht-role camera A1 --pitch $pitch --yaw 0 --output /tmp/c$tag.jpg --depth /tmp/d$tag.npy >/dev/null
+ht-role aircraft > /tmp/a$tag.json
+python3 - "$tag" "$pitch" <<'PY'
+import json, sys, subprocess
+tag, pitch = sys.argv[1], sys.argv[2]
+a = json.load(open(f'/tmp/a{tag}.json'))
+ac = a['aircraft'][0]
+print('t', a['sim_time'], 'N', ac['north'], 'E', ac['east'], 'H', ac['height'], 'hdg', ac['heading_deg'], 'v', ac['velocity_north'], ac['velocity_east'], ac['velocity_up'], 'state', ac['state'], 'cmd', ac['command'], 'verdict', a['verdict'])
+print('obst', [(o['bearing_deg'], o['distance'], o['rises_to']) for o in ac['obstacles']])
+subprocess.run(['python3', '/hutian/repo/tools/depthmap.py', f'/tmp/d{tag}.npy', str(ac['north']), str(ac['east']), str(ac['height']), str(ac['heading_deg']), pitch])
+PY

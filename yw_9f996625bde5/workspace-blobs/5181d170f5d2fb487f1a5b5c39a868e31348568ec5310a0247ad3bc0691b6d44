@@ -1,0 +1,6 @@
+#!/bin/sh
+ht-role aircraft | python3 -c "
+import json,sys; a=json.load(sys.stdin); x=a['aircraft'][0]
+print('t=%s st=%s N=%.2f E=%.2f h=%.2f agl=%s hdg=%.0f v=(%.2f,%.2f,%.2f) up=%s dn=%s arrived=%s verdict=%s' % (a['sim_time'],x['state'],x['north'],x['east'],x['height'],x['agl_m'],x['heading_deg'],x['velocity_north'],x['velocity_east'],x['velocity_up'],x['clearance_up_m'],x['clearance_down_m'],x['arrived'],a['verdict']))
+print('cmd',x['command']); print('contacts',x['contacts'])
+print('obs',[(o['bearing_deg'],o['distance']) for o in x['obstacles']])"

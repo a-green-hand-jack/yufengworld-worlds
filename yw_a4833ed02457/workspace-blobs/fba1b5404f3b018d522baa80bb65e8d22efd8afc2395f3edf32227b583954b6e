@@ -1,0 +1,45 @@
+import json, subprocess, sys, math
+from pathlib import Path
+import numpy as np
+LOG=Path('/hutian/repo/flight_logs/control.jsonl')
+
+def call(*args):
+    p=subprocess.run(['ht-role',*map(str,args)],text=True,capture_output=True)
+    if p.returncode: raise RuntimeError(p.stdout+p.stderr)
+    return json.loads(p.stdout)
+
+def log(obj):
+    with LOG.open('a') as f: f.write(json.dumps(obj)+'\n')
+
+history=[]
+if LOG.exists():
+    for line in LOG.read_text().splitlines():
+        row=json.loads(line)
+        if 'observation' in row:
+            o=row['observation']; history.append((o['sim_time'],o['aircraft'][0]['goal']))
+stop=float(sys.argv[1])
+while True:
+    o=call('aircraft'); a=o['aircraft'][0]; t=o['sim_time']; log({'observation':o})
+    if o['phase']!='flying' or t>=stop-1e-6:
+        print(json.dumps(o),flush=True);break
+    if not history or t>history[-1][0]+1e-6: history.append((t,a['goal']))
+    recent=[r for r in history if t-r[0]<=1.01]
+    vg=np.zeros(2); ag=np.zeros(2)
+    if len(recent)>=2:
+        ts=np.array([r[0]-t for r in recent]); ps=np.array([r[1] for r in recent])
+        coeff=np.polynomial.polynomial.polyfit(ts,ps,min(2,len(recent)-1))
+        vg=coeff[1]
+        if len(coeff)>2: ag=2*coeff[2]
+    pos=np.array([a['north'],a['east']]); goal=np.array(a['goal']); err=goal-pos
+    distance=float(np.linalg.norm(err))
+    vel=np.array([a['velocity_north'],a['velocity_east']])
+    if distance<6:
+        print(json.dumps({'pause':'approach','time':t,'distance':distance,'target_velocity':vg.tolist(),'target_acceleration':ag.tolist(),'observation':o}),flush=True);break
+    vz=float(np.clip(1.4*(3-a['height']),-0.8,1.5))
+    cmd=vg+0.4*ag+0.65*err
+    max_h=math.sqrt(4.4**2-vz**2)
+    if np.linalg.norm(cmd)>max_h: cmd*=max_h/np.linalg.norm(cmd)
+    res=call('fly','A1','velocity','--north',cmd[0],'--east',cmd[1],'--up',vz,'--seconds',0.6,'--step-seconds',0.2)
+    log({'time':t,'command':[*cmd.tolist(),vz],'goal_velocity_estimate':vg.tolist(),'goal_acceleration_estimate':ag.tolist(),'result':res})
+    if int(round(t*5))%5==0: print(json.dumps({'time':round(t,2),'position':[*pos.tolist(),a['height']],'distance':round(distance,2),'speed':round(float(np.linalg.norm([*vel,a['velocity_up']])),2),'goal':a['goal'],'target_velocity':vg.tolist(),'command':[*cmd.tolist(),vz]}),flush=True)
+    if res.get('phase')!='flying': print(json.dumps(res),flush=True);break

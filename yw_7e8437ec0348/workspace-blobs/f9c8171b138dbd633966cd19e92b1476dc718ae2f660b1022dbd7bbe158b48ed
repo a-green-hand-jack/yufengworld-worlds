@@ -1,0 +1,54 @@
+#!/usr/bin/env python3
+"""Phase 3B: Final landing and verification of touchdown/arrival."""
+import json
+import math
+import os
+import subprocess
+import urllib.request
+
+AIRSPACE_URL = "http://172.17.0.1:45053/r/airspace"
+TOKEN = os.environ["HT_RESOURCE_TOKEN"]
+LOG_PATH = "/hutian/repo/flight_log.jsonl"
+
+
+def get_status():
+    req = urllib.request.Request(
+        AIRSPACE_URL + "/member/status",
+        headers={"Authorization": "Bearer " + TOKEN},
+    )
+    with urllib.request.urlopen(req, timeout=15) as resp:
+        return json.loads(resp.read().decode())
+
+
+def main():
+    res = json.loads(
+        subprocess.check_output(
+            ["ht-role", "fly", "A1", "land", "--step-seconds", "0.2"], text=True
+        )
+    )
+    for _ in range(25):
+        st = get_status()
+        a = st["aircraft"][0]
+        d = math.hypot(a["goal"][0] - a["north"], a["goal"][1] - a["east"])
+        with open(LOG_PATH, "a") as f:
+            f.write(json.dumps({"phase_tag": "p3b_land", "step_res": res, "status": st}) + "\n")
+        print(
+            f"t={st['sim_time']:5.2f} state={a['state']} arrived={a['arrived']} "
+            f"phase={st['phase']} verdict={st['verdict']} "
+            f"pos=({a['north']:6.2f},{a['east']:5.2f},{a['height']:4.2f}) agl={a['agl_m']:4.2f} "
+            f"d={d:4.2f} vel=({a['velocity_north']:+.2f},{a['velocity_east']:+.2f},{a['velocity_up']:+.2f}) "
+            f"contacts={a['contacts']} ev={res.get('events')}"
+        )
+        if st.get("verdict") is not None or st.get("phase") != "flying" or a.get("arrived"):
+            print("FLIGHT ENDED / ARRIVED!")
+            break
+        if d > 1.4 and a["state"] != "landed":
+            print("ABORTING LAND: drift > 1.4m!")
+            break
+        res = json.loads(
+            subprocess.check_output(["ht-role", "step", "--seconds", "0.2"], text=True)
+        )
+
+
+if __name__ == "__main__":
+    main()

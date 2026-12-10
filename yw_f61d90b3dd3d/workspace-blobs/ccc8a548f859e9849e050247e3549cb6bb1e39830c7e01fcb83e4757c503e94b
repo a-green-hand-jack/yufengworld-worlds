@@ -1,0 +1,100 @@
+import urllib.request
+import json
+import os
+import math
+
+TOKEN = os.environ.get('HT_RESOURCE_TOKEN', '')
+BASE_URL = 'http://172.17.0.1:38937/r/airspace'
+HEADERS = {
+    'Authorization': f'Bearer {TOKEN}',
+    'Content-Type': 'application/json'
+}
+
+def get_status():
+    req = urllib.request.Request(f'{BASE_URL}/member/status', headers=HEADERS)
+    with urllib.request.urlopen(req) as resp:
+        return json.loads(resp.read())
+
+def send_command(body):
+    req = urllib.request.Request(f'{BASE_URL}/member/command', data=json.dumps(body).encode(), headers=HEADERS)
+    with urllib.request.urlopen(req) as resp:
+        return json.loads(resp.read())
+
+def step_sim(dt):
+    req = urllib.request.Request(f'{BASE_URL}/member/step', data=json.dumps({'seconds': dt}).encode(), headers=HEADERS)
+    with urllib.request.urlopen(req) as resp:
+        return json.loads(resp.read())
+
+def main():
+    st = get_status()
+    ac = st['aircraft'][0]
+    prev_goal = ac['goal']
+    prev_time = st['sim_time']
+    
+    dt = 0.05
+    int_err_n = 0.0
+    int_err_e = 0.0
+    target_h = 0.70
+    
+    print(f"Starting descent to 0.7m at sim_time={prev_time:.2f}, h={ac['height']:.2f}, dist={ac['distance_to_goal']:.2f}")
+    
+    for step in range(60): # 3.0 seconds
+        st = get_status()
+        ac = st['aircraft'][0]
+        curr_time = st['sim_time']
+        curr_goal = ac['goal']
+        
+        if st.get('verdict') or ac.get('arrived'):
+            print(f"TERMINATED: verdict={st.get('verdict')}, arrived={ac.get('arrived')}")
+            break
+            
+        dt_actual = curr_time - prev_time if curr_time > prev_time else dt
+        vg_n = (curr_goal[0] - prev_goal[0]) / dt_actual if dt_actual > 0 else 0.0
+        vg_e = (curr_goal[1] - prev_goal[1]) / dt_actual if dt_actual > 0 else 0.0
+        prev_goal = curr_goal
+        prev_time = curr_time
+        
+        err_n = curr_goal[0] - ac['north']
+        err_e = curr_goal[1] - ac['east']
+        dist = math.hypot(err_n, err_e)
+        
+        int_err_n = max(-2.0, min(2.0, int_err_n + err_n * dt))
+        int_err_e = max(-2.0, min(2.0, int_err_e + err_e * dt))
+        
+        kp = 2.0
+        ki = 0.2
+        cmd_vn = vg_n + kp * err_n + ki * int_err_n
+        cmd_ve = vg_e + kp * err_e + ki * int_err_e
+        
+        h_speed = math.hypot(cmd_vn, cmd_ve)
+        max_h_speed = 4.0
+        if h_speed > max_h_speed:
+            cmd_vn = cmd_vn / h_speed * max_h_speed
+            cmd_ve = cmd_ve / h_speed * max_h_speed
+            
+        err_h = target_h - ac['height']
+        cmd_vz = max(-0.4, min(0.4, 1.2 * err_h))
+        
+        body = {
+            'aircraft': 'A1',
+            'action': 'velocity',
+            'north': float(cmd_vn),
+            'east': float(cmd_ve),
+            'up': float(cmd_vz),
+            'seconds': 1.0
+        }
+        send_command(body)
+        step_sim(dt)
+        
+        if step % 10 == 0:
+            print(f"step={step:2d} t={curr_time:5.2f} pos=({ac['north']:5.2f}, {ac['east']:5.2f}, {ac['height']:4.2f}) "
+                  f"dist={dist:5.2f} agl={ac.get('agl_m')} "
+                  f"vel=({ac['velocity_north']:4.2f}, {ac['velocity_east']:4.2f}, {ac['velocity_up']:4.2f}) "
+                  f"vg=({vg_n:4.2f}, {vg_e:4.2f})")
+            
+        if abs(err_h) < 0.05 and dist < 0.3:
+            print(f"Target 0.7m reached with dist={dist:.2f}!")
+            break
+
+if __name__ == '__main__':
+    main()

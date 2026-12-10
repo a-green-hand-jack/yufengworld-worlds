@@ -1,0 +1,109 @@
+#!/usr/bin/env python3
+"""A1 lockstep, camera logging and closed-loop waypoint velocity controller.
+Uses public privileged map for collision margins; never infers an unseen wall.
+Inner attitude/velocity stabilization is the aircraft's velocity action.
+"""
+import argparse, json, math, pathlib, subprocess, os, urllib.request
+import numpy as np
+
+ROOT = pathlib.Path(__file__).resolve().parent
+LOG = ROOT/'telemetry.jsonl'
+SCANS = ROOT/'scans'
+SCANS.mkdir(exist_ok=True)
+if 'AIRSPACE_URL' not in os.environ:
+    os.environ['AIRSPACE_URL']=subprocess.check_output(['ht-resource','url','airspace'],text=True).strip()
+DT=.2
+ROUTE=[(6.,8.2),(20.5,8.2),(20.5,-8.2),(35.,-8.2),(35.,8.2),(49.,8.2),(53.5,0.)]
+
+def request(path,body=None,raw=False):
+    req=urllib.request.Request(os.environ['AIRSPACE_URL'].rstrip('/')+path,
+        data=None if body is None else json.dumps(body).encode(),
+        headers={'Authorization':'Bearer '+os.environ.get('HT_RESOURCE_TOKEN',''),'Content-Type':'application/json'})
+    opener=urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    with opener.open(req,timeout=60) as response:
+        data=response.read();headers=dict(response.headers)
+    return (data,headers) if raw else json.loads(data)
+
+def cli(*args):
+    if args[0]=='aircraft':return request('/member/status')
+    if args[0]=='step':return request('/member/step',{'seconds':float(args[2])})
+    if args[0]=='fly':
+        body={'aircraft':args[1],'action':args[2]}
+        for k,v in zip(args[3::2],args[4::2]):body[k[2:].replace('-','_')]=float(v)
+        return request('/member/command',body)
+    if args[0]=='camera':
+        opts=dict(zip(args[2::2],args[3::2]))
+        aimed=request('/member/gimbal',{'aircraft':args[1],'pitch_deg':float(opts['--pitch']),'yaw_deg':float(opts['--yaw'])})
+        rgb,_=request('/member/camera/'+args[1]+'.jpg',raw=True)
+        pathlib.Path(opts['--output']).write_bytes(rgb)
+        raw,headers=request('/member/camera/'+args[1]+'.depth',raw=True)
+        h={k.lower():v for k,v in headers.items()}
+        depth=np.frombuffer(raw,dtype='<f4').reshape(int(h['x-depth-height']),int(h['x-depth-width']))
+        np.save(opts['--depth'],depth)
+        return {'camera_pitch_deg':aimed.get('camera_pitch_deg'),'camera_yaw_deg':aimed.get('camera_yaw_deg'),'width':depth.shape[1],'height':depth.shape[0],'sim_time':h.get('x-sim-time')}
+    raise ValueError(args)
+
+def save(obj):
+    with LOG.open('a') as f:
+        f.write(json.dumps(obj,ensure_ascii=False)+'\n');f.flush()
+
+def state():
+    s=cli('aircraft');save({'type':'state',**s});return s
+
+def scan(label,s):
+    a=s['aircraft'][0]
+    # Aim nominally north, using gimbal yaw and present aircraft attitude.
+    yaw=(0-a['heading_deg']+180)%360-180
+    yaw=max(-90,min(90,yaw))
+    result=cli('camera','A1','--pitch',0,'--yaw',yaw,'--output',SCANS/(label+'.jpg'),'--depth',SCANS/(label+'.npy'))
+    depth=np.load(SCANS/(label+'.npy'))
+    bands={}
+    for name,lo,hi in [('left',0,160),('middle',240,400),('right',480,640)]:
+        d=depth[140:220,lo:hi]; d=d[d>0]
+        bands[name]={'p10':float(np.percentile(d,10)),'median':float(np.median(d)),'p90':float(np.percentile(d,90))} if len(d) else None
+    report={'type':'scan','label':label,'sim_time':s['sim_time'],'pose':a,'camera':result,'depth_bands_m':bands}
+    (SCANS/(label+'.json')).write_text(json.dumps(report,ensure_ascii=False,indent=2))
+    save(report);print(json.dumps({'scan':label,'t':s['sim_time'],'bands':bands}),flush=True)
+
+def clearance(p,obstacles):
+    n,e,h=p
+    return min(math.hypot(max(o['north'][0]-n,0,n-o['north'][1]),max(o['east'][0]-e,0,e-o['east'][1])) for o in obstacles if o['bottom']<=h<=o['top'])
+
+def run(start,end):
+    cfg=json.loads((ROOT/'flight_config.json').read_text()); obstacles=cfg['obstacles']
+    s=state();filt=None;integ=np.zeros(2)
+    for i in range(start,end):
+        target=np.array([*ROUTE[i],3.]);integ[:]=0
+        while True:
+            a=s['aircraft'][0]
+            if s['phase']!='flying': raise RuntimeError(s)
+            if a['contacts']: raise RuntimeError('Contact: '+str(a['contacts']))
+            if s['sim_time']>61.: raise RuntimeError('Reserve for landing reached')
+            p=np.array([a['north'],a['east'],a['height']]);v=np.array([a['velocity_north'],a['velocity_east'],a['velocity_up']])
+            raw=np.r_[p,v]
+            # EMA of position/velocity: no additional noise in current privileged mode.
+            filt=raw.copy() if filt is None else .8*raw+.2*filt
+            err=target-filt[:3];d=float(np.linalg.norm(target[:2]-p[:2]))
+            if d<.45 and np.linalg.norm(v[:2])<.9 and abs(p[2]-3)<.3: break
+            integ=np.clip(integ+err[:2]*DT,-1.2,1.2)
+            desired=1.8*err[:2]-.35*filt[3:5]+.12*integ
+            lim=min(4.5,math.sqrt(max(.15,5*d)))
+            norm=np.linalg.norm(desired)
+            if norm>lim: desired*=lim/norm
+            up=float(np.clip(1.5*err[2]-.25*filt[5],-1,1))
+            gap=clearance(p,obstacles)
+            if gap<1.0 or p[2]>8.0 or np.linalg.norm(v)>6.4:
+                cli('fly','A1','hover');raise RuntimeError(f'Safety stop clearance={gap} pose={p} velocity={v}')
+            cmd={'type':'control','waypoint':i,'sim_time':s['sim_time'],'target':target.tolist(),'filtered':filt.tolist(),'integral':integ.tolist(),'velocity_command':[*desired,up],'clearance_to_wall_m':gap}
+            save(cmd)
+            cli('fly','A1','velocity','--north',desired[0],'--east',desired[1],'--up',up,'--seconds',.5,'--step-seconds',DT)
+            s=state()
+        print(json.dumps({'reached':i,'t':s['sim_time'],'position':[a['north'],a['east'],a['height']],'speed':float(np.linalg.norm(v))}),flush=True)
+        scan(f'waypoint_{i}',s)
+    cli('fly','A1','hover')
+    (ROOT/'checkpoint.json').write_text(json.dumps(s,ensure_ascii=False,indent=2))
+    return s
+
+if __name__=='__main__':
+    parser=argparse.ArgumentParser();parser.add_argument('--start',type=int,default=0);parser.add_argument('--end',type=int,default=7);args=parser.parse_args()
+    run(args.start,args.end)

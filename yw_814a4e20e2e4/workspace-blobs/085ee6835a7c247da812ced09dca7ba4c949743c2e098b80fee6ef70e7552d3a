@@ -1,0 +1,33 @@
+import json,subprocess,math
+from pathlib import Path
+log=open('/hutian/repo/a1_flight.jsonl','a',buffering=1)
+def call(*args):
+ p=subprocess.run(['ht-role',*map(str,args)],capture_output=True,text=True)
+ if p.returncode: raise RuntimeError(p.stderr+p.stdout)
+ return json.loads(p.stdout)
+def sense():
+ s=call('aircraft'); log.write(json.dumps(s)+'\n'); return s,s['aircraft'][0]
+def go(n,e,h,speed):
+ print('COMMAND',n,e,h,speed,flush=True)
+ call('fly','A1','goto','--north',n,'--east',e,'--height',h,'--speed',speed)
+ while True:
+  call('step','--seconds',0.5)
+  s,a=sense()
+  print('STATE',s['sim_time'],a['north'],a['east'],a['height'],a['velocity_north'],a['velocity_east'],flush=True)
+  if s.get('verdict') or s.get('phase')!='flying': raise SystemExit(s)
+  if s['sim_time']>=60: raise RuntimeError('Time reserve exhausted')
+  d=math.dist((a['north'],a['east'],a['height']),(n,e,h))
+  v=math.hypot(a['velocity_north'],a['velocity_east'])
+  if d<0.65 and v<1.2:return s,a
+for point in [(-13,-6,6,4),(0,-6,6,3.5),(0,6,6,3),(13,6,6,4)]:
+ s,a=go(*point)
+print('HUTIAN_WAKE: A1 fully clear north exit '+json.dumps({'time':s['sim_time'],'north':a['north'],'east':a['east'],'height':a['height']}),flush=True)
+Path('/hutian/repo/a1_clear.json').write_text(json.dumps(s))
+go(20,-3,3,4)
+go(20,-3,1,2)
+call('fly','A1','land')
+while True:
+ call('step','--seconds',0.5)
+ s,a=sense()
+ if a.get('arrived') or s.get('verdict') or s.get('phase')!='flying':
+  print('HUTIAN_WAKE: A1 landing state '+json.dumps(s),flush=True);break

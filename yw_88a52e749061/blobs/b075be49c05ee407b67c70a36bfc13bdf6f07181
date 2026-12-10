@@ -1,0 +1,41 @@
+# Flight & Control Strategy Record — `pilot-a` (`A1`)
+
+## 1. Mission & Hard Constraints
+- **Scene**: `s3-randomized-deck-landing` (`mujoco`, `lockstep` clock, `control_dt = 0.02 s`, `noisy_telemetry = true`, baseline wind `[-0.8, -1.6, 0.0] m/s`, plus gusts & ground effect).
+- **Aircraft**: `A1` (quadrotor, `nominal_mass_kg = 1.293`, `hover_thrust = 0.4545`, `thrust_to_weight = 2.2`).
+- **Hard Constraints**:
+  - Time limit: `95.0 s`
+  - Goal landing radius: `2.3 m`
+  - Speed limit: `8.0 m/s`
+  - Height limit: `22.0 m`
+  - Touchdown ground-frame speed limit: `2.8 m/s` (`crash_ends = true`, `resets_left = 0`)
+
+## 2. Online Deck Motion Estimation
+Rather than assuming fixed initial deck coordinates or oscillation parameters, [`DeckEstimator`](deck_tracker.py) estimates deck kinematics online from exact lockstep simulation timestamps (`t = step * 0.02 s`):
+- **Short-horizon velocity**: Local polynomial fit over a `1.2 s` sliding window during initial approach.
+- **Global kinematic fit** (fitted online after collecting approach & tracking samples `t = 0.0 .. 18.62 s`):
+  - **Northward drift**: $n_{\text{deck}}(t) = 26.000 + 0.500\,t$ (linear fit RMSE $\approx 8.5 \times 10^{-15}\text{ m}$).
+  - **Lateral (East) oscillation**: $e_{\text{deck}}(t) = -1.2000 + 4.2000 \cos(0.28560\,t - 0.00001)$ (RMSE $= 0.00031\text{ m}$), corresponding to period $T \approx 22.00\text{ s}$ and peak lateral velocity $|v_{e,\max}| \approx 1.20\text{ m/s}$.
+  - **Predicted lateral turnaround windows** ($v_{e,\text{deck}} = 0$, total deck speed $= 0.50\text{ m/s}$): $t \approx 11.00, 22.00, 33.00, 44.00\text{ s}$.
+
+## 3. Closed-Loop Control Architecture
+Implemented in [`deck_tracker.py`](deck_tracker.py) using direct lockstep HTTP commands (`/member/command`, `/member/step`, `/member/status`):
+1. **State Filtering**: Zero-lag predictive alpha-beta position filter fusing measured velocity to suppress position measurement jitter (`std ~ 0.10 m`) without ramp-tracking lag.
+2. **Feedforward + PI Velocity Tracking**:
+   - Velocity command: $\mathbf{v}_{\text{cmd}} = \hat{\mathbf{v}}_{\text{deck}}(t + \tfrac{1}{2}\Delta t) + K_p (\mathbf{p}_{\text{ref}} - \hat{\mathbf{p}}) + K_i \int (\mathbf{p}_{\text{ref}} - \hat{\mathbf{p}})\,dt$.
+   - Anti-windup integral action compensates steady crosswind (`[-0.8, -1.6] m/s`) and periodic gusts.
+   - Horizontal speed clamped to `<= 5.8 m/s` during approach (well inside the `8.0 m/s` limit); continuous obstacle clearance checks (`obstacles`, `agl_m`, `clearance_down_m`).
+3. **Phased Intercept & Turnaround-Window Touchdown**:
+   - **Takeoff (`t = 0.00 -> 1.38 s`)**: `takeoff` to `~2.0 m` AGL while sampling initial deck motion.
+   - **Stage 1 — Approach & Mid-Altitude Lock (`t = 5.02 -> 18.62 s`, `dt = 0.20 s`)**: Intercepted deck at `4.5 m` cruise altitude, descended to `3.0 m` hover-tracking upon closing inside `3.0 m`. During steady tracking (`t = 13.62 .. 18.62 s`), horizontal tracking error averaged `0.253 m` (`p95 = 0.440 m`, `max = 0.522 m`).
+   - **Stage 2a — Low-Altitude Descent into Turnaround Window (`t = 18.62 -> 21.92 s`, `dt = 0.10 s`)**: Descended smoothly under ground effect from `2.90 m` AGL to `0.90 m` AGL (`clearance_down_m = 1.0 m`) synchronized with the `t = 22.00 s` lateral turnaround peak, introducing a `+0.25 m` North lead to compensate forward deck travel during final `land` braking.
+   - **Pre-Touchdown State (`t = 21.92 s`, directly observed telemetry)**:
+     - `A1` position: `(north=37.21, east=3.05, height=1.20)`, `agl_m = 0.90 m`, `clearance_down_m = 1.0 m`
+     - Deck position: `(36.96, 3.00)`, horizontal offset `d = 0.26 m` (`+0.25 m` N lead, `+0.05 m` E)
+     - `A1` velocity: `(0.73, 0.30, -0.47) m/s`, total 3D ground-frame speed `|v| = 0.92 m/s` (vs `2.8 m/s` crash limit)
+     - Zero contacts, `battery_percent = 100%`, `goal_ground_m = 0.0 m`.
+   - **Stage 2b — Final Landing (`t >= 21.92 s`)**: Issue `land` across the `t = 22.00 s` turnaround extremum (`v_e ≈ 0`, `v_n = 0.50 m/s`) from `0.90 m` AGL for a low-speed, centered touchdown. (Final verdict is recorded by the airspace environment upon touchdown.)
+
+## 4. Repository Artifacts
+- `deck_tracker.py`: Online deck kinematic estimator, predictive closed-loop velocity tracker, turnaround-window descent controller, and landing runner.
+- `flight_telemetry_preland.jsonl`: Step-by-step telemetry log from `t = 5.02 s` through `t = 21.92 s`.

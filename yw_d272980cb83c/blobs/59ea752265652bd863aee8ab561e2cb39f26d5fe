@@ -1,0 +1,31 @@
+"""Final descent: log every advancing step and preserve the world's verdict."""
+import json
+from pathlib import Path
+from controller import api,state
+
+def record(s):
+ Path('landing_state.json').write_text(json.dumps(s,ensure_ascii=False,indent=2))
+ with open('landing.jsonl','a',buffering=1) as f:f.write(json.dumps(s,ensure_ascii=False)+'\n')
+ if s.get('phase')!='flying' or s.get('verdict'):
+  Path('verdict.json').write_text(json.dumps(s,ensure_ascii=False,indent=2))
+  with open('FLIGHT_SUMMARY.md','a') as f:
+   f.write('\n环境终局原始报告（非根据位置推定）：\n```json\n'+json.dumps(s,ensure_ascii=False,indent=2)+'\n```\n')
+  return True
+ return False
+s=state();record(s)
+a=s['aircraft'][0]
+if a['distance_to_goal']>1.0:raise RuntimeError('Outside conservative landing gate')
+api('/member/command',{'aircraft':'A1','action':'land'})
+for _ in range(100):
+ r=api('/member/step',{'seconds':.2})
+ with open('landing_events.jsonl','a',buffering=1) as f:f.write(json.dumps(r,ensure_ascii=False)+'\n')
+ if r.get('phase')!='flying':
+  record(r)
+  try:record(state())
+  except Exception:pass
+  print('ENVIRONMENT_VERDICT '+json.dumps(r,ensure_ascii=False),flush=True)
+  break
+ s=state()
+ if record(s):break
+ print(json.dumps({'t':s['sim_time'],'aircraft':s['aircraft'][0]}),flush=True)
+else:raise RuntimeError('No terminal report within descent horizon')

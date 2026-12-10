@@ -1,0 +1,20 @@
+from control import *
+import numpy as np
+s=read()
+for _ in range(8):
+    a=s['aircraft'][0];t=s['sim_time']
+    hist=[json.loads(l) for l in LOG.read_text().splitlines()]
+    points={x['sim_time']:x['aircraft'][0]['goal'] for x in hist if x['sim_time']>=t-4.1}
+    tt=np.array(sorted(points)); gg=np.array([points[x] for x in tt]); deg=min(2,len(tt)-1)
+    cc=np.polynomial.polynomial.polyfit(tt-t,gg,deg)
+    vg=cc[1] if len(cc)>1 else np.zeros(2)
+    ac=2*cc[2] if len(cc)>2 else np.zeros(2)
+    pos=np.array([a['north'],a['east']]);goal=np.array(a['goal']);err=goal-pos
+    v=vg+.65*err+.35*ac
+    v*=min(1,4.35/max(np.linalg.norm(v),1e-6))
+    up=max(-.6,min(.6,.85*(2.6-a['height'])))
+    print(json.dumps({'t':t,'pos':pos.tolist(),'h':a['height'],'goal':goal.tolist(),'vg':vg.tolist(),'err':err.tolist(),'v_cmd':v.tolist(),'v_obs':[a['velocity_north'],a['velocity_east']]}),flush=True)
+    r=vel(*v,up,.5)
+    if r['phase']!='flying': print(r,flush=True);break
+    s=read()
+print(json.dumps(s),flush=True)

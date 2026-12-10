@@ -1,0 +1,124 @@
+import os
+import sys
+import time
+import json
+import urllib.request
+from yufengworld.role_cli import _ask
+
+def log(msg):
+    print(msg, flush=True)
+
+def post_radio(msg):
+    url = os.environ.get('HT_FORGEJO_URL')
+    token = os.environ.get('FORGEJO_TOKEN')
+    req = urllib.request.Request(
+        f"{url}/api/v1/repos/world/tower/issues/3/comments",
+        data=json.dumps({"body": msg}).encode('utf-8'),
+        headers={
+            "Authorization": f"token {token}",
+            "Content-Type": "application/json"
+        },
+        method="POST"
+    )
+    try:
+        with urllib.request.urlopen(req) as resp:
+            log(f"[RADIO TRANSMIT SUCCESS]:\n{msg}")
+    except Exception as e:
+        log(f"[RADIO TRANSMIT ERROR]: {e}")
+
+def get_radio_comments(since_id=0):
+    url = os.environ.get('HT_FORGEJO_URL')
+    token = os.environ.get('FORGEJO_TOKEN')
+    req = urllib.request.Request(
+        f"{url}/api/v1/repos/world/tower/issues/3/comments",
+        headers={"Authorization": f"token {token}"}
+    )
+    try:
+        with urllib.request.urlopen(req) as resp:
+            comments = json.load(resp)
+            return [c for c in comments if c['id'] > since_id]
+    except Exception as e:
+        log(f"[RADIO READ ERROR]: {e}")
+        return []
+
+log("=== Starting Tower Airspace Dispatch Controller ===")
+cleared_a1 = False
+last_seen_comment_id = 10
+step_count = 0
+
+while True:
+    step_count += 1
+    # 1. Step simulation horizon
+    try:
+        step_res = json.loads(_ask('/member/step', {'seconds': 0.5})[0])
+    except Exception as e:
+        log(f"Step call error: {e}")
+        time.sleep(0.5)
+        continue
+
+    sim_time = step_res.get('sim_time', 0.0)
+    phase = step_res.get('phase')
+    verdict = step_res.get('verdict')
+    events = step_res.get('events', [])
+    waiting_for = step_res.get('waiting_for', [])
+
+    # 2. Check radar tracks
+    try:
+        tracks_data = json.loads(_ask('/member/tracks')[0])
+    except Exception as e:
+        tracks_data = {}
+
+    stations = tracks_data.get('stations', {})
+    tower_tracks = stations.get('tower', [])
+    t_phase = tracks_data.get('phase', phase)
+    t_verdict = tracks_data.get('verdict', verdict)
+
+    if step_count % 5 == 0 or tower_tracks or events or waiting_for:
+        log(f"[t={sim_time:.2f}s] phase={t_phase} verdict={t_verdict} tracks={len(tower_tracks)} waiting={waiting_for}")
+        for idx, tr in enumerate(tower_tracks):
+            log(f"  Track #{idx}: {tr}")
+
+    # Check incoming radio comments
+    new_comments = get_radio_comments(last_seen_comment_id)
+    for c in new_comments:
+        last_seen_comment_id = max(last_seen_comment_id, c['id'])
+        user = c['user']['login']
+        body = c['body']
+        if user != 'tower':
+            log(f"[RADIO HEARD from {user}]: {body}")
+            # If pilot-b explicitly reports clearing bend or passing
+            if user == 'pilot-b' and not cleared_a1:
+                b_low = body.lower()
+                if any(w in b_low for w in ['clear', 'passed', 'cleared', 'exit', 'past']):
+                    log("PILOT-B reported clear via radio!")
+                    msg = ("ALL STATIONS, TOWER on 121.5 MHz.\n"
+                           "PILOT-B (A2) reports clear of canyon bottleneck.\n"
+                           "PILOT-A (A1) is CLEARED to depart West Avoidance Bay and proceed northbound to North pad [25.0, 0.0].")
+                    post_radio(msg)
+                    cleared_a1 = True
+
+    # 3. Check radar tracks for A2 position
+    if not cleared_a1 and tower_tracks:
+        for tr in tower_tracks:
+            pos = tr.get('position', [0, 0, 0])
+            # A2 moves southbound (+25 -> -25).
+            # When A2 has north < -2.0, it has navigated the blind bend and cleared the bay!
+            if pos[0] < -2.0 and abs(pos[1]) < 5.0:
+                log(f"Radar confirms A2 at north={pos[0]:.2f}, east={pos[1]:.2f} - past the bend!")
+                msg = (f"ALL STATIONS, TOWER on 121.5 MHz.\n"
+                       f"RADAR CONTACT: A2 is at north {pos[0]:.1f}m, east {pos[1]:.1f}m, past the blind bend.\n"
+                       f"PILOT-A (A1) is CLEARED to depart West Avoidance Bay and proceed northbound to North pad [25.0, 0.0].")
+                post_radio(msg)
+                cleared_a1 = True
+                break
+
+    # 4. Check termination
+    if t_phase not in ('flying', None) or t_verdict is not None:
+        log(f"Flight concluded! phase={t_phase}, verdict={t_verdict}")
+        break
+
+    if sim_time >= 58.0:
+        log("Reached max simulation time 58.0s!")
+        break
+
+log("Dispatch control loop finished.")

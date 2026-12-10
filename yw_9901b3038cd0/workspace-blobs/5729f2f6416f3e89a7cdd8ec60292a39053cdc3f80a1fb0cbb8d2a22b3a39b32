@@ -1,0 +1,14 @@
+"""Summarize recorded observations, keeping them separate from world verdict."""
+from control import *
+def finalize(verdict):
+ (ROOT/'verdict.json').write_text(json.dumps(verdict,ensure_ascii=False,indent=2))
+ rows=[json.loads(l) for l in (ROOT/'record.jsonl').read_text().splitlines()]
+ states=[r['data'] for r in rows if r['kind']=='status'];a=[r['aircraft'][0] for r in states]
+ maximum=max(np.linalg.norm([v['velocity_north'],v['velocity_east'],v['velocity_up']]) for v in a)
+ heights=[v['height'] for v in a]
+ text='\n\n## 环境最终记录与遥测统计\n\n'
+ text+='环境返回（原文，`verdict.json`）：\n\n```json\n'+json.dumps(verdict,ensure_ascii=False,indent=2)+'\n```\n\n'
+ text+=f'记录遥测时间 {states[0]["sim_time"]}–{states[-1]["sim_time"]} s；带噪三维速度最大 {maximum:.2f} m/s，带噪高度范围 {min(heights):.2f}–{max(heights):.2f} m。这些是飞行时看到的遥测，不是环境真值。近距守卫触发 {sum(r["kind"]=="lidar_guard" for r in rows)} 次，深度守卫触发 {sum(r["kind"]=="depth_guard" for r in rows)} 次。\n'
+ with (ROOT/'REVIEW.md').open('a') as f:f.write(text)
+ print('HUTIAN_WAKE: final flight record saved',flush=True)
+if __name__=='__main__':finalize(status())

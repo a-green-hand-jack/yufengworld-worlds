@@ -1,0 +1,9 @@
+"""Save the environment's terminal report, without inferring success from telemetry."""
+import json
+from pathlib import Path
+from controller import state,api
+s=state()
+Path('verdict.json').write_text(json.dumps(s,ensure_ascii=False,indent=2))
+with open('FLIGHT_SUMMARY.md','a') as f:
+ f.write('\n## 环境记录\n\n最终读取的环境状态（成功与否以 verdict 为准）：\n\n```json\n'+json.dumps(s,ensure_ascii=False,indent=2)+'\n```\n')
+print(json.dumps(s,ensure_ascii=False),flush=True)

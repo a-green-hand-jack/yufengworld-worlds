@@ -1,0 +1,114 @@
+#!/usr/bin/env python3
+"""Lidar obstacle mapper & telemetry logger for A2 (pilot-b)."""
+import json
+import math
+import subprocess
+import sys
+from pathlib import Path
+
+LOG_PATH = Path("/tmp/a2_track.jsonl")
+
+
+def get_aircraft():
+    out = subprocess.check_output(["ht-role", "aircraft"], text=True)
+    return json.loads(out)
+
+
+def log_and_print(data=None):
+    if data is None:
+        data = get_aircraft()
+    ac = data["aircraft"][0]
+    t = data["sim_time"]
+    n, e, h = ac["north"], ac["east"], ac["height"]
+    vn, ve, vu = ac["velocity_north"], ac["velocity_east"], ac["velocity_up"]
+    spd = math.sqrt(vn * vn + ve * ve + vu * vu)
+    hspd = math.sqrt(vn * vn + ve * ve)
+    hdg = ac["heading_deg"]
+
+    hits = []
+    for ob in ac.get("obstacles", []):
+        brg = ob["bearing_deg"]
+        dist = ob["distance"]
+        rises = ob.get("rises_to")
+        rad = math.radians(brg)
+        hn = n + dist * math.cos(rad)
+        he = e + dist * math.sin(rad)
+        hits.append({
+            "brg": brg,
+            "dist": dist,
+            "rises": rises,
+            "N": round(hn, 2),
+            "E": round(he, 2),
+        })
+
+    rec = {
+        "t": t,
+        "N": n, "E": e, "H": h,
+        "vN": vn, "vE": ve, "vU": vu,
+        "spd": round(spd, 2), "hspd": round(hspd, 2),
+        "hdg": hdg,
+        "cmd": ac.get("command"),
+        "contacts": ac.get("contacts", []),
+        "hits": hits,
+    }
+    with LOG_PATH.open("a") as f:
+        f.write(json.dumps(rec) + "\n")
+
+    print(f"t={t:.2f}s | pos=({n:.2f}N, {e:.2f}E, {h:.2f}H) | vel=({vn:+.2f}N, {ve:+.2f}E, {vu:+.2f}U) spd={spd:.2f}m/s | hdg={hdg:.1f} | contacts={ac.get('contacts')}")
+    print(f"  cmd={ac.get('command')} | dist_goal={ac.get('distance_to_goal'):.2f}m | bat={ac.get('battery_percent'):.1f}%")
+    if ac.get("others"):
+        print(f"  OTHERS: {ac.get('others')}")
+    print("  Lidar hits (brg -> dist -> wall N, E, rises_to):")
+    for hit in hits:
+        print(f"    {hit['brg']:5.0f}°: d={hit['dist']:5.1f}m -> ({hit['N']:6.2f}N, {hit['E']:6.2f}E) z={hit['rises']}")
+    return rec
+
+
+def dump_map():
+    if not LOG_PATH.exists():
+        print("No track log yet.")
+        return
+    pts = []
+    for line in LOG_PATH.read_text().splitlines():
+        rec = json.loads(line)
+        if rec["H"] < 1.5:
+            continue
+        for h in rec["hits"]:
+            if h["dist"] < 55.0:
+                pts.append((h["N"], h["E"], h["dist"], rec["t"]))
+    print(f"Total lidar wall hits (H>=1.5): {len(pts)}")
+    # Print ASCII map from N=-30..36, E=-26..26 (2m grid)
+    grid = {}
+    for n, e, d, t in pts:
+        gn = int(round(n / 2.0)) * 2
+        ge = int(round(e / 2.0)) * 2
+        grid[(gn, ge)] = grid.get((gn, ge), 0) + 1
+    # Also mark A2 trajectory
+    traj = set()
+    for line in LOG_PATH.read_text().splitlines():
+        rec = json.loads(line)
+        gn = int(round(rec["N"] / 2.0)) * 2
+        ge = int(round(rec["E"] / 2.0)) * 2
+        traj.add((gn, ge))
+    print("ASCII map (N top->bot, E left->right, step=2m; #=wall, o=A2):")
+    hdr = "    " + "".join(f"{e:3d}" if e % 6 == 0 else "   " for e in range(-24, 26, 2))
+    print(hdr)
+    for n in range(36, -30, -2):
+        row = f"{n:3d} "
+        for e in range(-24, 26, 2):
+            if (n, e) in traj:
+                row += " o "
+            elif grid.get((n, e), 0) >= 2:
+                row += " # "
+            elif grid.get((n, e), 0) == 1:
+                row += " . "
+            else:
+                row += "   "
+        print(row)
+
+
+if __name__ == "__main__":
+    if len(sys.argv) > 1 and sys.argv[1] == "map":
+        dump_map()
+    else:
+        log_and_print()

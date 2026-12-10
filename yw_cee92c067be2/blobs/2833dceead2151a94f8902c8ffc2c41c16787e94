@@ -1,0 +1,491 @@
+#!/usr/bin/env python3
+"""Closed-loop lockstep flight controller for sealed offset chicane gates (A1).
+
+Architecture:
+1. Spatial-quintic reference corridor (east_ref(north), height_ref(north)) with
+   explicit straight-north safety tubes spanning [n_wall_front - 2.0m, n_wall_back + 1.0m]
+   across every partition wall (G1, G2, G3).
+2. 20 Hz (dt = 0.05 s) lockstep feedforward + critically-damped PID velocity
+   control with bounded integral wind compensation (rejecting steady crosswind
+   and headwind [-1.0, +2.2, 0.0] m/s).
+3. Pre-gate alignment gatekeeper & 3D attitude-compensated onboard metric depth
+   camera + 12-sector LiDAR online gate-opening verification before each gate.
+4. Two-stage goal arrival:
+   - `approach`: traverses G1 -> G2 -> G3 and stabilizes at low hover (51.0, 0.0, 0.55)
+     while saving full 20 Hz telemetry & perception verification logs.
+   - `land`: executes monitored gentle touchdown within the 1.8 m goal radius
+     well below the 2.5 m/s crash speed limit.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import math
+import os
+from pathlib import Path
+import subprocess
+import urllib.parse
+import urllib.request
+import numpy as np
+
+
+GATES = [
+    {"name": "G1", "north": 14.0, "wall_front": 13.3, "wall_back": 14.7, "east": -3.2, "height": 2.8, "width": 2.6, "gheight": 2.4},
+    {"name": "G2", "north": 27.0, "wall_front": 26.3, "wall_back": 27.7, "east": +3.2, "height": 5.2, "width": 2.6, "gheight": 2.4},
+    {"name": "G3", "north": 40.0, "wall_front": 39.3, "wall_back": 40.7, "east": -3.2, "height": 3.0, "width": 2.6, "gheight": 2.4},
+]
+GOAL_NORTH = 51.0
+GOAL_EAST = 0.0
+
+
+class AirspaceClient:
+    """Direct HTTP lockstep client to the world's `airspace` gateway."""
+
+    def __init__(self) -> None:
+        self.base_url = subprocess.check_output(["ht-resource", "url", "airspace"]).decode().strip().rstrip("/")
+        self.token = os.environ["HT_RESOURCE_TOKEN"]
+        self.opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+    def request_raw(self, path: str, body: dict | None = None) -> tuple[bytes, dict[str, str]]:
+        req = urllib.request.Request(
+            self.base_url + path,
+            data=None if body is None else json.dumps(body).encode("utf-8"),
+            headers={
+                "Authorization": f"Bearer {self.token}",
+                "Content-Type": "application/json",
+            },
+        )
+        with self.opener.open(req, timeout=30) as resp:
+            headers = {k.lower(): v for k, v in resp.headers.items()}
+            return resp.read(), headers
+
+    def request_json(self, path: str, body: dict | None = None) -> dict:
+        raw, _ = self.request_raw(path, body)
+        return json.loads(raw.decode("utf-8"))
+
+    def status(self) -> dict:
+        return self.request_json("/member/status")
+
+    def brief(self) -> dict:
+        return self.request_json("/member/brief")
+
+    def command(self, payload: dict) -> dict:
+        return self.request_json("/member/command", payload)
+
+    def step(self, seconds: float) -> dict:
+        return self.request_json("/member/step", {"seconds": float(seconds)})
+
+    def aim_gimbal(self, aircraft: str, pitch_deg: float = 0.0, yaw_deg: float = 0.0) -> dict:
+        return self.request_json(
+            "/member/gimbal",
+            {"aircraft": aircraft, "pitch_deg": float(pitch_deg), "yaw_deg": float(yaw_deg)},
+        )
+
+    def depth_map(self, aircraft: str) -> np.ndarray:
+        raw, headers = self.request_raw(f"/member/camera/{aircraft}.depth")
+        w = int(headers.get("x-depth-width", "640"))
+        h = int(headers.get("x-depth-height", "360"))
+        return np.frombuffer(raw, dtype="<f4").reshape((h, w)).copy()
+
+
+def quintic(u: float) -> tuple[float, float]:
+    """Minimum-jerk quintic transition s(u) and derivative ds/du on [0, 1]."""
+    uc = min(max(float(u), 0.0), 1.0)
+    s = (uc ** 3) * (10.0 - 15.0 * uc + 6.0 * (uc ** 2))
+    ds = 30.0 * (uc ** 2) * ((1.0 - uc) ** 2)
+    return s, ds
+
+
+def body_to_neu(
+    fwd: np.ndarray | float,
+    right: np.ndarray | float,
+    up: np.ndarray | float,
+    roll_deg: float,
+    pitch_deg: float,
+    heading_deg: float,
+) -> tuple[np.ndarray | float, np.ndarray | float, np.ndarray | float]:
+    """Rotate body-frame [forward, right, up] vectors to world [north, east, up]."""
+    phi = np.deg2rad(roll_deg)
+    theta = np.deg2rad(pitch_deg)
+    psi = np.deg2rad(heading_deg)
+
+    f1 = fwd
+    r1 = np.cos(phi) * right + np.sin(phi) * up
+    u1 = -np.sin(phi) * right + np.cos(phi) * up
+
+    f2 = np.cos(theta) * f1 - np.sin(theta) * u1
+    r2 = r1
+    u2 = np.sin(theta) * f1 + np.cos(theta) * u1
+
+    n = np.cos(psi) * f2 - np.sin(psi) * r2
+    e = np.sin(psi) * f2 + np.cos(psi) * r2
+    u = u2
+    return n, e, u
+
+
+def verify_gate_with_depth_and_lidar(client: AirspaceClient, aircraft_state: dict, gate: dict) -> dict:
+    """Online 3D metric depth-camera + 12-sector LiDAR verification of gate opening."""
+    client.aim_gimbal("A1", pitch_deg=0.0, yaw_deg=0.0)
+    depth = client.depth_map("A1")
+
+    dn_m, de_m, du_m = body_to_neu(
+        0.25, 0.0, -0.05,
+        aircraft_state["roll_deg"],
+        aircraft_state["pitch_deg"],
+        aircraft_state["heading_deg"],
+    )
+    cam_n = aircraft_state["north"] + float(dn_m)
+    cam_e = aircraft_state["east"] + float(de_m)
+    cam_u = aircraft_state["height"] + float(du_m)
+
+    vv, uu = np.mgrid[0:depth.shape[0], 0:depth.shape[1]]
+    bf = np.ones_like(depth)
+    br = (uu - 320.0) / 320.0
+    bu = (180.0 - vv) / 320.0
+    rn, re, ru = body_to_neu(
+        bf, br, bu,
+        aircraft_state["roll_deg"],
+        aircraft_state["pitch_deg"],
+        aircraft_state["heading_deg"],
+    )
+
+    # Intersect rays with the gate center plane north = gate["north"]
+    t_plane = (gate["north"] - cam_n) / np.maximum(rn, 1e-3)
+    e_plane = cam_e + t_plane * re
+    u_plane = cam_u + t_plane * ru
+
+    # 3D hit north coordinate for metric Z-depth (Z_cam == bf == 1.0 scale)
+    hit_n = cam_n + depth * rn
+
+    half_w = 0.5 * gate["width"]
+    half_h = 0.5 * gate["gheight"]
+    in_gate_box = (
+        (rn > 0.3)
+        & (np.abs(e_plane - gate["east"]) <= half_w - 0.10)
+        & (np.abs(u_plane - gate["height"]) <= half_h - 0.10)
+    )
+    clear_mask = in_gate_box & ((hit_n > gate["wall_back"] + 0.3) | (depth == 0.0))
+
+    total_box_px = int(in_gate_box.sum())
+    clear_box_px = int(clear_mask.sum())
+    clear_ratio = float(clear_box_px / max(total_box_px, 1))
+
+    if clear_box_px > 20:
+        east_centroid = float(np.median(e_plane[clear_mask]))
+        height_centroid = float(np.median(u_plane[clear_mask]))
+    else:
+        east_centroid = float(gate["east"])
+        height_centroid = float(gate["height"])
+
+    fwd_lidar = [
+        obs for obs in aircraft_state.get("obstacles", [])
+        if obs["bearing_deg"] in (0.0, 30.0, 330.0)
+    ]
+
+    return {
+        "gate": gate["name"],
+        "aircraft_pos": [aircraft_state["north"], aircraft_state["east"], aircraft_state["height"]],
+        "gate_box_pixels": total_box_px,
+        "clear_opening_pixels": clear_box_px,
+        "clear_opening_ratio": round(clear_ratio, 4),
+        "depth_opening_centroid_eh": [round(east_centroid, 3), round(height_centroid, 3)],
+        "expected_center_eh": [gate["east"], gate["height"]],
+        "forward_lidar_sectors": fwd_lidar,
+    }
+
+
+def reference_corridor(
+    n: float,
+    start_n: float,
+    start_e: float,
+    start_h: float,
+) -> tuple[float, float, float, float, float]:
+    """Return (east_ref, height_ref, de_dn, dh_dn, vn_nominal) at north coordinate n."""
+    if n < 11.0:
+        span = max(11.0 - start_n, 1.0)
+        s, ds = quintic((n - start_n) / span)
+        de = -3.2 - start_e
+        dh = 2.8 - start_h
+        return start_e + de * s, start_h + dh * s, (de / span) * ds, (dh / span) * ds, 2.8
+    if n < 15.7:
+        return -3.2, 2.8, 0.0, 0.0, 3.1
+    if n < 24.3:
+        span = 8.6
+        s, ds = quintic((n - 15.7) / span)
+        return -3.2 + 6.4 * s, 2.8 + 2.4 * s, (6.4 / span) * ds, (2.4 / span) * ds, 2.2
+    if n < 28.7:
+        return 3.2, 5.2, 0.0, 0.0, 3.1
+    if n < 37.3:
+        span = 8.6
+        s, ds = quintic((n - 28.7) / span)
+        return 3.2 - 6.4 * s, 5.2 - 2.2 * s, (-6.4 / span) * ds, (-2.2 / span) * ds, 2.2
+    if n < 41.7:
+        return -3.2, 3.0, 0.0, 0.0, 3.1
+    if n < 49.8:
+        span = 8.1
+        s, ds = quintic((n - 41.7) / span)
+        return -3.2 + 3.2 * s, 3.0 - 2.0 * s, (3.2 / span) * ds, (-2.0 / span) * ds, 2.6
+    return 0.0, 1.0, 0.0, 0.0, 1.0
+
+
+def run_approach(client: AirspaceClient, log_path: Path, dt: float = 0.05) -> dict:
+    """Fly A1 from start/current state through G1 -> G2 -> G3 to low hover at goal (51.0, 0.0, 0.55)."""
+    st = client.status()
+    a = st["aircraft"][0]
+    telemetry: list[dict] = []
+    gate_verifications: dict[str, dict] = {}
+    gate_crossings: dict[str, dict] = {}
+
+    # If still landed, execute initial takeoff to ~1.8 m height
+    if a["state"] == "landed":
+        client.command({"aircraft": "A1", "action": "takeoff"})
+        while a["height"] < 1.8 and st["sim_time"] < 4.0:
+            client.step(0.1)
+            st = client.status()
+            a = st["aircraft"][0]
+            telemetry.append({
+                "sim_time": st["sim_time"],
+                "stage": "takeoff",
+                "pos": [a["north"], a["east"], a["height"]],
+                "vel": [a["velocity_north"], a["velocity_east"], a["velocity_up"]],
+                "contacts": a["contacts"],
+            })
+
+    start_n = float(a["north"])
+    start_e = float(a["east"])
+    start_h = float(a["height"])
+
+    int_n = 0.0
+    int_e = 0.0
+    int_h = 0.0
+    hover_stable_steps = 0
+    low_hover_stable_steps = 0
+    target_hover_h = 1.0
+    descending_to_low_hover = False
+    max_speed_3d = 0.0
+
+    while st["sim_time"] < 60.0:
+        if st.get("phase") != "flying" or a.get("contacts"):
+            raise RuntimeError(f"Unexpected flight phase or contact at t={st['sim_time']}: phase={st.get('phase')}, contacts={a.get('contacts')}")
+
+        n = float(a["north"])
+        e = float(a["east"])
+        h = float(a["height"])
+        vn = float(a["velocity_north"])
+        ve = float(a["velocity_east"])
+        vu = float(a["velocity_up"])
+        spd_3d = math.sqrt(vn * vn + ve * ve + vu * vu)
+        max_speed_3d = max(max_speed_3d, spd_3d)
+
+        # Online depth-camera + LiDAR verification 1.5 - 2.6 m south of each gate center
+        for g in GATES:
+            gname = g["name"]
+            if gname not in gate_verifications and (g["wall_front"] - 1.9) <= n <= (g["wall_front"] - 0.5):
+                if abs(e - g["east"]) <= 0.35 and abs(h - g["height"]) <= 0.35:
+                    ver = verify_gate_with_depth_and_lidar(client, a, g)
+                    gate_verifications[gname] = ver
+                    print(
+                        f"[{st['sim_time']:5.2f}s] Depth/LiDAR verified {gname}: "
+                        f"clear_ratio={ver['clear_opening_ratio']:.3f}, "
+                        f"centroid_eh={ver['depth_opening_centroid_eh']}"
+                    )
+
+        # Record gate center crossing accuracy
+        for g in GATES:
+            gname = g["name"]
+            if abs(n - g["north"]) <= 0.25:
+                prev = gate_crossings.get(gname)
+                if prev is None or abs(n - g["north"]) < abs(prev["pos"][0] - g["north"]):
+                    gate_crossings[gname] = {
+                        "sim_time": st["sim_time"],
+                        "pos": [n, e, h],
+                        "vel": [vn, ve, vu],
+                        "east_err_m": round(e - g["east"], 3),
+                        "height_err_m": round(h - g["height"], 3),
+                        "clearance_east_m": round(0.5 * g["width"] - abs(e - g["east"]), 3),
+                        "clearance_height_m": round(0.5 * g["gheight"] - abs(h - g["height"]), 3),
+                        "speed_3d_m_s": round(spd_3d, 3),
+                    }
+
+        if n < 49.2 and not descending_to_low_hover:
+            er, hr, dedn, dhdn, vn_nom = reference_corridor(n, start_n, start_e, start_h)
+
+            # Near-goal smooth deceleration starting at north = 47.0
+            if n > 47.0:
+                vn_nom = min(vn_nom, max(0.8, 0.9 * (GOAL_NORTH - n)))
+
+            # Pre-gate alignment gatekeeper: never cross within 1.1 m of any partition front wall
+            # unless lateral & vertical alignment error <= 0.22 m and cross-velocities <= 0.40 m/s
+            vn_cmd = vn_nom
+            stage = "corridor"
+            for g in GATES:
+                if (g["wall_front"] - 2.0) <= n < (g["wall_front"] - 0.1):
+                    if abs(e - g["east"]) > 0.22 or abs(h - g["height"]) > 0.22 or abs(ve) > 0.40 or abs(vu) > 0.40:
+                        hold_n = g["wall_front"] - 1.2
+                        vn_cmd = max(-0.4, min(0.35, 1.1 * (hold_n - n) - 0.25 * vn))
+                        stage = f"align_{g['name']}"
+
+            vn_eff = max(0.0, 0.5 * vn + 0.5 * vn_cmd)
+            ve_ff = dedn * vn_eff
+            vu_ff = dhdn * vn_eff
+
+            err_e = er - e
+            err_h = hr - h
+            int_e = min(max(int_e + err_e * dt, -0.8), 0.8)
+            int_h = min(max(int_h + err_h * dt, -0.8), 0.8)
+
+            ve_cmd = ve_ff + 1.35 * err_e + 0.35 * int_e - 0.25 * (ve - ve_ff)
+            vu_cmd = vu_ff + 1.35 * err_h + 0.35 * int_h - 0.25 * (vu - vu_ff)
+        else:
+            # 3D Goal Hover & Low-Hover Stabilization over (51.0, 0.0)
+            stage = "low_hover" if descending_to_low_hover else "goal_hover"
+            target_h = 0.55 if descending_to_low_hover else target_hover_h
+
+            err_n = GOAL_NORTH - n
+            err_e = GOAL_EAST - e
+            err_h = target_h - h
+
+            int_n = min(max(int_n + err_n * dt, -0.8), 0.8)
+            int_e = min(max(int_e + err_e * dt, -0.8), 0.8)
+            int_h = min(max(int_h + err_h * dt, -0.8), 0.8)
+
+            vn_cmd = min(max(1.15 * err_n + 0.35 * int_n - 0.28 * vn, -1.8), 2.4)
+            ve_cmd = min(max(1.25 * err_e + 0.35 * int_e - 0.28 * ve, -1.8), 1.8)
+            vu_cmd = min(max(1.20 * err_h + 0.30 * int_h - 0.25 * vu, -0.7), 0.9)
+
+            horiz_err = math.hypot(err_n, err_e)
+            if not descending_to_low_hover:
+                if horiz_err <= 0.25 and abs(err_h) <= 0.20 and spd_3d <= 0.35:
+                    hover_stable_steps += 1
+                    if hover_stable_steps >= 6:
+                        descending_to_low_hover = True
+                else:
+                    hover_stable_steps = 0
+            else:
+                if horiz_err <= 0.25 and abs(err_h) <= 0.15 and spd_3d <= 0.30:
+                    low_hover_stable_steps += 1
+                    if low_hover_stable_steps >= 6:
+                        print(
+                            f"[{st['sim_time']:5.2f}s] Stabilized at low hover over goal: "
+                            f"pos=({n:.2f}, {e:.2f}, {h:.2f}), vel=({vn:.2f}, {ve:.2f}, {vu:.2f}), "
+                            f"horiz_err={horiz_err:.3f}m"
+                        )
+                        break
+                else:
+                    low_hover_stable_steps = 0
+
+        # Strictly enforce 3D velocity command norm <= 5.2 m/s (rule speed_limit = 8.0 m/s)
+        cmd_norm = math.sqrt(vn_cmd * vn_cmd + ve_cmd * ve_cmd + vu_cmd * vu_cmd)
+        if cmd_norm > 5.2:
+            scale = 5.2 / cmd_norm
+            vn_cmd *= scale
+            ve_cmd *= scale
+            vu_cmd *= scale
+
+        # Height ceiling guard (rule height_limit = 9.0 m)
+        if h > 7.8 and vu_cmd > 0.0:
+            vu_cmd = -0.5
+
+        client.command({
+            "aircraft": "A1",
+            "action": "velocity",
+            "north": round(vn_cmd, 4),
+            "east": round(ve_cmd, 4),
+            "up": round(vu_cmd, 4),
+            "seconds": 0.5,
+            "step_seconds": dt,
+        })
+        st = client.status()
+        a = st["aircraft"][0]
+
+        telemetry.append({
+            "sim_time": round(float(st["sim_time"]), 3),
+            "stage": stage,
+            "pos": [a["north"], a["east"], a["height"]],
+            "vel": [a["velocity_north"], a["velocity_east"], a["velocity_up"]],
+            "cmd_vel": [round(vn_cmd, 3), round(ve_cmd, 3), round(vu_cmd, 3)],
+            "att_deg": [a["roll_deg"], a["pitch_deg"], a["heading_deg"]],
+            "contacts": a["contacts"],
+        })
+
+    summary = {
+        "sim_time_end_approach": st["sim_time"],
+        "final_hover_pos": [a["north"], a["east"], a["height"]],
+        "final_hover_vel": [a["velocity_north"], a["velocity_east"], a["velocity_up"]],
+        "distance_to_goal_m": a["distance_to_goal"],
+        "max_speed_3d_m_s": round(max_speed_3d, 3),
+        "battery_percent": a["battery_percent"],
+        "contacts_any": any(bool(row["contacts"]) for row in telemetry),
+        "gate_verifications": gate_verifications,
+        "gate_crossings": gate_crossings,
+        "telemetry_samples": len(telemetry),
+        "telemetry": telemetry,
+    }
+    log_path.parent.mkdir(parents=True, exist_ok=True)
+    log_path.write_text(json.dumps(summary, indent=2), encoding="utf-8")
+    return summary
+
+
+def run_land(client: AirspaceClient) -> dict:
+    """Execute monitored precision touchdown from low hover over (51.0, 0.0)."""
+    st = client.status()
+    a = st["aircraft"][0]
+    print(
+        f"Starting precision landing from t={st['sim_time']:.2f}s, "
+        f"pos=({a['north']:.2f}, {a['east']:.2f}, {a['height']:.2f}), "
+        f"dist_to_goal={a['distance_to_goal']:.2f}m"
+    )
+    client.command({"aircraft": "A1", "action": "land"})
+
+    while st["sim_time"] < 67.5:
+        if st.get("verdict") is not None or a.get("arrived") or a.get("state") == "landed":
+            break
+        # Safety check: if wind drifts horizontal position > 0.85 m from goal before touchdown, re-center
+        horiz_err = math.hypot(GOAL_NORTH - float(a["north"]), GOAL_EAST - float(a["east"]))
+        if horiz_err > 0.85 and float(a["height"]) > 0.25:
+            vn_fix = min(max(1.2 * (GOAL_NORTH - float(a["north"])), -1.0), 1.0)
+            ve_fix = min(max(1.2 * (GOAL_EAST - float(a["east"])), -1.0), 1.0)
+            client.command({
+                "aircraft": "A1",
+                "action": "velocity",
+                "north": vn_fix,
+                "east": ve_fix,
+                "up": -0.25,
+                "seconds": 0.3,
+                "step_seconds": 0.1,
+            })
+            client.command({"aircraft": "A1", "action": "land"})
+        else:
+            client.step(0.1)
+        st = client.status()
+        a = st["aircraft"][0]
+        print(
+            f"[{st['sim_time']:5.2f}s] state={a['state']} arrived={a['arrived']} "
+            f"pos=({a['north']:.2f}, {a['east']:.2f}, {a['height']:.2f}) "
+            f"vel=({a['velocity_north']:.2f}, {a['velocity_east']:.2f}, {a['velocity_up']:.2f}) "
+            f"verdict={st.get('verdict')}"
+        )
+        if st.get("verdict") is not None or a.get("arrived") or a.get("state") == "landed":
+            break
+    return st
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="Closed-loop chicane gate flight controller for A1")
+    parser.add_argument("--phase", choices=["approach", "land", "full"], required=True)
+    parser.add_argument("--dt", type=float, default=0.05)
+    parser.add_argument("--log", type=Path, default=Path("/hutian/repo/logs/flight_approach_telemetry.json"))
+    args = parser.parse_args()
+
+    client = AirspaceClient()
+    if args.phase in ("approach", "full"):
+        summary = run_approach(client, args.log, dt=args.dt)
+        print("Approach summary:", json.dumps({k: v for k, v in summary.items() if k != "telemetry"}, indent=2))
+    if args.phase in ("land", "full"):
+        final_st = run_land(client)
+        print("Final flight status:", json.dumps(final_st, indent=2))
+
+
+if __name__ == "__main__":
+    main()

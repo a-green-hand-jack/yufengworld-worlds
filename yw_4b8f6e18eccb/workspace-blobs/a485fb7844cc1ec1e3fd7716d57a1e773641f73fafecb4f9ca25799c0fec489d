@@ -1,0 +1,131 @@
+#!/usr/bin/env python3
+"""Closed-loop chase and landing of A1 on the moving pontoon (lockstep clock).
+
+Runs in segments (--until SIM_T) so the pilot can inspect between them; the
+goal history and the landing flag persist in a state file.
+"""
+import argparse, json, math, os, sys, urllib.request
+
+URL = os.environ['AIRSPACE_URL'].rstrip('/')
+TOKEN = os.environ.get('HT_RESOURCE_TOKEN', '')
+OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+NAME = 'A1'
+
+
+def ask(path, body=None):
+    req = urllib.request.Request(URL + path, data=None if body is None else json.dumps(body).encode(),
+                                 headers={'Authorization': 'Bearer ' + TOKEN, 'Content-Type': 'application/json'})
+    with OPENER.open(req, timeout=60) as ans:
+        return json.loads(ans.read())
+
+
+def status():
+    s = ask('/member/status')
+    a = [r for r in s['aircraft'] if r['aircraft'] == NAME][0]
+    return s, a
+
+
+def command(action, step=None, **kw):
+    body = {'aircraft': NAME, 'action': action, **kw}
+    if step:
+        body['step_seconds'] = step
+    return ask('/member/command', body)
+
+
+def goal_velocity(hist, t):
+    """North: least-squares slope over all history; east: slope over the last second."""
+    if len(hist) < 3:
+        return 0.0, 0.0
+    def slope(rows, k):
+        n = len(rows); mt = sum(r[0] for r in rows) / n; mx = sum(r[k] for r in rows) / n
+        den = sum((r[0] - mt) ** 2 for r in rows)
+        return sum((r[0] - mt) * (r[k] - mx) for r in rows) / den if den > 1e-9 else 0.0
+    recent = [r for r in hist if r[0] >= t - 1.0]
+    return slope(hist, 1), slope(recent if len(recent) >= 3 else hist, 2)
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument('--until', type=float, required=True)
+    ap.add_argument('--dt', type=float, default=0.1)
+    ap.add_argument('--vmax', type=float, default=3.8)
+    ap.add_argument('--cruise', type=float, default=3.0)
+    ap.add_argument('--kp', type=float, default=0.7)
+    ap.add_argument('--lead', type=float, default=0.4)
+    ap.add_argument('--no-land', action='store_true')
+    ap.add_argument('--state', default='/hutian/repo/flight/state.json')
+    ap.add_argument('--log', default='/hutian/repo/flight/log.jsonl')
+    args = ap.parse_args()
+
+    st = {'hist': [], 'landing': False}
+    if os.path.exists(args.state):
+        st = json.load(open(args.state))
+    log = open(args.log, 'a')
+    try:
+        while True:
+            s, a = status()
+            t = s['sim_time']
+            g = a['goal']
+            if not st['hist'] or t > st['hist'][-1][0] + 1e-6:
+                st['hist'].append([t, g[0], g[1]])
+            vgn, vge = goal_velocity(st['hist'], t)
+            pn, pe, h, agl = a['north'], a['east'], a['height'], a['agl_m']
+            vn, ve, vu = a['velocity_north'], a['velocity_east'], a['velocity_up']
+            rn, re_ = g[0] + vgn * args.lead - pn, g[1] + vge * args.lead - pe
+            d = math.hypot(g[0] - pn, g[1] - pe)
+            spd = math.sqrt(vn * vn + ve * ve + vu * vu)
+            row = dict(t=round(t, 3), state=a['state'], p=[pn, pe, h, agl], v=[vn, ve, vu], spd=round(spd, 2),
+                       g=g, vg=[round(vgn, 3), round(vge, 3)], d=round(d, 2), cmd=a.get('command'),
+                       arrived=a.get('arrived'), verdict=s.get('verdict'), phase=s.get('phase'))
+            if s.get('verdict') is not None or a.get('arrived') or s.get('phase') != 'flying':
+                row['end'] = True
+                print(json.dumps(row)); log.write(json.dumps(row) + '\n')
+                break
+            if t >= args.until - 1e-6:
+                print(json.dumps(row)); break
+
+            if st['landing']:
+                row['act'] = 'land-wait'
+                ans = ask('/member/step', {'seconds': args.dt})
+            else:
+                # horizontal: goal velocity feedforward plus proportional closing, capped
+                cn, ce = vgn + args.kp * rn, vge + args.kp * re_
+                n = math.hypot(cn, ce)
+                # height schedule on distance to goal
+                near = d < 0.8 and math.hypot(vn - vgn, ve - vge) < 0.6
+                if d > 6.0:
+                    h_des = args.cruise
+                else:
+                    h_des = 0.8 + (args.cruise - 0.8) * min(1.0, max(0.0, (d - 1.5) / 4.5))
+                for ob in a.get('obstacles') or []:
+                    if ob['rises_to'] > 0.3 and ob['rises_to'] > agl - 1.0 and ob['distance'] < 10.0 and n > 0.5:
+                        brg = math.degrees(math.atan2(ce, cn))
+                        if abs((ob['bearing_deg'] - brg + 180) % 360 - 180) < 50:
+                            h_des = max(h_des, min(12.0, ob['rises_to'] + 1.5))
+                            row['obst'] = ob
+                if near:
+                    up = -0.6 if agl > 0.6 else -0.35
+                else:
+                    up = max(-1.2, min(1.5, 1.2 * (h_des - agl)))
+                if t < 0.3 and a['state'] == 'landed':
+                    cn = ce = 0.0; n = 0.0; up = 2.0
+                hmax = math.sqrt(max(0.1, args.vmax ** 2 - up * up)) if abs(up) > 1.0 else args.vmax
+                if spd > 4.2:
+                    hmax = min(hmax, 3.2)
+                if n > hmax:
+                    cn, ce = cn * hmax / n, ce * hmax / n
+                if near and agl < 0.3 and not args.no_land:
+                    st['landing'] = True
+                    row['act'] = 'land'
+                    ans = command('land', step=args.dt)
+                else:
+                    row['act'] = ['vel', round(cn, 2), round(ce, 2), round(up, 2)]
+                    ans = command('velocity', step=args.dt, north=cn, east=ce, up=up, seconds=1.0)
+            row['ans'] = {k: v for k, v in ans.items() if k not in ('aircraft',)} if isinstance(ans, dict) else ans
+            print(json.dumps(row)); log.write(json.dumps(row) + '\n'); log.flush()
+    finally:
+        json.dump(st, open(args.state, 'w'))
+
+
+if __name__ == '__main__':
+    main()

@@ -1,0 +1,48 @@
+import json, subprocess, math, time, sys
+import numpy as np
+def sh(*a):
+    return subprocess.run(a, capture_output=True, text=True).stdout
+def state():
+    return json.loads(sh('ht-role','aircraft'))['aircraft'][0]
+H=2.5
+tgt=None; last=0
+while True:
+    s=state()
+    if s.get('arrived') or s['state']=='landed' and s['north']>5: break
+    n,e,h,hd=s['north'],s['east'],s['height'],math.radians(s['heading_deg'])
+    if n>44:
+        sh('ht-role','fly','A1','goto','--north','51','--east','0','--height','2','--speed','4')
+        print('final',n,e); 
+        if n>49: sh('ht-role','fly','A1','land'); break
+        time.sleep(0.3); continue
+    sh('ht-role','camera','A1','--pitch','0','--depth','/tmp/d.npy')
+    d=np.load('/tmp/d.npy')
+    band=d[100:260]
+    wall=np.median(band)
+    # nearest wall distance: use lower percentile
+    wall=np.percentile(band,30)
+    open_=band>wall+4
+    cols=open_.mean(axis=0)>0.5
+    best=None;i=0
+    while i<640:
+        if cols[i]:
+            j=i
+            while j<640 and cols[j]: j+=1
+            if best is None or j-i>best[1]-best[0]: best=(i,j)
+            i=j
+        else: i+=1
+    msg=f'n={n:.1f} e={e:.2f} h={h:.2f} hd={math.degrees(hd):.0f} wall={wall:.1f} best={best}'
+    if best and best[1]-best[0]>8 and wall<16:
+        u=(best[0]+best[1])/2
+        z=wall
+        x=z*(u-320)/320
+        gn=n+z*math.cos(hd)-x*math.sin(hd)
+        ge=e+z*math.sin(hd)+x*math.cos(hd)
+        if tgt is None or abs(tgt[0]-gn)<6 or z<4:
+            if z>2.5 or tgt is None:
+                tgt=(gn,ge)
+        msg+=f' gate=({gn:.1f},{ge:.2f})'
+    print(msg,flush=True)
+    if tgt:
+        # aim past the gate along north
+        sh('ht-role','fly','A1','goto','--north',f'{tgt[0]+3:.1f}','--east',f'{tgt[1]:.2f}','--height',str(H),'--speed','4')

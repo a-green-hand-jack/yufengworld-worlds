@@ -1,0 +1,103 @@
+"""Closed-loop pursuit and landing of A1 on the moving pontoon (lockstep clock)."""
+import json, math, subprocess, sys, time
+
+LOG = open("/hutian/repo/flight/chase_log.jsonl", "a")
+CAP = 4.0          # commanded 3D speed cap, m/s (limit 4.5)
+CRUISE_H = 2.5
+DT = 0.2
+
+def run(*args):
+    r = subprocess.run(["ht-role", *args], capture_output=True, text=True)
+    return r.stdout.strip(), r.stderr.strip(), r.returncode
+
+def state():
+    out, err, rc = run("aircraft")
+    d = json.loads(out)
+    return d, d["aircraft"][0]
+
+def log(**kw):
+    LOG.write(json.dumps(kw) + "\n"); LOG.flush()
+
+def fly(action, step, **kw):
+    args = ["fly", "A1", action]
+    for k, v in kw.items():
+        args += ["--" + k.replace("_", "-"), f"{v:.3f}"]
+    args += ["--step-seconds", f"{step}"]
+    out, err, rc = run(*args)
+    if rc != 0 or err:
+        print("FLY", action, rc, out[:300], err[:300], flush=True)
+    return out
+
+d, a = state()
+out = fly("takeoff", DT)
+print("takeoff ->", out[:600], flush=True)
+prev_g = a["goal"]; prev_t = d["sim_time"]
+vg = None
+phase = "chase"
+cap = CAP
+landed_cmd = False
+n = 0
+while True:
+    d, a = state()
+    t = d["sim_time"]; n += 1
+    g = a["goal"]; p = (a["north"], a["east"]); agl = a["agl_m"]
+    v = (a["velocity_north"], a["velocity_east"], a["velocity_up"])
+    spd = math.sqrt(sum(x * x for x in v))
+    if t > prev_t + 1e-6:
+        raw = ((g[0] - prev_g[0]) / (t - prev_t), (g[1] - prev_g[1]) / (t - prev_t))
+        vg = raw if vg is None else (0.5 * vg[0] + 0.5 * raw[0], 0.5 * vg[1] + 0.5 * raw[1])
+        prev_g, prev_t = g, t
+    vgx = vg or (0.0, 0.0)
+    e = (g[0] - p[0], g[1] - p[1]); dist = math.hypot(*e)
+    log(t=t, step=d["step"], p=p, agl=agl, v=v, spd=spd, g=g, vg=vgx, dist=dist, state=a["state"],
+        phase=phase, arrived=a["arrived"], verdict=d["verdict"], wphase=d["phase"], cmd=a["command"])
+    if n % 5 == 1 or dist < 3:
+        print(f"t={t:.2f} p=({p[0]:.2f},{p[1]:.2f}) agl={agl:.2f} spd={spd:.2f} g=({g[0]:.2f},{g[1]:.2f}) "
+              f"vg=({vgx[0]:.2f},{vgx[1]:.2f}) dist={dist:.2f} st={a['state']} ph={phase}", flush=True)
+    if d["verdict"] is not None or d["phase"] != "flying" or a["arrived"]:
+        print("END", json.dumps(d)[:1500], flush=True)
+        break
+    if landed_cmd:
+        if a["state"] == "landed":
+            out, _, _ = run("step", "--seconds", "0.2")
+            print("post-land step:", out[:400], flush=True)
+        else:
+            out, _, _ = run("step", "--seconds", "0.1")
+        continue
+    if spd > 4.3:
+        cap = max(3.4, cap - 0.2)
+    # relative approach velocity
+    relv = (v[0] - vgx[0], v[1] - vgx[1]); relspd = math.hypot(*relv)
+    lead = 0.35 if dist < 3 else 0.0
+    tgt = (g[0] + vgx[0] * lead, g[1] + vgx[1] * lead)
+    e = (tgt[0] - p[0], tgt[1] - p[1]); de = math.hypot(*e)
+    close = min(0.9 * de, math.sqrt(2 * 1.2 * de), 8.0)
+    vr = (e[0] / de * close, e[1] / de * close) if de > 1e-6 else (0.0, 0.0)
+    vn, ve = vgx[0] + vr[0], vgx[1] + vr[1]
+    # height schedule
+    if dist > 4.0:
+        hdes = CRUISE_H
+    elif dist > 1.5:
+        hdes = 1.0 + (CRUISE_H - 1.0) * (dist - 1.5) / 2.5
+    else:
+        hdes = 1.0
+    final = (dist < 0.8 and relspd < 0.8) or (dist < 1.6 and t > 36.0)
+    if final:
+        phase = "final"
+    if phase == "final" and dist < 1.8:
+        up = -0.8
+    else:
+        if phase == "final":
+            phase = "chase"
+        up = max(-1.2, min(1.5, 1.5 * (hdes - agl)))
+    hcap = math.sqrt(max(cap * cap - up * up, 1.0))
+    hn = math.hypot(vn, ve)
+    if hn > hcap:
+        vn, ve = vn * hcap / hn, ve * hcap / hn
+    step = DT if dist > 5 else 0.1
+    if phase == "final" and agl <= 0.5:
+        out = fly("land", 0.1)
+        print("land ->", out[:400], flush=True)
+        landed_cmd = True
+        continue
+    fly("velocity", step, north=vn, east=ve, up=up, seconds=1.0)

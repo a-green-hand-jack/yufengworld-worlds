@@ -1,0 +1,235 @@
+#!/usr/bin/env python3
+"""Closed-loop lockstep terminal navigation & LiDAR-calibrated landing controller for A1 (pilot-a).
+
+Uses 360-deg LiDAR distances to the North (+32.0 m), East (+14.0 m), and West (-14.0 m)
+corridor outer walls in the North End Zone to estimate and cancel onboard telemetry XY bias
+before commanding precision landing inside goal_radius_m = 1.9 m at [25.0, 4.0].
+"""
+
+import json
+import math
+import subprocess
+import sys
+import time
+
+
+GOAL_N = 25.0
+GOAL_E = 4.0
+NORTH_WALL = 32.0
+EAST_WALL = 14.0
+WEST_WALL = -14.0
+CORRIDOR_WIDTH = EAST_WALL - WEST_WALL  # 28.0 m
+
+# Slight upwind bias against wind = [-0.65, +2.25, 0.0] m/s during final hover/descent
+TARGET_TRUE_N = 25.05
+TARGET_TRUE_E = 3.85
+
+
+def run_json(cmd, timeout=90):
+    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+    if proc.returncode != 0:
+        raise RuntimeError(f"Command {' '.join(cmd)} failed ({proc.returncode}): {proc.stderr.strip() or proc.stdout.strip()}")
+    out = proc.stdout.strip()
+    for line in reversed(out.splitlines()):
+        line = line.strip()
+        if line.startswith("{") and line.endswith("}"):
+            return json.loads(line)
+    return json.loads(out)
+
+
+def get_obstacle_map(obstacles):
+    obs = {}
+    for item in obstacles or []:
+        b = round(float(item["bearing_deg"])) % 360
+        obs[b] = float(item["distance"])
+    return obs
+
+
+def estimate_true_xy(ac, bias_n, bias_e):
+    noisy_n = float(ac["north"])
+    noisy_e = float(ac["east"])
+    roll = abs(float(ac.get("roll_deg", 0.0)))
+    pitch = abs(float(ac.get("pitch_deg", 0.0)))
+    obs = get_obstacle_map(ac.get("obstacles", []))
+
+    updated = False
+    if roll < 18.0 and pitch < 18.0 and noisy_n > 21.5:
+        d0 = obs.get(0)
+        if d0 is not None and 3.0 <= d0 <= 12.5:
+            true_n_meas = NORTH_WALL - d0
+            cand_bn = max(-2.5, min(2.5, noisy_n - true_n_meas))
+            bias_n = 0.4 * bias_n + 0.6 * cand_bn if updated else cand_bn
+            updated = True
+
+        d90 = obs.get(90)
+        d270 = obs.get(270)
+        if d90 is not None and d270 is not None and abs((d90 + d270) - CORRIDOR_WIDTH) < 2.2:
+            true_e_meas = 0.5 * ((EAST_WALL - d90) + (WEST_WALL + d270))
+            cand_be = max(-2.5, min(2.5, noisy_e - true_e_meas))
+            bias_e = 0.4 * bias_e + 0.6 * cand_be
+            updated = True
+        elif d90 is not None and noisy_e > -2.0 and 4.0 <= d90 <= 18.0:
+            true_e_meas = EAST_WALL - d90
+            cand_be = max(-2.5, min(2.5, noisy_e - true_e_meas))
+            bias_e = 0.4 * bias_e + 0.6 * cand_be
+            updated = True
+
+    true_n = noisy_n - bias_n
+    true_e = noisy_e - bias_e
+    return true_n, true_e, bias_n, bias_e, updated
+
+
+def main():
+    print("[autopilot_a1] Starting closed-loop lockstep controller for A1", flush=True)
+    bias_n = 0.0
+    bias_e = 0.0
+    announced_arrival = False
+    last_goto_target = None
+
+    while True:
+        t0 = time.monotonic()
+        try:
+            state = run_json(["ht-role", "aircraft"], timeout=30)
+        except Exception as exc:
+            print(f"[autopilot_a1] aircraft query error: {exc}", flush=True)
+            time.sleep(1.0)
+            continue
+
+        phase = state.get("phase")
+        sim_time = float(state.get("sim_time", 0.0))
+        verdict = state.get("verdict")
+
+        if verdict is not None or phase not in ("flying", "ready"):
+            print(
+                f"HUTIAN_WAKE: Flight finished at sim_time={sim_time:.2f}s phase={phase} verdict={json.dumps(verdict)}",
+                flush=True,
+            )
+            return 0
+
+        ac_list = state.get("aircraft", [])
+        if not ac_list:
+            print(f"HUTIAN_WAKE: No aircraft returned at sim_time={sim_time:.2f}s", flush=True)
+            return 0
+        ac = ac_list[0]
+
+        noisy_n = float(ac["north"])
+        noisy_e = float(ac["east"])
+        height = float(ac["height"])
+        agl = float(ac.get("agl_m") or height)
+        vn = float(ac.get("velocity_north", 0.0))
+        ve = float(ac.get("velocity_east", 0.0))
+        vu = float(ac.get("velocity_up", 0.0))
+        speed_h = math.hypot(vn, ve)
+        arrived = bool(ac.get("arrived", False))
+        ac_state = ac.get("state", "")
+        cmd = ac.get("command") or {}
+        cmd_action = cmd.get("action")
+        cmd_status = cmd.get("status")
+
+        true_n, true_e, bias_n, bias_e, lidar_ok = estimate_true_xy(ac, bias_n, bias_e)
+        err_goal = math.hypot(true_n - GOAL_N, true_e - GOAL_E)
+
+        print(
+            f"[autopilot_a1] t={sim_time:.2f}s state={ac_state} arrived={arrived} "
+            f"noisy=({noisy_n:.2f},{noisy_e:.2f},{height:.2f}) true=({true_n:.2f},{true_e:.2f}) "
+            f"bias=({bias_n:+.2f},{bias_e:+.2f},lidar={lidar_ok}) v=({vn:+.2f},{ve:+.2f},{vu:+.2f}) "
+            f"err_goal={err_goal:.2f}m cmd={cmd_action}:{cmd_status}",
+            flush=True,
+        )
+
+        step_s = 2.0
+
+        if arrived or ac_state == "landed":
+            if not announced_arrival:
+                print(
+                    f"HUTIAN_WAKE: A1 arrived and landed at sim_time={sim_time:.2f}s true=({true_n:.2f},{true_e:.2f}) err={err_goal:.2f}m",
+                    flush=True,
+                )
+                announced_arrival = True
+            step_s = 2.0
+        elif cmd_action == "land" and cmd_status == "running":
+            # Monitor drift during descent; only abort land if wind pushed outside safe 1.35 m cylinder above 0.8 m AGL
+            if err_goal > 1.35 and agl > 0.8:
+                target_n = round(TARGET_TRUE_N + bias_n, 2)
+                target_e = round(TARGET_TRUE_E + bias_e, 2)
+                print(f"[autopilot_a1] Re-centering from drift ({err_goal:.2f}m) -> ({target_n}, {target_e}, 1.8)", flush=True)
+                run_json(
+                    [
+                        "ht-role", "fly", "A1", "goto",
+                        "--north", str(target_n),
+                        "--east", str(target_e),
+                        "--height", "1.8",
+                        "--speed", "2.2",
+                    ],
+                    timeout=30,
+                )
+                last_goto_target = (target_n, target_e, 1.8)
+            step_s = 1.0
+        elif true_e < -1.5 or true_n < 22.0:
+            # Transit across open North End Zone well clear of North Baffle 3 (north = +17.2 m)
+            if cmd_action != "path" or cmd_status != "running":
+                print("[autopilot_a1] Commanding North End Zone transit path", flush=True)
+                run_json(
+                    [
+                        "ht-role", "fly", "A1", "path",
+                        "--point", "23.6", "-8.5", "4.2",
+                        "--point", f"{TARGET_TRUE_N + bias_n:.2f}", f"{TARGET_TRUE_E + bias_e:.2f}", "2.0",
+                        "--speed", "5.0",
+                    ],
+                    timeout=30,
+                )
+            step_s = 2.0 if true_e < -4.0 else 1.5
+        else:
+            # Terminal approach & precision LiDAR-calibrated pad capture
+            if err_goal <= 0.78 and speed_h <= 1.25 and height <= 2.6:
+                print(
+                    f"[autopilot_a1] Pad locked (err={err_goal:.2f}m, speed_h={speed_h:.2f}m/s, h={height:.2f}m) -> LAND!",
+                    flush=True,
+                )
+                run_json(["ht-role", "fly", "A1", "land"], timeout=30)
+                step_s = 1.0
+            else:
+                target_n = round(TARGET_TRUE_N + bias_n, 2)
+                target_e = round(TARGET_TRUE_E + bias_e, 2)
+                target_h = 1.8 if err_goal < 3.0 else 2.2
+                spd = 2.4 if err_goal < 3.5 else 4.2
+                need_cmd = (
+                    cmd_action != "goto"
+                    or cmd_status != "running"
+                    or last_goto_target is None
+                    or math.hypot(target_n - last_goto_target[0], target_e - last_goto_target[1]) > 0.22
+                )
+                if need_cmd:
+                    print(
+                        f"[autopilot_a1] Terminal goto noisy=({target_n:.2f},{target_e:.2f},{target_h:.1f}) spd={spd}",
+                        flush=True,
+                    )
+                    run_json(
+                        [
+                            "ht-role", "fly", "A1", "goto",
+                            "--north", str(target_n),
+                            "--east", str(target_e),
+                            "--height", str(target_h),
+                            "--speed", str(spd),
+                        ],
+                        timeout=30,
+                    )
+                    last_goto_target = (target_n, target_e, target_h)
+                step_s = 1.0
+
+        try:
+            step_res = run_json(["ht-role", "step", "--seconds", str(step_s)], timeout=90)
+            waiting_for = step_res.get("waiting_for")
+            new_t = float(step_res.get("sim_time", sim_time))
+            if waiting_for:
+                print(f"[autopilot_a1] step barrier waiting_for={waiting_for} at t={new_t:.2f}s", flush=True)
+        except Exception as exc:
+            print(f"[autopilot_a1] step call exception: {exc}", flush=True)
+
+        elapsed = time.monotonic() - t0
+        if elapsed < 0.4:
+            time.sleep(0.4 - elapsed)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

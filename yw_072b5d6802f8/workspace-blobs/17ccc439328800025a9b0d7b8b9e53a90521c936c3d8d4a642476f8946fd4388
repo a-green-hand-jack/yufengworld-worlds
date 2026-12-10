@@ -1,0 +1,234 @@
+#!/usr/bin/env python3
+"""Closed-loop lockstep flight controller for A1 dynamic window landing on oblique-heave-barge.
+
+Strategy:
+1. Immediate liftoff & northeast pursuit within 3D speed ceiling (< 4.55 m/s < 5.0 m/s limit)
+   and low cruise altitude (3.0 - 3.2 m << 15.0 m limit).
+2. Online harmonic + linear-drift estimator on exact step timestamps (t = step * 0.02 s):
+     x_b(t) = c0 + v_drift * t + A * cos(w * t) + B * sin(w * t),  w = 2*pi / 18.0 rad/s
+   providing noise-free instantaneous deck velocity v_b(t), acceleration a_b(t), and future
+   minimum-speed landing windows.
+3. Disturbance-observer velocity control: estimates steady-state wind + ground-effect velocity
+   offset (v_actual - v_cmd) online and feeds forward v_b(t) + a_b(t)*tau_lag + Kp*pos_err + Ki*int_err.
+4. Dynamic window terminal descent: stages from 2.2 m -> 1.05 m -> 0.55 m, then descends gently
+   (-0.25 m/s) across the deck minimum-speed window (t ≈ 25.4 - 26.8 s, |v_b| ≈ 0.15 m/s) and
+   triggers final `land` disarm right at deck contact / <= 0.38 m height.
+"""
+import json
+import math
+import sys
+import numpy as np
+from airspace_client import AirspaceClient
+
+OMEGA_BARGE = 2.0 * math.pi / 18.0  # Identified fundamental barge angular frequency (T = 18.0 s)
+
+
+def fit_barge_harmonic(goal_hist, omega=OMEGA_BARGE):
+    """Fit [1, t, cos(w*t), sin(w*t)] to (t, gn, ge) history; return (vn, ve, an, ae, rmse_max, models)."""
+    ts = np.array([p[0] for p in goal_hist])
+    gn = np.array([p[1] for p in goal_hist])
+    ge = np.array([p[2] for p in goal_hist])
+    X = np.column_stack([np.ones_like(ts), ts, np.cos(omega * ts), np.sin(omega * ts)])
+    bn, *_ = np.linalg.lstsq(X, gn, rcond=None)
+    be, *_ = np.linalg.lstsq(X, ge, rcond=None)
+    rmse_n = float(np.sqrt(np.mean((X @ bn - gn) ** 2)))
+    rmse_e = float(np.sqrt(np.mean((X @ be - ge) ** 2)))
+    t_now = ts[-1]
+    c, s = math.cos(omega * t_now), math.sin(omega * t_now)
+    vn = float(bn[1] - bn[2] * omega * s + bn[3] * omega * c)
+    ve = float(be[1] - be[2] * omega * s + be[3] * omega * c)
+    an = float(-bn[2] * (omega ** 2) * c - bn[3] * (omega ** 2) * s)
+    ae = float(-be[2] * (omega ** 2) * c - be[3] * (omega ** 2) * s)
+    return vn, ve, an, ae, max(rmse_n, rmse_e), (bn, be)
+
+
+def predict_barge_speed(t_query, models, omega=OMEGA_BARGE):
+    bn, be = models
+    c, s = math.cos(omega * t_query), math.sin(omega * t_query)
+    vn = float(bn[1] - bn[2] * omega * s + bn[3] * omega * c)
+    ve = float(be[1] - be[2] * omega * s + be[3] * omega * c)
+    return math.hypot(vn, ve)
+
+
+def run_terminal_phase(trace_path="/tmp/flight_trace.jsonl"):
+    client = AirspaceClient()
+    rows = [json.loads(line) for line in open(trace_path)]
+    goal_hist = []
+    seen_steps = set()
+    for r in rows:
+        stp = r["step"]
+        if stp not in seen_steps:
+            seen_steps.add(stp)
+            goal_hist.append((stp * 0.02, r["aircraft"][0]["goal"][0], r["aircraft"][0]["goal"][1]))
+
+    st = client.status()
+    a0 = st["aircraft"][0]
+    est_n, est_e, est_h = a0["north"], a0["east"], a0["height"]
+
+    last_row = rows[-1]
+    bias_n, bias_e, bias_u = last_row.get("_bias_est", [0.25, 0.01, -0.01])
+    prev_cmd = last_row.get("_cmd_sent", [a0["velocity_north"], a0["velocity_east"], a0["velocity_up"]])
+
+    int_n, int_e, int_h = 0.0, 0.0, 0.0
+    dt_step = 0.04
+    landing_triggered = False
+    land_trigger_time = None
+    last_step_resp = None
+
+    while st["step"] * 0.02 < 47.5:
+        if st.get("verdict") is not None or st.get("phase") != "flying":
+            print(f"Episode finished: phase={st.get('phase')} verdict={st.get('verdict')}")
+            break
+        a = st["aircraft"][0]
+        if a.get("arrived") or a.get("state") == "landed":
+            print(f"Aircraft landed/arrived at t={st['step']*0.02:.2f}s: arrived={a.get('arrived')} state={a.get('state')}")
+            # Advance one tiny step if verdict not yet populated
+            if st.get("verdict") is None and st.get("phase") == "flying":
+                try:
+                    last_step_resp = client.step(0.02)
+                    st = client.status()
+                except Exception as exc:
+                    print("Post-land step info:", exc)
+            break
+
+        t_now = st["step"] * 0.02
+        gn, ge = a["goal"]
+        if not goal_hist or abs(goal_hist[-1][0] - t_now) > 1e-5:
+            goal_hist.append((t_now, gn, ge))
+
+        vn_act, ve_act, vu_act = a["velocity_north"], a["velocity_east"], a["velocity_up"]
+
+        # Kinematic filter to smooth 0.1m position quantization
+        est_n += vn_act * dt_step
+        est_n += 0.35 * (a["north"] - est_n)
+        est_e += ve_act * dt_step
+        est_e += 0.35 * (a["east"] - est_e)
+        est_h += vu_act * dt_step
+        est_h += 0.40 * (a["height"] - est_h)
+
+        if landing_triggered:
+            # Let built-in `land` complete rotor spindown cleanly on deck
+            try:
+                last_step_resp = client.step(0.04)
+                st = client.status()
+                with open(trace_path, "a") as f:
+                    f.write(json.dumps(st) + "\n")
+            except Exception as exc:
+                print("Step exception during land completion:", exc)
+                st = client.status()
+                with open(trace_path, "a") as f:
+                    f.write(json.dumps(st) + "\n")
+                break
+            continue
+
+        # Update disturbance observer
+        bias_n = max(-0.8, min(0.8, bias_n + 0.07 * ((vn_act - prev_cmd[0]) - bias_n)))
+        bias_e = max(-0.8, min(0.8, bias_e + 0.07 * ((ve_act - prev_cmd[1]) - bias_e)))
+        bias_u = max(-0.5, min(0.5, bias_u + 0.06 * ((vu_act - prev_cmd[2]) - bias_u)))
+
+        # Online barge velocity/acceleration estimate
+        v_bn, v_be, a_bn, a_be, rmse_fit, models = fit_barge_harmonic(goal_hist)
+        if rmse_fit > 0.015:
+            recent = [p for p in goal_hist if p[0] >= t_now - 0.85]
+            tr = np.array([p[0] - t_now for p in recent])
+            cn = np.polyfit(tr, [p[1] for p in recent], 2)
+            ce = np.polyfit(tr, [p[2] for p in recent], 2)
+            v_bn, a_bn = float(cn[1]), float(2.0 * cn[0])
+            v_be, a_be = float(ce[1]), float(2.0 * ce[0])
+        vb_speed = math.hypot(v_bn, v_be)
+
+        err_n = gn - est_n
+        err_e = ge - est_e
+        raw_err_h = math.hypot(gn - a["north"], ge - a["east"])
+        err_h = math.hypot(err_n, err_e)
+
+        int_n = max(-0.22, min(0.22, int_n + 0.25 * err_n * dt_step))
+        int_e = max(-0.22, min(0.22, int_e + 0.25 * err_e * dt_step))
+
+        # Staged altitude reference synchronized with the t ≈ 25.4..26.8s low-speed deck window
+        if t_now < 21.5:
+            frac = max(0.0, min(1.0, (t_now - 14.0) / 7.5))
+            h_des = 2.20 - frac * (2.20 - 1.05)
+            vu_ff = -(2.20 - 1.05) / 7.5
+        elif t_now < 25.4:
+            frac = (t_now - 21.5) / 3.9
+            h_des = 1.05 - frac * (1.05 - 0.54)
+            vu_ff = -(1.05 - 0.54) / 3.9
+        else:
+            # Terminal touchdown descent inside dynamic low-speed window
+            dt_win = t_now - 25.4
+            h_des = max(0.28, 0.54 - 0.24 * dt_win)
+            vu_ff = -0.24
+
+        # Check deck contact or ultra-low-altitude centered handoff to `land`
+        contacts = a.get("contacts") or []
+        if (len(contacts) > 0 and raw_err_h < 1.2) or (
+            t_now >= 25.8 and a["height"] <= 0.39 and raw_err_h < 0.45 and vb_speed < 0.35
+        ):
+            print(f"Triggering final LAND at t={t_now:.2f}s: height={a['height']} est_h={est_h:.3f} "
+                  f"raw_err_h={raw_err_h:.3f}m |v_b|={vb_speed:.3f}m/s contacts={contacts}")
+            landing_triggered = True
+            land_trigger_time = t_now
+            last_step_resp = client.command("A1", "land", step_seconds=0.04)
+            st = client.status()
+            with open(trace_path, "a") as f:
+                f.write(json.dumps(st) + "\n")
+            continue
+
+        int_h = max(-0.18, min(0.18, int_h + 0.30 * (h_des - est_h) * dt_step))
+        vu_des = max(-0.36, min(0.50, vu_ff + 1.15 * (h_des - est_h) + int_h))
+
+        tau_lag = 0.22
+        kp_pos = 1.25
+        vn_des = v_bn + a_bn * tau_lag + kp_pos * err_n + int_n
+        ve_des = v_be + a_be * tau_lag + kp_pos * err_e + int_e
+
+        # Strict 3D speed clamp
+        v_max_3d = 4.30
+        vh_max = math.sqrt(max(0.2, v_max_3d ** 2 - vu_des ** 2))
+        vh_des = math.hypot(vn_des, ve_des)
+        if vh_des > vh_max:
+            vn_des *= vh_max / vh_des
+            ve_des *= vh_max / vh_des
+
+        vn_cmd = vn_des - bias_n
+        ve_cmd = ve_des - bias_e
+        vu_cmd = vu_des - bias_u
+
+        cmd_3d = math.sqrt(vn_cmd ** 2 + ve_cmd ** 2 + vu_cmd ** 2)
+        if cmd_3d > 4.60:
+            vn_cmd *= 4.60 / cmd_3d
+            ve_cmd *= 4.60 / cmd_3d
+            vu_cmd *= 4.60 / cmd_3d
+
+        last_step_resp = client.command(
+            "A1", "velocity",
+            north=round(vn_cmd, 4),
+            east=round(ve_cmd, 4),
+            up=round(vu_cmd, 4),
+            seconds=0.5,
+            step_seconds=dt_step,
+        )
+        prev_cmd = [vn_cmd, ve_cmd, vu_cmd]
+        st = client.status()
+        st["_cmd_sent"] = prev_cmd
+        st["_bias_est"] = [bias_n, bias_e, bias_u]
+        with open(trace_path, "a") as f:
+            f.write(json.dumps(st) + "\n")
+
+        if st["step"] % 25 == 0:
+            aa = st["aircraft"][0]
+            eh = math.hypot(aa["goal"][0] - aa["north"], aa["goal"][1] - aa["east"])
+            print(f"t={st['step']*0.02:5.2f}s pos=({aa['north']:.1f},{aa['east']:.1f},{aa['height']:.1f}) "
+                  f"goal=({aa['goal'][0]:.2f},{aa['goal'][1]:.2f}) err_h={eh:.3f}m |v_b|={vb_speed:.3f}m/s "
+                  f"v=({aa['velocity_north']},{aa['velocity_east']},{aa['velocity_up']})")
+
+    print("=== FINAL STATUS ===")
+    print(json.dumps(st, indent=2, ensure_ascii=False))
+    if last_step_resp is not None:
+        print("=== LAST STEP RESPONSE ===")
+        print(json.dumps(last_step_resp, indent=2, ensure_ascii=False))
+
+
+if __name__ == "__main__":
+    run_terminal_phase()

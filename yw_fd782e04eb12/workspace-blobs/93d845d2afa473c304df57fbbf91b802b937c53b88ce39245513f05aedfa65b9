@@ -1,0 +1,187 @@
+import json
+import os
+import subprocess
+import sys
+import numpy as np
+from perception import analyze_depth
+
+DEPTH_PATH = "/tmp/cam/live_depth.npy"
+LOG_PATH = "/tmp/flight_log.jsonl"
+GOAL_N = 54.0
+GOAL_E = 0.0
+
+
+def run_json(cmd):
+    p = subprocess.run(cmd, capture_output=True, text=True, check=True)
+    return json.loads(p.stdout.strip())
+
+
+def get_aircraft():
+    data = run_json(["ht-role", "aircraft", "A1"])
+    return data, data["aircraft"][0]
+
+
+def capture_depth(pitch_deg, yaw_deg=0.0):
+    run_json([
+        "ht-role", "camera", "A1",
+        "--pitch", f"{pitch_deg:.1f}",
+        "--yaw", f"{yaw_deg:.1f}",
+        "--depth", DEPTH_PATH,
+    ])
+    return np.load(DEPTH_PATH)
+
+
+def send_velocity(vn, ve, vu, step_s, hold_s=1.5):
+    return run_json([
+        "ht-role", "fly", "A1", "velocity",
+        "--north", f"{vn:.3f}",
+        "--east", f"{ve:.3f}",
+        "--up", f"{vu:.3f}",
+        "--seconds", f"{hold_s:.2f}",
+        "--step-seconds", f"{step_s:.2f}",
+    ])
+
+
+def send_land(step_s=0.5):
+    return run_json([
+        "ht-role", "fly", "A1", "land",
+        "--step-seconds", f"{step_s:.2f}",
+    ])
+
+
+def step_sim(step_s=0.5):
+    return run_json(["ht-role", "step", "--seconds", f"{step_s:.2f}"])
+
+
+def main():
+    dt = 0.25
+    int_n, int_e, int_h = 0.0, 0.0, 0.0
+    prev_vn = 3.0
+    converged_ticks = 0
+    phase = "APPROACH"  # APPROACH -> DESCEND -> LAND
+
+    for step_i in range(120):
+        wrap, ac = get_aircraft()
+        sim_t = wrap["sim_time"]
+        if wrap.get("verdict") is not None or wrap.get("phase") != "flying":
+            print(f"[DONE] phase={wrap.get('phase')} verdict={wrap.get('verdict')} t={sim_t:.2f}s ac={json.dumps({k: ac[k] for k in ['north','east','height','agl_m','arrived','state','distance_to_goal','contacts']})}")
+            break
+        if ac.get("contacts"):
+            print(f"[CONTACT] t={sim_t:.2f}s contacts={ac['contacts']}")
+            break
+        if ac.get("arrived") or ac.get("state") == "landed":
+            print(f"[LANDED] t={sim_t:.2f}s arrived={ac.get('arrived')} state={ac.get('state')} pos=({ac['north']:.2f},{ac['east']:.2f},{ac['height']:.2f}) dist={ac['distance_to_goal']}")
+            break
+
+        telem_n = float(ac["north"])
+        telem_e = float(ac["east"])
+        telem_agl = float(ac.get("agl_m", ac["height"]))
+        vn_meas = float(ac["velocity_north"])
+        ve_meas = float(ac["velocity_east"])
+        vu_meas = float(ac["velocity_up"])
+        h_spd = float(np.hypot(vn_meas, ve_meas))
+
+        if phase == "LAND":
+            print(f"t={sim_t:5.2f} LANDING  | N={telem_n:5.2f} E={telem_e:+5.2f} agl={telem_agl:4.2f} v=({vn_meas:+4.2f},{ve_meas:+4.2f},{vu_meas:+4.2f}) dist={ac['distance_to_goal']}")
+            sys.stdout.flush()
+            res = step_sim(0.5)
+            if res.get("events"):
+                print(f"  [EVENTS] {res['events']}")
+            if res.get("phase") != "flying" or res.get("verdict") is not None:
+                print(f"[ENDED] res={json.dumps(res)}")
+                break
+            continue
+
+        # Capture visual localization (wall-centered east + ground height + back wall north)
+        cam_pitch = float(np.clip(-float(ac["pitch_deg"]), -15.0, 20.0))
+        d = capture_depth(cam_pitch, 0.0)
+        perc = analyze_depth(d, ac, cam_pitch_deg=cam_pitch, min_gate_north=55.0)
+        east_est = float(perc["east_est"])
+        h_est = float(perc["h_drone"])
+
+        # Cross-check N with back wall at N=62.0 if cleanly seen
+        n_est = telem_n
+        if perc["dN_wall_detected"] is not None:
+            n_from_wall = 62.0 - float(perc["dN_wall_detected"])
+            if abs(n_from_wall - telem_n) < 0.8:
+                n_est = 0.5 * telem_n + 0.5 * n_from_wall
+
+        n_err = GOAL_N - n_est
+        e_err = GOAL_E - east_est
+
+        if phase == "APPROACH":
+            h_tgt = 1.40
+            h_err = h_tgt - h_est
+            if abs(n_err) < 0.35 and abs(e_err) < 0.35 and abs(GOAL_E - telem_e) < 0.55 and h_spd < 0.35 and h_est < 1.80:
+                converged_ticks += 1
+            else:
+                converged_ticks = 0
+            if converged_ticks >= 2:
+                phase = "DESCEND"
+                print(f"*** CONVERGED OVER GOAL at t={sim_t:.2f}s! N={n_est:.2f} (tel={telem_n:.2f}), E={east_est:+.2f} (tel={telem_e:+.2f}), H={h_est:.2f}, spd={h_spd:.2f} -> DESCENDING ***")
+                h_tgt = 0.45
+                h_err = h_tgt - h_est
+        elif phase == "DESCEND":
+            h_tgt = 0.40
+            h_err = h_tgt - h_est
+            if telem_agl <= 0.55 and h_est <= 0.65 and h_spd < 0.35 and abs(n_err) < 0.60 and abs(e_err) < 0.60:
+                phase = "LAND"
+                print(f"*** LOW HOVER READY at t={sim_t:.2f}s! N={n_est:.2f}, E={east_est:+.2f}, agl={telem_agl:.2f}, spd={h_spd:.2f} -> COMMANDING LAND ***")
+                sys.stdout.flush()
+                res = send_land(step_s=0.5)
+                if res.get("events"):
+                    print(f"  [EVENTS] {res['events']}")
+                if res.get("phase") != "flying" or res.get("verdict") is not None:
+                    print(f"[ENDED] res={json.dumps(res)}")
+                    break
+                continue
+
+        # PID velocity control
+        if abs(n_err) < 2.0:
+            int_n = float(np.clip(int_n + n_err * dt, -1.5, 1.5))
+        if abs(e_err) < 2.0:
+            int_e = float(np.clip(int_e + e_err * dt, -2.5, 2.5))
+        if abs(h_err) < 1.5:
+            int_h = float(np.clip(int_h + h_err * dt, -1.5, 1.5))
+
+        vn_des = 1.05 * n_err + 0.25 * int_n - 0.25 * vn_meas
+        ve_des = 1.15 * e_err + 0.30 * int_e - 0.20 * ve_meas
+        vu_des = 0.95 * h_err + 0.20 * int_h - 0.15 * vu_meas
+
+        vn_des = float(np.clip(vn_des, -1.2, 2.8))
+        ve_des = float(np.clip(ve_des, -2.0, 2.0))
+        if phase == "DESCEND":
+            vu_des = float(np.clip(vu_des, -0.65, 0.40))
+            vn_des = float(np.clip(vn_des, -0.8, 0.8))
+            ve_des = float(np.clip(ve_des, -0.8, 0.8))
+        else:
+            vu_des = float(np.clip(vu_des, -0.95, 0.80))
+
+        # Smooth vn ramp
+        vn_cmd = float(np.clip(vn_des, prev_vn - 0.9, prev_vn + 0.9))
+        ve_cmd = ve_des
+        vu_cmd = vu_des
+        prev_vn = vn_cmd
+
+        # Forward wall safety
+        if perc["fwd_clear_m"] < 2.5 and vn_cmd > 0:
+            vn_cmd = 0.0
+
+        print(
+            f"t={sim_t:5.2f} {phase:8s} | N={n_est:5.2f}(tel={telem_n:5.2f})->54.0 | "
+            f"E={east_est:+5.2f}(tel={telem_e:+5.2f})->0.0 | H={h_est:4.2f}(agl={telem_agl:4.2f})->{h_tgt:4.2f} | "
+            f"cmd=({vn_cmd:+4.2f},{ve_cmd:+4.2f},{vu_cmd:+4.2f}) | meas=({vn_meas:+4.2f},{ve_meas:+4.2f},{vu_meas:+4.2f}) | "
+            f"w={perc['wall_src']:5s} conv={converged_ticks}"
+        )
+        sys.stdout.flush()
+
+        res = send_velocity(vn_cmd, ve_cmd, vu_cmd, step_s=dt, hold_s=1.5)
+        if res.get("events"):
+            print(f"  [EVENTS] {res['events']}")
+        if res.get("phase") != "flying" or res.get("verdict") is not None:
+            print(f"[ENDED] res={json.dumps(res)}")
+            break
+
+
+if __name__ == "__main__":
+    main()

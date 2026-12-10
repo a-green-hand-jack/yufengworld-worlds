@@ -1,0 +1,225 @@
+"""Closed-loop maze transit for A1 (lockstep): carrot-following velocity control along a
+gap-to-gap route, with depth-camera gap confirmation, lidar centring/repulsion and a
+cross-track integrator against the wind. Restartable: state persists in state.json."""
+import argparse
+import json
+import math
+import os
+
+import numpy as np
+
+import air
+
+NAME = 'A1'
+DT = 0.1
+HEIGHT = 3.0
+CRUISE, GAP_SPEED, CORNER_SPEED, MAX_CMD = 4.0, 2.6, 1.6, 4.5
+ACCEL, DECEL = 3.0, 1.6
+LOOKAHEAD = 2.0
+PRE, POST = 3.0, 3.0
+STATE, LOG = 'state.json', 'flight_log.jsonl'
+
+
+def plan(brief):
+    """Corridor, walls with their gaps, and the route vertices, from the published map."""
+    craft = brief['your_aircraft'][NAME]
+    start, goal = craft['start'], craft['goal']
+    boxes = brief['obstacles']
+    west = max(b['east'][1] for b in boxes if b['east'][1] <= start[1] and b['north'][0] <= start[0] <= b['north'][1])
+    east = min(b['east'][0] for b in boxes if b['east'][0] >= start[1] and b['north'][0] <= start[0] <= b['north'][1])
+    walls = {}
+    for b in boxes:
+        if b['east'][0] >= west - 1e-6 and b['east'][1] <= east + 1e-6 and start[0] < b['north'][0] < goal[0]:
+            walls.setdefault(tuple(b['north']), []).append(b['east'])
+    out = []
+    for (south, north), spans in sorted(walls.items()):
+        edges = [west] + [x for span in sorted(spans) for x in span] + [east]
+        gaps = [(edges[i], edges[i + 1]) for i in range(0, len(edges), 2) if edges[i + 1] - edges[i] > 1.0]
+        lo, hi = max(gaps, key=lambda g: g[1] - g[0])
+        out.append({'south': south, 'north': north, 'gap': [lo, hi], 'centre': (lo + hi) / 2})
+    return {'start': start, 'goal': goal, 'walls': out, 'corridor': [west, east]}
+
+
+def route(state):
+    pts = [list(state['start'])]
+    for wall in state['walls']:
+        c = wall.get('centre_used', wall['centre'])
+        pts += [[wall['south'] - PRE, c], [wall['north'] + POST, c]]
+    pts.append(list(state['goal']))
+    return pts
+
+
+def measure_gap(craft, wall, yaw_rel):
+    """Gap edges on the wall's south face from one depth frame (rows around the horizon)."""
+    depth = air.depth(NAME)
+    band = depth[130:181]
+    valid = band > 0.2
+    z = np.where(valid, band, np.nan)
+    with np.errstate(all='ignore'):
+        z = np.nanmedian(z, axis=0)
+    psi = math.radians(craft['heading_deg'] + yaw_rel)
+    x = (np.arange(depth.shape[1]) - 320.0) / 320.0 * z
+    fwd = z + 0.25
+    north = craft['north'] + fwd * math.cos(psi) - x * math.sin(psi)
+    east = craft['east'] + fwd * math.sin(psi) + x * math.cos(psi)
+    dn, de = north - craft['north'], east - craft['east']
+    ok = np.isfinite(z) & (dn > 0.5)
+    cross = craft['east'] + de * (wall['south'] - craft['north']) / np.where(ok, dn, 1.0)
+    through = ok & (north > wall['south'] + 0.3)
+    face = ok & ~through
+    if through.sum() < 5 or face.sum() < 5:
+        return None
+    lo, hi = float(np.min(cross[through])), float(np.max(cross[through]))
+    seen = [float(np.min(cross[ok])), float(np.max(cross[ok]))]
+    return {'gap': [lo, hi], 'seen': seen}
+
+
+def lidar(craft):
+    """Returns that are walls (rise above us), by absolute bearing."""
+    out = {}
+    for ob in craft.get('obstacles', []):
+        if ob['rises_to'] > craft['height'] - 0.3:
+            out[round(ob['bearing_deg']) % 360] = ob['distance']
+    return out
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument('--until', type=float, default=1e9, help='stop stepping at this sim time')
+    args = ap.parse_args()
+    if os.path.exists(STATE):
+        state = json.load(open(STATE))
+    else:
+        state = plan(air.brief())
+        state.update(seg=0, bias=[0.0, 0.0], cmd=[0.0, 0.0], mode='takeoff', min_clear=99.0, max_speed=0.0,
+                     max_height=0.0)
+    log = open(LOG, 'a')
+    air.gimbal(NAME, pitch_deg=0.0, yaw_deg=0.0)
+    found, craft = air.status(NAME)
+    events = []
+    while found.get('verdict') is None and found['sim_time'] < args.until:
+        t, n, e, h = found['sim_time'], craft['north'], craft['east'], craft['height']
+        vn, ve = craft['velocity_north'], craft['velocity_east']
+        speed = math.hypot(math.hypot(vn, ve), craft['velocity_up'])
+        walls_near = lidar(craft)
+        clear = min(walls_near.values(), default=99.0)
+        if state['mode'] not in ('takeoff', 'land'):
+            state['min_clear'] = min(state['min_clear'], clear)
+        state['max_speed'] = max(state['max_speed'], speed)
+        state['max_height'] = max(state['max_height'], h)
+        rec = {'t': round(t, 2), 'n': round(n, 2), 'e': round(e, 2), 'h': round(h, 2), 'vn': round(vn, 2),
+               've': round(ve, 2), 'spd': round(speed, 2), 'hdg': craft['heading_deg'], 'clear': round(clear, 2),
+               'mode': state['mode'], 'seg': state['seg'], 'state': craft['state']}
+        pts = route(state)
+
+        if state['mode'] == 'takeoff':
+            if h > 1.2:
+                state['mode'] = 'route'
+            else:
+                reply = air.command(NAME, 'takeoff', step_seconds=DT) if craft.get('command') is None else air.step(DT)
+        if state['mode'] == 'route':
+            seg = state['seg']
+            a, b = np.array(pts[seg]), np.array(pts[seg + 1])
+            p = np.array([n, e])
+            ab = b - a
+            length = float(np.linalg.norm(ab))
+            u = ab / length
+            s = float(np.dot(p - a, u))
+            xt = (a + s * u) - p                      # vector back onto the segment
+            last = seg == len(pts) - 2
+            if not last and s > length - 0.8:
+                state['seg'] = seg + 1
+                log.write(json.dumps({'t': t, 'event': 'vertex', 'seg': seg + 1, 'at': [n, e]}) + '\n')
+                continue
+            # which wall this segment serves: odd segments cross wall (seg-1)/2, even ones approach wall seg/2
+            wi = seg // 2
+            crossing = seg % 2 == 1
+            wall = state['walls'][wi] if wi < len(state['walls']) else None
+            # depth: confirm the next gap while approaching it
+            if wall is not None and not crossing and 3.5 < wall['south'] - n < 11.0 and round(t / DT) % 4 == 0:
+                bearing = math.degrees(math.atan2(wall['centre'] - e, wall['south'] - n))
+                yaw_rel = max(-80.0, min(80.0, bearing - craft['heading_deg']))
+                yaw_rel = (yaw_rel + 180) % 360 - 180
+                air.gimbal(NAME, pitch_deg=0.0, yaw_deg=yaw_rel)
+                seen = measure_gap(craft, wall, yaw_rel)
+                if seen:
+                    lo, hi = seen['gap']
+                    full = seen['seen'][0] < lo - 0.3 and (seen['seen'][1] > hi + 0.3 or hi > state['corridor'][1] - 0.4)
+                    hist = wall.setdefault('seen', [])
+                    if full:
+                        hist.append([round(lo, 2), round(hi, 2)])
+                        mid = float(np.median([(g[0] + g[1]) / 2 for g in hist]))
+                        width = float(np.median([g[1] - g[0] for g in hist]))
+                        wall['centre_seen'], wall['width_seen'] = round(mid, 2), round(width, 2)
+                        # the published map and the camera must agree before the camera refines the aim
+                        wall['centre_used'] = (0.5 * (mid + wall['centre']) if abs(mid - wall['centre']) < 1.0
+                                               else wall['centre'])
+                    rec['gap_seen'] = [round(lo, 2), round(hi, 2), full]
+            # speed schedule: slow into vertices and through the gaps
+            v_end = 0.0 if last else CORNER_SPEED
+            remain = max(0.0, length - s)
+            v = min(GAP_SPEED if crossing else CRUISE, math.sqrt(v_end ** 2 + 2 * DECEL * remain))
+            if last:
+                v = min(v, 0.9 * remain + 0.15)
+            carrot = a + min(length, s + LOOKAHEAD) * u if not last or remain > LOOKAHEAD else b
+            to = carrot - p
+            dist = float(np.linalg.norm(to))
+            want = v * to / max(dist, 1e-3)
+            # wind: integrate cross-track error in the world frame
+            bias = np.array(state['bias']) + 0.5 * xt * DT
+            bias = bias * min(1.0, 1.5 / max(float(np.linalg.norm(bias)), 1e-6))
+            state['bias'] = bias.tolist()
+            want = want + bias + 0.6 * xt
+            # lidar: centre between the two jambs inside a gap, and keep off anything close
+            if crossing and wall['south'] - 1.0 < n < wall['north'] + 1.0 and 90 in walls_near and 270 in walls_near:
+                off = (walls_near[90] - walls_near[270]) / 2
+                want[1] += 0.8 * off
+                rec['jambs'] = [walls_near[270], walls_near[90]]
+            for bearing, d in walls_near.items():
+                if d < 1.8:
+                    push = 1.5 * (1.8 - d)
+                    want -= push * np.array([math.cos(math.radians(bearing)), math.sin(math.radians(bearing))])
+            # slew and cap
+            prev = np.array(state['cmd'])
+            dv = want - prev
+            step_max = ACCEL * DT
+            if np.linalg.norm(dv) > step_max:
+                dv *= step_max / np.linalg.norm(dv)
+            cmd = prev + dv
+            if np.linalg.norm(cmd) > MAX_CMD:
+                cmd *= MAX_CMD / np.linalg.norm(cmd)
+            state['cmd'] = cmd.tolist()
+            up = max(-1.0, min(1.5, 1.2 * (HEIGHT - h)))
+            if last and remain < 0.6 and math.hypot(vn, ve) < 0.6:
+                state['mode'] = 'descend'
+            rec.update(cmd=[round(float(cmd[0]), 2), round(float(cmd[1]), 2)], xt=round(float(np.linalg.norm(xt)), 2))
+            reply = air.command(NAME, 'velocity', north=float(cmd[0]), east=float(cmd[1]), up=up, seconds=1.0,
+                                step_seconds=DT)
+        elif state['mode'] == 'descend':
+            goal = np.array(state['goal'])
+            err = goal - np.array([n, e])
+            bias = np.array(state['bias'])
+            cmd = 0.9 * err + bias
+            if h < 0.7:
+                state['mode'] = 'land'
+                reply = air.command(NAME, 'land', step_seconds=DT)
+            else:
+                reply = air.command(NAME, 'velocity', north=float(cmd[0]), east=float(cmd[1]),
+                                    up=-1.2 if h > 1.5 else -0.6, seconds=1.0, step_seconds=DT)
+        elif state['mode'] == 'land':
+            reply = air.step(DT)
+        if reply.get('events'):
+            events += reply['events']
+            rec['events'] = reply['events']
+        log.write(json.dumps(rec) + '\n')
+        found, craft = air.status(NAME)
+    json.dump(state, open(STATE, 'w'), indent=1)
+    log.close()
+    print(json.dumps({'sim_time': found['sim_time'], 'verdict': found.get('verdict'), 'phase': found.get('phase'),
+                      'mode': state['mode'], 'seg': state['seg'], 'pos': [craft['north'], craft['east'], craft['height']],
+                      'state': craft['state'], 'arrived': craft['arrived'], 'min_clear': state['min_clear'],
+                      'max_speed': state['max_speed'], 'max_height': state['max_height'], 'events': events[-5:]}))
+
+
+if __name__ == '__main__':
+    main()

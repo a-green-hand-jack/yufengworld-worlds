@@ -1,0 +1,20 @@
+# A1 flight observations
+
+Scene s5-twin-lane-pillar-swap; privileged lockstep; no resets. Flight objective: pilot-a#1. Commitment: pilot-a#3. Corridor agreement: pilot-a#2 and pilot-b#3.
+
+A1 owns west corridor E=-11.25,H=5; B1 owner confirmed east E=+11.25,H=7. Both takeoff commands submitted at t=0; own takeoff completion event t=1.4. Initial route (-19,-11.25,5), (17,-11.25,5), (23,0,3), landing. Max commanded cruise 5m/s, height limit12m, speed limit9m/s, deadline35s.
+
+Published map: island N=[-11,11],E=[-7,7],H=[0,16]. Outer wall inner faces E=+-15.5,N=+-32. Corridor center affords4.25m nominal lateral clearance. Lidar at N=-23,E=0,H=2.1 reported island north range12m, east/west walls15.5m, south wall9m, consistent with map. Camera/depth attempts t=0 and1.4 failed HTTP503 RuntimeError KeyError B1; pilot-b independently reported KeyError A1. No depth evidence obtained.
+
+| t(s) | N | E | H | observed state |
+|---|---|---|---|---|
+|0|-23|0|0.3|landed before takeoff|
+|1.4|-23|0|2.1|flying, takeoff done, up0.3m/s|
+|2.4|-22.2|-2.1|4.1|velocity(1.7,-4.5,2.2)m/s|
+|3.4|-20.5|-6.7|5.0|velocity(1.5,-4.6,0.1)m/s|
+
+These are live own telemetry observations. Environment verdict pending.
+
+Own later observations: t=5.26 first waypoint complete N=-18.9,E=-11.4,H=5; t=10.26 N=3.7,E=-11.5,H=5,VN=5.0, east/island range4.5m, west/wall4.0m. North corridor goto completion event t=13.78, N=17.2,E=-11.3,H=5. Final approach at speed4 to (23,0,H2); completion event t=18.14, observed N=23.1,E=0.2,H=2,VN=0.1,VE=0.2,VU=0.0; land command issued immediately. No contacts in sampled telemetry. Lateral west corridor wind displacement was approximately0.45m at most in samples.
+
+Learned from pilot-b in pilot-b#3, not personally sensed: B1 takeoff commanded t0; eastern corridor H7; N=-16.7,E11.3,H7 at t12.4; south goal goto completion at t16.84 and landing command then. Own sensors had no B1 contact while central island occluded it. Thus each owner's reports support concurrent flight in separate corridors; final result remains the environment's.

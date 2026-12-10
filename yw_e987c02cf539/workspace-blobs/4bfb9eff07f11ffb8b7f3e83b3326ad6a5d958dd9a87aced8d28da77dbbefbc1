@@ -1,0 +1,14 @@
+import json, subprocess, sys, pathlib, math
+root=pathlib.Path(__file__).parent
+args=sys.argv[1:]
+r=subprocess.run(['ht-role',*args],capture_output=True,text=True)
+print(r.stdout.strip())
+if r.returncode:
+    print(r.stderr);sys.exit(r.returncode)
+s=json.loads(subprocess.check_output(['ht-role','aircraft'],text=True))
+with (root/'flight-observations.jsonl').open('a') as f:
+    f.write(json.dumps({'action':args,'response':json.loads(r.stdout),'observation':s})+'\n')
+a=s['aircraft'][0]
+ob=json.loads((root/'flight-config.json').read_text())['obstacles']
+dist=min(math.hypot(max(o['north'][0]-a['north'],0,a['north']-o['north'][1]),max(o['east'][0]-a['east'],0,a['east']-o['east'][1])) for o in ob)
+print(json.dumps({'time':s['sim_time'],'step':s['step'],'phase':s['phase'],'verdict':s['verdict'],'position':[a['north'],a['east'],a['height']],'velocity':[a['velocity_north'],a['velocity_east'],a['velocity_up']],'nearest_obstacle_center_distance':round(dist,2),'state':a['state'],'arrived':a['arrived'],'contacts':a['contacts'],'command':a['command'],'sensor_obstacles':a['obstacles']}))

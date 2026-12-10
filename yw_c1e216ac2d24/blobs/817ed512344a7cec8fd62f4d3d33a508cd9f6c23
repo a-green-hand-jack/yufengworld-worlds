@@ -1,0 +1,22 @@
+# Flight Summary — `A1` (`s3-gentle-drifting-barge`)
+
+## Mission Record & Verdict
+- **Aircraft**: `A1` (quadrotor, lockstep backend `mujoco`)
+- **Final phase**: `ended`
+- **Final state**: `landed` (`arrived=True`)
+- **Verdict**: `{"aircraft": {"A1": {"distance_to_goal": 0.6, "outcome": "arrived"}}, "outcome": "arrived", "sim_time": 18.8}`
+- **Total flight time**: `18.80 s` (limit: `120.0 s`)
+- **Final reported position**: `north=43.14 m, east=-3.05 m, height=0.42 m, agl=0.3 m`
+- **Final barge goal position**: `north=43.42 m, east=-2.549 m`
+- **Final horizontal offset (telemetry)**: `0.57 m` (goal radius: `2.8 m`)
+- **Max observed speed**: `3.89 m/s` (limit: `5.5 m/s`)
+- **Max observed height**: `3.60 m` (limit: `16.0 m`)
+- **Min battery**: `100.0%` (low-battery threshold: `20.0%`)
+
+## Observed vs. Post-Flight Notes
+- **Observed during flight**:
+  - Barge exhibited steady northward drift (`0.50 m/s`) combined with smooth lateral east-west oscillation (`~2.2 m` amplitude, `~26 s` period).
+  - Position telemetry showed ~0.1–0.2 m noise/offset consistent with velocity integration (`0.22 m` N, `0.04 m` E over ~41 m travel), under persistent eastward crosswind (`[0.35, 1.35, 0.0] m/s`) and gusts.
+  - Closed-loop velocity tracking (`fly_approach.py` -> `fly_track.py` -> `fly_land.py`) brought `A1` to within `0.08 m` over the barge at `1.45 m`, then descended to `~0.8 m` with `0.8 s` velocity-lead compensation before issuing `land`.
+- **Key events**: `[{"aircraft": "A1", "kind": "command", "sim_time": 18.84, "text": "A1 finished land", "wake": true}, {"aircraft": "A1", "kind": "arrived", "sim_time": 18.84, "text": "A1 has landed at its goal", "wake": true}, {"kind": "ended", "sim_time": 18.84, "text": "the flight ended: arrived", "wake": true}]`
+- **Telemetry log**: `flight_log.jsonl` (43 records)

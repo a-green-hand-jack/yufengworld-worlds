@@ -1,0 +1,37 @@
+import json, subprocess, time, math, sys
+def sh(*a):
+    r = subprocess.run(["ht-role", *a], capture_output=True, text=True)
+    return r.stdout
+def state():
+    d = json.loads(sh("aircraft"))
+    return d, d["aircraft"][0]
+def vel(n, e, u, s=0.6):
+    subprocess.Popen(["ht-role","fly","A1","velocity","--north",f"{n:.2f}","--east",f"{e:.2f}","--up",f"{u:.2f}","--seconds",str(s)],stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+prev=None; gv=[0.0,0.0]; log=open("/hutian/repo/scripts/log.txt","a")
+landcmd=False
+while True:
+    d,a = state(); t=d["sim_time"]
+    if d.get("verdict") or a.get("arrived"):
+        print("END", json.dumps(d)[:600]); break
+    g=a["goal"]; p=(a["north"],a["east"])
+    if prev:
+        dt=t-prev[0]
+        if dt>0.05:
+            raw=[(g[0]-prev[1][0])/dt,(g[1]-prev[1][1])/dt]
+            gv=[0.6*gv[i]+0.4*raw[i] for i in range(2)]
+            prev=(t,g)
+    else: prev=(t,g)
+    en=g[0]-p[0]; ee=g[1]-p[1]; dist=math.hypot(en,ee)
+    tau=min(1.0, dist/6.0)+0.3
+    k=1.0 if dist>3 else 1.4
+    vn=gv[0]+k*(en+gv[0]*tau); ve=gv[1]+k*(ee+gv[1]*tau)
+    hs=math.hypot(vn,ve); 
+    if hs>6.0: vn*=6.0/hs; ve*=6.0/hs
+    agl=a["agl_m"]; deck=a.get("goal_ground_m") or 0.0
+    if dist>4: tgt=deck+3.0; vu=max(-1.5,min(2.0,1.2*(tgt-a["height"])))
+    elif dist>1.0: tgt=deck+1.8; vu=max(-0.8,min(1.5,1.2*(tgt-a["height"])))
+    else: vu=-0.9 if agl>0.8 else -0.6
+    vel(vn,ve,vu)
+    msg=f"t={t:.2f} p=({p[0]:.1f},{p[1]:.1f},{a['height']:.1f}) agl={agl} g=({g[0]:.1f},{g[1]:.1f}) gv=({gv[0]:.2f},{gv[1]:.2f}) dist={dist:.2f} cmd=({vn:.1f},{ve:.1f},{vu:.1f}) st={a['state']}"
+    print(msg,flush=True); log.write(msg+"\n"); log.flush()
+    if t>60: break

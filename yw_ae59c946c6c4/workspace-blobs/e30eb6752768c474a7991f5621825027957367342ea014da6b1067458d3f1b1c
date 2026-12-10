@@ -1,0 +1,12 @@
+import json
+LOG = open('/hutian/repo/ctl/flight_log.jsonl', 'a')
+
+
+def rec(s, **extra):
+    a = s['aircraft'][0]
+    row = {k: a.get(k) for k in ('state', 'north', 'east', 'height', 'agl_m', 'velocity_north', 'velocity_east',
+                                 'velocity_up', 'goal', 'goal_ground_m', 'distance_to_goal', 'arrived', 'roll_deg',
+                                 'pitch_deg', 'heading_deg', 'clearance_down_m')}
+    row.update(t=s['sim_time'], phase=s['phase'], verdict=s.get('verdict'), cmd=(a.get('command') or {}), **extra)
+    LOG.write(json.dumps(row) + '\n'); LOG.flush()
+    return row

@@ -1,0 +1,18 @@
+# B1 flight observations
+
+Objective: pilot-b#1. B1 control owned by pilot-b; pilot-a owns A1 and traffic sequencing, agreed in pilot-b#2 and pilot-a#3. A1 first; B1 concurrently airborne and advances into northern offset bay.
+
+Limits: 39.5 s, height <=12 m, speed <=7.5 m/s, no resets.
+
+Observed telemetry (noisy):
+- t0: start N21.93 E0.04 H0.30; A1 contact N-22 E0 H0.3. takeoff requested with height7.
+- t1.42: takeoff completion but actual H2.08; goto used for actual cruise altitude.
+- t3.42: N15.34 E2.87 H6.45, north speed-4.58 east1.90. Approaching N10 E5 H7.
+- t5.42: N9.82 E5.08 H7.00, near stopped; nearest south wall2.8m, east wall8.9m. Remain in bay for A1 clearance.
+
+Sensor issue: RGB+depth and depth-only camera requests returned HTTP503 RuntimeError KeyError A1 on B1; pilot-a reports reciprocal KeyError B1. Lidar/radar used. Pilot-a supplied south-face centerline clearance evidence: at N-11.73 E0.03 H5.98, straight north17.8m vs +/-30degree wall6.3m, indicating center opening. This geometry was communicated, not directly observed by B1.
+
+- t7.52: bay N9.91 E5.04 H6.95; direct A1 contact N-0.8 E0.2 H5.9, distance11.8m.
+- t9.52: bay N9.96 E5.02 H6.99; direct A1 contact N8.8 E0 H6.0, distance5.2m; B1 stable, roll/pitch0.1degree.
+
+Final record and verdict: pending environment.

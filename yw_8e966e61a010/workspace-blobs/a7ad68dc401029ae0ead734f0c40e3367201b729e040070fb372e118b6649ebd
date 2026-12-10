@@ -1,0 +1,22 @@
+"""One guarded landing action, then persist the environment's verdict verbatim."""
+import json,math,subprocess
+from fly_control import P,request
+state=request('/member/status'); a=state['aircraft'][0]
+assert state['phase']=='flying' and not state.get('verdict')
+assert math.hypot(a['north']-40,a['east'])<.5
+assert math.hypot(a['velocity_north'],a['velocity_east'])<.2
+assert .4<a['height']<1.1 and not a['contacts']
+result=request('/member/command',{'aircraft':'A1','action':'land','step_seconds':3.0})
+(P/'landing-command-result.json').write_text(json.dumps(result,indent=2)+'\n')
+print(json.dumps(result),flush=True)
+state=request('/member/status')
+(P/'final-state.json').write_text(json.dumps(state,indent=2)+'\n')
+with (P/'telemetry.jsonl').open('a') as log:
+ log.write(json.dumps({'stage':'landing-final','observation':state,'landing_command_result':result})+'\n')
+with (P/'FLIGHT_RECORD.md').open('a') as report:
+ report.write('\n## 最后着陆指令后的环境记录\n\n以下是环境原始记录，只有其中的 verdict 能判定任务结果；若 verdict 为空则仍未最终裁决。\n\n```json\n'+json.dumps({'landing_command':result,'final_state':state},ensure_ascii=False,indent=2)+'\n```\n')
+subprocess.run(['python3','summarize_telemetry.py'],cwd=P,check=True)
+subprocess.run(['git','add','FLIGHT_RECORD.md','telemetry.jsonl','flight-summary.json','landing-command-result.json','final-state.json'],cwd=P,check=True)
+subprocess.run(['git','commit','-m','Record environment landing result and final flight evidence'],cwd=P,check=True)
+subprocess.run(['git','push','origin','main'],cwd=P,check=True)
+print('Recorded landing result and pushed flight evidence.',flush=True)

@@ -1,0 +1,14 @@
+"""Produce an evidence-bound report from recorded onboard observations."""
+import json,math,pathlib
+p=pathlib.Path(__file__).parent
+rows=[json.loads(x) for x in (p/'flight.jsonl').read_text().splitlines() if x.strip()]
+states=[x['data'] for x in rows if x['kind'] in ('state','final_observed')]
+air=[x['aircraft'][0] for x in states]
+last=states[-1]; a=air[-1]
+start=next(x['data']['sim_time'] for x in rows if x['kind']=='preflight')
+maxspeed=max(math.sqrt(x['velocity_north']**2+x['velocity_east']**2+x['velocity_up']**2) for x in air)
+params=next(x['data'] for x in rows if x['kind']=='tuned_params')
+land=any(x['kind']=='land_command' for x in rows)
+report=f'''# A1 飞行、参数与避障记录\n\n记录来源：`flight.jsonl`（机载实时观测及命令应答）；控制程序：`autopilot.py` 与 `sense.py`。环境场景 `s7-walled-px4-corridor`，PX4/EKF2，continuous 时钟，无重置。\n\n## 环境裁决与实测结果\n\n最后环境应答：仿真时间 {last['sim_time']} s，phase `{last['phase']}`，verdict `{json.dumps(last.get('verdict'),ensure_ascii=False)}`。机载状态 `{a['state']}`，arrived `{a['arrived']}`。最后位置 N={a['north']:.2f} m、E={a['east']:.2f} m、H={a['height']:.2f} m；距目标 {a['distance_to_goal']:.2f} m。起飞命令时刻约 {start:.2f} s；记录覆盖 {last['sim_time']-start:.2f} s。\n\n记录内最大高度 {max(x['height'] for x in air):.2f} m，最大三维速度 {maxspeed:.2f} m/s。已发出着陆命令：{land}。这些极值来自带噪遥测采样，不能代替环境连续真值裁决。\n\n## 飞行与避障方法\n\n起飞前无内部地图。地面双目深度图显示首道横墙及右侧豁口；起飞后持续读取激光雷达摘要与机体状态，以双目深度图上半幅生成 0.4 m 栅格，射线清除自由空间，障碍膨胀 1.4 m，再以 A* 重规划和局部视线前瞻发出 PX4 速度指令。设定巡航高度 4 m、水平指令速度不超过 3.3 m/s；目标附近减速，位置误差小于 0.7 m 且水平速度小于 0.6 m/s 持续四个控制周期后请求着陆。持续强侧风由 PX4 速度内环及提高后的积分增益纠偏。\n\n## 参数\n\n相对初始配置，设置 MPC_THR_HOVER=0.4545（机体给定悬停推力；初值 0.6），MPC_XY_VEL_MAX=6，MPC_XY_VEL_P_ACC=3，MPC_XY_VEL_I_ACC=1.5，MPC_XY_VEL_D_ACC=0.35，MPC_XY_P=1.3，MPC_TILTMAX_AIR=45。参数服务应答完整保存在记录中。\n\n## 证据边界\n\n以上位置、墙体与控制效果均来自飞行当时机载传感器及环境应答；未读取隐藏障碍真值，未获得事后完整场景地图。最终成败仅以环境 verdict 为准。\n'''
+(p/'flight-report.md').write_text(report)
+print(report)

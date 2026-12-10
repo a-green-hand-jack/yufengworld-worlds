@@ -1,0 +1,554 @@
+#!/usr/bin/env python3
+"""Closed-loop perception and flight controller for A1 in s2-asymmetric-blind-labyrinth.
+
+Uses lockstep closed-loop world-frame velocity control with:
+- Exact obstacle-distance field + live LiDAR safety barrier (CBF)
+- Cross-track trajectory tracking & gap-centering speed gating
+- Adaptive velocity-error integral compensation for crosswind/headwind
+- Active forward depth-camera corridor/gap verification at key checkpoints
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import math
+import subprocess
+import sys
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+
+REPO_DIR = Path("/hutian/repo")
+LOG_PATH = REPO_DIR / "flight_log.jsonl"
+TMP_DEPTH = Path("/tmp/a1_depth.npy")
+
+# Flight tuning parameters
+H_CRUISE = 3.0          # m (well below 9.5 m limit, above ground effect)
+DT_STEP = 0.25          # s per lockstep control cycle
+CMD_DURATION = 1.0      # s command horizon (overwritten every DT_STEP)
+V_MAX_OPEN = 4.2        # m/s cruise speed in open corridors
+V_MAX_GAP = 3.8         # m/s cruise speed while traversing baffle gaps
+V_HARD_CAP = 4.8        # m/s absolute commanded 3D speed cap (limit is 7.0 m/s)
+KP_CT = 1.6             # cross-track proportional gain
+KD_CT = 0.25            # cross-track damping gain
+KI_WIND = 0.45          # wind/velocity-lag integral gain
+WIND_COMP_MAX = 2.0     # m/s max wind-compensation per axis
+SAFE_BARRIER_DIST = 1.8 # m start repulsive push
+HARD_BARRIER_DIST = 1.2 # m forbid inward velocity component
+
+
+def run_json(cmd: list[str]) -> dict[str, Any]:
+    out = subprocess.check_output(cmd, text=True)
+    return json.loads(out)
+
+
+def get_flight_info() -> dict[str, Any]:
+    return run_json(["ht-role", "flight"])
+
+
+def get_aircraft_state() -> tuple[dict[str, Any], dict[str, Any]]:
+    data = run_json(["ht-role", "aircraft"])
+    ac = data["aircraft"][0]
+    return data, ac
+
+
+def fly_velocity(vn: float, ve: float, vu: float, seconds: float, step_s: float) -> dict[str, Any]:
+    return run_json([
+        "ht-role", "fly", "A1", "velocity",
+        "--north", f"{vn:.4f}",
+        "--east", f"{ve:.4f}",
+        "--up", f"{vu:.4f}",
+        "--seconds", f"{seconds:.3f}",
+        "--step-seconds", f"{step_s:.3f}",
+    ])
+
+
+def fly_simple(action: str, step_s: float) -> dict[str, Any]:
+    return run_json([
+        "ht-role", "fly", "A1", action,
+        "--step-seconds", f"{step_s:.3f}",
+    ])
+
+
+def step_sim(step_s: float) -> dict[str, Any]:
+    return run_json(["ht-role", "step", "--seconds", f"{step_s:.3f}"])
+
+
+def probe_depth_camera(label: str, ac: dict[str, Any]) -> dict[str, Any]:
+    """Capture depth image at level forward gimbal and extract corridor metrics."""
+    meta = run_json([
+        "ht-role", "camera", "A1",
+        "--pitch", "0",
+        "--yaw", "0",
+        "--depth", str(TMP_DEPTH),
+    ])
+    depth = np.load(TMP_DEPTH)
+    # Middle horizontal band (rows 150..210 of 360)
+    band = depth[150:210, :]
+    valid = np.where(band > 0.05, band, np.nan)
+    col_med = np.nanmedian(valid, axis=0)
+    # Fill all-nan columns with 0
+    col_med = np.nan_to_num(col_med, nan=0.0)
+    # Smooth slightly with 15-pixel moving average to locate gap center
+    kernel = np.ones(15) / 15.0
+    smooth = np.convolve(col_med, kernel, mode="same")
+    # Restrict search away from extreme edges
+    interior = smooth[20:-20]
+    max_idx = int(np.argmax(interior)) + 20
+    max_depth = float(smooth[max_idx])
+    # Center column depth
+    center_depth = float(col_med[320])
+    # Nearest valid depth in central 60-deg cone
+    cone = col_med[135:505]
+    pos_cone = cone[cone > 0.1]
+    min_front_depth = float(np.min(pos_cone)) if pos_cone.size > 0 else 0.0
+    # Azimuth of deepest corridor opening (+right / East when heading ~0)
+    fx = 320.0
+    cx = 320.0
+    gap_az_deg = math.degrees(math.atan2(max_idx - cx, fx))
+    # Width of opening (> 70% of max depth or > min_front_depth + 4m)
+    open_thresh = max(min_front_depth + 3.5, 0.75 * max_depth)
+    open_cols = np.where(smooth > open_thresh)[0]
+    if open_cols.size > 0:
+        az_left = math.degrees(math.atan2(float(open_cols[0]) - cx, fx))
+        az_right = math.degrees(math.atan2(float(open_cols[-1]) - cx, fx))
+    else:
+        az_left, az_right = gap_az_deg, gap_az_deg
+
+    res = {
+        "event": "depth_probe",
+        "label": label,
+        "sim_time": None,
+        "pos": [round(ac["north"], 3), round(ac["east"], 3), round(ac["height"], 3)],
+        "heading_deg": round(ac["heading_deg"], 2),
+        "center_depth_m": round(center_depth, 3),
+        "min_front_depth_m": round(min_front_depth, 3),
+        "max_corridor_depth_m": round(max_depth, 3),
+        "deepest_azimuth_deg": round(gap_az_deg, 2),
+        "open_azimuth_span_deg": [round(az_left, 2), round(az_right, 2)],
+    }
+    return res
+
+
+def nearest_obstacle_info(
+    n: float, e: float, obstacles: list[dict[str, Any]]
+) -> tuple[float, float, float, int]:
+    """Return (distance, outward_normal_n, outward_normal_e, obs_index)."""
+    best_d = 1e9
+    best_nn, best_ne = 0.0, 0.0
+    best_idx = -1
+    for i, o in enumerate(obstacles):
+        n0, n1 = o["north"]
+        e0, e1 = o["east"]
+        cn = min(max(n, n0), n1)
+        ce = min(max(e, e0), e1)
+        dn = n - cn
+        de = e - ce
+        d = math.hypot(dn, de)
+        if d < best_d:
+            best_d = d
+            best_idx = i
+            if d > 1e-6:
+                best_nn, best_ne = dn / d, de / d
+            else:
+                best_nn, best_ne = 0.0, 0.0
+    return best_d, best_nn, best_ne, best_idx
+
+
+def nearest_lidar_wall(ac: dict[str, Any]) -> tuple[float, float, float]:
+    """Return (min_dist, outward_normal_n, outward_normal_e) from live LiDAR wall hits."""
+    best_d = 1e9
+    best_nn, best_ne = 0.0, 0.0
+    for obs in ac.get("obstacles", []):
+        # Filter out flat ground returns (rises_to <= 0.5)
+        if obs.get("rises_to", 0.0) <= 0.5:
+            continue
+        d = float(obs["distance"])
+        if d < best_d:
+            best_d = d
+            b_rad = math.radians(float(obs["bearing_deg"]))
+            # Bearing points FROM aircraft TO obstacle; outward normal is opposite
+            best_nn = -math.cos(b_rad)
+            best_ne = -math.sin(b_rad)
+    return best_d, best_nn, best_ne
+
+
+def build_waypoints(flight: dict[str, Any]) -> list[dict[str, Any]]:
+    """Build corridor-centered waypoints through all four asymmetric baffle walls."""
+    goal_n, goal_e = flight["your_aircraft"]["A1"]["goal"]
+    # Exact gap centers from scene obstacles:
+    # Wall 1 (N 10..12): gap E in [5.8, 11.0] -> center 8.40 (half-width 2.60)
+    # Wall 2 (N 22..24): gap E in [-6.7, -1.6] -> center -4.15 (half-width 2.55)
+    # Wall 3 (N 32.5..34.5): gap E in [1.8, 6.9] -> center 4.35 (half-width 2.55)
+    # Wall 4 (N 45..47): gap E in [-11.0, -5.8] -> center -8.40 (half-width 2.60)
+    return [
+        {"name": "Pre-Gap1",  "n": 7.0,  "e": 8.40,  "h": H_CRUISE, "kind": "align", "v_max": V_MAX_OPEN, "v_end": 0.6, "tol": 0.45, "probe": True},
+        {"name": "Post-Gap1", "n": 15.5, "e": 8.40,  "h": H_CRUISE, "kind": "gap",   "v_max": V_MAX_GAP,  "v_end": 1.0, "tol": 0.55, "probe": False},
+        {"name": "Pre-Gap2",  "n": 18.5, "e": -4.15, "h": H_CRUISE, "kind": "align", "v_max": V_MAX_OPEN, "v_end": 0.6, "tol": 0.45, "probe": True},
+        {"name": "Post-Gap2", "n": 27.0, "e": -4.15, "h": H_CRUISE, "kind": "gap",   "v_max": V_MAX_GAP,  "v_end": 1.0, "tol": 0.55, "probe": False},
+        {"name": "Pre-Gap3",  "n": 29.5, "e": 4.35,  "h": H_CRUISE, "kind": "align", "v_max": V_MAX_OPEN, "v_end": 0.6, "tol": 0.45, "probe": True},
+        {"name": "Post-Gap3", "n": 38.0, "e": 4.35,  "h": H_CRUISE, "kind": "gap",   "v_max": V_MAX_GAP,  "v_end": 1.0, "tol": 0.55, "probe": False},
+        {"name": "Pre-Gap4",  "n": 41.5, "e": -8.40, "h": H_CRUISE, "kind": "align", "v_max": V_MAX_OPEN, "v_end": 0.6, "tol": 0.45, "probe": True},
+        {"name": "Post-Gap4", "n": 50.5, "e": -8.40, "h": H_CRUISE, "kind": "gap",   "v_max": V_MAX_GAP,  "v_end": 1.0, "tol": 0.55, "probe": False},
+        {"name": "GoalHover", "n": goal_n, "e": goal_e, "h": 1.5,   "kind": "goal",  "v_max": V_MAX_OPEN, "v_end": 0.0, "tol": 0.30, "probe": True},
+    ]
+
+
+def append_log(entry: dict[str, Any]) -> None:
+    with LOG_PATH.open("a", encoding="utf-8") as f:
+        f.write(json.dumps(entry, ensure_ascii=False) + "\n")
+
+
+def clamp(val: float, lo: float, hi: float) -> float:
+    return max(lo, min(hi, val))
+
+
+def run_cruise() -> None:
+    flight = get_flight_info()
+    obstacles = flight["obstacles"]
+    rules = flight["rules"]
+    wind = flight["wind"]
+    waypoints = build_waypoints(flight)
+
+    # Reset log file at start of mission
+    LOG_PATH.write_text("", encoding="utf-8")
+    append_log({
+        "event": "mission_start",
+        "scene": flight["scene"],
+        "wind": wind,
+        "rules": rules,
+        "waypoints": waypoints,
+    })
+
+    state, ac = get_aircraft_state()
+    print(f"[INIT] t={state['sim_time']:.2f}s pos=({ac['north']:.2f}, {ac['east']:.2f}, {ac['height']:.2f}) state={ac['state']}")
+
+    # Step 1: Takeoff until airborne & clear of ground effect
+    if ac["state"] == "landed":
+        print("[TAKEOFF] Issuing takeoff command...")
+        fly_simple("takeoff", DT_STEP)
+        for _ in range(30):
+            state, ac = get_aircraft_state()
+            d_obs, _, _, obs_idx = nearest_obstacle_info(ac["north"], ac["east"], obstacles)
+            d_lidar, _, _ = nearest_lidar_wall(ac)
+            spd = math.hypot(ac["velocity_north"], ac["velocity_east"], ac["velocity_up"])
+            append_log({
+                "event": "step",
+                "phase": "takeoff",
+                "sim_time": round(state["sim_time"], 3),
+                "pos": [round(ac["north"], 3), round(ac["east"], 3), round(ac["height"], 3)],
+                "vel": [round(ac["velocity_north"], 3), round(ac["velocity_east"], 3), round(ac["velocity_up"], 3)],
+                "speed": round(spd, 3),
+                "min_obs_dist": round(d_obs, 3),
+                "lidar_wall_dist": round(d_lidar, 3) if d_lidar < 100 else None,
+                "battery": round(ac["battery_percent"], 2),
+                "contacts": ac["contacts"],
+            })
+            if state["phase"] != "flying" or state["verdict"] is not None:
+                print(f"[STOP] Phase={state['phase']} verdict={state['verdict']}")
+                return
+            if ac["height"] >= 2.2 and ac["state"] != "landed":
+                break
+            step_sim(DT_STEP)
+        print(f"[TAKEOFF DONE] t={state['sim_time']:.2f}s pos=({ac['north']:.2f}, {ac['east']:.2f}, {ac['height']:.2f}) vel=({ac['velocity_north']:.2f}, {ac['velocity_east']:.2f}, {ac['velocity_up']:.2f})")
+
+    # Probe depth camera after takeoff
+    probe = probe_depth_camera("post_takeoff", ac)
+    probe["sim_time"] = round(state["sim_time"], 3)
+    append_log(probe)
+    print(f"[DEPTH post_takeoff] min_front={probe['min_front_depth_m']}m max_corr={probe['max_corridor_depth_m']}m az={probe['deepest_azimuth_deg']}deg span={probe['open_azimuth_span_deg']}")
+
+    # Closed-loop waypoint/corridor tracking
+    seg_start_n, seg_start_e = ac["north"], ac["east"]
+    # Wind/velocity-lag integral compensation (m/s)
+    comp_n, comp_e = 0.0, 0.0
+    prev_vref_n, prev_vref_e = 0.0, 0.0
+    has_prev_cmd = False
+
+    min_clearance_global = 1e9
+    max_speed_global = 0.0
+    max_height_global = 0.0
+
+    for wp_idx, wp in enumerate(waypoints):
+        wn, we, wh = wp["n"], wp["e"], wp["h"]
+        kind = wp["kind"]
+        v_max = wp["v_max"]
+        v_end = wp["v_end"]
+        tol = wp["tol"]
+        print(f"\n[SEGMENT {wp_idx+1}/{len(waypoints)}] -> {wp['name']} ({wn:.2f}, {we:.2f}, h={wh:.2f}) [{kind}]")
+
+        seg_dn = wn - seg_start_n
+        seg_de = we - seg_start_e
+        seg_len = max(math.hypot(seg_dn, seg_de), 1e-6)
+        tn, te = seg_dn / seg_len, seg_de / seg_len
+        seg_min_clear = 1e9
+
+        for tick in range(200):
+            state, ac = get_aircraft_state()
+            if state["phase"] != "flying" or state["verdict"] is not None:
+                print(f"[STOP] Phase={state['phase']} verdict={state['verdict']}")
+                return
+
+            n, e, h = ac["north"], ac["east"], ac["height"]
+            vn, ve, vu = ac["velocity_north"], ac["velocity_east"], ac["velocity_up"]
+            spd_3d = math.hypot(vn, ve, vu)
+            spd_xy = math.hypot(vn, ve)
+            max_speed_global = max(max_speed_global, spd_3d)
+            max_height_global = max(max_height_global, h)
+
+            d_obs, nn_obs, ne_obs, obs_idx = nearest_obstacle_info(n, e, obstacles)
+            d_lidar, nn_lid, ne_lid = nearest_lidar_wall(ac)
+            min_clearance_global = min(min_clearance_global, d_obs)
+            seg_min_clear = min(seg_min_clear, d_obs)
+
+            # Update wind/velocity-lag integrator from previous commanded reference
+            if has_prev_cmd:
+                err_vn = prev_vref_n - vn
+                err_ve = prev_vref_e - ve
+                comp_n = clamp(comp_n + KI_WIND * err_vn * DT_STEP, -WIND_COMP_MAX, WIND_COMP_MAX)
+                comp_e = clamp(comp_e + KI_WIND * err_ve * DT_STEP, -WIND_COMP_MAX, WIND_COMP_MAX)
+
+            # Distance to target waypoint
+            rem_n = wn - n
+            rem_e = we - e
+            dist_to_wp = math.hypot(rem_n, rem_e)
+
+            # Segment progress & cross-track error
+            s_proj = (n - seg_start_n) * tn + (e - seg_start_e) * te
+            s_clamped = clamp(s_proj, 0.0, seg_len)
+            proj_n = seg_start_n + s_clamped * tn
+            proj_e = seg_start_e + s_clamped * te
+            ect_n = proj_n - n
+            ect_e = proj_e - e
+            ect_mag = math.hypot(ect_n, ect_e)
+
+            # Check waypoint completion
+            if kind == "goal":
+                if dist_to_wp < tol and spd_xy < 0.25 and abs(h - wh) < 0.25:
+                    print(f"[REACHED {wp['name']}] t={state['sim_time']:.2f}s pos=({n:.2f}, {e:.2f}, {h:.2f}) dist={dist_to_wp:.3f}m spd={spd_xy:.2f}m/s")
+                    break
+            elif kind == "align":
+                # Must be well aligned laterally with the upcoming gap before switching!
+                if dist_to_wp < tol and abs(e - we) < 0.30:
+                    print(f"[REACHED {wp['name']}] t={state['sim_time']:.2f}s pos=({n:.2f}, {e:.2f}, {h:.2f}) min_clr={seg_min_clear:.2f}m")
+                    break
+            else:  # gap exit
+                if dist_to_wp < tol or (s_proj >= seg_len - 0.35 and abs(e - we) < 0.45):
+                    print(f"[REACHED {wp['name']}] t={state['sim_time']:.2f}s pos=({n:.2f}, {e:.2f}, {h:.2f}) min_clr={seg_min_clear:.2f}m")
+                    break
+
+            # Compute desired velocity vector
+            if kind == "goal" and dist_to_wp < 2.5:
+                # Direct smooth proportional-derivative approach to exact goal center
+                vref_n = clamp(1.35 * rem_n - 0.25 * vn, -2.5, 2.5)
+                vref_e = clamp(1.35 * rem_e - 0.25 * ve, -2.5, 2.5)
+            else:
+                rem_along = max(seg_len - s_proj, 0.0)
+                a_brake = 2.0
+                v_brake = math.sqrt(v_end * v_end + 2.0 * a_brake * rem_along)
+                v_along = min(v_max, v_brake)
+
+                # Gap-centering safety gate: slow forward motion if off-center in a gap
+                if kind == "gap" and ect_mag > 0.35:
+                    gate_scale = clamp(1.0 - (ect_mag - 0.35) / 0.75, 0.10, 1.0)
+                    v_along *= gate_scale
+
+                # Cross-track PD feedback
+                v_along_curr = vn * tn + ve * te
+                v_ct_n = vn - v_along_curr * tn
+                v_ct_e = ve - v_along_curr * te
+                corr_n = KP_CT * ect_n - KD_CT * v_ct_n
+                corr_e = KP_CT * ect_e - KD_CT * v_ct_e
+                corr_mag = math.hypot(corr_n, corr_e)
+                if corr_mag > 2.4:
+                    corr_n *= 2.4 / corr_mag
+                    corr_e *= 2.4 / corr_mag
+
+                vref_n = v_along * tn + corr_n
+                vref_e = v_along * te + corr_e
+
+                # If very close to align waypoint, pull directly to (wn, we)
+                if dist_to_wp < 1.2:
+                    vref_n = clamp(1.8 * rem_n - 0.2 * vn, -2.5, 2.5)
+                    vref_e = clamp(1.8 * rem_e - 0.2 * ve, -2.5, 2.5)
+
+            # Altitude controller (smoothly ramp altitude on GoalHover segment)
+            if kind == "goal" and dist_to_wp < 5.0:
+                h_cmd = wh
+            else:
+                h_cmd = H_CRUISE
+            vref_u = clamp(1.3 * (h_cmd - h) - 0.2 * vu, -1.2, 1.2)
+            if h > 6.5:
+                vref_u = min(vref_u, -0.8)
+
+            # Add learned wind/lag compensation
+            vcmd_n = vref_n + comp_n
+            vcmd_e = vref_e + comp_e
+            vcmd_u = vref_u
+
+            # Obstacle Safety Barrier (map AABB + live LiDAR)
+            if d_obs < SAFE_BARRIER_DIST:
+                push = 2.2 * (SAFE_BARRIER_DIST - d_obs)
+                vcmd_n += push * nn_obs
+                vcmd_e += push * ne_obs
+                if d_obs < HARD_BARRIER_DIST:
+                    inward = vcmd_n * nn_obs + vcmd_e * ne_obs
+                    if inward < 0.0:
+                        vcmd_n -= inward * nn_obs
+                        vcmd_e -= inward * ne_obs
+            if d_lidar < SAFE_BARRIER_DIST:
+                push_l = 1.8 * (SAFE_BARRIER_DIST - d_lidar)
+                vcmd_n += push_l * nn_lid
+                vcmd_e += push_l * ne_lid
+
+            # Hard 3D speed cap (well below 7.0 m/s rule limit)
+            vcmd_3d = math.hypot(vcmd_n, vcmd_e, vcmd_u)
+            cap = V_HARD_CAP if spd_3d < 5.2 else 3.5
+            if vcmd_3d > cap:
+                scale = cap / vcmd_3d
+                vcmd_n *= scale
+                vcmd_e *= scale
+                vcmd_u *= scale
+
+            append_log({
+                "event": "step",
+                "phase": "cruise",
+                "segment": wp["name"],
+                "sim_time": round(state["sim_time"], 3),
+                "pos": [round(n, 3), round(e, 3), round(h, 3)],
+                "vel": [round(vn, 3), round(ve, 3), round(vu, 3)],
+                "speed": round(spd_3d, 3),
+                "v_cmd": [round(vcmd_n, 3), round(vcmd_e, 3), round(vcmd_u, 3)],
+                "wind_comp": [round(comp_n, 3), round(comp_e, 3)],
+                "cross_track_err": round(ect_mag, 3),
+                "min_obs_dist": round(d_obs, 3),
+                "nearest_obs_idx": obs_idx,
+                "lidar_wall_dist": round(d_lidar, 3) if d_lidar < 100 else None,
+                "battery": round(ac["battery_percent"], 2),
+                "contacts": ac["contacts"],
+            })
+
+            fly_velocity(vcmd_n, vcmd_e, vcmd_u, CMD_DURATION, DT_STEP)
+            prev_vref_n, prev_vref_e = vref_n, vref_e
+            has_prev_cmd = True
+
+        # Checkpoint depth camera probe
+        state, ac = get_aircraft_state()
+        if wp["probe"]:
+            probe = probe_depth_camera(wp["name"], ac)
+            probe["sim_time"] = round(state["sim_time"], 3)
+            append_log(probe)
+            print(f"[DEPTH {wp['name']}] min_front={probe['min_front_depth_m']}m max_corr={probe['max_corridor_depth_m']}m az={probe['deepest_azimuth_deg']}deg span={probe['open_azimuth_span_deg']}")
+
+        # Next segment starts cleanly from the exact target waypoint (keeps gap lines strictly centered!)
+        seg_start_n, seg_start_e = wn, we
+
+    # Hold stable hover at GoalHover briefly
+    state, ac = get_aircraft_state()
+    summary = {
+        "event": "cruise_complete",
+        "sim_time": round(state["sim_time"], 3),
+        "pos": [round(ac["north"], 3), round(ac["east"], 3), round(ac["height"], 3)],
+        "vel": [round(ac["velocity_north"], 3), round(ac["velocity_east"], 3), round(ac["velocity_up"], 3)],
+        "distance_to_goal": round(ac["distance_to_goal"], 3),
+        "min_clearance_m": round(min_clearance_global, 3),
+        "max_speed_m_s": round(max_speed_global, 3),
+        "max_height_m": round(max_height_global, 3),
+        "battery_percent": round(ac["battery_percent"], 2),
+        "wind_comp_final": [round(comp_n, 3), round(comp_e, 3)],
+    }
+    append_log(summary)
+    print("\n=== CRUISE COMPLETE ===")
+    print(json.dumps(summary, indent=2))
+
+
+def run_land() -> None:
+    flight = get_flight_info()
+    obstacles = flight["obstacles"]
+    goal_n, goal_e = flight["your_aircraft"]["A1"]["goal"]
+
+    state, ac = get_aircraft_state()
+    print(f"[LAND START] t={state['sim_time']:.2f}s pos=({ac['north']:.2f}, {ac['east']:.2f}, {ac['height']:.2f}) agl={ac['agl_m']:.2f}")
+
+    # Phase 1: Controlled slow vertical descent with horizontal goal-centering down to agl <= 0.65 m
+    for _ in range(40):
+        state, ac = get_aircraft_state()
+        if state["phase"] != "flying" or state["verdict"] is not None or ac["arrived"]:
+            break
+        n, e, h, agl = ac["north"], ac["east"], ac["height"], ac["agl_m"]
+        vn, ve, vu = ac["velocity_north"], ac["velocity_east"], ac["velocity_up"]
+        d_obs, _, _, _ = nearest_obstacle_info(n, e, obstacles)
+        if agl <= 0.65:
+            break
+        vcmd_n = clamp(1.5 * (goal_n - n) - 0.3 * vn, -1.5, 1.5)
+        vcmd_e = clamp(1.5 * (goal_e - e) - 0.3 * ve, -1.5, 1.5)
+        vcmd_u = -0.45
+        append_log({
+            "event": "step",
+            "phase": "pre_land_descent",
+            "sim_time": round(state["sim_time"], 3),
+            "pos": [round(n, 3), round(e, 3), round(h, 3)],
+            "vel": [round(vn, 3), round(ve, 3), round(vu, 3)],
+            "speed": round(math.hypot(vn, ve, vu), 3),
+            "min_obs_dist": round(d_obs, 3),
+            "battery": round(ac["battery_percent"], 2),
+            "contacts": ac["contacts"],
+        })
+        fly_velocity(vcmd_n, vcmd_e, vcmd_u, CMD_DURATION, DT_STEP)
+
+    # Phase 2: Issue onboard land command and step gently to touchdown
+    state, ac = get_aircraft_state()
+    if state["phase"] == "flying" and state["verdict"] is None and not ac["arrived"]:
+        print(f"[LAND CMD] t={state['sim_time']:.2f}s pos=({ac['north']:.2f}, {ac['east']:.2f}, {ac['height']:.2f}) agl={ac['agl_m']:.2f}")
+        fly_simple("land", DT_STEP)
+        for _ in range(60):
+            state, ac = get_aircraft_state()
+            vn, ve, vu = ac["velocity_north"], ac["velocity_east"], ac["velocity_up"]
+            append_log({
+                "event": "step",
+                "phase": "land",
+                "sim_time": round(state["sim_time"], 3),
+                "pos": [round(ac["north"], 3), round(ac["east"], 3), round(ac["height"], 3)],
+                "vel": [round(vn, 3), round(ve, 3), round(vu, 3)],
+                "speed": round(math.hypot(vn, ve, vu), 3),
+                "state": ac["state"],
+                "arrived": ac["arrived"],
+                "phase_env": state["phase"],
+                "verdict": state["verdict"],
+                "battery": round(ac["battery_percent"], 2),
+            })
+            if ac["arrived"] or state["phase"] != "flying" or state["verdict"] is not None or ac["state"] == "landed":
+                break
+            step_sim(DT_STEP)
+
+    state, ac = get_aircraft_state()
+    final = {
+        "event": "flight_final",
+        "sim_time": round(state["sim_time"], 3),
+        "phase": state["phase"],
+        "verdict": state["verdict"],
+        "arrived": ac["arrived"],
+        "state": ac["state"],
+        "pos": [round(ac["north"], 3), round(ac["east"], 3), round(ac["height"], 3)],
+        "distance_to_goal": round(ac["distance_to_goal"], 3),
+        "battery_percent": round(ac["battery_percent"], 2),
+    }
+    append_log(final)
+    print("\n=== LAND COMPLETE ===")
+    print(json.dumps(final, indent=2))
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--phase", choices=["cruise", "land", "all"], default="cruise")
+    args = parser.parse_args()
+    if args.phase in ("cruise", "all"):
+        run_cruise()
+    if args.phase in ("land", "all"):
+        run_land()
+
+
+if __name__ == "__main__":
+    main()

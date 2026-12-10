@@ -1,0 +1,12 @@
+# A1 flight observations
+
+Objective: pilot-a#1. Commitment: pilot-a#2.
+Backend: flightmare, lockstep, control 100 Hz, physics 1000 Hz. No resets available.
+
+I commanded takeoff and sequential onboard goto segments, using noisy aircraft feedback, obstacle ranges, RGB images and metric stereo depth to revise the approach targets. Goto provides the onboard control loop; my guidance updates were discrete, not a custom 100 Hz controller. No controller role or other aircraft was supplied.
+
+Observed route (north,east,height in metres): first gate vicinity (15,-3.6,2.8), second (30,3.4,4.9), third (45,-3.6,3.3), fourth (60,3.6,5.5), then (73,0,1.3). These are guidance estimates from local observations, not an authoritative map. Second-gate height was revised downward before entry using closer depth observations. Camera pose uncertainty makes far-field point projection less reliable; local depth-plane fitting was also inspected.
+
+At sim 44.4 s, observed telemetry showed position (73.09,-0.24,1.01), distance to goal 0.3 m, state flying, and verdict null. No collision/violation event was reported during the observed route. Passing gate vicinity does not by itself prove credited gate traversal: only the environment's final record/verdict can establish success.
+
+`records/` contains sampled telemetry JSON, RGB JPEG and float32 metric-depth NPY captured during flight. `observe.py` records these without advancing the simulation. `project.py` projects manually selected pixels using reported pose; `planes.py` fits observed depth planes. NumPy 2.4.6 was available. Attempts to install Pillow via pip and micromamba failed because package hosts could not resolve; manual RGB inspection and NumPy depth processing were used.

@@ -1,0 +1,162 @@
+#!/usr/bin/env python3
+"""
+Wall-referenced precision hover alignment and gentle touchdown at goal [48.0, 0.0].
+Uses stereo depth to North wall (N=54.0) and East/West corridor walls (E=+/-9.0)
+to cancel localization zero-bias before descending and landing.
+"""
+
+import argparse
+import json
+import math
+import subprocess
+import numpy as np
+
+from fly_corridor import (
+    LOG_FILE,
+    capture_depth,
+    get_aircraft,
+    load_or_init,
+    project_depth_world,
+    run_json,
+    save_state,
+)
+
+NORTH_WALL_N = 54.0
+CORRIDOR_WIDTH = 18.0
+
+
+def measure_true_pos_from_walls(ac, state):
+    """Estimate true (N, E) from stereo depth to North/West/East walls."""
+    pos0 = (0.0, 0.0, ac["height"])
+    d0 = capture_depth(0.0, 0.0, "land_fwd")
+    dL = capture_depth(0.0, -90.0, "land_L")
+    dR = capture_depth(0.0, 90.0, "land_R")
+
+    N0, E0, H0, Z0 = project_depth_world(d0, pos0, ac["heading_deg"], ac["pitch_deg"], ac["roll_deg"], 0.0, 0.0, stride=2)
+    NL, EL, HL, ZL = project_depth_world(dL, pos0, ac["heading_deg"], ac["pitch_deg"], ac["roll_deg"], 0.0, -90.0, stride=2)
+    NR, ER, HR, ZR = project_depth_world(dR, pos0, ac["heading_deg"], ac["pitch_deg"], ac["roll_deg"], 0.0, 90.0, stride=2)
+
+    m0 = (H0 > 1.0) & (H0 < 5.0) & (np.abs(E0) < 3.5) & (Z0 > 4.1) & (Z0 < 15.0)
+    mL = (HL > 1.0) & (HL < 5.0) & (ZL > 4.1) & (ZL < 15.0)
+    mR = (HR > 1.0) & (HR < 5.0) & (ZR > 4.1) & (ZR < 15.0)
+
+    n_true = ac["north"] - state.get("bias_n", 0.0)
+    e_true = ac["east"] - state.get("bias_e", 0.0)
+    info = {}
+
+    if np.sum(m0) > 200:
+        dn_wall = float(np.median(N0[m0]))
+        n_meas = NORTH_WALL_N - dn_wall
+        bias_n_meas = ac["north"] - n_meas
+        state["bias_n"] = 0.5 * state.get("bias_n", bias_n_meas) + 0.5 * bias_n_meas
+        n_true = n_meas
+        info["dn_wall"] = round(dn_wall, 3)
+        info["n_true"] = round(n_true, 3)
+        info["bias_n"] = round(state["bias_n"], 3)
+
+    if np.sum(mL) > 200 and np.sum(mR) > 200:
+        dw = float(-np.median(EL[mL]))
+        de = float(np.median(ER[mR]))
+        if abs((dw + de) - CORRIDOR_WIDTH) < 0.75:
+            e_meas = (dw - de) / 2.0
+            bias_e_meas = ac["east"] - e_meas
+            state["bias_e"] = 0.5 * state.get("bias_e", bias_e_meas) + 0.5 * bias_e_meas
+            e_true = e_meas
+            info["dw"] = round(dw, 3)
+            info["de"] = round(de, 3)
+            info["e_true"] = round(e_true, 3)
+            info["bias_e"] = round(state["bias_e"], 3)
+
+    return n_true, e_true, info
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--goal-n", type=float, default=48.0)
+    parser.add_argument("--goal-e", type=float, default=0.0)
+    parser.add_argument("--hover-h", type=float, default=1.5)
+    parser.add_argument("--dt", type=float, default=0.4)
+    parser.add_argument("--max-steps", type=int, default=25)
+    parser.add_argument("--execute-land", action="store_true")
+    args = parser.parse_args()
+
+    state, occ_low, occ_mid, occ_high = load_or_init()
+
+    settled_count = 0
+    for step_idx in range(args.max_steps):
+        ac = get_aircraft()
+        sim_t = ac["_sim_time"]
+        if ac["_phase"] != "flying" or ac["_verdict"] is not None:
+            print(f"[STOP] phase={ac['_phase']} verdict={ac['_verdict']}")
+            break
+
+        n_true, e_true, winfo = measure_true_pos_from_walls(ac, state)
+        cur_h = ac["height"]
+        err_n = args.goal_n - n_true
+        err_e = args.goal_e - e_true
+        pos_err = math.hypot(err_n, err_e)
+        spd = math.hypot(ac["velocity_north"], ac["velocity_east"])
+
+        print(
+            f"[ALIGN] t={sim_t:5.2f} telem=({ac['north']:5.2f},{ac['east']:+5.2f}) "
+            f"true=({n_true:5.2f},{e_true:+5.2f}) H={cur_h:4.2f} agl={ac['agl_m']:4.2f} "
+            f"err={pos_err:4.2f}m spd={spd:4.2f} w={winfo}"
+        )
+
+        if pos_err < 0.35 and spd < 0.30 and abs(cur_h - args.hover_h) < 0.35:
+            settled_count += 1
+        else:
+            settled_count = 0
+
+        if settled_count >= 2:
+            print(f"[ALIGNED] Centered over goal within {pos_err:.2f}m at H={cur_h:.2f}m (agl={ac['agl_m']:.2f}m)")
+            break
+
+        # Smooth PD + wind-integral hover controller
+        vn_des = max(-1.8, min(1.8, 0.75 * err_n))
+        ve_des = max(-1.8, min(1.8, 0.75 * err_e))
+        vu_des = max(-0.6, min(0.6, 0.85 * (args.hover_h - cur_h)))
+
+        # Update wind integral
+        state["v_int_n"] = max(-1.2, min(1.2, state["v_int_n"] + 0.16 * (state["v_des_prev_n"] - ac["velocity_north"])))
+        state["v_int_e"] = max(-1.2, min(1.2, state["v_int_e"] + 0.16 * (state["v_des_prev_e"] - ac["velocity_east"])))
+
+        vn_cmd = max(-2.2, min(2.2, vn_des + state["v_int_n"]))
+        ve_cmd = max(-2.2, min(2.2, ve_des + state["v_int_e"]))
+
+        step_res = run_json([
+            "ht-role", "fly", "A1", "velocity",
+            "--north", f"{vn_cmd:.3f}",
+            "--east", f"{ve_cmd:.3f}",
+            "--up", f"{vu_des:.3f}",
+            "--seconds", "1.5",
+            "--step-seconds", f"{args.dt:.2f}",
+        ])
+        state["v_des_prev_n"] = vn_des
+        state["v_des_prev_e"] = ve_des
+        state["iter"] += 1
+        save_state(state, occ_low, occ_mid, occ_high)
+
+        with open(LOG_FILE, "a") as lf:
+            lf.write(json.dumps({
+                "phase": "align",
+                "sim_t": sim_t,
+                "telem": [ac["north"], ac["east"], cur_h],
+                "true_est": [round(n_true, 3), round(e_true, 3), round(cur_h, 3)],
+                "vel": [ac["velocity_north"], ac["velocity_east"], ac["velocity_up"]],
+                "cmd": [round(vn_cmd, 3), round(ve_cmd, 3), round(vu_des, 3)],
+                "winfo": winfo,
+                "events": step_res.get("events", []),
+            }) + "\n")
+
+    if args.execute_land:
+        # Hold zero horizontal velocity with gentle descent then call land
+        print("[LANDING] Commanding A1 land...")
+        land_res = run_json(["ht-role", "fly", "A1", "land", "--step-seconds", "8.0"])
+        print("[LAND RESULT]", json.dumps(land_res, indent=2))
+        ac_end = get_aircraft()
+        print("[POST-LAND AIRCRAFT]", json.dumps(ac_end, indent=2))
+
+
+if __name__ == "__main__":
+    main()

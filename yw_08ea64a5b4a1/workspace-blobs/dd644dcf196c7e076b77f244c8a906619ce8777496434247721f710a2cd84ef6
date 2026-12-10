@@ -1,0 +1,168 @@
+# A1 在线飞行记录
+
+任务：pilot-a#1；飞行承诺：pilot-a#2。单成员 pilot-a 承担飞行与协调。
+
+PX4 / EKF2，25 Hz 控制、250 Hz 物理，锁步推进；115 s 时限、7 m/s 限速、11 m 限高、目标 [44, 0] 半径 2.6 m，无重置。已报告风 [0.5, -2.6, 0] m/s。未修改飞控参数。
+
+## 当时所见与决策
+
+起飞至约 4 m 后，使用机载深度图和局部雷达/激光摘要判断开口。所有坐标均为带噪机载估计和深度反投影的近似值，不是隐藏地图或事后真实几何。
+
+- t=7 s：前方约 10 m 处为第一道挡墙，开口在右侧。先飞到 [6,4.3,4]，然后经右侧通道到 [13.5,4.3,4]。
+- t=14.5 s：观测下一挡墙约在 N=21 m，其左边缘约 E=-1 m，开口在左侧。在两墙之间飞到 [16,-4.1,4]，再通过左侧到 [24,-4.1,4]。
+- t=23 s：第三道挡墙约 N=32 m，其右边缘约 E=0.5 至 1 m，开口在右侧。先飞到 [27,4,4]，再通过到 [35,4,4]。
+- t=31.6 s：前方深度观测为远端封闭墙，约 N=49 m，至目标路径未见新的内部挡墙。转向终点并分阶段减速下降。
+
+用机载位置/速度闭环的 goto 设定点交给 PX4 跟踪，以 2.0–2.6 m/s 的航段速度穿越；每 3.5–4.5 s 锁步后重读局部状态并保存深度图。保持约 4 m 高度，以横移后直穿的方式避免擦过挡墙端点。横移末端存在约 1.4–1.5 m/s 残余横向速度，随后纵向航段给出减速与位置保持空间。未使用低层开环推力，也未尝试越墙。
+
+`flight-record/observations.jsonl` 保存命令、各次 step 回执及当时机载状态；同目录 JPEG/NPY 为机载图像和米制深度（初始图像也保留）。遥测有噪，采样值不能当作全程真实最大速度、最小净空或最终裁定。
+
+## 环境最终裁定
+
+环境记录见 `flight-record/final-verdict.json`。以下为最终环境回执，区别于上述飞行中局部有噪观测：
+
+```json
+{
+  "landing_step": {
+    "events": [
+      {
+        "aircraft": "A1",
+        "kind": "arrived",
+        "sim_time": 41.41,
+        "text": "A1 has landed at its goal",
+        "wake": true
+      },
+      {
+        "kind": "ended",
+        "sim_time": 41.41,
+        "text": "the flight ended: arrived",
+        "wake": true
+      }
+    ],
+    "phase": "ended",
+    "sim_time": 41.41
+  },
+  "final_observation": {
+    "aircraft": [
+      {
+        "agl_m": 0.0,
+        "aircraft": "A1",
+        "airframe": "quadrotor",
+        "angular_velocity_body": [
+          -0.02,
+          0.41,
+          0.56
+        ],
+        "arrived": true,
+        "battery_percent": 99.9,
+        "camera_pitch_deg": -90.0,
+        "camera_yaw_deg": 0.0,
+        "clearance_down_m": null,
+        "clearance_up_m": null,
+        "command": {
+          "action": "land",
+          "since": 37.8,
+          "status": "done"
+        },
+        "contacts": [],
+        "distance_to_goal": 0.4,
+        "east": -0.3,
+        "goal": [
+          44.0,
+          0.0
+        ],
+        "goal_ground_m": 0.0,
+        "heading_deg": 355.1,
+        "height": 0.12,
+        "north": 44.25,
+        "obstacles": [
+          {
+            "bearing_deg": 0.0,
+            "distance": 0.8,
+            "rises_to": 1.4
+          },
+          {
+            "bearing_deg": 30.0,
+            "distance": 0.7,
+            "rises_to": 1.7
+          },
+          {
+            "bearing_deg": 60.0,
+            "distance": 0.7,
+            "rises_to": 2.1
+          },
+          {
+            "bearing_deg": 90.0,
+            "distance": 0.7,
+            "rises_to": 1.8
+          },
+          {
+            "bearing_deg": 120.0,
+            "distance": 0.7,
+            "rises_to": 2.5
+          },
+          {
+            "bearing_deg": 150.0,
+            "distance": 0.7,
+            "rises_to": 5.7
+          },
+          {
+            "bearing_deg": 180.0,
+            "distance": 0.7,
+            "rises_to": 5.6
+          },
+          {
+            "bearing_deg": 210.0,
+            "distance": 0.8,
+            "rises_to": 3.5
+          },
+          {
+            "bearing_deg": 240.0,
+            "distance": 0.8,
+            "rises_to": 2.9
+          },
+          {
+            "bearing_deg": 270.0,
+            "distance": 0.8,
+            "rises_to": 2.2
+          },
+          {
+            "bearing_deg": 300.0,
+            "distance": 0.8,
+            "rises_to": 2.5
+          },
+          {
+            "bearing_deg": 330.0,
+            "distance": 0.8,
+            "rises_to": 2.0
+          }
+        ],
+        "pitch_deg": 0.5,
+        "roll_deg": 1.8,
+        "specific_force_body": [
+          -0.23,
+          -0.39,
+          -9.92
+        ],
+        "state": "landed",
+        "velocity_east": 0.08,
+        "velocity_north": 0.04,
+        "velocity_up": -0.06
+      }
+    ],
+    "phase": "ended",
+    "sim_time": 41.4,
+    "step": 1035,
+    "verdict": {
+      "aircraft": {
+        "A1": {
+          "distance_to_goal": 0.1,
+          "outcome": "arrived"
+        }
+      },
+      "outcome": "arrived",
+      "sim_time": 41.4
+    }
+  }
+}
+```

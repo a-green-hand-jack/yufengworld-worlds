@@ -1,0 +1,17 @@
+# A1 flight log (pilot-a)
+
+Seen by me at the time (telemetry is noisy; the verdict is the environment's):
+
+| sim t | A1 north/east/height | note |
+|---|---|---|
+| 0.0 | -23.2 / 3.7 / 0.5 | pad scan: south choke opening east -9.3..-4.2 in wall at north -15 |
+| 1.0 | takeoff to 3.0 m, then path to the choke | concurrent departure per TOWER clearance (A1 LOW 3.0, A2 HIGH 6.5) |
+| 4.6 | -15.4 / -6.5 / 2.9 | in south choke; walls east -10.4 / -3.3 |
+| 7.6 | -3.2 / -6.4 / 2.9 | middle section; A2 at 5.2 / 1.0 / 6.2 turning east into bay |
+| 9.1 | 1.2 / -3.5 / 3.1 | A2 at 1.2 / 4.6 / 6.5 (8 m horizontal, 3.4 m vertical) |
+| 11.1 | 8.3 / -0.9 / 3.1 | established in north choke; walls east -3.1 / +3.9 |
+| 16.0 | 23.7 / -6.8 / 3.2 | over goal |
+| 19.92 | environment event: "A1 has landed at its goal" | |
+
+Tools: `tools/scan.py` (depth panorama -> world points, attitude-compensated), `tools/st.py` (step + compact state).
+Environment fault met: `ht-role camera --pitch/--yaw` answers 503 `KeyError: 'A2'` but moves the gimbal; capture in a second call.

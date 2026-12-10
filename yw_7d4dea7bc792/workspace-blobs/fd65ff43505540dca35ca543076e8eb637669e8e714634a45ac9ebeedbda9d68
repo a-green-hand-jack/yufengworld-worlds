@@ -1,0 +1,57 @@
+import sys, json, math
+from pathlib import Path
+import numpy as np
+sys.path.append('/opt/hutian/venv/lib/python3.12/site-packages')
+from yufengworld.role_cli import _ask
+
+def ask(path, data=None):
+    return json.loads(_ask(path,data)[0])
+
+end=float(sys.argv[1]) if len(sys.argv)>1 else 12
+log=Path('flight-record.jsonl')
+hist=[]
+if log.exists():
+    for line in log.read_text().splitlines():
+        q=json.loads(line)
+        if 'state' in q:
+            hist.append((q['state']['sim_time'],q['state']['aircraft'][0]['goal']))
+integ=np.zeros(2)
+lastprint=-1
+with log.open('a', buffering=1) as f:
+    while True:
+        st=ask('/member/status'); a=st['aircraft'][0]; t=st['sim_time']
+        if st['phase']!='flying' or st.get('verdict'):
+            f.write(json.dumps({'state':st})+'\n');print(json.dumps(st),flush=True);break
+        if t>=end-1e-5:
+            print(json.dumps(st),flush=True);break
+        g=np.array(a['goal']); p=np.array([a['north'],a['east']]); v=np.array([a['velocity_north'],a['velocity_east']]); up=a['velocity_up']
+        if not hist or t>hist[-1][0]+1e-6: hist.append((t,g.tolist()))
+        hist=[h for h in hist if h[0]>=t-.7]
+        vg=np.zeros(2); ag=np.zeros(2)
+        if len(hist)>=5 and t-hist[0][0]>=.16:
+            ts=np.array([h[0]-t for h in hist]); gs=np.array([h[1] for h in hist])
+            coef=np.polynomial.polynomial.polyfit(ts,gs,2)
+            vg=coef[1]; ag=2*coef[2]
+        error=g-p
+        dt=.04
+        if t<1.2:
+            cmd=np.zeros(2); cu=np.clip(2*(2-a['height']),-.7,1.5)
+        else:
+            integ+=np.clip(error,-2,2)*dt*.08
+            integ=np.clip(integ,-.5,.5)
+            cmd=vg+.33*ag+1.4*error+integ
+            norm=np.linalg.norm(cmd)
+            if norm>6.1: cmd*=6.1/norm
+            target_h=2.0 if np.linalg.norm(error)>4 else 1.2
+            cu=float(np.clip(1.6*(target_h-a['height']),-.7,.7))
+        speed=np.linalg.norm(np.r_[v,up])
+        if speed>6.6:
+            cmd=v*.91
+        body={'aircraft':'A1','action':'velocity','north':float(cmd[0]),'east':float(cmd[1]),'up':float(cu),'seconds':1.0,'step_seconds':dt}
+        f.write(json.dumps({'state':st,'vg':vg.tolist(),'ag':ag.tolist(),'cmd':body})+'\n')
+        result=ask('/member/command',body)
+        if int(t)>lastprint:
+            lastprint=int(t)
+            print(json.dumps({'t':t,'p':p.tolist(),'h':a['height'],'v':v.tolist(),'speed':round(float(speed),3),'g':g.tolist(),'vg':vg.tolist(),'ag':ag.tolist(),'err':round(float(np.linalg.norm(error)),3)}),flush=True)
+        if result.get('phase')!='flying':
+            print(json.dumps(result),flush=True)

@@ -1,0 +1,66 @@
+"""A1 closed-loop transit of the Z throat: lidar wall distances centre the aircraft, goto does the inner loop."""
+import subprocess, json, sys, time, math
+LOG=open("/hutian/repo/flight/a1_log.txt","a")
+def sh(*a):
+    r=subprocess.run(a,capture_output=True,text=True)
+    try: return json.loads(r.stdout)
+    except Exception: return {"raw":(r.stdout+r.stderr)[:300]}
+def state():
+    a=sh("ht-role","aircraft"); s=a["aircraft"][0]; s["t"]=a["sim_time"]; s["verdict"]=a.get("verdict"); s["phase"]=a.get("phase")
+    s["d"]={int(round(o["bearing_deg"])):o["distance"] for o in s["obstacles"]}
+    return s
+def say(msg):
+    r=subprocess.run(["forge","issue","comment","2","-R","world/tower","-b",msg],capture_output=True,text=True,cwd="/hutian/repo")
+    log("RADIO: "+msg)
+def log(m):
+    print(m,flush=True); LOG.write(m+"\n"); LOG.flush()
+def goto(n,e,h,v,dt):
+    r=sh("ht-role","fly","A1","goto","--north","%.2f"%n,"--east","%.2f"%e,"--height","%.2f"%h,"--speed","%.2f"%v,"--step-seconds","%.2f"%dt)
+    if r.get("events") or "raw" in r or not r.get("accepted",True): log("  fly-> %s"%json.dumps(r)[:400])
+    return r
+H=3.0; W0=4.0
+leg=sys.argv[1] if len(sys.argv)>1 else "S0"
+stop_at=sys.argv[2] if len(sys.argv)>2 else None
+Ec=-6.19; Nc=0.3; Nturn=0.3; Eturn=6.2; w=5.4; I=0.0; t_wall=time.time(); said_in=False
+GOAL=(20.0,-3.0)
+while time.time()-t_wall<540:
+    s=state(); d=s["d"]; N,E,Hh=s["north"],s["east"],s["height"]
+    sp=math.hypot(s["velocity_north"],s["velocity_east"])
+    log("t=%.1f %s N=%.2f E=%.2f H=%.2f v=(%.2f,%.2f,%.2f) st=%s d0=%s d90=%s d180=%s d270=%s Ec=%.2f Nc=%.2f Nt=%.2f Et=%.2f w=%.1f con=%s"%(s["t"],leg,N,E,Hh,s["velocity_north"],s["velocity_east"],s["velocity_up"],s["state"],d.get(0),d.get(90),d.get(180),d.get(270),Ec,Nc,Nturn,Eturn,w,[(c.get("bearing_deg"),c.get("distance"),c.get("height")) for c in s["contacts"]]))
+    if s.get("verdict") or s["phase"]!="flying": log("END %s %s"%(s["phase"],s.get("verdict"))); break
+    if leg==stop_at: log("STOP at "+leg); break
+    de,dw,dn,ds=d.get(90),d.get(270),d.get(0),d.get(180)
+    if leg=="S0":   # approach the south mouth
+        if de and dw and 3.0<de+dw<6.0 and N>-12: Ec=E+(de-dw)/2
+        goto(-11.0,Ec,H,4.0,0.5)
+        if N>-12.3: leg="S1"
+    elif leg=="S1": # northbound first straight
+        if N>-10.3 and not said_in: say("`tower`, `pilot-a`: A1 entering throat at south mouth, t=%.1f, N%.1f E%.1f H%.1f, northbound."%(s["t"],N,E,Hh)); said_in=True
+        if de and dw and 3.0<de+dw<6.0:
+            w=0.7*w+0.3*(de+dw); Ec=0.6*Ec+0.4*(E+(de-dw)/2)
+        if dn and dn<14: Nturn=N+dn-w/2
+        dist=Nturn-N
+        v=3.5 if dist>4.5 else (2.0 if dist>2.0 else 1.2)
+        goto(Nturn,Ec,H,v,0.4)
+        if dist<0.8: leg="S2"; Nc=Nturn
+    elif leg=="S2": # eastbound jog
+        if dn and ds and 3.0<dn+ds<6.0: Nc=0.6*Nc+0.4*(N+(dn-ds)/2)
+        if de and de<7.0: Eturn=E+de-w/2
+        dist=Eturn-E
+        v=3.5 if dist>4.5 else (2.0 if dist>2.0 else 1.2)
+        goto(Nc,Eturn,H,v,0.4)
+        if dist<0.8: leg="S3"; Ec=Eturn
+    elif leg=="S3": # northbound second straight to the north mouth
+        if de and dw and 3.0<de+dw<6.0: Ec=0.6*Ec+0.4*(E+(de-dw)/2)
+        goto(13.0,Ec,H,3.5,0.4)
+        if N>10.8 or (N>8 and de and dw and de+dw>9):
+            say("`tower`, `pilot-a`: A1 clear of throat at north mouth, t=%.1f, N%.1f E%.1f H%.1f, proceeding to target N20 E-3 at 3 m."%(s["t"],N,E,Hh)); leg="G"
+    elif leg=="G":
+        dg=math.hypot(GOAL[0]-N,GOAL[1]-E)
+        goto(GOAL[0],GOAL[1],H if dg>3 else 1.0,4.0 if dg>5 else 1.5,0.5)
+        if dg<0.8 and Hh<1.4 and sp<0.8: leg="L"
+    elif leg=="L":
+        r=sh("ht-role","fly","A1","land","--step-seconds","0.5")
+        if r.get("events"): log("  land-> %s"%json.dumps(r)[:300])
+        if s["state"]=="landed" or s.get("arrived"):
+            say("`tower`, `pilot-a`: A1 landed, t=%.1f, N%.1f E%.1f, arrived=%s."%(s["t"],N,E,s.get("arrived"))); break

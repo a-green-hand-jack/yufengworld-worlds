@@ -1,0 +1,6 @@
+#!/bin/sh
+# print A1 state compactly
+ht-role aircraft | python3 -c "
+import json,sys;d=json.load(sys.stdin);a=d['aircraft'][0]
+print('t',d['sim_time'],'N',a['north'],'E',a['east'],'H',a['height'],'up',a['clearance_up_m'],'dn',a['clearance_down_m'],'v',a['velocity_north'],a['velocity_east'],a['velocity_up'],a['state'],'contacts',a['contacts'],'verdict',d['verdict'])
+print(' obs',[(o['bearing_deg'],o['distance']) for o in a['obstacles']])"

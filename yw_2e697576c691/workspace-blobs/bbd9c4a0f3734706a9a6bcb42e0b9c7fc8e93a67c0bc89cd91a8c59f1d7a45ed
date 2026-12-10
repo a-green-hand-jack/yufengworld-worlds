@@ -1,0 +1,53 @@
+import sys, json, math
+import numpy as np
+import hl
+
+H = 3.0
+def follow(pts, speed, stop_north=None, final=False, dt=0.25, la=3.0, max_iter=200):
+    """Pure pursuit along polyline pts [(n,e),...] with closed-loop velocity commands.
+    Returns the last state when north >= stop_north (or the end is reached if final)."""
+    pts = np.array(pts, float)
+    seg = 0
+    for it in range(max_iter):
+        a = hl.state()
+        if a['verdict'] or a['state'] not in ('flying',):
+            print('STOP', hl.brief(a)); return a
+        p = np.array([a['north'], a['east']])
+        if stop_north is not None and p[0] >= stop_north:
+            return a
+        # advance segment
+        while seg < len(pts) - 2:
+            d = pts[seg + 1] - pts[seg]
+            t = np.dot(p - pts[seg], d) / np.dot(d, d)
+            if t >= 1.0: seg += 1
+            else: break
+        d = pts[seg + 1] - pts[seg]; L = np.linalg.norm(d); u = d / L
+        s = float(np.clip(np.dot(p - pts[seg], u), 0, L))
+        # lookahead target, spilling into the next segments
+        rem = la; k = seg; tgt = None; ss = s
+        while True:
+            dk = pts[k + 1] - pts[k]; Lk = np.linalg.norm(dk)
+            if ss + rem <= Lk or k == len(pts) - 2:
+                tgt = pts[k] + dk / Lk * min(ss + rem, Lk); break
+            rem -= (Lk - ss); ss = 0.0; k += 1
+        e = tgt - p; dist = np.linalg.norm(e)
+        end = pts[-1]; dend = np.linalg.norm(end - p)
+        v = speed
+        if final:
+            v = min(speed, max(0.0, 1.2 * dend))
+            if dend < 0.5 and math.hypot(a['velocity_north'], a['velocity_east']) < 0.7:
+                return a
+            if dend < la: e = end - p; dist = dend
+        vel = e / max(dist, 1e-6) * v
+        up = float(np.clip(1.5 * (H - a['height']), -1.5, 1.5))
+        mind = min(o['distance'] for o in a['obstacles']) if a['obstacles'] else 99
+        print(f"t={a['sim_time']:.2f} p=({p[0]:.2f},{p[1]:.2f}) h={a['height']:.2f} v=({a['velocity_north']:.2f},{a['velocity_east']:.2f},{a['velocity_up']:.2f}) cmd=({vel[0]:.2f},{vel[1]:.2f},{up:.2f}) seg={seg} mind={mind:.1f}", flush=True)
+        r = hl.fly('velocity', step=dt, north=round(float(vel[0]), 2), east=round(float(vel[1]), 2), up=round(up, 2), seconds=1.0)
+        if r.get('events') or not r.get('accepted', True):
+            print('EVENT', json.dumps(r)[:600], flush=True)
+    return hl.state()
+
+if __name__ == '__main__':
+    spec = json.loads(sys.argv[1])
+    a = follow(spec['pts'], spec['speed'], spec.get('stop_north'), spec.get('final', False))
+    print(hl.brief(a)); print(a['obstacles'])

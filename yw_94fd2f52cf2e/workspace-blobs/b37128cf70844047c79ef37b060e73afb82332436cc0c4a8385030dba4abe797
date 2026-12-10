@@ -1,0 +1,6 @@
+from lib import *
+print(ask('/member/params', {'aircraft': 'A1', 'params': {'MPC_THR_HOVER': 0.47, 'MPC_XY_VEL_MAX': 5.5}}))
+print(cmd('takeoff', height=3.0))
+for i in range(8):
+    print(step(0.5)); a = status(); print(brief(a))
+print(a['obstacles'])

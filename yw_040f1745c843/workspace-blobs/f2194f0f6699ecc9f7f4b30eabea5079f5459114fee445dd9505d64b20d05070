@@ -1,0 +1,388 @@
+import json
+import subprocess
+import numpy as np
+
+
+def run_ht(args):
+    out = subprocess.check_output(["ht-role"] + args)
+    return json.loads(out.decode())
+
+
+def wrap180(deg):
+    return (deg + 180.0) % 360.0 - 180.0
+
+
+def body_rot_matrix(roll_deg, pitch_deg, yaw_deg):
+    r, p, y = np.radians([roll_deg, pitch_deg, yaw_deg])
+    Rr = np.array([[1.0, 0.0, 0.0], [0.0, np.cos(r), np.sin(r)], [0.0, -np.sin(r), np.cos(r)]])
+    Rp = np.array([[np.cos(p), 0.0, -np.sin(p)], [0.0, 1.0, 0.0], [np.sin(p), 0.0, np.cos(p)]])
+    Ry = np.array([[np.cos(y), -np.sin(y), 0.0], [np.sin(y), np.cos(y), 0.0], [0.0, 0.0, 1.0]])
+    return Ry @ Rp @ Rr
+
+
+def depth_to_body_points(d, cam_pitch_deg, cam_yaw_deg, step=4):
+    H_img, W_img = d.shape
+    ds = d[::step, ::step]
+    u, v = np.meshgrid(np.arange(0, W_img, step), np.arange(0, H_img, step))
+    valid = (ds > 0.35) & (ds < 49.2)
+    zc = ds[valid]
+    xc = (u[valid] - 320.0) / 320.0 * zc
+    yc = -(v[valid] - 180.0) / 320.0 * zc
+    p, y = np.radians(cam_pitch_deg), np.radians(cam_yaw_deg)
+    f1 = zc * np.cos(p) - yc * np.sin(p)
+    u1 = zc * np.sin(p) + yc * np.cos(p)
+    pts_b = np.column_stack([
+        0.25 + f1 * np.cos(y) - xc * np.sin(y),
+        f1 * np.sin(y) + xc * np.cos(y),
+        -0.05 + u1,
+    ])
+    return pts_b
+
+
+class CorridorEstimator:
+    def __init__(self, init_pos, init_tel_pos, init_rpy, init_tel_rpy, sim_time):
+        self.pos = np.array(init_pos, dtype=float)
+        self.rpy = np.array(init_rpy, dtype=float)
+        self.vel = np.zeros(3, dtype=float)
+        self.pos_bias = np.array(init_tel_pos, dtype=float) - self.pos
+        self.rpy_bias = np.array([
+            wrap180(init_tel_rpy[0] - init_rpy[0]),
+            wrap180(init_tel_rpy[1] - init_rpy[1]),
+            wrap180(init_tel_rpy[2] - init_rpy[2]),
+        ], dtype=float)
+        self.last_t = sim_time
+        # Known transverse wall N positions: back wall at -10.0, Wall 1 at 13.70
+        self.known_walls = [(-10.0, -7.0, 7.0), (13.70, -0.9, 6.8)]
+
+    def add_known_wall(self, wall_N, e_min, e_max):
+        self.known_walls.append((float(wall_N), float(e_min), float(e_max)))
+
+    def update(self, ac_state, sim_time, depth=None, cam_pitch=0.0, cam_yaw=0.0):
+        dt = max(sim_time - self.last_t, 1e-3)
+        prev_pos = self.pos.copy()
+
+        tel_pos = np.array([ac_state["north"], ac_state["east"], ac_state["height"]], dtype=float)
+        tel_rpy = np.array([ac_state["roll_deg"], ac_state["pitch_deg"], wrap180(ac_state["heading_deg"])], dtype=float)
+
+        # Prior from bias-corrected telemetry
+        prior_pos = tel_pos - self.pos_bias
+        prior_rpy = np.array([
+            tel_rpy[0] - self.rpy_bias[0],
+            tel_rpy[1] - self.rpy_bias[1],
+            wrap180(tel_rpy[2] - self.rpy_bias[2]),
+        ])
+        if ac_state.get("agl_m") is not None:
+            prior_pos[2] = 0.7 * float(ac_state["agl_m"] + 0.10) + 0.3 * prior_pos[2]
+
+        # Check LiDAR obstacles (world-frame bearings)
+        obs = {round(float(o["bearing_deg"]), 1): float(o["distance"]) for o in ac_state.get("obstacles", [])}
+        e_lidar = None
+        if 90.0 in obs and 270.0 in obs:
+            d90, d270 = obs[90.0], obs[270.0]
+            if 13.85 <= (d90 + d270) <= 14.95:
+                e_lidar = 0.5 * ((7.20 - d90) + (-7.20 + d270))
+            else:
+                # One side might hit a wing wall; check which side matches prior_pos[1] and is <= 14.4
+                e_from_90 = 7.20 - d90
+                e_from_270 = -7.20 + d270
+                cands = []
+                if d90 < 14.3 and abs(e_from_90 - prior_pos[1]) < 0.65:
+                    cands.append(e_from_90)
+                if d270 < 14.3 and abs(e_from_270 - prior_pos[1]) < 0.65:
+                    cands.append(e_from_270)
+                if len(cands) == 1:
+                    e_lidar = cands[0]
+
+        if e_lidar is not None:
+            prior_pos[1] = 0.8 * e_lidar + 0.2 * prior_pos[1]
+
+        u_meas = float(ac_state["agl_m"] + 0.10) if ac_state.get("agl_m") is not None else prior_pos[2]
+        e_meas = e_lidar
+        n_meas = None
+        roll_meas, pitch_meas, yaw_meas = None, None, None
+
+        if depth is not None:
+            pts_b = depth_to_body_points(depth, cam_pitch, cam_yaw, step=4)
+            if len(pts_b) > 200:
+                R0 = body_rot_matrix(*prior_rpy)
+                pts_w0 = (R0 @ pts_b.T).T + prior_pos
+
+                # 1. Floor fit: |U_w0| < 0.45, |E_w0| < 6.4
+                m_fl = (np.abs(pts_w0[:, 2]) < 0.45) & (np.abs(pts_w0[:, 1]) < 6.4)
+                if m_fl.sum() >= 250:
+                    pb_fl = pts_b[m_fl]
+                    try:
+                        v_fl, _, _, _ = np.linalg.lstsq(pb_fl, -np.ones(len(pb_fl)), rcond=None)
+                        for _ in range(3):
+                            inl = np.abs(pb_fl @ v_fl + 1.0) < 0.045
+                            if inl.sum() < 150:
+                                break
+                            v_fl, _, _, _ = np.linalg.lstsq(pb_fl[inl], -np.ones(inl.sum()), rcond=None)
+                        nv = np.linalg.norm(v_fl)
+                        if nv > 0.08:
+                            u_cand = 1.0 / nv
+                            if abs(u_cand - u_meas) < 0.6:
+                                ez_b = v_fl * u_cand
+                                p_cand = np.degrees(np.arcsin(np.clip(ez_b[0], -1.0, 1.0)))
+                                r_cand = np.degrees(np.arctan2(-ez_b[1], ez_b[2]))
+                                if abs(wrap180(p_cand - tel_rpy[1])) < 6.0 and abs(wrap180(r_cand - tel_rpy[0])) < 6.0:
+                                    u_meas = u_cand
+                                    pitch_meas = p_cand
+                                    roll_meas = r_cand
+                    except Exception:
+                        pass
+
+                r_use = roll_meas if roll_meas is not None else prior_rpy[0]
+                p_use = pitch_meas if pitch_meas is not None else prior_rpy[1]
+                Rlvl = body_rot_matrix(r_use, p_use, 0.0)
+                pts_lvl = (Rlvl @ pts_b.T).T
+
+                # 2. Side walls fit: r_lvl = m * f_lvl + c
+                m_lw = (pts_w0[:, 2] > 0.4) & (pts_w0[:, 2] < 8.5) & (np.abs(pts_w0[:, 1] - (-7.20)) < 0.65)
+                m_rw = (pts_w0[:, 2] > 0.4) & (pts_w0[:, 2] < 8.5) & (np.abs(pts_w0[:, 1] - 7.20) < 0.65)
+                y_cands, e_cands, weights = [], [], []
+                for mask_w, wall_e in [(m_lw, -7.20), (m_rw, 7.20)]:
+                    if mask_w.sum() >= 180:
+                        f_span = np.percentile(pts_lvl[mask_w, 0], 95) - np.percentile(pts_lvl[mask_w, 0], 5)
+                        if f_span >= 1.8:
+                            Aw = np.column_stack([pts_lvl[mask_w, 0], np.ones(mask_w.sum())])
+                            bw = pts_lvl[mask_w, 1]
+                            try:
+                                mc, _, _, _ = np.linalg.lstsq(Aw, bw, rcond=None)
+                                for _ in range(3):
+                                    inl = np.abs(Aw @ mc - bw) < 0.09
+                                    if inl.sum() < 100:
+                                        break
+                                    mc, _, _, _ = np.linalg.lstsq(Aw[inl], bw[inl], rcond=None)
+                                y_c = np.degrees(-np.arctan(mc[0]))
+                                e_c = wall_e - mc[1] * np.cos(np.radians(y_c))
+                                if abs(wrap180(y_c - prior_rpy[2])) < 8.0 and abs(e_c - prior_pos[1]) < 0.8:
+                                    y_cands.append(y_c)
+                                    e_cands.append(e_c)
+                                    weights.append(float(mask_w.sum()))
+                            except Exception:
+                                pass
+                if weights:
+                    w_arr = np.array(weights) / np.sum(weights)
+                    yaw_meas = float(np.sum(w_arr * np.array(y_cands)))
+                    e_meas = float(np.sum(w_arr * np.array(e_cands)))
+
+                y_use = yaw_meas if yaw_meas is not None else prior_rpy[2]
+                e_use = e_meas if e_meas is not None else prior_pos[1]
+                R_use = body_rot_matrix(r_use, p_use, y_use)
+                pts_rot = (R_use @ pts_b.T).T
+
+                # 3. Known transverse partition walls for N_true
+                best_cnt = 0
+                for wN, e_lo, e_hi in self.known_walls:
+                    if wN > prior_pos[0] + 0.8 and (wN - prior_pos[0]) < 30.0:
+                        mw = (
+                            (pts_rot[:, 2] + u_meas > 0.5)
+                            & (pts_rot[:, 2] + u_meas < 8.5)
+                            & (pts_rot[:, 1] + e_use > e_lo)
+                            & (pts_rot[:, 1] + e_use < e_hi)
+                            & (np.abs(pts_rot[:, 0] + prior_pos[0] - wN) < 1.5)
+                        )
+                        cnt = int(mw.sum())
+                        if cnt >= 200 and cnt > best_cnt:
+                            n_cand = wN - float(np.median(pts_rot[mw, 0]))
+                            if abs(n_cand - prior_pos[0]) < 1.2:
+                                n_meas = n_cand
+                                best_cnt = cnt
+
+        # Also check LiDAR 180 deg back wall (-10.0m) if unobstructed (e.g. before Wall 1)
+        if n_meas is None and 180.0 in obs and prior_pos[0] < 13.2:
+            n_back = -10.0 + obs[180.0]
+            if abs(n_back - prior_pos[0]) < 0.9:
+                n_meas = n_back
+
+        # Fuse pose and gently update telemetry biases
+        new_pos = prior_pos.copy()
+        new_pos[2] = u_meas
+        if e_meas is not None:
+            new_pos[1] = e_meas
+        if n_meas is not None:
+            new_pos[0] = n_meas
+
+        new_rpy = prior_rpy.copy()
+        if roll_meas is not None:
+            new_rpy[0] = roll_meas
+        if pitch_meas is not None:
+            new_rpy[1] = pitch_meas
+        if yaw_meas is not None:
+            new_rpy[2] = wrap180(yaw_meas)
+
+        # Update slow bias estimates (alpha = 0.25 when measured)
+        alpha_b = 0.25
+        if n_meas is not None:
+            self.pos_bias[0] = (1 - alpha_b) * self.pos_bias[0] + alpha_b * (tel_pos[0] - n_meas)
+        if e_meas is not None:
+            self.pos_bias[1] = (1 - alpha_b) * self.pos_bias[1] + alpha_b * (tel_pos[1] - e_meas)
+        self.pos_bias[2] = (1 - alpha_b) * self.pos_bias[2] + alpha_b * (tel_pos[2] - u_meas)
+        if roll_meas is not None:
+            self.rpy_bias[0] = (1 - alpha_b) * self.rpy_bias[0] + alpha_b * wrap180(tel_rpy[0] - roll_meas)
+        if pitch_meas is not None:
+            self.rpy_bias[1] = (1 - alpha_b) * self.rpy_bias[1] + alpha_b * wrap180(tel_rpy[1] - pitch_meas)
+        if yaw_meas is not None:
+            self.rpy_bias[2] = (1 - alpha_b) * self.rpy_bias[2] + alpha_b * wrap180(tel_rpy[2] - yaw_meas)
+
+        inst_vel = (new_pos - prev_pos) / dt
+        self.vel = 0.55 * inst_vel + 0.45 * self.vel
+        self.pos = new_pos
+        self.rpy = new_rpy
+        self.last_t = sim_time
+        return self.pos.copy(), self.rpy.copy(), self.vel.copy()
+
+
+def detect_gate_from_depths(captures, pos_true, rpy_true, n_search_min, n_search_max):
+    """
+    captures: list of (depth_2d_array, cam_pitch_deg, cam_yaw_deg)
+    Reconstructs dense 3D points & rays in world frame to detect:
+      1) The transverse partition wall N_wall inside [n_search_min, n_search_max]
+      2) The lateral slot [e_slot_lo, e_slot_hi] where the partition wall is absent
+      3) The 3D rectangular gate frame inside that slot & its fitted plane
+      4) The inner hole center (N_g, E_g, U_g), width, height, and forward unit normal (nN, nE, 0)
+    """
+    R_bw = body_rot_matrix(*rpy_true)
+    all_pts = []
+    all_rays = []  # (cam_world_origin, ray_world_unit_dir, depth_val)
+
+    for d, cp, cy in captures:
+        H_img, W_img = d.shape
+        u, v = np.meshgrid(np.arange(W_img), np.arange(H_img))
+        # Unit ray direction in camera frame (before multiplying by zc): dir_c = [xc/zc, yc/zc, 1]
+        rx_c = (u - 320.0) / 320.0
+        ry_c = -(v - 180.0) / 320.0
+        rz_c = np.ones_like(rx_c)
+        p, y = np.radians(cp), np.radians(cy)
+        f1 = rz_c * np.cos(p) - ry_c * np.sin(p)
+        u1 = rz_c * np.sin(p) + ry_c * np.cos(p)
+        r1 = rx_c
+        dir_b = np.stack([
+            f1 * np.cos(y) - r1 * np.sin(y),
+            f1 * np.sin(y) + r1 * np.cos(y),
+            u1,
+        ], axis=-1)  # (H, W, 3)
+
+        cam_orig_w = pos_true + R_bw @ np.array([0.25, 0.0, -0.05])
+        dir_w = dir_b @ R_bw.T  # since dir_w[i] = R_bw @ dir_b[i]
+
+        valid = (d > 0.4) & (d < 49.2)
+        pts_w = cam_orig_w + dir_w[valid] * d[valid][:, None]
+        all_pts.append(pts_w)
+
+        # Keep rays that either hit beyond n_search_max + 2.0 OR are infinite (d == 0.0 and pointing +N)
+        far_mask = ((valid & (cam_orig_w[0] + dir_w[:, :, 0] * d > n_search_max + 1.5)) | ((d == 0.0) & (dir_w[:, :, 0] > 0.3)))
+        all_rays.append((cam_orig_w, dir_w[far_mask]))
+
+    pts = np.vstack(all_pts)
+    # 1. Find transverse partition wall N_wall using histogram in [n_search_min, n_search_max]
+    m_cand = (
+        (pts[:, 0] >= n_search_min)
+        & (pts[:, 0] <= n_search_max)
+        & (np.abs(pts[:, 1]) < 6.6)
+        & (pts[:, 2] > 0.6)
+        & (pts[:, 2] < 8.8)
+    )
+    cand_pts = pts[m_cand]
+    bins = np.arange(n_search_min, n_search_max + 0.25, 0.25)
+    hist, edges = np.histogram(cand_pts[:, 0], bins=bins)
+    pk_idx = int(np.argmax(hist))
+    n_rough = 0.5 * (edges[pk_idx] + edges[pk_idx + 1])
+
+    # Refine N_wall on flat wing-wall points within +-0.45m of n_rough
+    m_wing = np.abs(cand_pts[:, 0] - n_rough) < 0.45
+    n_wall = float(np.median(cand_pts[m_wing, 0]))
+
+    # 2. Find lateral slot [e_slot_lo, e_slot_hi] in the partition wall!
+    # Look at high/low altitudes (e.g. all points within |N - n_wall| < 0.35 across E in [-7.0, 7.0])
+    # Better: check 0.2m E bins where far_rays pass through N = n_wall!
+    pass_E = []
+    for orig, dirs in all_rays:
+        good = dirs[:, 0] > 0.25
+        d_sub = dirs[good]
+        t_hit = (n_wall - orig[0]) / d_sub[:, 0]
+        e_hit = orig[1] + t_hit * d_sub[:, 1]
+        u_hit = orig[2] + t_hit * d_sub[:, 2]
+        m_in = (t_hit > 0.5) & (np.abs(e_hit) < 6.9) & (u_hit > 0.3) & (u_hit < 9.0)
+        pass_E.append(e_hit[m_in])
+    pass_E = np.concatenate(pass_E)
+    e_slot_lo = float(np.percentile(pass_E, 1.5))
+    e_slot_hi = float(np.percentile(pass_E, 98.5))
+
+    # Determine clean wing-wall E range for future localization
+    if (e_slot_lo - (-7.0)) > (7.0 - e_slot_hi):
+        wing_e_range = (-6.8, e_slot_lo - 0.4)
+    else:
+        wing_e_range = (e_slot_hi + 0.4, 6.8)
+
+    # 3. Extract 3D gate frame points strictly INSIDE the slot (with 0.25m margin from wing walls!)
+    m_frame = (
+        (cand_pts[:, 1] > e_slot_lo + 0.22)
+        & (cand_pts[:, 1] < e_slot_hi - 0.22)
+        & (np.abs(cand_pts[:, 0] - n_wall) < 2.2)
+        & (cand_pts[:, 2] > 0.4)
+        & (cand_pts[:, 2] < 9.2)
+    )
+    f_pts = cand_pts[m_frame]
+    # Fit plane N = a_e * E + b_u * U + c_0 with iterative trimming
+    fN, fE, fU = f_pts[:, 0], f_pts[:, 1], f_pts[:, 2]
+    A = np.column_stack([fE, fU, np.ones_like(fE)])
+    coef, _, _, _ = np.linalg.lstsq(A, fN, rcond=None)
+    for tol in [0.30, 0.18, 0.12]:
+        inl = np.abs(A @ coef - fN) < tol
+        if inl.sum() >= 100:
+            coef, _, _, _ = np.linalg.lstsq(A[inl], fN[inl], rcond=None)
+    a_e, b_u, c_0 = coef
+    f_inl = f_pts[np.abs(A @ coef - fN) < 0.16]
+
+    # Outer bounding box of the gate frame in (E, U)
+    e_frame_min, e_frame_max = float(np.percentile(f_inl[:, 1], 2)), float(np.percentile(f_inl[:, 1], 98))
+    u_frame_min, u_frame_max = float(np.percentile(f_inl[:, 2], 2)), float(np.percentile(f_inl[:, 2], 98))
+
+    # 4. Intersect far rays passing INSIDE the gate frame outer box [e_frame_min+0.2, e_frame_max-0.2] x [u_frame_min+0.2, u_frame_max-0.2]
+    hole_pts = []
+    for orig, dirs in all_rays:
+        denom = dirs[:, 0] - a_e * dirs[:, 1] - b_u * dirs[:, 2]
+        good = denom > 0.2
+        d_sub = dirs[good]
+        t_p = (c_0 + a_e * orig[1] + b_u * orig[2] - orig[0]) / denom[good]
+        p_hit = orig + t_p[:, None] * d_sub
+        m_h = (
+            (t_p > 0.5)
+            & (p_hit[:, 1] > e_frame_min + 0.18)
+            & (p_hit[:, 1] < e_frame_max - 0.18)
+            & (p_hit[:, 2] > u_frame_min + 0.18)
+            & (p_hit[:, 2] < u_frame_max - 0.18)
+        )
+        hole_pts.append(p_hit[m_h])
+    hole_pts = np.vstack(hole_pts)
+
+    # Trim 1%-99% to get clean inner hole bounds & center
+    e_in_lo, e_in_hi = float(np.percentile(hole_pts[:, 1], 1)), float(np.percentile(hole_pts[:, 1], 99))
+    u_in_lo, u_in_hi = float(np.percentile(hole_pts[:, 2], 1)), float(np.percentile(hole_pts[:, 2], 99))
+    e_center = 0.5 * (e_in_lo + e_in_hi)
+    u_center = 0.5 * (u_in_lo + u_in_hi)
+    n_center = float(a_e * e_center + b_u * u_center + c_0)
+
+    # Horizontal unit normal (+N forward)
+    norm_horiz = np.array([1.0, -a_e, 0.0], dtype=float)
+    norm_horiz /= np.linalg.norm(norm_horiz)
+    normal_yaw_deg = float(np.degrees(np.arctan2(norm_horiz[1], norm_horiz[0])))
+    true_width = (e_in_hi - e_in_lo) / norm_horiz[0]
+    true_height = u_in_hi - u_in_lo
+
+    return {
+        "center": np.array([n_center, e_center, u_center], dtype=float),
+        "normal": norm_horiz,
+        "normal_yaw_deg": normal_yaw_deg,
+        "wall_N": n_wall,
+        "slot_E": (e_slot_lo, e_slot_hi),
+        "wing_E": wing_e_range,
+        "inner_E": (e_in_lo, e_in_hi),
+        "inner_U": (u_in_lo, u_in_hi),
+        "width_m": float(true_width),
+        "height_m": float(true_height),
+        "hole_rays": int(len(hole_pts)),
+        "frame_pts": int(len(f_inl)),
+    }

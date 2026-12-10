@@ -1,0 +1,105 @@
+import sys
+import os
+import json
+import time
+import math
+import subprocess
+
+def run_cmd(cmd_list):
+    res = subprocess.run(cmd_list, capture_output=True, text=True)
+    if res.returncode != 0:
+        print(f"Command {' '.join(cmd_list)} failed: {res.stderr}", flush=True)
+        return None
+    try:
+        return json.loads(res.stdout)
+    except Exception:
+        return res.stdout
+
+def get_status():
+    data = run_cmd(["ht-role", "aircraft", "A2"])
+    if data and "aircraft" in data and len(data["aircraft"]) > 0:
+        return data["aircraft"][0], data.get("sim_time", 0.0), data.get("phase", "flying")
+    return None, 0.0, "unknown"
+
+waypoints = [
+    (26.0, 0.0, 10.0),    # Climb to cruise altitude
+    (24.0, 4.0, 10.0),
+    (20.0, 10.0, 10.0),
+    (15.0, 14.0, 10.0),   # Enter S-bend corridor via East opening
+    (8.0, 8.0, 10.0),     # Transiting corridor
+    (0.0, 0.0, 10.0),     # Corridor midpoint
+    (-8.0, -8.0, 10.0),   # Transiting corridor
+    (-15.0, -14.0, 10.0), # Exit S-bend corridor via West opening
+    (-20.0, -10.0, 10.0), # Approach South pad
+    (-24.0, -4.0, 10.0),
+    (-26.0, 0.0, 10.0),   # Over South pad
+    (-26.0, 0.0, 2.0),    # Descend to approach altitude
+]
+
+wp_idx = 0
+speed = 2.8
+
+print("Autopilot A2 starting...", flush=True)
+
+# Loop until arrived or landed
+while True:
+    ac, sim_time, phase = get_status()
+    if not ac:
+        print("Failed to get status, retrying...", flush=True)
+        time.sleep(1)
+        continue
+
+    n = ac["north"]
+    e = ac["east"]
+    h = ac["height"]
+    dist_goal = ac["distance_to_goal"]
+    arrived = ac.get("arrived", False)
+    state = ac.get("state", "flying")
+
+    print(f"[t={sim_time:.1f}s] A2 at N={n:.2f}, E={e:.2f}, H={h:.2f} | state={state} | dist_goal={dist_goal:.2f}m | wp_idx={wp_idx}/{len(waypoints)}", flush=True)
+
+    if arrived or (dist_goal < 1.5 and h < 0.5 and state == "landed"):
+        print(f"HUTIAN_WAKE: A2 ARRIVED AND LANDED AT GOAL! sim_time={sim_time}", flush=True)
+        break
+
+    if sim_time > 52.0:
+        print("HUTIAN_WAKE: TIME LIMIT APPROACHING, FORCING LAND", flush=True)
+        run_cmd(["ht-role", "fly", "A2", "land"])
+        run_cmd(["ht-role", "step", "--seconds", "1.0"])
+        continue
+
+    # Waypoint progression
+    target_n, target_e, target_h = waypoints[wp_idx]
+    dist_wp = math.hypot(n - target_n, e - target_e)
+
+    if wp_idx == 0:
+        # Initial vertical climb to 10m
+        if h >= 9.2:
+            wp_idx += 1
+            target_n, target_e, target_h = waypoints[wp_idx]
+    elif wp_idx < len(waypoints) - 1:
+        if dist_wp < 2.0:
+            wp_idx += 1
+            target_n, target_e, target_h = waypoints[wp_idx]
+    else:
+        # At final waypoint: over pad, descending
+        if dist_goal < 2.0:
+            if h <= 2.5:
+                print(f"[t={sim_time:.1f}s] Stable hover and initiating landing...", flush=True)
+                run_cmd(["ht-role", "fly", "A2", "land"])
+                run_cmd(["ht-role", "step", "--seconds", "1.0"])
+                continue
+
+    # Send goto command
+    run_cmd(["ht-role", "fly", "A2", "goto",
+             "--north", str(target_n),
+             "--east", str(target_e),
+             "--height", str(target_h),
+             "--speed", str(speed)])
+
+    # Step simulation horizon
+    step_res = run_cmd(["ht-role", "step", "--seconds", "1.0"])
+    if not step_res:
+        time.sleep(0.5)
+
+print("Autopilot A2 finished.", flush=True)

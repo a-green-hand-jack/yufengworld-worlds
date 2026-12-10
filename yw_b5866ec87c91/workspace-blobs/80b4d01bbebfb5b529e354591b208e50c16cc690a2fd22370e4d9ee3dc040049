@@ -1,0 +1,216 @@
+import json
+import os
+import sys
+import time
+import urllib.request
+import urllib.error
+import numpy as np
+
+# Airspace API configuration
+AIRSPACE_URL = "http://172.17.0.1:42773/r/airspace"
+TOKEN = os.environ.get('HT_RESOURCE_TOKEN', '')
+HEADERS = {
+    'Authorization': f'Bearer {TOKEN}',
+    'Content-Type': 'application/json'
+}
+
+def api_call(path, body=None):
+    url = AIRSPACE_URL + path
+    data = json.dumps(body).encode('utf-8') if body is not None else None
+    req = urllib.request.Request(url, data=data, headers=HEADERS)
+    with urllib.request.urlopen(req, timeout=30) as resp:
+        return json.loads(resp.read().decode('utf-8'))
+
+def get_brief():
+    return api_call('/member/brief')
+
+def get_status():
+    return api_call('/member/status')
+
+def send_command(body):
+    return api_call('/member/command', body)
+
+def step_sim(seconds=0.5):
+    return api_call('/member/step', {'seconds': seconds})
+
+def capture_camera(name="A1", out_file="/hutian/repo/gate_view.jpg"):
+    req = urllib.request.Request(f"{AIRSPACE_URL}/member/camera/{name}.jpg", headers=HEADERS)
+    try:
+        with urllib.request.urlopen(req, timeout=30) as resp:
+            with open(out_file, 'wb') as f:
+                f.write(resp.read())
+        return out_file
+    except Exception as e:
+        print(f"Camera capture error: {e}")
+        return None
+
+def hermite_spline(P0, P1, T0, T1, n_pts=20):
+    t = np.linspace(0, 1, n_pts)[:, None]
+    h00 = 2*t**3 - 3*t**2 + 1
+    h10 = t**3 - 2*t**2 + t
+    h01 = -2*t**3 + 3*t**2
+    h11 = t**3 - t**2
+    return h00 * P0 + h10 * T0 + h01 * P1 + h11 * T1
+
+def plan_path(start_pos, gates):
+    g1_pos = np.array(gates[0]['position'])
+    g1_hdg = np.radians(gates[0]['heading_deg'])
+    g1_dir = np.array([np.cos(g1_hdg), np.sin(g1_hdg), 0.0])
+
+    g2_pos = np.array(gates[1]['position'])
+    g2_hdg = np.radians(gates[1]['heading_deg'])
+    g2_dir = np.array([np.cos(g2_hdg), np.sin(g2_hdg), 0.0])
+
+    g3_pos = np.array(gates[2]['position'])
+    g3_hdg = np.radians(gates[2]['heading_deg'])
+    g3_dir = np.array([np.cos(g3_hdg), np.sin(g3_hdg), 0.0])
+
+    d_straight = 2.2
+    wps = [
+        (start_pos, np.array([3.0, 0.5, 0.2])),
+        (g1_pos - d_straight * g1_dir, g1_dir * 5.0),
+        (g1_pos, g1_dir * 5.0),
+        (g1_pos + d_straight * g1_dir, g1_dir * 5.0),
+        (np.array([25.0, 0.8, 4.0]), np.array([8.0, -5.0, 1.0])),
+        (g2_pos - d_straight * g2_dir, g2_dir * 5.0),
+        (g2_pos, g2_dir * 5.0),
+        (g2_pos + d_straight * g2_dir, g2_dir * 5.0),
+        (np.array([43.0, -0.8, 3.9]), np.array([8.0, 5.0, -1.0])),
+        (g3_pos - d_straight * g3_dir, g3_dir * 5.0),
+        (g3_pos, g3_dir * 5.0),
+        (g3_pos + d_straight * g3_dir, g3_dir * 5.0),
+        (np.array([59.0, 2.5, 2.0]), np.array([5.0, -2.5, -1.0])),
+        (np.array([64.0, 0.0, 1.0]), np.array([2.0, -0.5, -0.5]))
+    ]
+
+    segments = []
+    for k in range(len(wps) - 1):
+        p0, t0 = wps[k]
+        p1, t1 = wps[k+1]
+        dist = np.linalg.norm(p1 - p0)
+        t0_scaled = t0 / np.linalg.norm(t0) * dist
+        t1_scaled = t1 / np.linalg.norm(t1) * dist
+        n_pts = max(5, int(dist / 0.3))
+        seg = hermite_spline(p0, p1, t0_scaled, t1_scaled, n_pts=n_pts)
+        if k > 0:
+            seg = seg[1:]
+        segments.append(seg)
+
+    traj = np.vstack(segments)
+    sub = traj[::2]
+    return [[round(float(x), 3) for x in p] for p in sub]
+
+def main():
+    brief = get_brief()
+    gates = brief['gates']
+    obstacles = brief['obstacles']
+    rules = brief['rules']
+    print("Flight Rules:", rules)
+
+    status = get_status()
+    a1 = status['aircraft'][0]
+    sim_time = status['sim_time']
+    cur_pos = np.array([a1['north'], a1['east'], a1['height']])
+    print(f"Initial state at sim_time {sim_time:.2f}s: pos={cur_pos}, state={a1['state']}")
+
+    points = plan_path(cur_pos, gates)
+    print(f"Generated {len(points)} waypoints for path. Speed=3.0 m/s")
+
+    # Send path command
+    cmd_body = {
+        'aircraft': 'A1',
+        'action': 'path',
+        'points': points,
+        'speed': 3.0
+    }
+    resp = send_command(cmd_body)
+    print("Path command sent, accepted:", resp.get('accepted'))
+
+    # Tracking metrics
+    passed_gates = set()
+    flight_log = []
+
+    step_dt = 0.25 # Advance by 0.25s per step for high-resolution tracking
+    while True:
+        step_res = step_sim(seconds=step_dt)
+        status = get_status()
+        a1 = status['aircraft'][0]
+        st = status['sim_time']
+        pos = np.array([a1['north'], a1['east'], a1['height']])
+        vel = np.array([a1['velocity_north'], a1['velocity_east'], a1['velocity_up']])
+        speed = np.linalg.norm(vel)
+        contacts = a1.get('contacts', [])
+        cmd_status = a1.get('command', {}).get('status')
+        arrived = a1.get('arrived', False)
+
+        log_entry = {
+            'sim_time': st,
+            'pos': pos.tolist(),
+            'vel': vel.tolist(),
+            'speed': speed,
+            'heading': a1['heading_deg'],
+            'cmd': a1.get('command')
+        }
+        flight_log.append(log_entry)
+
+        # Check gate crossings
+        for g in gates:
+            g_name = g['name']
+            if g_name not in passed_gates:
+                gp = np.array(g['position'])
+                # If within 1.0m of gate center or passed in North coordinate
+                dist_g = np.linalg.norm(pos - gp)
+                if abs(pos[0] - gp[0]) < 1.0:
+                    passed_gates.add(g_name)
+                    print(f"[{st:5.2f}s] >>> PASSED {g_name} at pos {pos.round(2)}, dist to center: {dist_g:.3f}m, hdg: {a1['heading_deg']:.1f}°")
+                    capture_camera("A1", f"/hutian/repo/{g_name}_view.jpg")
+
+        if contacts:
+            print(f"[{st:5.2f}s] ALERT: Contacts detected: {contacts}")
+
+        if len(flight_log) % 8 == 0 or cmd_status == 'done':
+            print(f"[{st:5.2f}s] N={pos[0]:5.2f}, E={pos[1]:5.2f}, H={pos[2]:4.2f} | Speed={speed:4.2f} m/s, Hdg={a1['heading_deg']:5.1f}° | cmd={cmd_status}")
+
+        # Check if reached hover point over goal
+        dist_to_goal = np.linalg.norm(pos[:2] - np.array([64.0, 0.0]))
+        if cmd_status == 'done' or (pos[0] >= 63.8 and dist_to_goal < 1.0):
+            print(f"[{st:5.2f}s] Path completed near goal! Pos: {pos.round(2)}, dist to goal: {dist_to_goal:.3f}m")
+            break
+
+        if st >= rules.get('time_limit_s', 58.0) - 2.0:
+            print(f"[{st:5.2f}s] Approaching time limit!")
+            break
+
+    # Command landing
+    print(f"[{status['sim_time']:.2f}s] Issuing LAND command...")
+    send_command({'aircraft': 'A1', 'action': 'land'})
+
+    while True:
+        step_sim(seconds=0.25)
+        status = get_status()
+        a1 = status['aircraft'][0]
+        st = status['sim_time']
+        pos = np.array([a1['north'], a1['east'], a1['height']])
+        vel = np.array([a1['velocity_north'], a1['velocity_east'], a1['velocity_up']])
+        state = a1.get('state')
+        arrived = a1.get('arrived', False)
+        verdict = status.get('verdict')
+
+        print(f"[{st:5.2f}s] LANDING: H={pos[2]:4.2f}m, vz={vel[2]:5.2f}m/s, state={state}, arrived={arrived}, verdict={verdict}")
+
+        if state == 'landed' or arrived or verdict is not None:
+            print(f"Flight ended! Final state: state={state}, arrived={arrived}, verdict={verdict}")
+            break
+
+        if st >= rules.get('time_limit_s', 58.0):
+            print("Time limit reached during landing!")
+            break
+
+    # Final status report
+    final_status = get_status()
+    with open('/hutian/repo/flight_log.json', 'w') as f:
+        json.dump({'log': flight_log, 'final_status': final_status}, f, indent=2)
+    print("Flight log saved to /hutian/repo/flight_log.json")
+
+if __name__ == '__main__':
+    main()

@@ -1,0 +1,16 @@
+from sense import *
+import argparse,time
+ap=argparse.ArgumentParser();ap.add_argument('--north',type=float,required=True);ap.add_argument('--east',type=float,required=True);ap.add_argument('--height',type=float,default=3);ap.add_argument('--duration',type=float,default=5);ap.add_argument('--speed',type=float,default=2);args=ap.parse_args()
+s=state();a=s['aircraft'][0];target=np.array([args.north,args.east,args.height]);f=np.array([a['north'],a['east'],a['height']]);iv=np.zeros(3);start=s['step'];N=int(args.duration/.02)
+with open('telemetry.jsonl','a',buffering=1) as out:
+ for i in range(N):
+  s=state();a=s['aircraft'][0]
+  if s['phase']!='flying': print('VERDICT',json.dumps(s),flush=True);break
+  obs=np.array([a['north'],a['east'],a['height']]);v=np.array([a['velocity_north'],a['velocity_east'],a['velocity_up']]);f=.87*(f+v*.02)+.13*obs
+  err=target-f;iv=np.clip(iv+err*.02,-1,1);cmd=1.2*err+.18*iv
+  scale=max(1,np.linalg.norm(cmd[:2])/args.speed);cmd[:2]/=scale;cmd[2]=np.clip(cmd[2],-.8,1)
+  body={'aircraft':'A1','action':'velocity','north':float(cmd[0]),'east':float(cmd[1]),'up':float(cmd[2]),'seconds':.1,'step_seconds':.02}
+  out.write(json.dumps({'step':s['step'],'a':a,'target':target.tolist(),'filtered':f.tolist(),'cmd':cmd.tolist()})+'\n')
+  r=ask('/member/command',body)
+  if i%50==0:print('PROGRESS',s['step'],np.round(f,2).tolist(),np.round(v,2).tolist(),flush=True)
+ print('END',json.dumps(state()),flush=True)

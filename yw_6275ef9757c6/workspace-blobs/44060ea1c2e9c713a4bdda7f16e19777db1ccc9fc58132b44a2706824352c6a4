@@ -1,0 +1,19 @@
+import os,sys,time,json,urllib.request,subprocess,math,io
+from pathlib import Path
+import numpy as np
+BASE=subprocess.check_output(['ht-resource','url','airspace'],text=True).strip()
+opener=urllib.request.build_opener(urllib.request.ProxyHandler({}))
+def api(path,data=None,raw=False):
+ r=urllib.request.Request(BASE+path,data=None if data is None else json.dumps(data).encode(),headers={'Authorization':'Bearer '+os.environ['HT_RESOURCE_TOKEN'],'Content-Type':'application/json'})
+ with opener.open(r,timeout=3) as f:
+  b=f.read(); h=dict(f.headers)
+ return (b,h) if raw else json.loads(b)
+def cmd(action,**kw): return api('/member/command',dict(aircraft='A1',action=action,**kw))
+def snapshot(label):
+ s=api('/member/status'); Path('logs').mkdir(exist_ok=True)
+ Path('logs/'+label+'.json').write_text(json.dumps(s))
+ for suffix in ['jpg','depth']:
+  b,h=api('/member/camera/A1.'+suffix,raw=True); Path('logs/'+label+'.'+suffix).write_bytes(b)
+ return s
+if __name__=='__main__':
+ print(json.dumps(snapshot('preflight')),flush=True)

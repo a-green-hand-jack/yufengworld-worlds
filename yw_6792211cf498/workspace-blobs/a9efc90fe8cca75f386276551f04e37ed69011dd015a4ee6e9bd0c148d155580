@@ -1,0 +1,54 @@
+"""B1 closed-loop lockstep pilot. Uses only own public member sensors/commands."""
+import json, os, sys, urllib.request, urllib.error, math, subprocess
+from pathlib import Path
+BASE=subprocess.check_output(['ht-resource','url','airspace'],text=True).strip().rstrip('/')
+print('B1 controller connected to job-local gateway',flush=True)
+opener=urllib.request.build_opener(urllib.request.ProxyHandler({}))
+def ask(path,body=None,raw=False):
+    req=urllib.request.Request(BASE+path,data=None if body is None else json.dumps(body).encode(),headers={'Authorization':'Bearer '+os.environ['HT_RESOURCE_TOKEN'],'Content-Type':'application/json'})
+    with opener.open(req,timeout=90) as r:
+        data=r.read()
+    return data if raw else json.loads(data)
+def clamp(x,a,b): return max(a,min(b,x))
+log=open('/hutian/repo/b1-flight.jsonl','a',buffering=1)
+last_t=-1.; integ_e=0.; landing=False; land_sent=False; last_depth=-10.; notified=False
+for iteration in range(3000):
+    s=ask('/member/status'); t=s['sim_time']; a=s['aircraft'][0]
+    if s['phase']!='flying' or s.get('verdict'):
+        log.write(json.dumps({'final':s})+'\n');print('HUTIAN_WAKE: B1 flight ended '+json.dumps(s),flush=True);break
+    if a['arrived']:
+        log.write(json.dumps({'arrived':s})+'\n');print('HUTIAN_WAKE: B1 arrived '+json.dumps(s),flush=True);break
+    n,e,h=a['north'],a['east'],a['height']; vn,ve,vz=a['velocity_north'],a['velocity_east'],a['velocity_up']
+    dt=max(0.,min(.2,t-last_t)) if last_t>=0 else 0.
+    # Adjacent wall ranges from lidar and depth are logged alongside truth-referenced feedback.
+    if t-last_depth>=1.0:
+        depth=ask('/member/camera/B1.depth',raw=True)
+        Path('/hutian/repo/b1-depth-latest.f32').write_bytes(depth)
+        last_depth=t
+    target_e=-1.2
+    # Explicit form: lane retained through passing, then return smoothly to goal centre.
+    if n<=-9: target_e=-1.2*clamp((n+18.)/9.,0.,1.)
+    target_h=8.5 if n>-5 else max(1.3,1.3+(n+23.)*.4)
+    integ_e=clamp(integ_e+(target_e-e)*dt,-1.5,1.5)
+    cmd_n=clamp(1.1*(-23.-n),-4.,2.)
+    cmd_e=clamp(1.5*(target_e-e)-.25*ve+.35*integ_e,-1.8,1.8)
+    cmd_u=clamp(1.5*(target_h-h)-.2*vz,-2.7,3.)
+    contact=a.get('contacts',[])
+    if abs(n+23)<.6 and abs(e)<.6 and math.hypot(vn,ve)<.8 and h<1.9:
+        landing=True
+    if landing:
+        body={'aircraft':'B1','action':'land'} if not land_sent else None
+        land_sent=True
+        if body is not None: body['step_seconds']=.2
+    else:
+        body={'aircraft':'B1','action':'velocity','north':cmd_n,'east':cmd_e,'up':cmd_u,'seconds':1.,'step_seconds':.2}
+    log.write(json.dumps({'t':t,'aircraft':a,'target':[target_e,target_h],'control':body})+'\n')
+    if int(t)!=int(last_t) or last_t<0:
+        print(f't={t:.2f} N={n:.2f} E={e:.2f} H={h:.2f} v=({vn:.2f},{ve:.2f},{vz:.2f}) land={landing}',flush=True)
+    reply=ask('/member/command',body) if body else ask('/member/step',{'seconds':.2})
+    if reply.get('phase') not in (None,'flying'):
+        print('HUTIAN_WAKE: phase '+json.dumps(reply),flush=True)
+        log.write(json.dumps({'command_reply':reply})+'\n')
+    last_t=t
+else:
+    print('HUTIAN_WAKE: controller exceeded iteration bound',flush=True)

@@ -1,0 +1,10 @@
+#!/usr/bin/env python3
+"""Compact view of A2's state from `ht-role aircraft`."""
+import json, subprocess, sys
+s = json.loads(subprocess.check_output(["ht-role", "aircraft"]))
+a = s["aircraft"][0]
+print(f"t={s['sim_time']} step={a.get('step')} state={a['state']} N={a['north']} E={a['east']} H={a['height']} agl={a['agl_m']} "
+      f"hdg={a['heading_deg']} v=({a['velocity_north']},{a['velocity_east']},{a['velocity_up']}) up={a['clearance_up_m']} dn={a['clearance_down_m']} "
+      f"dgoal={a['distance_to_goal']} cmd={a['command']} verdict={s['verdict']}")
+print("obs:", " ".join(f"{int(o['bearing_deg'])}:{o['distance']}/{o['rises_to']}" for o in a["obstacles"]))
+print("contacts:", a["contacts"])

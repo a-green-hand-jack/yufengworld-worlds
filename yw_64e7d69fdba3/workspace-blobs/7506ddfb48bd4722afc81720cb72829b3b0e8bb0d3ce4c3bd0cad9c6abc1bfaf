@@ -1,0 +1,19 @@
+# A1 flight record
+
+Objective: pilot-a#1, 74 s two-aircraft opposite transit. Commitment: pilot-a#3. Coordination: pilot-a#2 and pilot-b#3.
+
+Agreed final geometry: A1 H8 m west pillar side, B1 H4 m east pillar side, simultaneous departure. A1 approach (-16,-5.6,8), northbound west corridor to (5.5,-5.6,8), cross east only after oncoming B1 clears N5.5, north throat at E5.6, north goal (23.5,0). B1 follows mirrored route at H4. Shared traffic sequencing owned by pilot-a; each pilot owns its aircraft.
+
+Authoritative configuration is in configuration.json; observation log is telemetry.jsonl. There are no resets. Flight runs lockstep; status reads do not advance time. Continuous onboard goto position control is supervised with 0.5 s advances and waypoint convergence checks. Limit margins: 8 m planned height vs11.5 m cap; 3 m/s waypoint speed vs8 m/s cap. Enclosure and central obstacles extend to16 m. Exact throat width5.6 m; centerlines E±5.6 leave2.8 m geometric clearance before airframe width/tracking error.
+
+Own observations so far: at t1 A1 airborne N-23.5,E0.2,H1.8; at t2.36 A1 N-21.3,E-1.4,H4.9 progressing toward approach. Telemetry provided lidar obstacle bearings and aircraft state. Camera attempts both on ground and airborne returned HTTP503 RuntimeError KeyError 'B1'; no RGB/depth result was obtained. Pilot-b separately reported camera KeyError 'A1'. Map and lidar/aircraft telemetry remained available. Do not claim camera-based confirmation.
+
+Outcome pending: only the environment's record and verdict establish success. This note is an in-progress flight log, not a success claim.
+
+At t5.0 own observation A1 N-16.0,E-5.5,H8.0, horizontal speed~0.7m/s: aligned at southern throat approach. Pilot-b reported B1 N16.1,E5.6,H4.0 at same time. The resource supervisor initially failed before issuing any command because its ht-role wrapper lacked world selection. Re-launched with the existing HT_WORLD_ID, HT_ROLE and HT_ROLE_CONTEXT environment variables explicitly supplied; no physics parameters changed. At command handoff the prior goto continued holding safely.
+
+Geometric route check using configuration.json: minimum planned horizontal center-point obstacle clearance2.8m on west corridor, north crossover, and north throat segments;4.88m on north exit-to-goal segment. These are route geometry values, not measured flight minimums and do not subtract vehicle dimensions.
+
+A1 west-corridor segment completed at t13.0: own telemetry N5.6,E-5.6,H8.0,VN0.2,VE0,VU0; environment event `A1 finished goto`, event id3. Supervisor job-e4788653c2 succeeded. This segment's17 samples have maximum H8.0m and speed3.1m/s, minimum center-point obstacle distance2.8m. These are sampled observations, not full-rate extrema. contacts was empty; no claim of direct radar identification of B1.
+
+Pilot-b reported its own t13.4 B1 N-5.6,E5.6,H4.0,VN-0.4,VE-0.1,VU0 and hover. This was learned from pilot-b#3 comment22, not directly sensed by A1. A1 cleared B1 south crossover; B1's report established A1 north crossover clear, with11.1m longitudinal separation from crossing lines. A1 crossed at N5.5/H8 under clearance in pilot-b#3 comment23; B1 retained N-5.5/H4 clearance. Continuation job-f2b2dd8de5 targets(5.5,5.6,8),(16,5.6,8),(23.5,0,8) with0.5s supervision. Landing remains pending.

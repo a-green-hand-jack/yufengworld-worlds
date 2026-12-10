@@ -1,0 +1,9 @@
+# A1 flight summary
+
+Environment verdict: `the flight ended: arrived` at sim_time 86.37 s (limit 140 s). A1 landed 0.1 m from the goal (56, 0); radius 2.5 m.
+
+- Parameters: none changed (whitelisted PX4 parameters left at defaults).
+- Method: lockstep stepping with `goto` legs at 2.5-4 m/s, cruising at ~6 m height (limit 13 m, so under the speed limit of 8 m/s). Before each leg I swept the depth camera gimbal (yaw -60..+60) and found the baffle gap from depth discontinuities.
+- Route: start (0,0) -> climb to 6 m -> baffle 1 at north ~17, gap on the east side, through at east ~11 -> baffle 2 at north ~35, gap on the west side, through at east ~-8 -> open run to (52,0) -> (56,0) at 3 m -> `land`.
+- Heading drifted to ~45 deg during goto legs, so I re-issued `turn --heading 0` before each look.
+- Crosswind (wind [0.6, 3.0]) was easily held by the PX4 position controller; no contacts were reported.

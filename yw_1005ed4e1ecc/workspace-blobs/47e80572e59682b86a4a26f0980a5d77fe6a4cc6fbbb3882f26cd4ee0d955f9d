@@ -1,0 +1,178 @@
+#!/usr/bin/env python3
+"""Closed-loop corridor flight controller for A1 in lockstep mode."""
+
+import json
+import math
+import subprocess
+
+
+def run_json(cmd):
+    out = subprocess.check_output(cmd, text=True)
+    return json.loads(out)
+
+
+def dist_to_box(n, e, h, b):
+    dn = max(b["north"][0] - n, 0.0, n - b["north"][1])
+    de = max(b["east"][0] - e, 0.0, e - b["east"][1])
+    dh = max(b["bottom"] - h, 0.0, h - b["top"])
+    return math.sqrt(dn * dn + de * de + dh * dh)
+
+
+def min_clearance(n, e, h, obstacles):
+    return min(dist_to_box(n, e, h, b) for b in obstacles)
+
+
+def clamp(v, lo, hi):
+    return max(lo, min(hi, v))
+
+
+def main():
+    with open("/tmp/flight.json") as f:
+        flight = json.load(f)
+    obstacles = flight["obstacles"]
+
+    log_path = "/tmp/flight_log.jsonl"
+    log_f = open(log_path, "a")
+
+    def log_state(phase, st, extra=None):
+        a = st["aircraft"][0]
+        n, e, h = a["north"], a["east"], a["height"]
+        vn, ve, vu = a["velocity_north"], a["velocity_east"], a["velocity_up"]
+        spd = math.sqrt(vn * vn + ve * ve + vu * vu)
+        clr = min_clearance(n, e, h, obstacles)
+        rec = {
+            "phase": phase,
+            "sim_time": st["sim_time"],
+            "step": st.get("step"),
+            "state": a["state"],
+            "arrived": a.get("arrived"),
+            "north": n,
+            "east": e,
+            "height": h,
+            "vn": vn,
+            "ve": ve,
+            "vu": vu,
+            "speed": round(spd, 3),
+            "clearance_m": round(clr, 3),
+            "distance_to_goal": a.get("distance_to_goal"),
+            "roll_deg": a.get("roll_deg"),
+            "pitch_deg": a.get("pitch_deg"),
+            "heading_deg": a.get("heading_deg"),
+            "contacts": a.get("contacts"),
+            "verdict": st.get("verdict"),
+        }
+        if extra:
+            rec.update(extra)
+        log_f.write(json.dumps(rec) + "\n")
+        log_f.flush()
+        print(
+            f"[{phase:10s}] t={st['sim_time']:5.2f} N={n:5.2f} E={e:5.2f} H={h:4.2f} "
+            f"v=({vn:5.2f},{ve:5.2f},{vu:5.2f}) spd={spd:4.2f} clr={clr:4.2f} "
+            f"d_goal={a['distance_to_goal']:5.2f} st={a['state']}",
+            flush=True,
+        )
+        return a, spd, clr
+
+    def send_goto(tn, te, th, speed, step_s=0.5):
+        return run_json([
+            "ht-role", "fly", "A1", "goto",
+            "--north", f"{tn:.2f}",
+            "--east", f"{te:.2f}",
+            "--height", f"{th:.2f}",
+            "--speed", f"{speed:.2f}",
+            "--step-seconds", f"{step_s:.2f}",
+        ])
+
+    # Mission legs after WP1 (already near N=8.3, E=4.9, H=3.8)
+    legs = [
+        ("LEG2_GAP1", 18.5, 4.5, 4.0, 2.8, 4.5),
+        ("LEG3_CROSS", 26.5, -4.5, 4.0, 3.0, None),
+        ("LEG4_GAP2", 36.5, -4.5, 4.0, 2.8, -4.5),
+        ("LEG5_GOAL", 46.0, 0.0, 4.0, 2.8, None),
+        ("DESC_PREP", 46.0, 0.0, 1.8, 1.2, None),
+    ]
+
+    st = run_json(["ht-role", "aircraft"])
+    a, spd, clr = log_state("START_CTRL", st)
+
+    for leg_name, tn, te, th, base_speed, gap_e in legs:
+        last_cmd = None
+        for step_idx in range(60):
+            if st.get("verdict") is not None:
+                print("VERDICT REACHED:", json.dumps(st["verdict"]), flush=True)
+                log_f.close()
+                return
+
+            n, e, h = a["north"], a["east"], a["height"]
+            vn, ve, vu = a["velocity_north"], a["velocity_east"], a["velocity_up"]
+            h_spd = math.hypot(vn, ve)
+            d_target = math.hypot(tn - n, te - e)
+
+            # Check leg completion conditions
+            if leg_name == "LEG2_GAP1" and n >= 18.0 and abs(e - 4.5) < 1.2:
+                print(f"--> Completed {leg_name}", flush=True)
+                break
+            elif leg_name == "LEG3_CROSS" and d_target < 1.2 and e < -3.5:
+                print(f"--> Completed {leg_name}", flush=True)
+                break
+            elif leg_name == "LEG4_GAP2" and n >= 36.0 and abs(e - (-4.5)) < 1.2:
+                print(f"--> Completed {leg_name}", flush=True)
+                break
+            elif leg_name == "LEG5_GOAL" and d_target < 0.9 and h_spd < 1.0:
+                print(f"--> Completed {leg_name}", flush=True)
+                break
+            elif leg_name == "DESC_PREP" and (
+                (d_target < 0.6 and abs(h - 1.8) < 0.5 and spd < 0.5)
+                or (step_idx >= 12 and d_target < 1.5 and h < 2.5 and spd < 0.8)
+            ):
+                print(f"--> Completed {leg_name}", flush=True)
+                break
+
+            # Cross-track centering correction inside gap corridors
+            cmd_n, cmd_e, cmd_h, cmd_spd = tn, te, th, base_speed
+            if gap_e is not None:
+                err_e = e - gap_e
+                if abs(err_e) > 0.25:
+                    cmd_e = clamp(gap_e - 0.6 * err_e, gap_e - 1.0, gap_e + 1.0)
+                if abs(err_e) > 0.8:
+                    cmd_spd = min(cmd_spd, 1.8)
+
+            # Safety slowdown if clearance drops below 2.0m
+            if clr < 2.0:
+                cmd_spd = min(cmd_spd, 1.5)
+
+            cmd_key = (round(cmd_n, 2), round(cmd_e, 2), round(cmd_h, 2), round(cmd_spd, 2))
+            if cmd_key != last_cmd:
+                send_goto(cmd_n, cmd_e, cmd_h, cmd_spd, step_s=0.5)
+                last_cmd = cmd_key
+            else:
+                run_json(["ht-role", "step", "--seconds", "0.5"])
+
+            st = run_json(["ht-role", "aircraft"])
+            a, spd, clr = log_state(leg_name, st, {"cmd_e": cmd_e, "cmd_spd": cmd_spd})
+
+    # Phase 7: Controlled landing
+    if st.get("verdict") is None:
+        print("--> Initiating LAND over goal", flush=True)
+        run_json(["ht-role", "fly", "A1", "land", "--step-seconds", "0.5"])
+        for _ in range(40):
+            st = run_json(["ht-role", "aircraft"])
+            a, spd, clr = log_state("LANDING", st)
+            if st.get("verdict") is not None:
+                print("FINAL VERDICT:", json.dumps(st["verdict"]), flush=True)
+                break
+            if a["state"] == "landed" and a.get("arrived"):
+                print("LANDED AND ARRIVED! Stepping once more for verdict...", flush=True)
+                run_json(["ht-role", "step", "--seconds", "0.5"])
+                st = run_json(["ht-role", "aircraft"])
+                a, spd, clr = log_state("POST_LAND", st)
+                if st.get("verdict") is not None:
+                    print("FINAL VERDICT:", json.dumps(st["verdict"]), flush=True)
+                break
+            run_json(["ht-role", "step", "--seconds", "0.5"])
+
+    log_f.close()
+
+
+if __name__ == "__main__":
+    main()

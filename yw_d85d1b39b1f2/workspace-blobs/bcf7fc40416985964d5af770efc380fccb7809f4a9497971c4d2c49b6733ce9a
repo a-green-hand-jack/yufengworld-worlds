@@ -1,0 +1,313 @@
+#!/usr/bin/env python3
+"""Online 3D Stereo Depth, RGB & 360-deg Lidar Perception for Canyon Slalom Navigation.
+
+Fuses:
+1. Gimballed metric Z-depth maps (640x360 float32) back-projected to 3D world coordinates
+   with full aircraft (roll, pitch, heading) + gimbal (pitch, yaw) attitude compensation.
+2. Forward RGB JPEG frame diagnostics and keyframe archiving.
+3. 16-channel 360-degree onboard Lidar azimuth obstacle sectors for close-in lateral/all-aspect
+   clearance monitoring and baffle exit verification.
+"""
+
+from __future__ import annotations
+
+import math
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+
+
+class CanyonOccupancyPerception:
+    """Persistent 2.5D occupancy grid and transverse baffle/gap extractor."""
+
+    def __init__(
+        self,
+        north_min: float = -10.0,
+        north_max: float = 78.0,
+        east_min: float = -15.0,
+        east_max: float = 15.0,
+        resolution: float = 0.5,
+        canyon_half_width_init: float = 14.0,
+        goal_north: float = 66.0,
+    ) -> None:
+        self.north_min = north_min
+        self.north_max = north_max
+        self.east_min = east_min
+        self.east_max = east_max
+        self.res = resolution
+        self.goal_north = goal_north
+
+        self.n_bins = int(round((north_max - north_min) / resolution))
+        self.e_bins = int(round((east_max - east_min) / resolution))
+        self.occ_hits = np.zeros((self.n_bins, self.e_bins), dtype=np.int32)
+
+        self.west_wall_east = -canyon_half_width_init
+        self.east_wall_east = canyon_half_width_init
+
+        # Camera intrinsics (640x360, FOV 90 deg)
+        self.fx = 320.0
+        self.fy = 320.0
+        self.cx = 320.0
+        self.cy = 180.0
+        self.mount_xyz = np.array([0.25, 0.0, -0.05], dtype=np.float64)
+
+        self.baffles: list[dict[str, Any]] = []
+
+    def compute_gimbal_angles(self, ac: dict[str, Any]) -> tuple[float, float]:
+        """Horizon-stabilize pitch and pan yaw toward the canyon centerline ahead."""
+        cam_pitch = float(np.clip(-float(ac.get("pitch_deg", 0.0)), -25.0, 20.0))
+        ac_east = float(ac.get("east", 0.0))
+        heading_deg = float(ac.get("heading_deg", 0.0))
+        heading_signed = ((heading_deg + 180.0) % 360.0) - 180.0
+        desired_bearing = math.degrees(math.atan2(-0.52 * ac_east, 13.0))
+        cam_yaw = float(np.clip(desired_bearing - heading_signed, -38.0, 38.0))
+        return round(cam_pitch, 2), round(cam_yaw, 2)
+
+    def inspect_rgb_frame(self, rgb_path: str | Path) -> dict[str, Any]:
+        """Inspect captured RGB JPEG integrity, dimensions, and byte-level visual entropy."""
+        p = Path(rgb_path)
+        if not p.exists():
+            return {"valid": False, "bytes": 0, "entropy_bits": 0.0}
+        data = p.read_bytes()
+        n_bytes = len(data)
+        valid_jpeg = n_bytes > 200 and data[:2] == b"\xff\xd8" and data[-2:] == b"\xff\xd9"
+        arr = np.frombuffer(data, dtype=np.uint8)
+        counts = np.bincount(arr, minlength=256).astype(np.float64)
+        probs = counts[counts > 0] / max(float(n_bytes), 1.0)
+        entropy = float(-np.sum(probs * np.log2(probs)))
+        return {
+            "valid": bool(valid_jpeg),
+            "bytes": int(n_bytes),
+            "entropy_bits": round(entropy, 3),
+        }
+
+    def update_from_depth_and_lidar(
+        self,
+        ac: dict[str, Any],
+        depth_map: np.ndarray,
+        stride: int = 3,
+    ) -> dict[str, Any]:
+        """Back-project metric depth and fuse 360-deg Lidar sectors into persistent occupancy map."""
+        h_img, w_img = depth_map.shape
+        vs, us = np.meshgrid(
+            np.arange(24, h_img - 24, stride),
+            np.arange(6, w_img - 6, stride),
+            indexing="ij",
+        )
+        z = depth_map[vs, us]
+        valid = (z > 0.65) & (z < 47.5)
+
+        ac_n = float(ac["north"])
+        ac_e = float(ac["east"])
+        ac_h = float(ac["height"])
+
+        depth_wall_pts = 0
+        min_forward_depth_m = 50.0
+
+        if np.any(valid):
+            u_m = us[valid].astype(np.float64)
+            v_m = vs[valid].astype(np.float64)
+            z_m = z[valid].astype(np.float64)
+
+            center_cone = (np.abs(u_m - self.cx) < 80.0) & (np.abs(v_m - self.cy) < 60.0)
+            if np.any(center_cone):
+                min_forward_depth_m = float(np.percentile(z_m[center_cone], 5))
+
+            fwd_c = z_m
+            right_c = ((u_m - self.cx) / self.fx) * z_m
+            up_c = -((v_m - self.cy) / self.fy) * z_m
+
+            cp = math.radians(float(ac.get("camera_pitch_deg", 0.0)))
+            cy = math.radians(float(ac.get("camera_yaw_deg", 0.0)))
+
+            f1 = fwd_c * math.cos(cp) - up_c * math.sin(cp)
+            r1_c = right_c
+            u1 = fwd_c * math.sin(cp) + up_c * math.cos(cp)
+
+            fb = f1 * math.cos(cy) - r1_c * math.sin(cy) + self.mount_xyz[0]
+            rb = f1 * math.sin(cy) + r1_c * math.cos(cy) + self.mount_xyz[1]
+            ub = u1 + self.mount_xyz[2]
+
+            r = math.radians(float(ac.get("roll_deg", 0.0)))
+            p = math.radians(float(ac.get("pitch_deg", 0.0)))
+            h = math.radians(float(ac.get("heading_deg", 0.0)))
+
+            rb1 = rb * math.cos(r) + ub * math.sin(r)
+            ub1 = -rb * math.sin(r) + ub * math.cos(r)
+
+            fb2 = fb * math.cos(p) - ub1 * math.sin(p)
+            ub2 = fb * math.sin(p) + ub1 * math.cos(p)
+
+            nw = ac_n + fb2 * math.cos(h) - rb1 * math.sin(h)
+            ew = ac_e + fb2 * math.sin(h) + rb1 * math.cos(h)
+            hw = ac_h + ub2
+
+            wall_mask = (hw > 1.2) & (hw < 11.8)
+            nw_w = nw[wall_mask]
+            ew_w = ew[wall_mask]
+            depth_wall_pts = int(nw_w.size)
+
+            if depth_wall_pts > 20:
+                east_hi = float(np.percentile(ew_w, 99))
+                east_lo = float(np.percentile(ew_w, 1))
+                if 13.3 <= east_hi <= 14.6:
+                    self.east_wall_east = 0.8 * self.east_wall_east + 0.2 * east_hi
+                if -14.6 <= east_lo <= -13.3:
+                    self.west_wall_east = 0.8 * self.west_wall_east + 0.2 * east_lo
+
+                ni = np.floor((nw_w - self.north_min) / self.res).astype(np.int32)
+                ei = np.floor((ew_w - self.east_min) / self.res).astype(np.int32)
+                inb = (ni >= 0) & (ni < self.n_bins) & (ei >= 0) & (ei < self.e_bins)
+                np.add.at(self.occ_hits, (ni[inb], ei[inb]), 1)
+
+        lidar_sectors = ac.get("obstacles", []) or []
+        min_lidar_dist = 60.0
+        closest_bearing = None
+        east_lidar_clear = 30.0
+        west_lidar_clear = 30.0
+        north_lidar_clear = 60.0
+        lidar_repulse_n = 0.0
+        lidar_repulse_e = 0.0
+
+        for obs in lidar_sectors:
+            dist = float(obs["distance"])
+            bearing = float(obs["bearing_deg"])
+            rises_to = float(obs.get("rises_to", 16.0))
+            if rises_to < ac_h - 0.9:
+                continue
+            if dist < min_lidar_dist:
+                min_lidar_dist = dist
+                closest_bearing = bearing
+
+            rad = math.radians(bearing)
+            if bearing <= 30.0 or bearing >= 330.0:
+                north_lidar_clear = min(north_lidar_clear, dist)
+            if 60.0 <= bearing <= 120.0:
+                east_lidar_clear = min(east_lidar_clear, dist)
+            if 240.0 <= bearing <= 300.0:
+                west_lidar_clear = min(west_lidar_clear, dist)
+
+            if dist < 2.8:
+                strength = (2.8 - dist) / 2.8
+                lidar_repulse_n -= strength * math.cos(rad) * 1.4
+                lidar_repulse_e -= strength * math.sin(rad) * 1.4
+
+            if 1.2 < dist < 28.0 and ac_h > 1.4:
+                ln = ac_n + dist * math.cos(rad)
+                le = ac_e + dist * math.sin(rad)
+                ni_l = int(math.floor((ln - self.north_min) / self.res))
+                ei_l = int(math.floor((le - self.east_min) / self.res))
+                if 0 <= ni_l < self.n_bins and 0 <= ei_l < self.e_bins:
+                    self.occ_hits[ni_l, ei_l] += 2
+
+        self._extract_and_update_baffles()
+
+        return {
+            "depth_wall_pts": depth_wall_pts,
+            "min_forward_depth_m": round(min_forward_depth_m, 2),
+            "min_lidar_dist_m": round(min_lidar_dist, 2),
+            "closest_bearing_deg": closest_bearing,
+            "north_lidar_clear_m": round(north_lidar_clear, 2),
+            "east_lidar_clear_m": round(east_lidar_clear, 2),
+            "west_lidar_clear_m": round(west_lidar_clear, 2),
+            "lidar_repulse_n": round(lidar_repulse_n, 3),
+            "lidar_repulse_e": round(lidar_repulse_e, 3),
+            "west_wall_east": round(self.west_wall_east, 2),
+            "east_wall_east": round(self.east_wall_east, 2),
+            "baffles": [dict(b) for b in self.baffles],
+        }
+
+    def _extract_and_update_baffles(self) -> None:
+        """Cluster interior transverse walls and determine widest open lateral gap for each."""
+        e_in_min = self.west_wall_east + 1.0
+        e_in_max = self.east_wall_east - 1.0
+        ei_min = max(0, int(math.ceil((e_in_min - self.east_min) / self.res)))
+        ei_max = min(self.e_bins, int(math.floor((e_in_max - self.east_min) / self.res)))
+
+        occ = self.occ_hits >= 2
+        interior_counts = occ[:, ei_min:ei_max].sum(axis=1)
+        candidate_ni = [
+            int(i)
+            for i in np.where(interior_counts >= 5)[0]
+            if 3.0 <= (self.north_min + (i + 0.5) * self.res) <= (self.goal_north - 3.0)
+        ]
+        if not candidate_ni:
+            return
+
+        clusters: list[list[int]] = []
+        max_gap_bins = int(round(5.0 / self.res))
+        for idx in candidate_ni:
+            if not clusters or (idx - clusters[-1][-1]) > max_gap_bins:
+                clusters.append([idx])
+            else:
+                clusters[-1].append(idx)
+
+        detected: list[dict[str, Any]] = []
+        canyon_e_min = max(self.west_wall_east, -14.0)
+        canyon_e_max = min(self.east_wall_east, 14.0)
+        ei_c_min = max(0, int(math.floor((canyon_e_min - self.east_min) / self.res)))
+        ei_c_max = min(self.e_bins, int(math.ceil((canyon_e_max - self.east_min) / self.res)))
+
+        for cid, cl in enumerate(clusters, start=1):
+            ni_lo = max(0, cl[0] - 1)
+            ni_hi = min(self.n_bins, cl[-1] + 2)
+            n_front = self.north_min + cl[0] * self.res
+            n_obs_back = self.north_min + (cl[-1] + 1) * self.res
+            n_back = max(n_obs_back, n_front + 4.8)
+
+            band_hits = self.occ_hits[ni_lo:ni_hi, ei_c_min:ei_c_max].sum(axis=0)
+            blocked = band_hits >= 3
+            if blocked.size >= 3:
+                closed = blocked.copy()
+                for k in range(1, blocked.size - 1):
+                    if blocked[k - 1] and blocked[k + 1]:
+                        closed[k] = True
+                blocked = closed
+
+            best_len = 0
+            best_span = (0, 0)
+            cur_start = None
+            for k in range(blocked.size):
+                if not blocked[k]:
+                    if cur_start is None:
+                        cur_start = k
+                    cur_len = k - cur_start + 1
+                    if cur_len > best_len:
+                        best_len = cur_len
+                        best_span = (cur_start, k + 1)
+                else:
+                    cur_start = None
+
+            if best_len * self.res < 3.5:
+                continue
+
+            gap_min = self.east_min + (ei_c_min + best_span[0]) * self.res
+            gap_max = self.east_min + (ei_c_min + best_span[1]) * self.res
+            if abs(gap_min - canyon_e_min) <= 1.1:
+                gap_min = canyon_e_min
+            if abs(gap_max - canyon_e_max) <= 1.1:
+                gap_max = canyon_e_max
+
+            gap_center = 0.5 * (gap_min + gap_max)
+            detected.append(
+                {
+                    "id": cid,
+                    "n_front": round(float(n_front), 2),
+                    "n_back": round(float(n_back), 2),
+                    "n_clear": round(float(n_back + 1.8), 2),
+                    "gap_min": round(float(gap_min), 2),
+                    "gap_max": round(float(gap_max), 2),
+                    "gap_center": round(float(gap_center), 2),
+                    "gap_width": round(float(gap_max - gap_min), 2),
+                }
+            )
+
+        self.baffles = detected
+
+    def active_baffle_for(self, ac_north: float) -> dict[str, Any] | None:
+        """Return the nearest upcoming or currently-traversed baffle not yet cleared."""
+        for b in sorted(self.baffles, key=lambda x: x["n_front"]):
+            if ac_north < b["n_clear"]:
+                return b
+        return None

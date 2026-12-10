@@ -1,0 +1,85 @@
+#!/usr/bin/env python3
+"""Execute precision touchdown at goal and record final verdict if turn remains active."""
+
+import json
+import math
+import subprocess
+import sys
+
+
+def run_json(cmd):
+    res = subprocess.run(cmd, capture_output=True, text=True, check=True)
+    return json.loads(res.stdout)
+
+
+def main():
+    telem_path = "/hutian/repo/flight_logs/telemetry.jsonl"
+    summary_path = "/hutian/repo/FLIGHT_SUMMARY.md"
+
+    land_resp = run_json(["ht-role", "fly", "A1", "land"])
+    print(f"--> Commanded land: {land_resp}", flush=True)
+
+    final_ac = None
+    final_step = None
+    with open(telem_path, "a") as tf:
+        for tick in range(30):
+            st = run_json(["ht-role", "step", "--seconds", "0.5"])
+            final_step = st
+            ac = run_json(["ht-role", "aircraft"])
+            final_ac = ac
+            a = ac["aircraft"][0]
+            vn, ve, vu = a["velocity_north"], a["velocity_east"], a["velocity_up"]
+            v3d = math.sqrt(vn * vn + ve * ve + vu * vu)
+            row = {
+                "sim_time": ac["sim_time"],
+                "step": ac["step"],
+                "wp": "LAND",
+                "north": a["north"],
+                "east": a["east"],
+                "height": a["height"],
+                "agl_m": a["agl_m"],
+                "vn": vn,
+                "ve": ve,
+                "vu": vu,
+                "v_horiz": round(math.hypot(vn, ve), 3),
+                "v_3d": round(v3d, 3),
+                "roll_deg": a["roll_deg"],
+                "pitch_deg": a["pitch_deg"],
+                "heading_deg": a["heading_deg"],
+                "battery_percent": a["battery_percent"],
+                "distance_to_goal": a["distance_to_goal"],
+                "contacts": a["contacts"],
+                "state": a["state"],
+                "arrived": a["arrived"],
+                "verdict": ac.get("verdict"),
+            }
+            tf.write(json.dumps(row) + "\n")
+            tf.flush()
+            print(
+                f"t={ac['sim_time']:5.1f}s [LAND] pos=({a['north']:.2f},{a['east']:.2f},{a['height']:.2f}) "
+                f"v=({vn:.2f},{ve:.2f},{vu:.2f}) state={a['state']} arrived={a['arrived']} "
+                f"dist={a['distance_to_goal']:.2f}m verdict={ac.get('verdict')} events={st.get('events')}",
+                flush=True,
+            )
+            if ac.get("verdict") is not None or a["arrived"] or a["state"] == "landed":
+                break
+
+    if final_ac is not None:
+        a = final_ac["aircraft"][0]
+        addition = (
+            "\n## 5. 触地结果与环境裁决（着陆后追加记录）\n"
+            f"- **触地时间**：`sim_time = {final_ac['sim_time']} s`（`step = {final_ac['step']}`）\n"
+            f"- **最终位置**：`({a['north']}, {a['east']}, height={a['height']} m, agl={a['agl_m']} m)`，距目标中心 `{a['distance_to_goal']} m`（半径限值 `2.5 m`）\n"
+            f"- **触地状态**：`state = {a['state']}`，`arrived = {a['arrived']}`，`battery = {a['battery_percent']}%`，`contacts = {a['contacts']}`\n"
+            f"- **环境裁决（`verdict`）**：`{json.dumps(final_ac.get('verdict'), ensure_ascii=False)}`\n"
+            f"- **末步事件**：`{json.dumps(final_step.get('events') if final_step else [], ensure_ascii=False)}`\n"
+        )
+        with open(summary_path, "a") as sf:
+            sf.write(addition)
+        subprocess.run(["git", "add", "FLIGHT_SUMMARY.md", "flight_logs/telemetry.jsonl"], cwd="/hutian/repo", check=False)
+        subprocess.run(["git", "commit", "-m", "Record final touchdown telemetry and environment verdict"], cwd="/hutian/repo", check=False)
+        subprocess.run(["git", "push", "origin", "main"], cwd="/hutian/repo", check=False)
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,49 @@
+import json, subprocess, math, sys, time
+import numpy as np
+
+H = 5.0
+GOAL = (66.0, 0.0)
+
+def sh(*a):
+    return subprocess.run(a, capture_output=True, text=True).stdout
+
+def state():
+    return json.loads(sh('ht-role', 'aircraft'))['aircraft'][0]
+
+def depth():
+    sh('ht-role', 'camera', 'A1', '--pitch', '0', '--depth', '/tmp/dd.npy')
+    d = np.load('/tmp/dd.npy').astype(float)
+    d[d <= 0] = 60
+    return d
+
+prev = 0.0
+t0 = time.time()
+while True:
+    s = state()
+    if s['state'] in ('landed',) and s.get('arrived'):
+        break
+    n, e, h, hd = s['north'], s['east'], s['height'], s['heading_deg']
+    dg = math.hypot(GOAL[0]-n, GOAL[1]-e)
+    if dg < 3.0:
+        break
+    gb = math.degrees(math.atan2(GOAL[1]-e, GOAL[0]-n))
+    d = depth()
+    r = d[140:230].min(0)
+    # smooth min in window
+    w = 35
+    cl = np.array([r[max(0, c-w):c+w+1].min() for c in range(640)])
+    best, bs, bc = None, -1e9, 0
+    for c in range(40, 600, 8):
+        ang = math.degrees(math.atan((c-320)/320))
+        brg = hd + ang
+        dev = abs((brg-gb+180) % 360 - 180)
+        sc = min(cl[c], 14) - 0.07*dev - 0.04*abs(ang-prev)
+        if sc > bs:
+            bs, best, bc = sc, brg, c
+    prev = math.degrees(math.atan((bc-320)/320))
+    clr = cl[bc]
+    sp = max(0.8, min(3.5, 0.3*clr))
+    # side repulsion from ring
+    climb = max(-1, min(1, 0.8*(H-h)))
+    sh('ht-role', 'fly', 'A1', 'heading', '--heading', str(best % 360), '--speed', f'{sp:.2f}', '--climb', f'{climb:.2f}', '--seconds', '1.5')
+    print(f"t={time.time()-t0:.0f} n={n:.1f} e={e:.1f} h={h:.1f} hd={hd:.0f} brg={best%360:.0f} clr={clr:.1f} sp={sp:.1f} dg={dg:.1f}", flush=True)

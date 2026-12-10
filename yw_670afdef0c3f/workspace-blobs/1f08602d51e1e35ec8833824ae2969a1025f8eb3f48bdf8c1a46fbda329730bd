@@ -1,0 +1,38 @@
+import subprocess,json,math,time,traceback
+log=open('/hutian/repo/a1-flight.jsonl','a',buffering=1)
+def call(*args):
+ p=subprocess.run(['ht-role',*map(str,args)],capture_output=True,text=True)
+ if p.returncode: raise RuntimeError(p.stdout+p.stderr)
+ return json.loads(p.stdout)
+def emit(x):
+ print(json.dumps(x),flush=True);log.write(json.dumps(x)+'\n')
+phase='entry';lastphase=None;hover_at=None
+try:
+ for iteration in range(180):
+  s=call('aircraft');a=s['aircraft'][0];t=s['sim_time']
+  emit({'time':t,'phase':phase,'aircraft':a,'verdict':s.get('verdict')})
+  if s.get('verdict') or s['phase']!='flying' or a.get('arrived'): break
+  n,e,h=a['north'],a['east'],a['height'];vn,ve,vu=a['velocity_north'],a['velocity_east'],a['velocity_up']
+  if phase=='entry' and e<-7.4 and n>-19.8 and h>7.7: phase='west'
+  if phase=='west' and n>-2.9 and abs(vn)<2.7: phase='cross'
+  if phase=='cross' and e>10.8 and abs(ve)<2.7: phase='north'
+  if phase=='north' and n>18: phase='approach'
+  if phase=='approach' and math.hypot(n-26,e)<3.5: phase='settle'
+  if phase=='settle' and math.hypot(n-26,e)<0.75 and math.hypot(vn,ve)<0.4 and abs(vu)<0.35 and h<2.1:
+   phase='hover';hover_at=t
+  if phase=='hover' and t-hover_at>=0.5:
+   if math.hypot(n-26,e)<1.0 and math.hypot(vn,ve)<0.4: phase='land'
+   else: phase='settle'
+  targets={'entry':(-18,-8.5,9,4.5),'west':(-2,-8.5,9,4.5),'cross':(-2,12,9,4.0),'north':(19,12,9,4.5),'approach':(26,0,2.5,3.7),'settle':(26,0,1.5,2.0)}
+  if phase!=lastphase:
+   emit({'transition':phase,'time':t})
+   print('HUTIAN_WAKE: A1 phase '+phase+' t='+str(t),flush=True)
+   if phase in targets:
+    tn,te,th,sp=targets[phase];emit(call('fly','A1','goto','--north',tn,'--east',te,'--height',th,'--speed',sp))
+   elif phase=='hover': emit(call('fly','A1','hover'))
+   elif phase=='land': emit(call('fly','A1','land'))
+   lastphase=phase
+  emit(call('step','--seconds',0.5))
+ else: emit({'error':'iteration limit'})
+except Exception:
+ emit({'error':traceback.format_exc()});raise

@@ -1,0 +1,45 @@
+import json, subprocess, sys, numpy as np
+def sh(*a):
+    return subprocess.run(a, capture_output=True, text=True).stdout
+def state():
+    d = json.loads(sh('ht-role', 'aircraft'))
+    return d, d['aircraft'][0]
+def scan(yaws=(-90, -45, 0, 45, 90), hmin=1.0, hmax=9.0):
+    pts = []
+    for y in yaws:
+        sh('ht-role', 'camera', 'A1', '--pitch', '0', '--yaw', str(y), '--depth', '/tmp/d.npy')
+        d, a = state()
+        z = np.load('/tmp/d.npy')
+        b = np.radians(a['heading_deg'] + y)
+        u = (np.arange(640) - 320) / 320.0
+        v = (np.arange(360) - 180) / 320.0
+        U, V = np.meshgrid(u, v)
+        ok = (z > 0.3) & (z < 45)
+        x = U * z; yd = V * z
+        N = a['north'] + z * np.cos(b) - x * np.sin(b)
+        E = a['east'] + z * np.sin(b) + x * np.cos(b)
+        H = a['height'] - yd
+        ok &= (H > hmin) & (H < hmax)
+        pts.append(np.stack([N[ok], E[ok]], 1)[::7])
+    return np.concatenate(pts), a, d
+def show(P, a, n0=-4, n1=62, e0=-14, e1=14, res=1.0):
+    nn = int((n1 - n0) / res); ne = int((e1 - e0) / res)
+    g = np.zeros((nn, ne), int)
+    i = ((P[:, 0] - n0) / res).astype(int); j = ((P[:, 1] - e0) / res).astype(int)
+    ok = (i >= 0) & (i < nn) & (j >= 0) & (j < ne)
+    np.add.at(g, (i[ok], j[ok]), 1)
+    ai = int((a['north'] - n0) / res); aj = int((a['east'] - e0) / res)
+    for r in range(nn - 1, -1, -1):
+        s = ''
+        for c in range(ne):
+            ch = '#' if g[r, c] > 30 else ('+' if g[r, c] > 5 else '.')
+            if r == ai and c == aj: ch = 'A'
+            s += ch
+        print('%5.1f %s' % (n0 + r * res, s))
+    print('      E from %g to %g step %g' % (e0, e1, res))
+if __name__ == '__main__':
+    P, a, d = scan()
+    print(d['sim_time'], a['state'], a['north'], a['east'], a['height'], a['heading_deg'], a['command'])
+    for o in a['obstacles']: print(o)
+    np.save('/tmp/P.npy', P)
+    show(P, a)

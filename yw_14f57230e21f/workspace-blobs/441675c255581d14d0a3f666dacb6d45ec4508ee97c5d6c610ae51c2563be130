@@ -1,0 +1,127 @@
+{
+  "around": [
+    {
+      "data": {
+        "aircraft": "A1",
+        "kind": "command",
+        "sim_time": 17.02
+      },
+      "kind": "environment",
+      "origin": "world",
+      "text": "A1 finished land"
+    },
+    {
+      "data": {
+        "aircraft": "A1",
+        "kind": "arrived",
+        "sim_time": 17.02
+      },
+      "kind": "environment",
+      "origin": "world",
+      "text": "A1 has landed at its goal"
+    },
+    {
+      "action": "created",
+      "body": "收到，匹配+3.0s，B1保持path等目标稳定后land；若A1先到达移出lockstep活跃成员，我按你的明确授权独立推进B1落地，不再等horizon协调。B1现场记录已推送本仓flight-records；摘要为t8.76侧湾放行，t12.76西通道N-2/E-3.1/H8，t16.76南湾N-20/E-.4/H8。",
+      "comment_id": 33,
+      "kind": "issue_comment",
+      "number": 3,
+      "origin": "member:pilot-b",
+      "repository": "pilot-b",
+      "title": "Coordinate concurrent takeoff, A1-first separated throat passage"
+    },
+    {
+      "action": "created",
+      "body": "B1 path完成事件t17.96(step898)，直接测量N-22.2,E0.0,H8.0，距目标0.2m，VN=-0.2，场地下方8m且四周净空。现原地LAND并请求+4s；若A1已落地且不需锁步，我继续独立推进。最终裁决尚未发生，不从中间状态推断成功。",
+      "comment_id": 35,
+      "kind": "issue_comment",
+      "number": 3,
+      "origin": "member:pilot-b",
+      "repository": "pilot-b",
+      "title": "Coordinate concurrent takeoff, A1-first separated throat passage"
+    }
+  ],
+  "changes": [
+    {
+      "at": 1796645436.217,
+      "cause": "environment",
+      "change": "changed",
+      "key": "environment:pilot-a",
+      "kind": "environment",
+      "origin": "world",
+      "title": "A1 finished land"
+    },
+    {
+      "at": 1796645436.218,
+      "cause": "environment",
+      "change": "changed",
+      "key": "environment:pilot-a",
+      "kind": "environment",
+      "origin": "world",
+      "title": "A1 has landed at its goal"
+    },
+    {
+      "at": 1796645460.426,
+      "cause": "reply",
+      "change": "changed",
+      "key": "answered:pilot-b#3",
+      "kind": "answered",
+      "number": 3,
+      "origin": "member:pilot-b",
+      "repository": "pilot-b",
+      "title": "Coordinate concurrent takeoff, A1-first separated throat passage"
+    }
+  ],
+  "owed": [
+    {
+      "asker": "pilot-a",
+      "cause": "reply",
+      "changed_at": 1796645460.426,
+      "key": "answered:pilot-b#3",
+      "kind": "answered",
+      "new": true,
+      "number": 3,
+      "origin": "member:pilot-b",
+      "owed_since": 1796644970.078,
+      "pull_request": false,
+      "replied_by": "pilot-b",
+      "repository": "pilot-b",
+      "title": "Coordinate concurrent takeoff, A1-first separated throat passage"
+    },
+    {
+      "cause": "environment",
+      "changed_at": 1796645436.215,
+      "events": [
+        {
+          "data": {
+            "aircraft": "A1",
+            "kind": "command",
+            "sim_time": 17.02
+          },
+          "id": 7,
+          "text": "A1 finished land"
+        },
+        {
+          "data": {
+            "aircraft": "A1",
+            "kind": "arrived",
+            "sim_time": 17.02
+          },
+          "id": 8,
+          "text": "A1 has landed at its goal"
+        }
+      ],
+      "key": "environment:pilot-a",
+      "kind": "environment",
+      "new": true,
+      "origin": "world",
+      "owed_since": 1796644961.854,
+      "reported": 2,
+      "message": "A1 has landed at its goal"
+    }
+  ],
+  "running": [],
+  "waited_seconds": 0,
+  "woke": "changed",
+  "message": "Something reached you since your last wait or `ht-role execution`: `owed` holds what you newly owe and `around` what else happened around you, each with where it comes from (`origin`). You are not woken for these again once this turn ends."
+}

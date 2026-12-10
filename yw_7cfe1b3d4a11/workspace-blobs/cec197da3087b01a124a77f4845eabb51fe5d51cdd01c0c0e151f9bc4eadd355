@@ -1,0 +1,46 @@
+"""Build a short, evidence-linked log exclusively from recorded observations."""
+import json, math
+from pathlib import Path
+
+def write_record(summary):
+    samples=[r['snapshot'] for l in Path('telemetry.jsonl').read_text().splitlines() if 'snapshot' in (r:=json.loads(l))]
+    crossed=[]
+    for boundary in [9.8,18.8,27.8,36.8]:
+        s=next((s for s in samples if s['aircraft'][0]['north']>=boundary),None)
+        if s:
+            a=s['aircraft'][0]
+            crossed.append(f"| {len(crossed)+1} | {s['sim_time']:.2f} | {a['north']:.1f} | {a['east']:.1f} |")
+    a=summary['final_aircraft']
+    verdict=json.dumps(summary.get('verdict'),ensure_ascii=False)
+    text=f'''# A1 飞行记录
+
+依据 [flight.json](flight.json) 的本次 privileged 配置飞行：锁步、恒定风 N=-1/E=3 m/s、无周期阵风、质量系数 1.0、执行器时常 0.02 s、观测无附加随机噪声。任务文字中更复杂的扰动不是本次配置实测事实。没有重置。
+
+## 当时的观测与操作
+
+从 (0,0) 起飞。使用公开地图规划四道豁口的中心：E=4.45、-3.65、3.4、-4.5 m。各挡板之间先横向换位，再沿豁口方向前进。机载控制频率 50 Hz；本地程序每 0.1 s 读取位置、速度和机载障碍测距，更新速度指令与抗漂移积分，高度目标 3 m。前视 RGB/深度图在起点及后三道挡板前采集并保存在仓库；地图为主要规划依据，深度与机载障碍距离用于核对前方挡板。未声称独立解算原始雷达或激光点云。
+
+下表为首次采样到机体中心越过各挡板北侧边界的记录，时间精度为控制采样间隔：
+
+| 挡板 | 仿真秒 | 北向米 | 东向米 |
+|---|---:|---:|---:|
+{chr(10).join(crossed)}
+
+到达目标上方后，另用位置/速度反馈抑制水平漂移，连续 0.8 s 满足位置误差 <0.35 m、水平速度 ≤0.15 m/s、垂直速度 ≤0.1 m/s 才允许 land。
+
+## 记录与环境裁定
+
+状态来源：[telemetry.jsonl](telemetry.jsonl)、[final-state.json](final-state.json)。汇总：[flight-summary.json](flight-summary.json)。
+
+- 记录结束时间：{summary['sim_time']:.2f} s；环境阶段：`{summary['phase']}`。
+- 环境 verdict：`{verdict}`。
+- 最新位置 N={a['north']:.1f}, E={a['east']:.1f}, H={a['height']:.1f} m；距目标 {a['distance_to_goal']:.1f} m；arrived={a['arrived']}。
+- 已采样最高三维速度 {summary['max_observed_speed_m_s']:.2f} m/s（限速 7）；最高高度 {summary['max_observed_height_m']:.1f} m（限高 8）。
+- 公开矩形地图与采样位置计算的最小机体中心到墙距离约 {summary['min_observed_center_wall_distance_m']:.2f} m；它不是机体表面的精确净空，状态位置按 0.1 m 报告。
+- 状态采样中出现 contacts 的次数：{summary['observed_contact_count']}。
+
+当时直接看到的是相机画面、深度文件及上述传感器状态；环境 verdict 是环境在运行结束时给出的裁定，二者分开记录。
+'''
+    Path('FLIGHT-LOG.md').write_text(text)
+
+if __name__=='__main__':write_record(json.loads(Path('flight-summary.json').read_text()))

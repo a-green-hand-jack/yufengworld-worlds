@@ -1,0 +1,8 @@
+#!/bin/bash
+# step S seconds (optional) then print compact A1 state
+[ -n "$1" ] && ht-role step --seconds "$1" | python3 -c "
+import sys,json; d=json.load(sys.stdin); print('step->',d.get('sim_time'),[e.get('text') for e in d.get('events',[])])"
+ht-role aircraft | python3 -c "
+import sys,json; d=json.load(sys.stdin); a=d['aircraft'][0]
+print('t',d['sim_time'],'N',a['north'],'E',a['east'],'H',a['height'],'hdg',a['heading_deg'],'vN',a['velocity_north'],'vE',a['velocity_east'],'vU',a['velocity_up'],a['state'],(a['command'] or {}).get('action'),(a['command'] or {}).get('status'),'verdict',d['verdict'])
+print(' contacts',a['contacts']); print(' obs',[(int(o['bearing_deg']),o['distance']) for o in a['obstacles']])"

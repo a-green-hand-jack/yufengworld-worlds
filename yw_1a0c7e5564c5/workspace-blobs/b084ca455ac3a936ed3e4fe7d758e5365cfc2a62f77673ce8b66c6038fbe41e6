@@ -1,0 +1,16 @@
+# Tower coordination record
+
+Authority and commitment: tower issue #2. Consolidated pilot requests: #3 and #4.
+
+Tower directs order and observes its own station; pilots retain all aircraft control.
+Both aircraft received concurrent takeoff/approach clearances. Assigned transit layers
+are A1 7.5 m and A2 4.5 m. A2 is cleared via north throat E=-9 into west bay
+(N=0,E=-18), then holds. A1 is cleared to south/east buffer (N=0,E=9), then holds.
+Tower will release A1 only after A2 is safely established in the bay, and release
+A2 only after A1 has cleared the north mouth with adequate spacing.
+
+`radar_watch.py` reads only tower tracks and advances tower's lockstep horizon.
+It logs the actual views to `radar.jsonl`; it sends no aircraft commands.
+At t=0..4 s the tower station returned no tracks. This is an observation limitation,
+not evidence that an aircraft is on its pad. Pilots reported concurrent airborne
+approaches. Final outcome must use the environment verdict, once available.

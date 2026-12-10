@@ -1,0 +1,47 @@
+"""Thin client for the airspace gateway (same routes as ht-role)."""
+import json, os, subprocess, urllib.request
+
+_URL = subprocess.run(['ht-resource', 'url', 'airspace'], capture_output=True, text=True).stdout.strip().rstrip('/')
+_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+LOG = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'log.jsonl')
+
+
+def ask(path, body=None):
+    req = urllib.request.Request(_URL + path, data=None if body is None else json.dumps(body).encode(),
+                                 headers={'Authorization': 'Bearer ' + os.environ.get('HT_RESOURCE_TOKEN', ''),
+                                          'Content-Type': 'application/json'})
+    try:
+        with _OPENER.open(req, timeout=60) as ans:
+            return json.loads(ans.read())
+    except urllib.error.HTTPError as e:
+        raise RuntimeError(f'{e.code}: {e.read().decode("utf-8", "replace")}') from None
+
+
+def status():
+    s = ask('/member/status')
+    a = s['aircraft'][0]
+    a['t'] = s['sim_time']; a['phase'] = s.get('phase'); a['verdict'] = s.get('verdict')
+    return a
+
+
+def command(action, **kw):
+    body = {'aircraft': 'A1', 'action': action}
+    body.update(kw)
+    out = ask('/member/command', body)
+    with open(LOG, 'a') as f:
+        f.write(json.dumps({'cmd': body}) + '\n')
+    return out
+
+
+def step(seconds):
+    return ask('/member/step', {'seconds': seconds})
+
+
+def log(a, **extra):
+    keep = {k: a.get(k) for k in ('t', 'north', 'east', 'height', 'agl_m', 'velocity_north', 'velocity_east',
+                                  'velocity_up', 'goal', 'distance_to_goal', 'state', 'command', 'roll_deg',
+                                  'pitch_deg', 'arrived', 'phase', 'verdict', 'goal_ground_m')}
+    keep.update(extra)
+    with open(LOG, 'a') as f:
+        f.write(json.dumps(keep) + '\n')
+    return keep

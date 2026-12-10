@@ -1,0 +1,22 @@
+import sys,json,math
+import numpy as np
+sys.path.append('/opt/hutian/venv/lib/python3.12/site-packages')
+from yufengworld.role_cli import _ask, _ask_raw
+
+def ask(path,body=None):return json.loads(_ask(path,body)[0])
+def state():return ask('/member/status')
+def cloud(a):
+ raw,_,h=_ask_raw('/member/camera/A1.depth');d=np.frombuffer(raw,dtype='<f4').reshape(int(h['x-depth-height']),int(h['x-depth-width']))
+ v,u=np.indices(d.shape);mask=(d>0)&(d<45)&(v%4==0)&(u%3==0)
+ z=d[mask];p=np.array([z,(u[mask]-320)*z/320,-(v[mask]-180)*z/320])
+ r,pit,yaw=np.deg2rad([a['roll_deg'],a['pitch_deg'],a['heading_deg']]);
+ Rx=np.array([[1,0,0],[0,np.cos(r),np.sin(r)],[0,-np.sin(r),np.cos(r)]])
+ Ry=np.array([[np.cos(pit),0,-np.sin(pit)],[0,1,0],[np.sin(pit),0,np.cos(pit)]])
+ Rz=np.array([[np.cos(yaw),-np.sin(yaw),0],[np.sin(yaw),np.cos(yaw),0],[0,0,1]])
+ return (Rz@Ry@Rx@p).T+np.array([a['north'],a['east'],a['height']])
+if __name__=='__main__':
+ s=state();a=s['aircraft'][0];p=cloud(a);np.save('cloud.npy',p);print(json.dumps(a));
+ p=p[(p[:,2]>1)&(p[:,2]<7)]
+ hist,edges=np.histogram(p[:,0],bins=np.arange(0,51,.25));print(sorted(zip(hist,edges),reverse=True)[:15]);
+ for n in [8,9,10,17,18,19]:
+  q=p[abs(p[:,0]-n)<.8];print(n,np.quantile(q[:,1],[0,.1,.25,.5,.75,.9,1]) if len(q) else [])

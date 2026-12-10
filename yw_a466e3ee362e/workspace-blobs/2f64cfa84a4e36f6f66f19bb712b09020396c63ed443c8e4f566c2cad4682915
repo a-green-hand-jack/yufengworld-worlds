@@ -1,0 +1,11 @@
+import json, os, subprocess, urllib.request
+base=subprocess.check_output(['ht-resource','url','airspace'],text=True).strip()
+opener=urllib.request.build_opener(urllib.request.ProxyHandler({}))
+def ask(path,body=None):
+ r=urllib.request.Request(base+path,data=None if body is None else json.dumps(body).encode(),headers={'Authorization':'Bearer '+os.environ.get('HT_RESOURCE_TOKEN',''),'Content-Type':'application/json'})
+ with opener.open(r,timeout=240) as a:return json.load(a)
+print('step request submitted',flush=True)
+r=ask('/member/step',{'seconds':2.0})
+s=ask('/member/status')
+with open('/hutian/repo/advance_result.json','w') as f:json.dump({'advance':r,'status':s},f,ensure_ascii=False,indent=2)
+print('HUTIAN_WAKE: '+json.dumps({'advance':r,'status':s},ensure_ascii=False),flush=True)

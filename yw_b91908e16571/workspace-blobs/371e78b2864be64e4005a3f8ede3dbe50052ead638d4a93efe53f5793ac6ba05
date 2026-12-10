@@ -1,0 +1,75 @@
+import json
+import subprocess
+import sys
+import time
+
+def run_cmd(cmd_list):
+    res = subprocess.run(cmd_list, capture_output=True, text=True)
+    if res.returncode != 0:
+        print(f"Error running {' '.join(cmd_list)}: {res.stderr}", file=sys.stderr)
+    return res.stdout
+
+def get_aircraft_status():
+    out = run_cmd(["ht-role", "aircraft"])
+    return json.loads(out)
+
+def step_sim(seconds=1.0):
+    out = run_cmd(["ht-role", "step", "--seconds", str(seconds)])
+    return json.loads(out)
+
+def fly_cmd(aircraft, action, *args):
+    cmd = ["ht-role", "fly", aircraft, action] + list(args)
+    out = run_cmd(cmd)
+    return json.loads(out)
+
+def main():
+    print("Starting navigation loop...")
+    landing_initiated = False
+
+    while True:
+        status = get_aircraft_status()
+        ac = status["aircraft"][0]
+        sim_time = status["sim_time"]
+        phase = status["phase"]
+        verdict = status.get("verdict")
+        arrived = ac.get("arrived", False)
+        state = ac.get("state")
+        pos = (ac["north"], ac["east"], ac["height"])
+        vel = (ac["velocity_north"], ac["velocity_east"], ac["velocity_up"])
+        dist = ac["distance_to_goal"]
+        cmd_info = ac.get("command") or {}
+        contacts = ac.get("contacts", [])
+
+        print(f"[{sim_time:5.1f}s] N={pos[0]:5.2f} E={pos[1]:5.2f} H={pos[2]:4.2f} | "
+              f"VN={vel[0]:4.1f} VE={vel[1]:4.1f} | D_goal={dist:4.1f} | "
+              f"cmd={cmd_info.get('action')}:{cmd_info.get('status')} | state={state} arrived={arrived}")
+
+        if contacts:
+            print(f"WARNING: Contacts detected! {contacts}")
+
+        if verdict is not None:
+            print(f"Flight ended with verdict: {verdict}")
+            break
+
+        if arrived and state == "landed":
+            print("Arrived and landed!")
+            break
+
+        if phase == "episode_ended":
+            print(f"Episode ended. Phase: {phase}")
+            break
+
+        # Check if we should land
+        if not landing_initiated:
+            if dist <= 2.5 or cmd_info.get("status") == "done":
+                print(f"Close to goal (dist={dist:.2f}) or path done. Initiating landing...")
+                res = fly_cmd("A1", "land", "--step-seconds", "1.0")
+                landing_initiated = True
+                print(f"Land response: {res}")
+                continue
+
+        # Otherwise step
+        step_sim(1.0)
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,101 @@
+#!/usr/bin/env python3
+import json
+import math
+import sys
+import os
+
+from yufengworld.role_cli import _ask
+
+obstacles = [
+    {'name': 'west_wall', 'east': [-37.2, -7.2], 'north': [-8.0, 55.0]},
+    {'name': 'east_wall', 'east': [7.2, 37.2], 'north': [-8.0, 55.0]},
+    {'name': 'south_wall', 'east': [-7.2, 7.2], 'north': [-8.0, -6.0]},
+    {'name': 'north_wall', 'east': [-7.2, 7.2], 'north': [53.0, 55.0]},
+    {'name': 'barrier_1', 'east': [-7.2, 2.0], 'north': [11.0, 13.0]},
+    {'name': 'barrier_2', 'east': [-2.0, 7.2], 'north': [23.0, 25.0]},
+    {'name': 'barrier_3', 'east': [-7.2, 2.0], 'north': [35.0, 37.0]},
+]
+
+def dist_to_obstacles(n, e):
+    min_d = float('inf')
+    closest = None
+    for obs in obstacles:
+        dn = max(obs['north'][0] - n, 0, n - obs['north'][1])
+        de = max(obs['east'][0] - e, 0, e - obs['east'][1])
+        d = math.hypot(dn, de)
+        if d < min_d:
+            min_d = d
+            closest = obs['name']
+    return min_d, closest
+
+trajectory_log = []
+landing_initiated = False
+
+print("Starting flight execution loop...")
+
+while True:
+    status = json.loads(_ask('/member/status')[0])
+    sim_time = status.get('sim_time', 0.0)
+    phase = status.get('phase')
+    verdict = status.get('verdict')
+    a1 = status['aircraft'][0]
+    
+    n = a1['north']
+    e = a1['east']
+    h = a1['height']
+    vn = a1['velocity_north']
+    ve = a1['velocity_east']
+    vu = a1['velocity_up']
+    speed_xy = math.hypot(vn, ve)
+    state = a1['state']
+    dist_goal = math.hypot(n - 47.0, e - 0.0)
+    clearance, closest_obs = dist_to_obstacles(n, e)
+    cmd = a1.get('command') or {}
+    cmd_action = cmd.get('action')
+    cmd_status = cmd.get('status')
+    
+    trajectory_log.append({
+        'time': sim_time,
+        'north': n,
+        'east': e,
+        'height': h,
+        'speed_xy': speed_xy,
+        'dist_goal': dist_goal,
+        'clearance': clearance,
+        'closest_obs': closest_obs,
+        'state': state,
+        'action': cmd_action,
+        'cmd_status': cmd_status
+    })
+    
+    print(f"t={sim_time:5.2f}s | pos=[{n:5.2f}, {e:5.2f}, {h:4.2f}] | vel=[{vn:5.2f}, {ve:5.2f}, {vu:5.2f}] (spd={speed_xy:4.2f}) | d_goal={dist_goal:5.2f}m | clr={clearance:4.2f}m ({closest_obs}) | {cmd_action}:{cmd_status} | {state}")
+
+    if verdict is not None:
+        print(f"\nSimulation ended with verdict: {verdict}")
+        break
+
+    if state == 'landed' and landing_initiated:
+        print(f"\nAircraft landed successfully at t={sim_time:.2f}s! Final pos=[{n:.2f}, {e:.2f}], d_goal={dist_goal:.2f}m")
+        break
+
+    # If within goal zone or path command finished
+    if not landing_initiated:
+        if dist_goal < 0.8 or (cmd_action == 'path' and cmd_status == 'done'):
+            print(f"\nReached goal area! Dist to goal: {dist_goal:.2f}m. Initiating LAND command...")
+            _ask('/member/command', {'aircraft': 'A1', 'action': 'land'})
+            landing_initiated = True
+
+    # Advance simulation time
+    step_res = _ask('/member/step', {'seconds': 0.4})
+
+print("\n--- Summary of Flight ---")
+min_clr = min(row['clearance'] for row in trajectory_log)
+max_spd = max(row['speed_xy'] for row in trajectory_log)
+print(f"Total steps: {len(trajectory_log)}")
+print(f"Minimum obstacle clearance: {min_clr:.2f} m")
+print(f"Maximum horizontal speed: {max_spd:.2f} m/s (limit: 7.0 m/s)")
+final_status = json.loads(_ask('/member/status')[0])
+print(f"Final status: {final_status}")
+
+with open('/hutian/repo/flight_log.json', 'w') as f:
+    json.dump({'log': trajectory_log, 'final_status': final_status}, f, indent=2)

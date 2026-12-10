@@ -1,0 +1,375 @@
+import numpy as np
+
+FX, FY, CX, CY = 320.0, 320.0, 320.0, 180.0
+H_IMG, W_IMG = 360, 640
+U_GRID = np.arange(W_IMG, dtype=np.float32)[None, :]
+V_GRID = np.arange(H_IMG, dtype=np.float32)[:, None]
+DX_RAY = (U_GRID - CX) / FX  # right
+DY_RAY = (CY - V_GRID) / FY  # up
+MOUNT_F, MOUNT_R, MOUNT_U = 0.25, 0.0, -0.05
+
+
+def fallback_level_frame(exp_pitch, exp_roll, telem_agl):
+    p = np.deg2rad(exp_pitch)
+    r = np.deg2rad(exp_roll)
+    n_up = np.array([np.sin(p), -np.sin(r) * np.cos(p), np.cos(r) * np.cos(p)])
+    n_up /= np.linalg.norm(n_up)
+    h_cam = max(0.05, float(telem_agl) - 0.05)
+    return n_up, h_cam, float(exp_pitch), float(exp_roll), 9.9, False
+
+
+def estimate_ground_plane(F, R, U, d, telem_pitch_deg, telem_roll_deg, cam_pitch_deg, telem_agl):
+    exp_pitch = telem_pitch_deg + cam_pitch_deg
+    exp_roll = telem_roll_deg
+
+    mask = np.zeros_like(d, dtype=bool)
+    mask[190:355, 40:600] = True
+    mask &= (d > 0.35) & (d < 15.0)
+
+    if mask.sum() < 400:
+        return fallback_level_frame(exp_pitch, exp_roll, telem_agl)
+
+    pts = np.stack([F[mask], R[mask], U[mask]], axis=1)
+    p0 = np.deg2rad(exp_pitch)
+    r0 = np.deg2rad(exp_roll)
+    n0 = np.array([np.sin(p0), -np.sin(r0) * np.cos(p0), np.cos(r0) * np.cos(p0)])
+    n0 /= np.linalg.norm(n0)
+    proj = pts @ n0
+    # Ground should be near -telem_agl (within +-0.6m)
+    exp_ground = -(max(0.1, float(telem_agl)) - 0.05)
+    inliers = np.abs(proj - exp_ground) < 0.55
+
+    if inliers.sum() < 400:
+        ground_level = np.percentile(proj, 20)
+        inliers = np.abs(proj - ground_level) < 0.35
+    if inliers.sum() < 400:
+        return fallback_level_frame(exp_pitch, exp_roll, telem_agl)
+
+    for thresh in (0.25, 0.12, 0.08):
+        sub = pts[inliers]
+        if len(sub) < 250:
+            return fallback_level_frame(exp_pitch, exp_roll, telem_agl)
+        A = np.column_stack([sub[:, 0], sub[:, 1], np.ones(len(sub))])
+        coef, _, _, _ = np.linalg.lstsq(A, sub[:, 2], rcond=None)
+        a, b, c = coef
+        n_up = np.array([-a, -b, 1.0])
+        norm = np.linalg.norm(n_up)
+        n_up /= norm
+        h_cam = -c / norm
+        resid = np.abs(pts @ n_up + h_cam)
+        inliers = resid < thresh
+
+    med_res = float(np.median(resid[inliers])) if inliers.sum() > 0 else 9.9
+    pitch_est = float(np.rad2deg(np.arcsin(np.clip(n_up[0], -1.0, 1.0))))
+    roll_est = float(np.rad2deg(np.arcsin(np.clip(-n_up[1], -1.0, 1.0))))
+
+    if (
+        inliers.sum() < 400
+        or med_res > 0.06
+        or abs(pitch_est - exp_pitch) > 7.5
+        or abs(roll_est - exp_roll) > 7.5
+        or h_cam < 0.02
+        or abs(h_cam - max(0.05, float(telem_agl) - 0.05)) > 0.50
+    ):
+        return fallback_level_frame(exp_pitch, exp_roll, telem_agl)
+
+    return n_up, float(h_cam), pitch_est, roll_est, med_res, True
+
+
+def analyze_depth(d, state, cam_pitch_deg=0.0, min_gate_north=None):
+    F = d
+    R = DX_RAY * d
+    U = DY_RAY * d
+
+    telem_pitch = float(state["pitch_deg"])
+    telem_roll = float(state["roll_deg"])
+    telem_hdg = float(state["heading_deg"])
+    if telem_hdg > 180.0:
+        telem_hdg -= 360.0
+    telem_east = float(state["east"])
+    telem_north = float(state["north"])
+    telem_agl = float(state.get("agl_m", state["height"]))
+
+    n_up, h_cam, pitch_est, roll_est, ground_res, ground_ok = estimate_ground_plane(
+        F, R, U, d, telem_pitch, telem_roll, cam_pitch_deg, telem_agl
+    )
+
+    body_p = np.deg2rad(telem_pitch)
+    body_r = np.deg2rad(telem_roll)
+    cam_p = np.deg2rad(cam_pitch_deg)
+    h_drone = h_cam - MOUNT_U * np.cos(body_p) * np.cos(body_r) - MOUNT_F * np.sin(body_p)
+    if abs(h_drone - telem_agl) > 0.45:
+        h_drone = telem_agl
+
+    # Expected yaw of camera forward vector due to body heading + gimbal-roll coupling
+    gimbal_yaw_deg = float(np.rad2deg(np.arctan2(np.sin(cam_p) * np.sin(body_r), np.cos(cam_p))))
+    exp_hdg = telem_hdg + gimbal_yaw_deg
+
+    e_up = n_up
+    e_fwd = np.array([1.0, 0.0, 0.0])
+    e_fwd = e_fwd - np.dot(e_fwd, e_up) * e_up
+    e_fwd /= np.linalg.norm(e_fwd)
+    e_right = np.cross(e_up, e_fwd)
+    e_right /= np.linalg.norm(e_right)
+
+    lvl_F = F * e_fwd[0] + R * e_fwd[1] + U * e_fwd[2]
+    lvl_R = F * e_right[0] + R * e_right[1] + U * e_right[2]
+    lvl_H = F * e_up[0] + R * e_up[1] + U * e_up[2] + h_cam
+
+    valid = d > 0.1
+
+    # Rough rotation using exp_hdg to locate side walls cleanly without baffle contamination
+    psi0 = np.deg2rad(exp_hdg)
+    c0, s0 = np.cos(psi0), np.sin(psi0)
+    dN0 = lvl_F * c0 - lvl_R * s0
+    dE0 = lvl_F * s0 + lvl_R * c0
+    E0 = telem_east + dE0
+
+    # Find rough nearest baffle wall distance so side wall fits stop 1.5m before it
+    inner0 = valid & (np.abs(E0) < 5.5) & (lvl_H > 0.8) & (lvl_H < 6.0) & (dN0 > 1.5) & (dN0 < 20.0)
+    max_wall_f = 10.0
+    if inner0.sum() > 500:
+        b0 = np.arange(1.5, 20.5, 0.5)
+        h0, e0 = np.histogram(dN0[inner0], bins=b0)
+        for i in range(len(h0)):
+            if h0[i] > 600:
+                max_wall_f = min(10.0, max(2.5, float(e0[i]) - 1.5))
+                break
+
+    # Fit corridor side walls (at E = -7.0 and E = +7.0)
+    def fit_wall(wall_E):
+        m = valid & (lvl_H > 0.8) & (lvl_H < 5.5) & (dN0 > 1.2) & (dN0 < max_wall_f) & (np.abs(E0 - wall_E) < 1.0)
+        if m.sum() < 250:
+            return None
+        f_pts = lvl_F[m]
+        r_pts = lvl_R[m]
+        span = float(f_pts.max() - f_pts.min())
+        if span < 2.2:
+            # Short segment: don't fit noisy slope! Just estimate intercept using exp_hdg
+            r_corr = r_pts + f_pts * np.tan(psi0)
+            ic = float(np.median(r_corr))
+            return ic, exp_hdg, int(m.sum()), False
+        inliers = np.ones(len(f_pts), dtype=bool)
+        for th in (0.3, 0.12):
+            if inliers.sum() < 200:
+                return None
+            A = np.column_stack([f_pts[inliers], np.ones(inliers.sum())])
+            sl, ic = np.linalg.lstsq(A, r_pts[inliers], rcond=None)[0]
+            res = np.abs(r_pts - (sl * f_pts + ic))
+            inliers = res < th
+        if inliers.sum() < 200 or (f_pts[inliers].max() - f_pts[inliers].min()) < 2.0:
+            return None
+        psi = float(np.rad2deg(np.arctan(-sl)))
+        if abs(psi - exp_hdg) > 6.0:
+            # Fall back to fixed exp_hdg intercept
+            r_corr = r_pts[inliers] + f_pts[inliers] * np.tan(psi0)
+            return float(np.median(r_corr)), exp_hdg, int(inliers.sum()), False
+        return float(ic), psi, int(inliers.sum()), True
+
+    lw_fit = fit_wall(-7.0)
+    rw_fit = fit_wall(+7.0)
+
+    if lw_fit and rw_fit and abs((rw_fit[0] - lw_fit[0]) - 14.0) < 0.7:
+        hdg_est = 0.5 * (lw_fit[1] + rw_fit[1])
+        east_est = -0.5 * (lw_fit[0] + rw_fit[0])
+        wall_src = "both"
+    elif lw_fit:
+        hdg_est = lw_fit[1]
+        east_est = -7.0 - lw_fit[0]
+        wall_src = "left" if lw_fit[3] else "left0"
+    elif rw_fit:
+        hdg_est = rw_fit[1]
+        east_est = +7.0 - rw_fit[0]
+        wall_src = "right" if rw_fit[3] else "right0"
+    else:
+        hdg_est = exp_hdg
+        east_est = telem_east
+        wall_src = "telem"
+
+    # Guard against wild wall-fit jump vs telemetry (> 0.65m)
+    if abs(east_est - telem_east) > 0.65:
+        east_est = telem_east
+        hdg_est = exp_hdg
+        wall_src = "telem_g"
+
+    psi_rad = np.deg2rad(hdg_est)
+    c_psi, s_psi = np.cos(psi_rad), np.sin(psi_rad)
+    dN = lvl_F * c_psi - lvl_R * s_psi + MOUNT_F * np.cos(body_p) * c_psi
+    dE = lvl_F * s_psi + lvl_R * c_psi + MOUNT_F * np.cos(body_p) * s_psi
+    E_world = east_est + dE
+    H_world = lvl_H
+
+    # Check forward safety clearance inside drone tube (|E - east_est| < 0.65, |H - h_drone| < 0.45)
+    tube = valid & (np.abs(E_world - east_est) < 0.65) & (np.abs(H_world - h_drone) < 0.45) & (dN > 0.3)
+    fwd_clear_m = float(np.percentile(dN[tube], 2)) if tube.sum() > 25 else 50.0
+
+    # --- Detect next baffle wall ahead ---
+    min_dN = 1.8
+    if min_gate_north is not None:
+        min_dN = max(1.8, float(min_gate_north - telem_north))
+    inner = valid & (np.abs(E_world) < 6.0) & (H_world > 0.7) & (H_world < 6.8) & (dN > min_dN) & (dN < 24.0)
+    gate = None
+    dN_wall_detected = None
+    if inner.sum() > 500:
+        bins = np.arange(min_dN, 24.3, 0.3)
+        if len(bins) >= 2:
+            hist, edges = np.histogram(dN[inner], bins=bins)
+            peak_idx = None
+            for i in range(len(hist)):
+                if hist[i] > 700:
+                    j_end = min(len(hist), i + 5)
+                    peak_idx = i + int(np.argmax(hist[i:j_end]))
+                    break
+            if peak_idx is not None:
+                dN_wall = float(0.5 * (edges[peak_idx] + edges[peak_idx + 1]))
+                wall_pts = inner & (np.abs(dN - dN_wall) < 0.8)
+                dN_wall = float(np.median(dN[wall_pts]))
+                dN_wall_detected = round(dN_wall, 3)
+
+                ray_lvl_F = e_fwd[0] + DX_RAY * e_fwd[1] + DY_RAY * e_fwd[2]
+                ray_lvl_R = e_right[0] + DX_RAY * e_right[1] + DY_RAY * e_right[2]
+                ray_lvl_U = e_up[0] + DX_RAY * e_up[1] + DY_RAY * e_up[2]
+
+                ray_N = ray_lvl_F * c_psi - ray_lvl_R * s_psi
+                ray_E = ray_lvl_F * s_psi + ray_lvl_R * c_psi
+                ray_U = ray_lvl_U
+
+                fwd_mask = ray_N > 0.2
+                t_wall = np.where(
+                    fwd_mask,
+                    (dN_wall - MOUNT_F * np.cos(body_p) * c_psi) / np.maximum(ray_N, 0.2),
+                    -1.0,
+                )
+                E_at = east_est + MOUNT_F * np.cos(body_p) * s_psi + ray_E * t_wall
+                H_at = h_cam + ray_U * t_wall
+
+                is_through = fwd_mask & ((valid & (dN > dN_wall + 2.0)) | (~valid))
+                is_wall_hit = fwd_mask & valid & (np.abs(dN - dN_wall) < 1.5)
+
+                # 1) Horizontal scan for gap in baffle wall
+                e_bins = np.arange(-6.2, 6.25, 0.1)
+                e_centers = 0.5 * (e_bins[:-1] + e_bins[1:])
+                through_frac = np.zeros(len(e_centers))
+                valid_band = fwd_mask & (H_at > 1.0) & (H_at < 6.5)
+                for k in range(len(e_centers)):
+                    m = valid_band & (E_at >= e_bins[k]) & (E_at < e_bins[k + 1])
+                    cnt = m.sum()
+                    if cnt > 20:
+                        through_frac[k] = is_through[m].sum() / cnt
+
+                runs = []
+                start = None
+                for k, tf in enumerate(through_frac):
+                    if tf > 0.35 and start is None:
+                        start = k
+                    elif tf <= 0.35 and start is not None:
+                        runs.append((start, k - 1))
+                        start = None
+                if start is not None:
+                    runs.append((start, len(through_frac) - 1))
+
+                good_runs = [r for r in runs if 1.4 <= (e_centers[r[1]] - e_centers[r[0]]) <= 5.5]
+                if good_runs:
+                    best_run = max(good_runs, key=lambda r: r[1] - r[0])
+                    e_left = float(e_centers[best_run[0]])
+                    e_right = float(e_centers[best_run[1]])
+                    e_center = 0.5 * (e_left + e_right)
+                    g_width = e_right - e_left
+
+                    # 2) Vertical scan strictly inside horizontal gap (trimmed by 0.35m on each side)
+                    h_bins = np.arange(0.6, 8.2, 0.1)
+                    h_centers = 0.5 * (h_bins[:-1] + h_bins[1:])
+                    hit_frac = np.full(len(h_centers), -1.0)
+                    in_e_gap = fwd_mask & (E_at > e_left + 0.35) & (E_at < e_right - 0.35)
+                    for k in range(len(h_centers)):
+                        m = in_e_gap & (H_at >= h_bins[k]) & (H_at < h_bins[k + 1])
+                        cnt = m.sum()
+                        if cnt > 15:
+                            hit_frac[k] = is_wall_hit[m].sum() / cnt
+
+                    # Find contiguous open intervals (0 <= hit_frac < 0.35)
+                    h_runs = []
+                    st = None
+                    for k, hf in enumerate(hit_frac):
+                        is_open = (hf >= 0.0) and (hf < 0.35)
+                        if is_open and st is None:
+                            st = k
+                        elif (not is_open) and st is not None:
+                            h_runs.append((st, k - 1))
+                            st = None
+                    if st is not None:
+                        h_runs.append((st, len(hit_frac) - 1))
+
+                    # CRITICAL: A real gate interior is bounded BELOW by a floating bottom bar (at H >= 0.9m,
+                    # NOT the ground at H < 0.7m!) AND bounded ABOVE by a top bar!
+                    best_h = None
+                    for r0, r1 in h_runs:
+                        h_bot = float(h_centers[r0])
+                        h_top = float(h_centers[r1])
+                        gh = h_top - h_bot
+                        if not (1.5 <= gh <= 4.2):
+                            continue
+                        if h_bot < 1.1:
+                            continue  # Skip space underneath the gate between ground and bottom bar!
+                        has_bot = any(
+                            hit_frac[j] > 0.55 and h_centers[j] >= 0.9
+                            for j in range(max(0, r0 - 7), r0)
+                        )
+                        has_top = any(
+                            hit_frac[j] > 0.55
+                            for j in range(r1 + 1, min(len(hit_frac), r1 + 8))
+                        )
+                        if has_bot and has_top:
+                            best_h = (h_bot, h_top, True, True)
+                            break
+
+                    # Fallback if top bar is above camera FOV
+                    if best_h is None:
+                        for r0, r1 in h_runs:
+                            h_bot = float(h_centers[r0])
+                            h_top = float(h_centers[r1])
+                            gh = h_top - h_bot
+                            if gh >= 1.5 and h_bot >= 1.2:
+                                has_bot = any(
+                                    hit_frac[j] > 0.55 and h_centers[j] >= 0.9
+                                    for j in range(max(0, r0 - 7), r0)
+                                )
+                                if has_bot:
+                                    best_h = (h_bot, h_top, True, False)
+                                    break
+
+                    if best_h is not None:
+                        h_bot, h_top, has_bot, has_top = best_h
+                        bar_mask = in_e_gap & is_wall_hit & (
+                            (np.abs(H_at - (h_bot - 0.2)) < 0.25) | (np.abs(H_at - (h_top + 0.2)) < 0.25)
+                        )
+                        dN_gate = float(np.median(dN[bar_mask])) if bar_mask.sum() > 30 else dN_wall
+                        gate = {
+                            "dN_wall": round(dN_wall, 3),
+                            "dN_gate": round(dN_gate, 3),
+                            "N_gate_est": round(telem_north + dN_gate, 3),
+                            "E_left": round(e_left, 3),
+                            "E_right": round(e_right, 3),
+                            "E_center": round(e_center, 3),
+                            "width": round(g_width, 3),
+                            "H_bot": round(h_bot, 3),
+                            "H_top": round(h_top, 3),
+                            "H_center": round(0.5 * (h_bot + h_top), 3),
+                            "height": round(h_top - h_bot, 3),
+                            "both_bars": bool(has_bot and has_top),
+                        }
+
+    return {
+        "ground_ok": ground_ok,
+        "ground_res": round(ground_res, 4),
+        "h_cam": round(h_cam, 3),
+        "h_drone": round(h_drone, 3),
+        "pitch_est": round(pitch_est, 2),
+        "roll_est": round(roll_est, 2),
+        "hdg_est": round(hdg_est, 2),
+        "east_est": round(east_est, 3),
+        "wall_src": wall_src,
+        "fwd_clear_m": round(fwd_clear_m, 2),
+        "dN_wall_detected": dN_wall_detected,
+        "gate": gate,
+    }

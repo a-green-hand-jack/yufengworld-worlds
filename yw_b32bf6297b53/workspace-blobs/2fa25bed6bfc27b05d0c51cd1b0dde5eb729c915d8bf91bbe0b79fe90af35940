@@ -1,0 +1,17 @@
+import fl, numpy as np, json
+r = fl.cmd('takeoff', height=2.5); print(json.dumps(r)[:300])
+yaws = [0, -45, 45, -90, 90]
+pts = []; a = None
+for k in range(16):
+    yaw = yaws[k % 5]
+    fl.ask('/member/gimbal', {'aircraft': 'A1', 'pitch_deg': 0.0, 'yaw_deg': yaw})
+    s = fl.step(0.2)
+    if k == 0: print(json.dumps(s)[:400])
+    a = fl.status()
+    if k % 3 == 0 or a['state'] != 'flying': print(fl.brief(a))
+    if a['height'] > 1.2:
+        pts.append(fl.scan(a, yaws=(yaw,)))
+    if a['verdict']: print(a['verdict']); break
+print(fl.brief(a))
+pts = np.vstack(pts); np.save('/tmp/pts_takeoff.npy', pts)
+print(fl.grid(pts, a))

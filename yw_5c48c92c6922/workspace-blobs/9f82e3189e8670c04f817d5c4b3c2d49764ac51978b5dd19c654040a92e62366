@@ -1,0 +1,66 @@
+#!/usr/bin/env python3
+"""B1 southbound on the lane agreed in pilot-b#3: 8.0 m layer, keep-right."""
+import json, math, subprocess, sys
+
+H = 8.0
+# (north, east, speed, accept radius)
+WPS = [(20.0, -12.0, 3.8, 1.2), (4.5, -12.0, 3.8, 1.2), (4.5, 9.0, 3.8, 1.2),
+       (-4.5, 9.0, 3.8, 1.2), (-4.5, -12.0, 5.5, 1.2), (-20.0, -12.0, 5.5, 1.2),
+       (-25.0, 4.0, 5.0, 0.5)]
+DT = 0.5
+
+def run(*args):
+    out = subprocess.run(["ht-role", *map(str, args)], capture_output=True, text=True, timeout=300)
+    try:
+        return json.loads(out.stdout)
+    except Exception:
+        print("RAW", args, out.stdout[:400], out.stderr[:400], flush=True)
+        return {}
+
+def state():
+    s = run("aircraft")
+    a = s["aircraft"][0]
+    return s, a
+
+def log(s, a, tag):
+    print(json.dumps({"t": s.get("sim_time"), "tag": tag, "n": a["north"], "e": a["east"], "h": a["height"],
+                      "vn": a["velocity_north"], "ve": a["velocity_east"], "vu": a["velocity_up"],
+                      "state": a["state"], "contacts": a.get("contacts"), "verdict": s.get("verdict"),
+                      "phase": s.get("phase")}), flush=True)
+
+s, a = state()
+# finish the climb
+while a["height"] < H - 1.0 and s.get("phase") == "flying":
+    r = run("step", "--seconds", DT)
+    s, a = state(); log(s, a, "climb")
+
+for i, (n, e, v, rad) in enumerate(WPS):
+    r = run("fly", "B1", "goto", "--north", n, "--east", e, "--height", H, "--speed", v, "--step-seconds", DT)
+    while True:
+        s, a = state(); log(s, a, f"wp{i}")
+        if s.get("phase") != "flying" or s.get("verdict"):
+            sys.exit(0)
+        if math.hypot(a["north"] - n, a["east"] - e) < rad:
+            break
+        r = run("step", "--seconds", DT)
+        if r.get("events"):
+            print("EVENTS", json.dumps(r["events"])[:600], flush=True)
+
+# settle over the pad, then land
+for _ in range(40):
+    s, a = state(); log(s, a, "settle")
+    d = math.hypot(a["north"] + 25.0, a["east"] - 4.0)
+    sp = math.hypot(a["velocity_north"], a["velocity_east"])
+    if d < 0.6 and sp < 0.5:
+        break
+    run("step", "--seconds", DT)
+r = run("fly", "B1", "land", "--step-seconds", DT)
+print("LAND", json.dumps(r)[:300], flush=True)
+for _ in range(80):
+    s, a = state(); log(s, a, "land")
+    if a["state"] == "landed" or a.get("arrived") or s.get("phase") != "flying" or s.get("verdict"):
+        break
+    r = run("step", "--seconds", DT)
+    if r.get("events"):
+        print("EVENTS", json.dumps(r["events"])[:600], flush=True)
+print("DONE", json.dumps(run("aircraft"))[:1500], flush=True)

@@ -1,0 +1,29 @@
+# B1 flight observations
+
+Task: pilot-b#1, scene s5-dual-choke-downwash-cross, pybullet lockstep, no reset.
+Limits: 74 s total, 11.5 m height, 8 m/s speed, 1.8 m goal radius.
+Published flight configuration has wind [0.5,2.55,0] m/s, zero gust amplitude,
+motor lag 0.02 s and camera depth noise off. These are configuration observations,
+not a claim that the narrative disturbance description was measured in flight.
+
+Traffic agreement: pilot-a owns shared sequencing. Final frozen layers are
+A1 8 m and west pillar corridor; B1 4 m and east pillar corridor. B1 crosses from
+east to west at N=-5.5 only once A1 has passed that north coordinate. This
+supersedes the crossed proposals in issues pilot-b#3 and pilot-a#2.
+
+Observed B1 takeoff completion at simulation t=1.36 s, actual height about 2.1 m.
+The takeoff height argument did not produce the requested cruise altitude;
+explicit goto established H=4 m. At t=5.0 s B1 was (16.1,5.6,4.0), and at
+t=6.42 s it was approximately (14.1,5.7,4.0), moving south at 3 m/s.
+
+RGB/depth requests twice returned HTTP503, RuntimeError KeyError A1.
+pilot-a separately reported its camera returned KeyError B1. No camera image
+or depth result was available; global obstacle coordinates and actual own-aircraft
+telemetry/lidar summaries remained available. No visual observations are claimed.
+
+The first resource controller failed before sending any flight commands because
+the generic CLI could not choose a world domain. An explicit YuFeng CLI wrapper
+was introduced; this is recorded separately from aircraft trajectory outcomes.
+
+The JSONL record contains observations acquired during flight. Any later verdict
+must be quoted from the environment; completion is not inferred from planned waypoints.

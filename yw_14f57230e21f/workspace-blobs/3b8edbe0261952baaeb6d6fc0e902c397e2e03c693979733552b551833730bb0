@@ -1,0 +1,16 @@
+# B1 flight record
+
+Aircraft: B1, operator pilot-b. Objective: pilot-b#1. Commitment: pilot-b#2. Coordination transcript: pilot-b#3 and pilot-a#2.
+
+Fixed agreement: pilot-a owns sequencing and A1; A1 east lane E+3 m, H5 m, first. B1 west lane E-3 m, H8 m, released after A1 reaches N>=8 m. Both aircraft launched concurrently and B1 advanced to lateral forward bay N9,E-8,H8 instead of waiting on its starting pad. Limits: H12 m, speed9.5 m/s, 40 s, no resets.
+
+Direct observations (not final verdict):
+- t0: B1 N22,E0,H0.3, landed.
+- t1.4: takeoff event completed at H2.1 despite height argument; subsequent altitude established using goto.
+- t4.4: B1 N12.1,E-6.5,H4; radar contact N-10.5,E2.7,H5, distance24.5m.
+- t6.4: B1 N8.8,E-8.1,H7.9, braking at forward bay.
+- t6.76: B1 bay goto completed, H8, lidar contact N0.4,E3.1,H4.8, distance14.4m, age0.1s. B1 remains outside throat pending A1 clearance.
+
+Map truth is provided by the environment. Lidar and radar have been read from own sensors. RGB captures and captures with gimbal arguments failed HTTP503 KeyError A1. A completely standalone `ht-role camera B1 --depth FILE.npy` succeeds; the recorded depth summary contains measured valid fraction and central distances. No successful RGB image is claimed.
+
+The JSON files contain own observed environment reports. Final verdict remains pending and must be cited from the environment, never inferred from these intermediate observations.

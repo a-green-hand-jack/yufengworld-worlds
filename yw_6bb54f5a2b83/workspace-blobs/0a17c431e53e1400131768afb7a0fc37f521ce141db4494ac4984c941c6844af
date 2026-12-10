@@ -1,0 +1,270 @@
+import json
+import math
+import os
+import numpy as np
+from airspace_client import AirspaceClient
+
+BIAS_N = 0.1306
+BIAS_E = -0.2156
+BIAS_H = 0.0881
+BIAS_YAW = 0.3313
+
+STATE_PATH = "/tmp/controller_state.json"
+TRACE_PATH = "/tmp/flight_trace.jsonl"
+
+
+def wrap_deg(a):
+    return ((a + 180.0) % 360.0) - 180.0
+
+
+def load_or_init_state(client):
+    ac, st = client.aircraft("A1")
+    if os.path.exists(STATE_PATH):
+        with open(STATE_PATH) as f:
+            s = json.load(f)
+        s["sim_time"] = st["sim_time"]
+        return s, ac, st
+    s = {
+        "sim_time": st["sim_time"],
+        "est_n": ac["north"] - BIAS_N,
+        "est_e": ac["east"] - BIAS_E,
+        "est_h": float(ac["agl_m"]),
+        "est_vn": ac["velocity_north"],
+        "est_ve": ac["velocity_east"],
+        "est_vu": ac["velocity_up"],
+        "d_n": 0.0,
+        "d_e": 0.30,
+        "d_u": 0.03,
+        "u_lag_n": 0.0,
+        "u_lag_e": 0.0,
+        "u_lag_u": 0.0,
+        "bias_e_extra": 0.0,
+        "bias_n_extra": 0.0,
+    }
+    return s, ac, st
+
+
+def save_state(s):
+    with open(STATE_PATH, "w") as f:
+        json.dump(s, f, indent=2)
+
+
+def wall_east_from_obstacles(obstacles):
+    by_b = {int(round(o["bearing_deg"])) % 360: o["distance"] for o in obstacles}
+    if 90 in by_b and 270 in by_b:
+        d90 = by_b[90]
+        d270 = by_b[270]
+        # Both sectors see full corridor width (~14.0m) without baffle interference
+        if abs((d90 + d270) - 14.0) <= 0.45:
+            if by_b.get(60, 99) >= d90 - 0.2 and by_b.get(120, 99) >= d90 - 0.2:
+                if by_b.get(240, 99) >= d270 - 0.2 and by_b.get(300, 99) >= d270 - 0.2:
+                    return 0.5 * ((7.0 - d90) + (-7.0 + d270))
+    return None
+
+
+def build_smooth_trajectory(start_pt, waypoints, v_max=3.0, a_max=2.2, dt=0.04):
+    pts = [np.array(start_pt, dtype=float)]
+    for wp in waypoints:
+        p = np.array(wp, dtype=float)
+        if np.linalg.norm(p - pts[-1]) > 1e-3:
+            pts.append(p)
+    if len(pts) == 1:
+        return [(pts[0], np.zeros(3))]
+
+    # Sample dense polyline with corner rounding (quadratic Bezier blend radius r_blend=0.8m)
+    dense = [pts[0]]
+    r_blend = 0.75
+    for i in range(1, len(pts) - 1):
+        p_prev, p_cur, p_next = pts[i - 1], pts[i], pts[i + 1]
+        v1 = p_cur - p_prev
+        v2 = p_next - p_cur
+        L1, L2 = np.linalg.norm(v1), np.linalg.norm(v2)
+        rb = min(r_blend, 0.4 * L1, 0.4 * L2)
+        a_pt = p_cur - (v1 / L1) * rb
+        b_pt = p_cur + (v2 / L2) * rb
+        # Straight segment to a_pt
+        seg_len = np.linalg.norm(a_pt - dense[-1])
+        n_seg = max(1, int(math.ceil(seg_len / 0.05)))
+        for k in range(1, n_seg + 1):
+            dense.append(dense[-1] + (a_pt - dense[-1]) * (k / n_seg))
+        # Quadratic Bezier from a_pt -> p_cur -> b_pt
+        for k in range(1, 16):
+            u = k / 15.0
+            q = (1 - u) ** 2 * a_pt + 2 * (1 - u) * u * p_cur + u ** 2 * b_pt
+            dense.append(q)
+    # Final straight segment
+    last_start = dense[-1]
+    seg_len = np.linalg.norm(pts[-1] - last_start)
+    n_seg = max(1, int(math.ceil(seg_len / 0.05)))
+    for k in range(1, n_seg + 1):
+        dense.append(last_start + (pts[-1] - last_start) * (k / n_seg))
+
+    dense = np.array(dense)
+    diffs = np.diff(dense, axis=0)
+    ds = np.linalg.norm(diffs, axis=1)
+    s_grid = np.concatenate([[0.0], np.cumsum(ds)])
+    total_s = float(s_grid[-1])
+    if total_s < 1e-3:
+        return [(pts[-1], np.zeros(3))]
+
+    # Forward-backward speed profile along arc-length s
+    s_cur = 0.0
+    v_cur = 0.0
+    traj = []
+    while s_cur < total_s - 1e-3:
+        rem = max(0.0, total_s - s_cur)
+        v_brake = math.sqrt(max(0.0, 2.0 * (0.85 * a_max) * rem))
+        v_target = min(v_max, v_brake)
+        if v_cur < v_target:
+            v_cur = min(v_target, v_cur + a_max * dt)
+        else:
+            v_cur = max(v_target, v_cur - 1.2 * a_max * dt)
+        v_cur = max(v_cur, 0.08 if rem > 0.02 else 0.0)
+        s_next = min(total_s, s_cur + v_cur * dt)
+        p_now = np.array([np.interp(s_next, s_grid, dense[:, j]) for j in range(3)])
+        p_prev = np.array([np.interp(s_cur, s_grid, dense[:, j]) for j in range(3)])
+        v_vec = (p_now - p_prev) / dt
+        traj.append((p_now, v_vec))
+        s_cur = s_next
+        if len(traj) > 2500:
+            break
+    return traj
+
+
+def fly_waypoints(waypoints, phase_name, v_max=3.0, a_max=2.2, settle_s=0.48, dt=0.04):
+    client = AirspaceClient()
+    s, ac, st = load_or_init_state(client)
+
+    start_pt = [s["est_n"], s["est_e"], s["est_h"]]
+    traj = build_smooth_trajectory(start_pt, waypoints, v_max=v_max, a_max=a_max, dt=dt)
+    final_pt = np.array(waypoints[-1], dtype=float)
+    n_settle = int(round(settle_s / dt))
+    for _ in range(n_settle):
+        traj.append((final_pt, np.zeros(3)))
+
+    print(
+        f"[{phase_name}] start=({start_pt[0]:.2f},{start_pt[1]:.2f},{start_pt[2]:.2f}) -> "
+        f"end=({final_pt[0]:.2f},{final_pt[1]:.2f},{final_pt[2]:.2f}) steps={len(traj)} (~{len(traj)*dt:.2f}s)"
+    )
+
+    trace_rows = []
+    prev_t = st["sim_time"]
+
+    for idx, (p_ref, v_ref) in enumerate(traj):
+        err_n = float(p_ref[0] - s["est_n"])
+        err_e = float(p_ref[1] - s["est_e"])
+        err_h = float(p_ref[2] - s["est_h"])
+
+        # Desired world-frame velocity: feedforward + position feedback
+        v_des_n = float(np.clip(v_ref[0] + 1.35 * err_n, -4.2, 4.2))
+        v_des_e = float(np.clip(v_ref[1] + 1.45 * err_e, -4.2, 4.2))
+        v_des_u = float(np.clip(v_ref[2] + 1.50 * err_h, -2.0, 2.2))
+
+        # Repulsive lidar safety cushion if any sector < 1.25m (only horizontal)
+        for obs in ac.get("obstacles", []):
+            dist = obs["distance"]
+            if 0.2 < dist < 1.25 and obs["rises_to"] > s["est_h"] - 0.6:
+                b_rad = math.radians(obs["bearing_deg"])
+                push = 0.9 * (1.25 - dist)
+                v_des_n -= push * math.cos(b_rad)
+                v_des_e -= push * math.sin(b_rad)
+
+        # Command with derivative velocity damping + wind/bias disturbance cancellation
+        u_n = float(np.clip(v_des_n + 0.35 * (v_des_n - s["est_vn"]) - s["d_n"], -5.2, 5.2))
+        u_e = float(np.clip(v_des_e + 0.38 * (v_des_e - s["est_ve"]) - s["d_e"], -5.2, 5.2))
+        u_u = float(np.clip(v_des_u + 0.28 * (v_des_u - s["est_vu"]) - s["d_u"], -2.2, 2.6))
+
+        yaw_deg = wrap_deg(ac["heading_deg"] - BIAS_YAW)
+        yaw_rad = math.radians(yaw_deg)
+        fwd = u_n * math.cos(yaw_rad) + u_e * math.sin(yaw_rad)
+        rgt = -u_n * math.sin(yaw_rad) + u_e * math.cos(yaw_rad)
+        yaw_rate = float(np.clip(-2.8 * yaw_deg, -50.0, 50.0))
+
+        client.command(
+            "stick",
+            forward=round(fwd, 4),
+            right=round(rgt, 4),
+            up=round(u_u, 4),
+            yaw_rate=round(yaw_rate, 3),
+            seconds=0.25,
+            step_seconds=dt,
+        )
+        ac, st = client.aircraft("A1")
+        now_t = st["sim_time"]
+        real_dt = max(0.02, now_t - prev_t)
+        prev_t = now_t
+
+        # State estimation update
+        raw_n = ac["north"] - BIAS_N - s["bias_n_extra"]
+        raw_e = ac["east"] - BIAS_E - s["bias_e_extra"]
+        raw_h = 0.5 * (ac["height"] - BIAS_H) + 0.5 * float(ac["agl_m"])
+
+        pred_n = s["est_n"] + s["est_vn"] * real_dt
+        pred_e = s["est_e"] + s["est_ve"] * real_dt
+        pred_h = s["est_h"] + s["est_vu"] * real_dt
+
+        s["est_n"] = 0.74 * pred_n + 0.26 * raw_n
+        s["est_e"] = 0.74 * pred_e + 0.26 * raw_e
+        s["est_h"] = 0.68 * pred_h + 0.32 * raw_h
+
+        s["est_vn"] = 0.58 * s["est_vn"] + 0.42 * ac["velocity_north"]
+        s["est_ve"] = 0.58 * s["est_ve"] + 0.42 * ac["velocity_east"]
+        s["est_vu"] = 0.58 * s["est_vu"] + 0.42 * ac["velocity_up"]
+
+        # Wall-anchored East localization when clear of baffles
+        e_wall = wall_east_from_obstacles(ac.get("obstacles", []))
+        if e_wall is not None:
+            s["est_e"] = 0.85 * s["est_e"] + 0.15 * e_wall
+            tel_uncorr = ac["east"] - BIAS_E
+            s["bias_e_extra"] = 0.96 * s["bias_e_extra"] + 0.04 * (tel_uncorr - e_wall)
+
+        # First-order actuator/inner-loop lag model (tau ~ 0.16s) for clean wind DOB
+        alpha_lag = real_dt / (0.16 + real_dt)
+        s["u_lag_n"] += alpha_lag * (u_n - s["u_lag_n"])
+        s["u_lag_e"] += alpha_lag * (u_e - s["u_lag_e"])
+        s["u_lag_u"] += alpha_lag * (u_u - s["u_lag_u"])
+
+        slip_n = s["est_vn"] - s["u_lag_n"]
+        slip_e = s["est_ve"] - s["u_lag_e"]
+        slip_u = s["est_vu"] - s["u_lag_u"]
+
+        s["d_n"] = float(np.clip(s["d_n"] + 0.11 * (slip_n - s["d_n"]), -3.5, 3.5))
+        s["d_e"] = float(np.clip(s["d_e"] + 0.11 * (slip_e - s["d_e"]), -4.0, 4.0))
+        s["d_u"] = float(np.clip(s["d_u"] + 0.08 * (slip_u - s["d_u"]), -1.5, 1.5))
+        s["sim_time"] = now_t
+
+        min_obs = min((o["distance"] for o in ac.get("obstacles", [])), default=99.0)
+        speed_mag = math.sqrt(s["est_vn"] ** 2 + s["est_ve"] ** 2 + s["est_vu"] ** 2)
+
+        trace_rows.append({
+            "t": round(now_t, 3),
+            "phase": phase_name,
+            "ref": [round(float(x), 3) for x in p_ref],
+            "est": [round(s["est_n"], 3), round(s["est_e"], 3), round(s["est_h"], 3)],
+            "vel": [round(s["est_vn"], 3), round(s["est_ve"], 3), round(s["est_vu"], 3)],
+            "speed": round(speed_mag, 3),
+            "d_wind": [round(s["d_n"], 3), round(s["d_e"], 3), round(s["d_u"], 3)],
+            "e_wall": round(e_wall, 3) if e_wall is not None else None,
+            "min_obs": round(min_obs, 2),
+            "contacts": ac.get("contacts", []),
+            "agl_m": ac.get("agl_m"),
+        })
+
+        if idx % 15 == 0 or idx == len(traj) - 1:
+            ew_s = f"{e_wall:5.2f}" if e_wall is not None else " None"
+            print(
+                f"  t={now_t:5.2f}s | ref=({p_ref[0]:5.2f},{p_ref[1]:+5.2f}) "
+                f"est=({s['est_n']:5.2f},{s['est_e']:+5.2f},{s['est_h']:4.2f}) "
+                f"ew={ew_s} spd={speed_mag:4.2f} d=({s['d_n']:+4.2f},{s['d_e']:+4.2f}) "
+                f"min_obs={min_obs:4.1f}m"
+            )
+
+        if ac.get("contacts") or st.get("verdict") is not None:
+            print("STOPPING: contact or verdict:", ac.get("contacts"), st.get("verdict"))
+            break
+
+    save_state(s)
+    with open(TRACE_PATH, "a") as f:
+        for r in trace_rows:
+            f.write(json.dumps(r) + "\n")
+    return s, ac, st

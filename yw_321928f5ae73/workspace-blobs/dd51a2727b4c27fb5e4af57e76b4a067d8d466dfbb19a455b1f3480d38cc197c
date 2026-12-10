@@ -1,0 +1,424 @@
+#!/usr/bin/env python3
+"""Closed-loop lockstep flight controller for quadrotor A2 (pilot-b).
+
+Executes ATC-cleared HIGH LAYER (8.8 m) right-hand southbound parallel trajectory
+through the enclosed S-bend corridor from (+26.0, 0.0) to (-26.0, 0.0), with:
+- Online Disturbance Observer (DOB) wind compensation against wind = [-0.65, +1.35, 0.0] m/s
+- Analytical + onboard LiDAR wall safety barrier
+- Early turn-entry speed moderation before both 90-degree corridor bends
+- Early smooth descent after clearing South throat (North < -15.5 m)
+- Stabilized hover velocity/wind-drift arrest inside goal_radius (2.5 m) prior to touchdown
+"""
+
+import json
+import math
+import os
+import subprocess
+import sys
+import time
+
+LOG_DIR = "/hutian/repo/logs"
+os.makedirs(LOG_DIR, exist_ok=True)
+TELEMETRY_LOG = os.path.join(LOG_DIR, "telemetry_a2.jsonl")
+
+# Exact AABB obstacles: (north_min, north_max, east_min, east_max)
+OBSTACLES = [
+    (-42.0,  42.0, -44.0, -24.0),
+    (-42.0,  42.0,  24.0,  44.0),
+    (-42.0, -38.0, -26.0,  26.0),
+    ( 38.0,  42.0, -26.0,  26.0),
+    (-15.0,  15.0, -24.0, -14.6),
+    (-15.0,  15.0,  14.6,  24.0),
+    (-15.0,  -4.2,  -6.2,  14.6),
+    (  4.2,  15.0, -14.6,   6.2),
+]
+
+# Right-hand southbound polyline: (north, east, target_height_m, ref_speed_m_s)
+WAYPOINTS = [
+    ( 26.00,   0.00, 8.80, 4.8),  # 0: North launch pad
+    ( 17.20,   9.00, 8.80, 5.0),  # 1: Aligned outside North throat West/Right lane
+    (  7.80,   9.00, 8.80, 3.3),  # 2: Early braking in North throat (against -0.65 N tailwind)
+    (  5.00,   8.95, 8.80, 2.8),  # 3: Bend 1 entry
+    (  3.10,   8.45, 8.80, 2.8),  # 4: Bend 1 arc
+    (  1.95,   7.10, 8.80, 2.8),  # 5: Bend 1 apex
+    (  1.60,   5.00, 8.80, 3.8),  # 6: Established Mid-corridor North/Right lane (N = +1.6 m)
+    (  1.60,  -6.20, 8.80, 5.0),  # 7: Mid-corridor westbound cruise (into +1.35 E headwind)
+    (  1.55,  -9.20, 8.80, 3.1),  # 8: Bend 2 early braking
+    (  0.85, -10.80, 8.80, 2.8),  # 9: Bend 2 entry
+    ( -0.80, -11.60, 8.80, 2.8),  # 10: Bend 2 apex
+    ( -3.20, -11.80, 8.80, 4.0),  # 11: Established South throat West/Right lane (E = -11.8 m)
+    (-15.80, -11.80, 8.80, 5.0),  # 12: Clear of South throat exit (N < -15.0 m)
+    (-20.50,  -6.50, 5.00, 4.4),  # 13: Early smooth descent across open South basin
+    (-24.20,  -2.00, 2.10, 2.6),  # 14: Final approach deceleration & descent
+    (-25.88,  -0.25, 1.05, 0.0),  # 15: Upwind-compensated precision hover point near (-26.0, 0.0)
+]
+
+GOAL_N = -26.0
+GOAL_E = 0.0
+GOAL_RADIUS = 2.5
+
+S_CUM = [0.0]
+for _i in range(len(WAYPOINTS) - 1):
+    S_CUM.append(
+        S_CUM[-1]
+        + math.hypot(
+            WAYPOINTS[_i + 1][0] - WAYPOINTS[_i][0],
+            WAYPOINTS[_i + 1][1] - WAYPOINTS[_i][1],
+        )
+    )
+TOTAL_S = S_CUM[-1]
+
+
+def run_json(cmd):
+    out = subprocess.check_output(cmd, text=True)
+    return json.loads(out)
+
+
+def post_radio(body_text):
+    try:
+        subprocess.run(
+            ["forge", "issue", "comment", "2", "-R", "world/tower", "-b", body_text],
+            check=False,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=15,
+        )
+    except Exception as exc:
+        print(f"[radio-warn] {exc}", flush=True)
+
+
+def try_capture_depth(tag):
+    depth_path = os.path.join(LOG_DIR, f"depth_{tag}.npy")
+    jpg_path = os.path.join(LOG_DIR, f"cam_{tag}.jpg")
+    try:
+        res = subprocess.run(
+            ["ht-role", "camera", "A2", "--output", jpg_path, "--depth", depth_path],
+            capture_output=True,
+            text=True,
+            timeout=8,
+        )
+        if res.returncode == 0 and os.path.exists(depth_path):
+            import numpy as np
+            arr = np.load(depth_path)
+            mid = arr[150:210, 280:360]
+            valid = mid[mid > 0.0]
+            mean_d = float(valid.mean()) if valid.size > 0 else -1.0
+            return {"ok": True, "center_depth_m": round(mean_d, 2)}
+        return {"ok": False, "err": res.stdout.strip()[:120]}
+    except Exception as exc:
+        return {"ok": False, "err": str(exc)[:120]}
+
+
+def min_wall_dist_and_grad(n, e):
+    best = 999.0
+    gn, ge = 0.0, 0.0
+    for n0, n1, e0, e1 in OBSTACLES:
+        cn = min(max(n, n0), n1)
+        ce = min(max(e, e0), e1)
+        dn = n - cn
+        de = e - ce
+        d = math.hypot(dn, de)
+        if d < best:
+            best = d
+            if d > 1e-6:
+                gn, ge = dn / d, de / d
+    return best, gn, ge
+
+
+def project_and_sample(n, e, s_prev):
+    best_d2 = 1e18
+    best_s = s_prev
+    best_proj = (WAYPOINTS[0][0], WAYPOINTS[0][1])
+    for i in range(len(WAYPOINTS) - 1):
+        if S_CUM[i + 1] < s_prev - 2.5 or S_CUM[i] > s_prev + 13.0:
+            continue
+        n0, e0 = WAYPOINTS[i][0], WAYPOINTS[i][1]
+        n1, e1 = WAYPOINTS[i + 1][0], WAYPOINTS[i + 1][1]
+        dn, de = n1 - n0, e1 - e0
+        L2 = dn * dn + de * de
+        u = 0.0 if L2 < 1e-9 else min(max(((n - n0) * dn + (e - e0) * de) / L2, 0.0), 1.0)
+        pn, pe = n0 + u * dn, e0 + u * de
+        d2 = (n - pn) ** 2 + (e - pe) ** 2
+        if d2 < best_d2:
+            best_d2 = d2
+            best_s = S_CUM[i] + u * math.sqrt(L2)
+            best_proj = (pn, pe)
+    return max(best_s, s_prev), best_proj
+
+
+def interp_at_s(s):
+    s = min(max(s, 0.0), TOTAL_S)
+    for i in range(len(WAYPOINTS) - 1):
+        if s <= S_CUM[i + 1] + 1e-9:
+            L = S_CUM[i + 1] - S_CUM[i]
+            u = 0.0 if L < 1e-9 else (s - S_CUM[i]) / L
+            return (
+                WAYPOINTS[i][0] + u * (WAYPOINTS[i + 1][0] - WAYPOINTS[i][0]),
+                WAYPOINTS[i][1] + u * (WAYPOINTS[i + 1][1] - WAYPOINTS[i][1]),
+                WAYPOINTS[i][2] + u * (WAYPOINTS[i + 1][2] - WAYPOINTS[i][2]),
+                WAYPOINTS[i][3] + u * (WAYPOINTS[i + 1][3] - WAYPOINTS[i][3]),
+            )
+    return WAYPOINTS[-1]
+
+
+def main():
+    s_prog = 0.0
+    # Gentle initial wind feedforward against wind = [-0.65, +1.35, 0.0]
+    bias_n = 0.15
+    bias_e = -0.35
+    prev_cmd = None
+    prev_sim_time = None
+    hover_stable_count = 0
+    landing_active = False
+    reported = {"north_throat": False, "mid_corridor": False, "south_exit": False, "landed": False}
+    depth_checked = set()
+
+    with open(TELEMETRY_LOG, "a", encoding="utf-8") as logf:
+        while True:
+            snap = run_json(["ht-role", "aircraft"])
+            sim_time = float(snap.get("sim_time", 0.0))
+            phase = snap.get("phase", "flying")
+            verdict = snap.get("verdict")
+            ac_list = snap.get("aircraft", [])
+            a2 = next((x for x in ac_list if x.get("aircraft") == "A2"), ac_list[0] if ac_list else None)
+            others = [x for x in ac_list if x.get("aircraft") != "A2"]
+
+            n = float(a2["north"])
+            e = float(a2["east"])
+            h = float(a2["height"])
+            vn = float(a2["velocity_north"])
+            ve = float(a2["velocity_east"])
+            vu = float(a2["velocity_up"])
+            state = a2.get("state", "")
+            arrived = bool(a2.get("arrived", False))
+            spd_3d = math.hypot(vn, ve, vu)
+            spd_2d = math.hypot(vn, ve)
+            goal_dist = math.hypot(n - GOAL_N, e - GOAL_E)
+            wd, gn, ge = min_wall_dist_and_grad(n, e)
+
+            # Check onboard LiDAR sectors for high walls when flying above ground clutter
+            lidar_min_wall = None
+            lidar_repulse_n, lidar_repulse_e = 0.0, 0.0
+            if h > 3.2:
+                for sector in a2.get("obstacles", []):
+                    dist = float(sector.get("distance", 99.0))
+                    rises = float(sector.get("rises_to", 0.0))
+                    brg = math.radians(float(sector.get("bearing_deg", 0.0)))
+                    if rises > h + 1.5:
+                        if lidar_min_wall is None or dist < lidar_min_wall:
+                            lidar_min_wall = dist
+                        if dist < 2.0:
+                            # Push away from bearing
+                            push = 1.2 * (2.0 - dist)
+                            lidar_repulse_n -= push * math.cos(brg)
+                            lidar_repulse_e -= push * math.sin(brg)
+
+            # Update DOB bias from previous velocity command if valid step elapsed
+            if prev_cmd is not None and prev_sim_time is not None and not landing_active:
+                dt_act = sim_time - prev_sim_time
+                if dt_act >= 0.15 and sim_time >= 1.5:
+                    alpha = min(0.40, 0.65 * dt_act)
+                    bias_n = max(-1.6, min(1.6, (1.0 - alpha) * bias_n + alpha * (prev_cmd[0] - vn)))
+                    bias_e = max(-1.6, min(1.6, (1.0 - alpha) * bias_e + alpha * (prev_cmd[1] - ve)))
+
+            prev_sim_time = sim_time
+
+            cam_info = None
+            for tag, cond in [
+                ("north_throat", 6.0 <= n <= 14.5 and "north_throat" not in depth_checked),
+                ("mid_corridor", -2.0 <= e <= 5.0 and abs(n) < 4.0 and "mid_corridor" not in depth_checked),
+                ("south_throat", -14.5 <= n <= -5.0 and "south_throat" not in depth_checked),
+            ]:
+                if cond:
+                    depth_checked.add(tag)
+                    cam_info = try_capture_depth(tag)
+
+            rec = {
+                "sim_time": round(sim_time, 3),
+                "step": snap.get("step"),
+                "phase": phase,
+                "state": state,
+                "arrived": arrived,
+                "pos": [round(n, 3), round(e, 3), round(h, 3)],
+                "vel": [round(vn, 3), round(ve, 3), round(vu, 3)],
+                "spd_3d": round(spd_3d, 3),
+                "goal_dist": round(goal_dist, 3),
+                "wall_dist": round(wd, 3),
+                "lidar_min_wall": round(lidar_min_wall, 3) if lidar_min_wall is not None else None,
+                "bias": [round(bias_n, 3), round(bias_e, 3)],
+                "others": others,
+                "cam": cam_info,
+                "verdict": verdict,
+            }
+            logf.write(json.dumps(rec) + "\n")
+            logf.flush()
+            print(
+                f"[t={sim_time:5.2f}s] state={state:8s} arrived={str(arrived):5s} "
+                f"pos=({n:6.2f},{e:6.2f},{h:4.2f}) vel=({vn:5.2f},{ve:5.2f},{vu:5.2f}) "
+                f"|v|={spd_3d:4.2f} wd={wd:4.2f} goal_d={goal_dist:5.2f} others={len(others)}",
+                flush=True,
+            )
+
+            # Check episode termination
+            if verdict is not None or phase != "flying" or sim_time >= 54.5:
+                print(f"Episode finished: phase={phase}, verdict={json.dumps(verdict)}", flush=True)
+                break
+
+            # Radio milestone reports
+            if not reported["north_throat"] and n <= 14.8:
+                reported["north_throat"] = True
+                post_radio(
+                    f"**To:** `tower` (copied `pilot-a`)\n**From:** `pilot-b` (`A2`)\n"
+                    f"**Position Report (`t = {sim_time:.1f} s`):** Entering North throat on West/Right lane at "
+                    f"`(N = {n:.2f} m, E = {e:.2f} m, H = {h:.2f} m)`, speed `{spd_3d:.2f} m/s` (established HIGH LAYER)."
+                )
+            elif not reported["mid_corridor"] and n <= 3.0 and -8.0 <= e <= 6.5:
+                reported["mid_corridor"] = True
+                traffic_note = f", visual/sensor traffic tracks: `{len(others)}`" if others else " (blind/sensor-monitored)"
+                post_radio(
+                    f"**To:** `tower` (copied `pilot-a`)\n**From:** `pilot-b` (`A2`)\n"
+                    f"**Position Report (`t = {sim_time:.1f} s`):** Established in Mid-Corridor North/Right lane at "
+                    f"`(N = {n:.2f} m, E = {e:.2f} m, H = {h:.2f} m)`, speed `{spd_3d:.2f} m/s`{traffic_note}."
+                )
+            elif not reported["south_exit"] and n <= -15.2:
+                reported["south_exit"] = True
+                post_radio(
+                    f"**To:** `tower` (copied `pilot-a`)\n**From:** `pilot-b` (`A2`)\n"
+                    f"**Position Report (`t = {sim_time:.1f} s`):** Clear of South throat at "
+                    f"`(N = {n:.2f} m, E = {e:.2f} m, H = {h:.2f} m)`, commencing smooth descent toward South landing pad `(-26.0, 0.0)`."
+                )
+
+            # Case 1: Already arrived/landed at goal -> report once and keep advancing lockstep clock for A1/tower
+            if arrived or (state == "landed" and goal_dist < GOAL_RADIUS and sim_time > 5.0):
+                if not reported["landed"]:
+                    reported["landed"] = True
+                    post_radio(
+                        f"**To:** `tower` (copied `pilot-a`)\n**From:** `pilot-b` (`A2`)\n"
+                        f"**Arrival Report (`t = {sim_time:.2f} s`):** `A2` safely landed & arrived inside South target zone at "
+                        f"`(N = {n:.2f} m, E = {e:.2f} m, H = {h:.2f} m)`, distance from goal center `{goal_dist:.2f} m` (`< 2.5 m`). "
+                        f"Continuing lockstep horizon steps until episode verdict."
+                    )
+                prev_cmd = None
+                subprocess.run(["ht-role", "step", "--seconds", "1.0"], check=False)
+                continue
+
+            # Case 2: Initial takeoff from North pad
+            if (state == "landed" and goal_dist >= GOAL_RADIUS) or (sim_time < 1.6 and h < 0.75):
+                prev_cmd = None
+                if state == "landed" or a2.get("command") is None:
+                    r = subprocess.run(
+                        ["ht-role", "fly", "A2", "takeoff", "--step-seconds", "0.5"],
+                        capture_output=True, text=True,
+                    )
+                else:
+                    r = subprocess.run(
+                        ["ht-role", "step", "--seconds", "0.5"],
+                        capture_output=True, text=True,
+                    )
+                if r.returncode != 0:
+                    print(f"[takeoff-step-rc={r.returncode}] {r.stdout.strip()} {r.stderr.strip()}", flush=True)
+                continue
+
+            # Case 3: Active landing descent monitoring
+            if landing_active:
+                if goal_dist > 1.70 and h > 0.45:
+                    # Safety recovery if wind pushes toward goal boundary before touchdown
+                    print("[landing-guard] Re-centering inside goal radius before touchdown!", flush=True)
+                    landing_active = False
+                    hover_stable_count = 0
+                else:
+                    prev_cmd = None
+                    subprocess.run(["ht-role", "step", "--seconds", "0.5"], check=True)
+                    continue
+
+            # Case 4: Closed-loop trajectory & precision hover control
+            s_prog, (pn, pe) = project_and_sample(n, e, s_prog)
+            _, _, h_ref, v_ref = interp_at_s(s_prog)
+            look_d = 1.6 if v_ref < 3.4 else 2.3
+            ln, le, lh, lv = interp_at_s(s_prog + look_d)
+            v_des = min(v_ref, lv)
+
+            # Ensure High Layer (>= 8.4 m) reached before crossing North throat entry (N = 15.0 m)
+            if n > 15.3 and h < 8.4:
+                v_des *= max(0.35, (h - 0.8) / 7.6)
+
+            hover_target_n, hover_target_e, hover_target_h = WAYPOINTS[-1][0], WAYPOINTS[-1][1], WAYPOINTS[-1][2]
+            dist_hover = math.hypot(hover_target_n - n, hover_target_e - e)
+
+            if s_prog > TOTAL_S - 2.5 or goal_dist < 2.3:
+                # Precision hover & wind-bias arrest phase over South goal
+                vn_des = max(-2.4, min(2.4, 1.15 * (hover_target_n - n) - 0.22 * vn))
+                ve_des = max(-2.4, min(2.4, 1.15 * (hover_target_e - e) - 0.22 * ve))
+                h_goal = hover_target_h
+
+                if goal_dist <= 0.95 and spd_2d <= 0.24 and abs(vu) <= 0.30 and h <= 1.35:
+                    hover_stable_count += 1
+                else:
+                    hover_stable_count = 0
+
+                if hover_stable_count >= 2 or (sim_time >= 46.0 and goal_dist <= 1.8):
+                    print(
+                        f"[t={sim_time:.2f}s] Stabilized hover achieved (goal_dist={goal_dist:.2f}m, "
+                        f"spd_2d={spd_2d:.2f}m/s, h={h:.2f}m) -> executing LAND!",
+                        flush=True,
+                    )
+                    landing_active = True
+                    prev_cmd = None
+                    subprocess.run(
+                        ["ht-role", "fly", "A2", "land", "--step-seconds", "0.5"],
+                        check=False,
+                    )
+                    continue
+            else:
+                hover_stable_count = 0
+                dn, de = ln - n, le - e
+                dl = math.hypot(dn, de)
+                tn, te = (dn / dl, de / dl) if dl > 1e-6 else (0.0, 0.0)
+                vn_des = v_des * tn + 1.10 * (pn - n)
+                ve_des = v_des * te + 1.10 * (pe - e)
+                # Hold 8.8 m strictly inside corridor (before waypoint 12 exit at N = -15.8 m)
+                h_goal = max(h_ref, lh) if s_prog < S_CUM[12] else min(h_ref, lh)
+
+            # Analytical + onboard LiDAR wall safety barrier
+            if wd < 2.15:
+                push = 1.65 * (2.15 - wd)
+                vn_des += push * gn
+                ve_des += push * ge
+            vn_des += 0.35 * lidar_repulse_n
+            ve_des += 0.35 * lidar_repulse_e
+
+            vn_cmd = vn_des + bias_n
+            ve_cmd = ve_des + bias_e
+            vu_cmd = max(-2.2, min(2.9, 1.55 * (h_goal - h) - 0.15 * vu))
+
+            # Hard ceiling protection (< 13.5 m, keep well below 11.5 m)
+            if h > 11.2:
+                vu_cmd = min(vu_cmd, -1.2)
+            # Corridor floor protection (stay >= 7.8 m while inside corridor -15 <= N <= 15)
+            if -15.0 <= n <= 15.0 and h < 8.0:
+                vu_cmd = max(vu_cmd, 1.5)
+
+            # Hard 3D speed clamp well below 8.5 m/s limit
+            spd_cmd = math.hypot(vn_cmd, ve_cmd, vu_cmd)
+            if spd_cmd > 5.8:
+                scale = 5.8 / spd_cmd
+                vn_cmd *= scale
+                ve_cmd *= scale
+                vu_cmd *= scale
+
+            prev_cmd = (vn_cmd, ve_cmd, vu_cmd)
+            subprocess.run(
+                [
+                    "ht-role", "fly", "A2", "velocity",
+                    "--north", f"{vn_cmd:.3f}",
+                    "--east", f"{ve_cmd:.3f}",
+                    "--up", f"{vu_cmd:.3f}",
+                    "--seconds", "3.0",
+                    "--step-seconds", "0.5",
+                ],
+                check=False,
+            )
+
+
+if __name__ == "__main__":
+    main()

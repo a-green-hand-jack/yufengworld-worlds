@@ -1,0 +1,74 @@
+"""Thin client for the airspace member routes (same routes ht-role uses)."""
+import json, os, subprocess, urllib.request
+import numpy as np
+
+BASE = subprocess.run(['ht-resource', 'url', 'airspace'], capture_output=True, text=True).stdout.strip().rstrip('/')
+TOKEN = os.environ.get('HT_RESOURCE_TOKEN', '')
+_op = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+FX = 320.0; CX = 320.0; CY = 180.0
+
+
+def _ask(path, body=None):
+    req = urllib.request.Request(BASE + path, data=None if body is None else json.dumps(body).encode(),
+                                 headers={'Authorization': 'Bearer ' + TOKEN, 'Content-Type': 'application/json'})
+    try:
+        with _op.open(req, timeout=60) as a:
+            return a.read(), {k.lower(): v for k, v in a.headers.items()}
+    except urllib.error.HTTPError as e:
+        raise RuntimeError(f'{path} -> {e.code}: {e.read().decode("utf-8", "replace")[:300]}') from None
+
+
+def status():
+    s = json.loads(_ask('/member/status')[0])
+    a = s['aircraft'][0]
+    a['sim_time'] = s['sim_time']; a['verdict'] = s.get('verdict'); a['phase'] = s.get('phase')
+    return a
+
+
+def cmd(action, **kw):
+    return json.loads(_ask('/member/command', dict(aircraft='A1', action=action, **kw))[0])
+
+
+def step(seconds):
+    return json.loads(_ask('/member/step', {'seconds': seconds})[0])
+
+
+def gimbal(pitch=None, yaw=None):
+    b = {'aircraft': 'A1'}
+    if pitch is not None: b['pitch_deg'] = pitch
+    if yaw is not None: b['yaw_deg'] = yaw
+    return json.loads(_ask('/member/gimbal', b)[0])
+
+
+def depth():
+    raw, h = _ask('/member/camera/A1.depth')
+    return np.frombuffer(raw, dtype='<f4').reshape(int(h['x-depth-height']), int(h['x-depth-width']))
+
+
+def jpg(path):
+    raw, _ = _ask('/member/camera/A1.jpg')
+    open(path, 'wb').write(raw)
+
+
+def depth_points(d, st, cam_pitch, cam_yaw, stride=4, zmax=45.0):
+    """Depth image -> world (north, east, height) points, level-attitude approximation."""
+    v, u = np.mgrid[0:d.shape[0]:stride, 0:d.shape[1]:stride]
+    z = d[::stride, ::stride]
+    ok = (z > 0.3) & (z < zmax)
+    z = z[ok]; x = (u[ok] - CX) / FX * z; y = (v[ok] - CY) / FX * z
+    p = np.radians(cam_pitch)
+    fwd = z * np.cos(p) + y * np.sin(p)
+    up = z * np.sin(p) - y * np.cos(p)
+    b = np.radians(st['heading_deg'] + cam_yaw)
+    n = st['north'] + fwd * np.cos(b) - x * np.sin(b)
+    e = st['east'] + fwd * np.sin(b) + x * np.cos(b)
+    return np.stack([n, e, st['height'] + up], axis=1)
+
+
+def scan(st=None, yaws=(-90, 0, 90), pitch=0.0, stride=4):
+    st = st or status()
+    pts = []
+    for y in yaws:
+        g = gimbal(pitch=pitch, yaw=y)
+        pts.append(depth_points(depth(), st, g.get('camera_pitch_deg', pitch), g.get('camera_yaw_deg', y), stride))
+    return np.concatenate(pts)

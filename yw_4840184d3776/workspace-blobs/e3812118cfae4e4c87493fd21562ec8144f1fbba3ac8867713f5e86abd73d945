@@ -1,0 +1,75 @@
+import os
+import json
+import time
+import urllib.request
+import math
+
+URL_BASE = 'http://172.17.0.1:43089/r/airspace'
+TOKEN = os.environ.get('HT_RESOURCE_TOKEN', '')
+HEADERS = {'Authorization': f'Bearer {TOKEN}', 'Content-Type': 'application/json'}
+opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+def ask(endpoint, body=None):
+    url = f"{URL_BASE}{endpoint}"
+    data = None if body is None else json.dumps(body).encode()
+    req = urllib.request.Request(url, data=data, headers=HEADERS)
+    with opener.open(req) as resp:
+        return json.loads(resp.read().decode())
+
+def get_status():
+    return ask('/member/status')
+
+def command(body):
+    return ask('/member/command', body)
+
+status = get_status()
+print(f"Initial Sim Time: {status['sim_time']:.2f}")
+a1 = status['aircraft'][0]
+print(f"A1 pos: ({a1['north']:.2f}, {a1['east']:.2f}, {a1['height']:.2f})")
+print(f"Goal: {a1['goal']}, goal_ground_m: {a1.get('goal_ground_m')}")
+
+# Run 10 steps of 0.2s each, moving towards goal
+prev_goal = a1['goal']
+prev_time = status['sim_time']
+
+for step in range(15):
+    status = get_status()
+    a1 = status['aircraft'][0]
+    t = status['sim_time']
+    goal = a1['goal']
+    dt = t - prev_time if t > prev_time else 0.2
+    
+    # Estimate goal velocity
+    v_goal_n = (goal[0] - prev_goal[0]) / dt if dt > 0 else 0.0
+    v_goal_e = (goal[1] - prev_goal[1]) / dt if dt > 0 else 0.0
+    prev_goal = goal
+    prev_time = t
+    
+    # Distance
+    dn = goal[0] - a1['north']
+    de = goal[1] - a1['east']
+    dist = math.hypot(dn, de)
+    
+    # Simple proportional velocity command
+    kp = 1.0
+    cmd_vn = max(-5.0, min(5.0, v_goal_n + kp * dn))
+    cmd_ve = max(-5.0, min(5.0, v_goal_e + kp * de))
+    cmd_vu = max(-1.0, min(1.0, 1.0 * (4.0 - a1['height'])))
+    
+    print(f"t={t:.2f}s | A1: N={a1['north']:.2f}, E={a1['east']:.2f}, H={a1['height']:.2f} | Goal: N={goal[0]:.2f}, E={goal[1]:.2f} | V_goal: ({v_goal_n:.2f}, {v_goal_e:.2f}) | Dist: {dist:.2f}m")
+    
+    cmd_body = {
+        'aircraft': 'A1',
+        'action': 'velocity',
+        'north': cmd_vn,
+        'east': cmd_ve,
+        'up': cmd_vu,
+        'seconds': 0.5,
+        'step_seconds': 0.2
+    }
+    resp = command(cmd_body)
+    if status.get('verdict'):
+        print(f"Verdict: {status['verdict']}")
+        break
+
+print("Test complete.")

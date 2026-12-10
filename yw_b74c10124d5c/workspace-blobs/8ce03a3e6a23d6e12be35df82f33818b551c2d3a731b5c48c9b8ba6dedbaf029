@@ -1,0 +1,9 @@
+#!/bin/bash
+# step the lockstep clock 1 s at a time until a radar track appears; log every answer
+end=$(( $(date +%s) + ${1:-150} ))
+while [ $(date +%s) -lt $end ]; do
+  s=$(ht-role step --seconds 1); echo "$s" >> /hutian/repo/log/steps.jsonl
+  t=$(ht-role tracks); echo "$t" >> /hutian/repo/log/tracks.jsonl
+  if ! echo "$t" | grep -q '"tower": \[\]'; then echo "$t"; exit 0; fi
+done
+echo "$s"; echo "$t"

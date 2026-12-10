@@ -1,0 +1,59 @@
+#!/usr/bin/env python3
+"""Land A1 at its recorded goal and persist the environment's own verdict."""
+import json, pathlib, subprocess
+P=pathlib.Path(__file__).resolve().parent
+LOG=P/'landing.jsonl'
+def cli(*args):
+    p=subprocess.run(['ht-role',*map(str,args)],capture_output=True,text=True)
+    if p.returncode: raise RuntimeError(p.stderr or p.stdout)
+    d=json.loads(p.stdout)
+    with LOG.open('a') as f: f.write(json.dumps({'args':args,'response':d},ensure_ascii=False)+'\n')
+    return d
+s=cli('aircraft'); a=s['aircraft'][0]
+assert ((a['north']-66)**2+a['east']**2)**.5<1, 'Goal hover not achieved'
+assert not a['contacts'], 'Unexpected contact'
+cli('fly','A1','hover')
+cli('step','--seconds',1.0)
+cli('fly','A1','land')
+for i in range(100):
+    r=cli('step','--seconds',0.25)
+    if r.get('verdict') or r.get('phase') not in (None,'flying'):
+        (P/'final-step.json').write_text(json.dumps(r,ensure_ascii=False,indent=2))
+    s=cli('aircraft')
+    (P/'final-observation.json').write_text(json.dumps(s,ensure_ascii=False,indent=2))
+    if s.get('verdict') or s.get('phase')!='flying':
+        break
+else:
+    raise RuntimeError('Landing did not finish within 25 seconds')
+a=s['aircraft'][0]
+nav=json.loads((P/'audit.json').read_text())
+text=f'''# A1 飞行与避障总结
+
+环境最终观测：`final-observation.json`；着陆动作与环境响应：`landing.jsonl`；导航原始记录：`navigation.jsonl`。
+
+环境 phase：{s.get('phase')}。环境 verdict 原文：
+
+```json
+{json.dumps(s.get('verdict'),ensure_ascii=False,indent=2)}
+```
+
+最后观测 sim_time = {s['sim_time']} s，位置 north/east/height = {a['north']}/{a['east']}/{a['height']} m；state = {a['state']}，arrived = {a.get('arrived')}。这项结论来自环境接口，不以航点命令完成代替实际着陆。
+
+当时所见：前视 RGB 展示挡墙及右侧开口；机载状态与激光雷达在每个控制周期更新；RGB 与米制深度定期记录。飞行经过东—西—东三个开口，采用 5 m 目标高度与 4 m/s 基准指令速度；后半程加入激光/中央深度距离减速保护。全过程使用公开的 privileged 地图，无重置。第一项资源任务因缺少世界上下文启动失败，未推进仿真；补充显式上下文后正常运行。t=19.8 s 停止计算任务更新保护逻辑，再从当前位置续飞。
+
+事后记录统计：{nav['sample_count']} 个独立导航采样，最小采样中心至墙体距离 {nav['min_sampled_center_clearance_m']:.2f} m，最大采样速度 {nav['max_sampled_speed_m_s']:.2f} m/s，最大采样高度 {nav['max_sampled_height_m']:.2f} m，接触采样 {nav['contact_samples']}。六个墙面穿越的线性插值位置均处于对应开口：{nav['all_six_wall_faces_observed_safe']}。采样与插值指标不是连续物理轨迹的严格极值，也不替代环境裁定。
+
+限制：本轮验证公开地图下的反馈穿越与着陆；未验证完全未知地图的自主建图，也未使用 RGB 自动识别。雷达保护每个反馈周期刷新，深度保护使用最近一次采集且只在相机朝向与航向相符时生效。详见 `README.md`、`audit.json` 和实际传感器文件。
+'''
+(P/'result.md').write_text(text)
+print(json.dumps({'phase':s.get('phase'),'verdict':s.get('verdict'),'sim_time':s.get('sim_time'),'arrived':a.get('arrived')},ensure_ascii=False),flush=True)
+# Preserve the actual verdict immediately; no deployment or release is involved.
+subprocess.run(['git','add','flight'],cwd=P.parent,check=True)
+subprocess.run(['git','commit','-m','Record environment landing verdict and flight summary'],cwd=P.parent,check=True)
+subprocess.run(['git','push','origin','HEAD:main'],cwd=P.parent,check=True)
+if a.get('arrived'):
+    body=f"环境最终记录 phase={s.get('phase')}, verdict={json.dumps(s.get('verdict'),ensure_ascii=False)}, sim_time={s['sim_time']} s，A1 state={a['state']}, arrived={a.get('arrived')}。飞行总结与环境原始记录已推送至 flight/result.md、flight/final-observation.json、flight/landing.jsonl；导航审计 flight/audit.json。"
+    for issue in (1,2):
+        subprocess.run(['forge','issue','comment',str(issue),'-b',body],cwd=P.parent,check=True)
+    subprocess.run(['forge','issue','close','2'],cwd=P.parent,check=True)
+print('HUTIAN_WAKE: Landing verdict and flight summary saved and pushed.',flush=True)

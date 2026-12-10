@@ -1,0 +1,31 @@
+import json
+import pathlib
+import subprocess
+
+root = pathlib.Path('/hutian/repo')
+def run(args):
+    p = subprocess.run(args, cwd=root, text=True, capture_output=True)
+    if p.stdout:
+        print(p.stdout, flush=True)
+    if p.stderr:
+        print(p.stderr, flush=True)
+    return p
+
+step = run(['ht-role', 'step', '--seconds', '5'])
+(root/'flight-record/final-step.json').write_text(step.stdout)
+state = run(['ht-role', 'aircraft'])
+(root/'flight-record/final-state.json').write_text(state.stdout)
+try:
+    data = json.loads(state.stdout)
+except ValueError:
+    data = {'record_error': state.stdout, 'returncode': state.returncode}
+with (root/'FLIGHT-NOTES.md').open('a') as f:
+    f.write('\n环境最终推进后原始状态（后验读取；不替代上文当时观测）：\n\n```json\n')
+    f.write(json.dumps(data, ensure_ascii=False, indent=2))
+    f.write('\n```\n\n推进事件回执：`flight-record/final-step.json`；最终状态与裁决：`flight-record/final-state.json`。\n')
+run(['git','add','FLIGHT-NOTES.md','flight-record'])
+run(['git','commit','-m','Record environment landing verdict and final A1 state'])
+run(['git','push','origin','HEAD:main'])
+if data.get('verdict') is not None:
+    run(['forge','issue','comment','2','-b','环境最终状态和原始裁决已保存并提交：flight-record/final-state.json、final-step.json，FLIGHT-NOTES.md 已追加完整后验状态。原始裁决：'+json.dumps(data.get('verdict'),ensure_ascii=False)])
+    run(['forge','issue','close','2'])

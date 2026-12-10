@@ -1,0 +1,9 @@
+# Flight summary (A1, s1-walled-wind-corridor)
+
+Verdict (environment record): outcome `arrived`, sim_time 33.2 s of 95 s, landed 0.6 m from goal (64, 0); no contacts.
+
+Method: obstacle truth was published in `ht-role flight`, so I planned through the gap centres
+(E+9 at N10-20, E-9 at N29-39, E+9 at N48-56) with a single `path` command at 5 m/s, 5 m height
+(limit 13), checked position every 2-3 s of sim time. Wind was 3.4 m/s from the east side; the
+onboard waypoint controller held the path within ~1 m (max seen deviation ~3 m on the diagonal
+legs, wall clearance >=4 m). Then `land` at the goal.

@@ -1,0 +1,170 @@
+import json
+import os
+import urllib.request
+import numpy as np
+
+BASE_URL = "http://172.17.0.1:37243/r/airspace"
+AIRCRAFT = "A1"
+
+CAM_FX = 320.0
+CAM_FY = 320.0
+CAM_CX = 320.0
+CAM_CY = 180.0
+CAM_W = 640
+CAM_H = 360
+MOUNT_FWD = 0.25
+MOUNT_RIGHT = 0.0
+MOUNT_UP = -0.05
+
+
+class AirspaceClient:
+    def __init__(self, base_url=BASE_URL):
+        self.base_url = base_url.rstrip("/")
+        self.token = os.environ["HT_RESOURCE_TOKEN"]
+        self.opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+    def _req(self, path, payload=None):
+        headers = {"Authorization": f"Bearer {self.token}"}
+        data = None
+        if payload is not None:
+            data = json.dumps(payload).encode("utf-8")
+            headers["Content-Type"] = "application/json"
+        req = urllib.request.Request(self.base_url + path, data=data, headers=headers)
+        with self.opener.open(req, timeout=30) as resp:
+            return resp.read(), dict(resp.headers)
+
+    def brief(self):
+        raw, _ = self._req("/member/brief")
+        return json.loads(raw)
+
+    def status(self):
+        raw, _ = self._req("/member/status")
+        return json.loads(raw)
+
+    def state(self):
+        st = self.status()
+        a1 = st["aircraft"][0]
+        a1["_sim_time"] = st["sim_time"]
+        a1["_step"] = st["step"]
+        a1["_phase"] = st["phase"]
+        a1["_verdict"] = st["verdict"]
+        return a1
+
+    def gimbal(self, pitch_deg=None, yaw_deg=None):
+        payload = {"aircraft": AIRCRAFT}
+        if pitch_deg is not None:
+            payload["pitch_deg"] = float(pitch_deg)
+        if yaw_deg is not None:
+            payload["yaw_deg"] = float(yaw_deg)
+        raw, _ = self._req("/member/gimbal", payload)
+        return json.loads(raw)
+
+    def depth(self, pitch_deg=None, yaw_deg=None):
+        if pitch_deg is not None or yaw_deg is not None:
+            self.gimbal(pitch_deg=pitch_deg, yaw_deg=yaw_deg)
+        raw, hdr = self._req(f"/member/camera/{AIRCRAFT}.depth")
+        w = int(hdr.get("X-Depth-Width", hdr.get("x-depth-width", CAM_W)))
+        h = int(hdr.get("X-Depth-Height", hdr.get("x-depth-height", CAM_H)))
+        return np.frombuffer(raw, dtype="<f4").reshape((h, w)).copy()
+
+    def command(self, action, **kwargs):
+        body = {"aircraft": AIRCRAFT, "action": action}
+        body.update(kwargs)
+        raw, _ = self._req("/member/command", body)
+        return json.loads(raw)
+
+    def step(self, seconds):
+        raw, _ = self._req("/member/step", {"seconds": float(seconds)})
+        return json.loads(raw)
+
+
+def body_to_world_vec(fb, rb, ub, roll_deg, pitch_deg, heading_deg):
+    """Rotate body FRU vectors to world NEU."""
+    rr = np.radians(roll_deg)
+    pp = np.radians(pitch_deg)
+    hh = np.radians(heading_deg)
+    f2 = fb
+    r2 = rb * np.cos(rr) + ub * np.sin(rr)
+    u2 = -rb * np.sin(rr) + ub * np.cos(rr)
+    f3 = f2 * np.cos(pp) - u2 * np.sin(pp)
+    r3 = r2
+    u3 = f2 * np.sin(pp) + u2 * np.cos(pp)
+    dn = f3 * np.cos(hh) - r3 * np.sin(hh)
+    de = f3 * np.sin(hh) + r3 * np.cos(hh)
+    dh = u3
+    return dn, de, dh
+
+
+def depth_to_world_rel(d, cam_pitch_deg, cam_yaw_deg, roll_deg, pitch_deg, heading_deg, stride=2):
+    """Project depth image into world-aligned (dN, dE, dH) relative to aircraft origin."""
+    H, W = d.shape
+    v = np.arange(0, H, stride, dtype=np.float32)
+    u = np.arange(0, W, stride, dtype=np.float32)
+    uu, vv = np.meshgrid(u, v)
+    ds = d[::stride, ::stride]
+    valid = (ds > 0.25) & (ds < 49.0)
+    fwd = ds[valid]
+    right = (uu[valid] - CAM_CX) / CAM_FX * fwd
+    up = -(vv[valid] - CAM_CY) / CAM_FY * fwd
+
+    gp = np.radians(cam_pitch_deg)
+    gy = np.radians(cam_yaw_deg)
+    f1 = fwd * np.cos(gp) - up * np.sin(gp)
+    u1 = fwd * np.sin(gp) + up * np.cos(gp)
+    r1 = right
+
+    fb = f1 * np.cos(gy) - r1 * np.sin(gy) + MOUNT_FWD
+    rb = f1 * np.sin(gy) + r1 * np.cos(gy) + MOUNT_RIGHT
+    ub = u1 + MOUNT_UP
+    return body_to_world_vec(fb, rb, ub, roll_deg, pitch_deg, heading_deg)
+
+
+def optical_pose_eh(client, st, use_side_walls=True):
+    """Zero-sim-time measurement of true height (from ground) and true East (from corridor walls at +-8.0m)."""
+    r, p, h = st["roll_deg"], st["pitch_deg"], st["heading_deg"]
+
+    # Ground plane fit with downward look
+    d_down = client.depth(pitch_deg=-40.0, yaw_deg=0.0)
+    dn, de, dh = depth_to_world_rel(d_down, -40.0, 0.0, r, p, h, stride=4)
+    # Ground is the lowest cluster in dh
+    m = (dn > 1.0) & (dn < 8.0) & (np.abs(de) < 4.0)
+    true_h = None
+    if np.count_nonzero(m) > 80:
+        p15 = np.percentile(dh[m], 15)
+        mg = m & (dh < p15 + 0.35) & (dh > p15 - 0.35)
+        if np.count_nonzero(mg) > 50:
+            A = np.column_stack([dn[mg], de[mg], np.ones(np.count_nonzero(mg))])
+            coef, _, _, _ = np.linalg.lstsq(A, dh[mg], rcond=None)
+            true_h = float(-coef[2])
+
+    true_e = None
+    dist_l = None
+    dist_r = None
+    if use_side_walls:
+        # Look left (-80) and right (+80) relative to nose (assuming heading near 0)
+        yaw_l = -80.0 - h
+        yaw_r = +80.0 - h
+        yaw_l = float(np.clip(yaw_l, -90.0, 90.0))
+        yaw_r = float(np.clip(yaw_r, -90.0, 90.0))
+
+        d_l = client.depth(pitch_deg=0.0, yaw_deg=yaw_l)
+        dnl, del_, dhl = depth_to_world_rel(d_l, 0.0, yaw_l, r, p, h, stride=2)
+        ml = (np.abs(dnl) < 2.0) & (np.abs(dhl) < 1.5) & (del_ < -0.5)
+        if np.count_nonzero(ml) > 50:
+            dist_l = float(-np.median(del_[ml]))
+
+        d_r = client.depth(pitch_deg=0.0, yaw_deg=yaw_r)
+        dnr, der, dhr = depth_to_world_rel(d_r, 0.0, yaw_r, r, p, h, stride=2)
+        mr = (np.abs(dnr) < 2.0) & (np.abs(dhr) < 1.5) & (der > 0.5)
+        if np.count_nonzero(mr) > 50:
+            dist_r = float(np.median(der[mr]))
+
+        if dist_l is not None and dist_r is not None and abs((dist_l + dist_r) - 16.0) < 0.8:
+            true_e = (dist_l - dist_r) / 2.0
+
+    return {
+        "true_h": true_h,
+        "true_e": true_e,
+        "dist_l": dist_l,
+        "dist_r": dist_r,
+    }

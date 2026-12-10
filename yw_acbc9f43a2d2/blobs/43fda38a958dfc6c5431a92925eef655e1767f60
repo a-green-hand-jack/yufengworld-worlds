@@ -1,0 +1,27 @@
+import subprocess,json,time,math
+
+def role(args):
+ p=subprocess.run(['ht-role']+args,capture_output=True,text=True)
+ return json.loads(p.stdout)
+last=None; vg=[0.,0.]; log=open('/hutian/repo/flight.jsonl','a',buffering=1)
+while True:
+ s=role(['aircraft']); log.write(json.dumps(s)+'\n')
+ if s.get('verdict') or s.get('phase') not in ('flying','ready'): print(json.dumps(s),flush=True);break
+ a=s['aircraft'][0]; t=s['sim_time']; g=a['goal']
+ if last:
+  dt=t-last[0]
+  if dt>0:
+   for i in range(2): vg[i]=.65*vg[i]+.35*(g[i]-last[1][i])/dt
+ last=(t,g)
+ err=[g[0]-a['north'],g[1]-a['east']]; dist=math.hypot(*err)
+ v=[vg[i]+.9*err[i] for i in range(2)]
+ speed=math.hypot(*v)
+ if speed>4.35:v=[x*4.35/speed for x in v]
+ h=a['height']; target=2.0 if dist>4 else (.35 if dist<1.6 else 1.0)
+ up=max(-.7,min(.9,(target-h)*1.2))
+ args=['fly','A1','velocity','--north',str(v[0]),'--east',str(v[1]),'--up',str(up),'--seconds','1.2']
+ if dist<1.3 and h<.6 and math.hypot(a['velocity_north']-vg[0],a['velocity_east']-vg[1])<1.0:
+  args=['fly','A1','land']
+ r=role(args); log.write(json.dumps({'t':t,'v':v,'vg':vg,'dist':dist,'action':args,'response':r})+'\n')
+ print(json.dumps({'t':t,'d':dist,'h':h,'vg':vg,'action':args[2]}),flush=True)
+ if t>49:break

@@ -1,0 +1,12 @@
+import subprocess,json,sys,time
+from pathlib import Path
+p=Path(__file__).parent
+args=sys.argv[1:]
+r=subprocess.run(['ht-role',*args],capture_output=True,text=True)
+with (p/'commands.jsonl').open('a') as f: f.write(json.dumps({'command':args,'result':r.stdout,'error':r.stderr})+'\n')
+print(r.stdout)
+if r.returncode: print(r.stderr);sys.exit(r.returncode)
+s=json.loads(subprocess.check_output(['ht-role','aircraft']))
+with (p/'observations.jsonl').open('a') as f:f.write(json.dumps(s)+'\n')
+for a in s.get('aircraft',[]): a.pop('obstacles',None)
+print(json.dumps(s))

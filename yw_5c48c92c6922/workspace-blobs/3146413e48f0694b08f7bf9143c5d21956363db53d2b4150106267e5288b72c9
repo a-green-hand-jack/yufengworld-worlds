@@ -1,0 +1,19 @@
+import json, subprocess, sys
+def sh(*a):
+    r = subprocess.run(["ht-role", *a], capture_output=True, text=True)
+    try: return json.loads(r.stdout)
+    except Exception: return {"raw": r.stdout + r.stderr}
+def line():
+    d = sh("aircraft"); a = d["aircraft"][0]
+    obs = min((o["distance"] for o in a.get("obstacles", [])), default=None)
+    con = [(c.get("bearing_deg"), c.get("distance"), c.get("height")) for c in a.get("contacts", [])]
+    cmd = a.get("command"); cmd = cmd if not isinstance(cmd, dict) else cmd.get("action", cmd)
+    print(f't={d["sim_time"]:.1f} N={a["north"]:.2f} E={a["east"]:.2f} H={a["height"]:.2f} v=({a["velocity_north"]:.1f},{a["velocity_east"]:.1f},{a["velocity_up"]:.1f}) hd={a["heading_deg"]:.0f} st={a["state"]} cmd={cmd} obs={obs} con={con} dg={a["distance_to_goal"]:.1f} verdict={d.get("verdict")}', flush=True)
+    return d, a
+if __name__ == "__main__":
+    n = int(sys.argv[1]); s = sys.argv[2]
+    for i in range(n):
+        r = sh("step", "--seconds", s)
+        if r.get("events") or "raw" in r or r.get("phase") != "flying": print("STEP", r, flush=True)
+        d, a = line()
+        if r.get("events") or r.get("phase") != "flying": break

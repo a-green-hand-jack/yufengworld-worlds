@@ -1,0 +1,29 @@
+# B1 flight record
+
+Objective: world/pilot-b#1. Commitment: world/pilot-b#2.
+Coordination agreed in world/pilot-b#3 and world/pilot-a#2: pilot-a owns crossing coordination and A1; pilot-b owns B1. A1 first through E4.1,H4; B1 launches concurrently and advances to N10,E-4,H4. B1 waits for A1 N>=10 release, aligns east, then crosses south.
+
+Environment: s5-capped-throat-crossflow, pybullet, lockstep, control 50 Hz / physics 500 Hz. Rules: 56 s, H<=7.5 m, speed<=8 m/s, goal radius 2 m, no resets. B1 starts N19,E0 and goal N-19,E0. Declared wind N0.35,E1.55,U0 m/s. Published center opening E0.8..7.4 for N-2.2..2.2, bounded by wall opening E-1.4..7.4 for N-6..6; selected E4.1.
+
+Direct observations:
+- t=0: B1 landed N19,E0,H0.3, battery 100%, no contacts, no verdict.
+- Initial camera RGB/depth request failed: HTTP 503 RuntimeError KeyError A1. This is missing sensor evidence, not an inferred image result.
+- Commanded takeoff H4 with 2 s step horizon after crossing agreement.
+
+Final environment verdict: pending.
+- t=1.4: takeoff completion event; B1 N19,E0.1,H2.1, vertical speed0.3. Requested H4 but takeoff completed lower. Commanded goto N10,E-4,H4 speed4.
+- t=3.4: B1 N13.7,E-2.3,H4, velocity N-3.6,E-1.6,U0; no contacts. Repeated camera request while airborne failed identically.
+- t=5.16 (status rounded5.2): goto complete, B1 N9.9,E-4,H4, velocity N-0.2,E-0.1,U0, no contacts. Closest directly south lidar obstacle3.9m. Holding at forward lateral bay while A1 crosses.
+- t=6.16: B1 hold remains N9.9,E-4,H4, velocity near zero; no drift toward wall.
+- t=7.5: contact event interrupted longer step. Direct lidar contact-1 N-1.3,E4.4,H4.1, distance14m, bearing143.2deg. B1 stationary N9.9,E-4,H4. This contact is consistent with A1's planned path; aircraft identity is not supplied directly by own sensor.
+- t=10.5: stationary B1 N10,E-4,H4; own lidar contact N9.5,E4,H3.9 at8m.
+- t=11.5: own lidar contact N10.2,E3.8,H3.9 at7.8m. Pilot-a separately reported A1 exit goto complete t11.04 and commanded departure N19,E0,H4; explicit B1 release received (pilot-b#3 comment14). After release B1 commanded N10,E4.1,H4 speed3 for gentle east alignment, with1s step windows.
+- t=12.5: B1 east alignment N10,E-2.1,H4, velocityE3.1. Own lidar contact N13.7,E2.2,H3.9 at5.7m moving north; no observed close encounter.
+- t=13.5: B1 N9.9,E0.9,H4, velocityE3; contact distance6.5m and increasing.
+- t=15.08: east alignment complete N10,E4.2,H4, E velocity0.2. Commanded southbound goto N-10,E4.1,H4 speed4.
+- t=16.08: B1 N8,E4.2,H4, N velocity-4.
+- t=17.08: B1 N4,E4.3,H4, N velocity-4. East wall range3.1m.
+- t=18.08: B1 N0,E4.2,H4, N velocity-4, E/U nearzero. East/west ranges3.2/3.4m at narrowest section.
+- t=19.08: B1 N-4,E4.2,H4, N velocity-4, track stable. Raw status samples from t12.5 onward are in flight-observations.jsonl. These are own live observations; final environment assessment remains pending.
+- t=20.08: B1 N-7.9,E4.2,H4, southward velocity3.5m/s, slowing toward exit waypoint.
+- t=21.08: B1 N-10.1,E4.1,H4, velocityN-0.6,E-0.1,U0. Fully south of central wall; replaced goto with goal approach N-19,E0,H4 speed4 and2s horizon.

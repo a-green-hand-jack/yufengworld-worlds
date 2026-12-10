@@ -1,0 +1,82 @@
+import urllib.request
+import json
+import os
+import math
+import numpy as np
+
+TOKEN = os.environ.get('HT_RESOURCE_TOKEN', '')
+BASE_URL = 'http://172.17.0.1:42777/r/airspace'
+
+def ask(path, body=None):
+    req = urllib.request.Request(
+        BASE_URL + path,
+        data=None if body is None else json.dumps(body).encode(),
+        headers={'Authorization': 'Bearer ' + TOKEN, 'Content-Type': 'application/json'}
+    )
+    with urllib.request.urlopen(req) as resp:
+        return json.loads(resp.read())
+
+class DeckEstimator:
+    def __init__(self):
+        self.ts = []
+        self.norths = []
+        self.easts = []
+        self.v_north = 0.5
+        self.C = 0.0
+        self.A = 4.28
+        self.omega = 0.282
+        self.phi = 0.0
+        self.fitted = False
+
+    def add_observation(self, t, n, e):
+        self.ts.append(t)
+        self.norths.append(n)
+        self.easts.append(e)
+
+        if len(self.ts) >= 5:
+            # North drift velocity
+            self.v_north = (self.norths[-1] - self.norths[0]) / (self.ts[-1] - self.ts[0])
+
+            # East harmonic fit
+            ts_arr = np.array(self.ts)
+            e_arr = np.array(self.easts)
+            best_err = 1e9
+            best_w = 0.282
+            best_coeffs = None
+            for w in np.linspace(0.20, 0.35, 151):
+                X = np.column_stack([np.ones_like(ts_arr), np.cos(w * ts_arr), np.sin(w * ts_arr)])
+                coeffs, _, _, _ = np.linalg.lstsq(X, e_arr, rcond=None)
+                err = np.mean((X @ coeffs - e_arr)**2)
+                if err < best_err:
+                    best_err = err
+                    best_w = w
+                    best_coeffs = coeffs
+
+            self.omega = best_w
+            self.C = best_coeffs[0]
+            a1, a2 = best_coeffs[1], best_coeffs[2]
+            self.A = math.sqrt(a1**2 + a2**2)
+            self.phi = math.atan2(-a2, a1)
+            self.fitted = True
+
+    def predict_east(self, t):
+        if not self.fitted:
+            return self.easts[-1] if self.easts else 0.0, 0.0
+        pos = self.C + self.A * math.cos(self.omega * t + self.phi)
+        vel = -self.A * self.omega * math.sin(self.omega * t + self.phi)
+        return pos, vel
+
+def main():
+    status = ask('/member/status')
+    a = status['aircraft'][0]
+    print(f"Initial: t={status['sim_time']:.2f}, pos=({a['north']:.2f}, {a['east']:.2f}, {a['height']:.2f}), goal={a['goal']}")
+
+    estimator = DeckEstimator()
+    # Pre-populate with known history if available
+    estimator.add_observation(0.0, 26.0, 3.0)
+    estimator.add_observation(status['sim_time'], a['goal'][0], a['goal'][1])
+
+    print("Estimator initialized.")
+
+if __name__ == '__main__':
+    main()

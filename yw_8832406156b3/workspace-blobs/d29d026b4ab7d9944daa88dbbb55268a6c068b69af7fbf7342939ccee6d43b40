@@ -1,0 +1,20 @@
+"""Fly one goto leg: leg.py N E H SPEED [TOL] ; steps 0.5 s until within TOL or done."""
+import math
+import sys
+import lib
+
+n, e, h, spd = map(float, sys.argv[1:5])
+tol = float(sys.argv[5]) if len(sys.argv) > 5 else 0.8
+r = lib.fly("goto", north=n, east=e, height=h, speed=spd)
+print(r)
+while True:
+    a = lib.state()
+    d = math.hypot(a["north"] - n, a["east"] - e)
+    print(lib.brief(a), "d=%.2f" % d, flush=True)
+    if a["verdict"] or a["state"] != "flying":
+        break
+    if d < tol or (a["command"] or {}).get("status") != "running":
+        break
+    r = lib.step(0.5 if d > 3 else 0.2)
+    if r.get("events"):
+        print(r["events"])

@@ -1,0 +1,50 @@
+import json, subprocess, math, pathlib
+ROOT=pathlib.Path('/hutian/repo')
+log=open(ROOT/'a2-flight.jsonl','a',buffering=1)
+def cli(*args, check=True):
+    p=subprocess.run(['/opt/hutian/bin/ht-role',*map(str,args)],text=True,capture_output=True)
+    if p.returncode:
+        raise RuntimeError(p.stdout+p.stderr)
+    return json.loads(p.stdout)
+def observe():
+    d=cli('aircraft'); log.write(json.dumps(d)+'\n')
+    if d.get('phase')!='flying':
+        print('HUTIAN_WAKE: A2 environment phase '+json.dumps(d),flush=True); raise SystemExit
+    return d,d['aircraft'][0]
+def command(*args):
+    out=cli('fly','A2',*args); log.write(json.dumps({'issued':args,'reply':out})+'\n')
+def step():
+    out=cli('step','--seconds',0.5); log.write(json.dumps({'step_reply':out})+'\n')
+# Each target is inside the tower clearance lane; switching before capture preserves motion.
+route=[(19,8.5,4,4.5,1.2),(7,8.5,4,4.5,1.0),(3.5,8.5,4,2.7,0.7),
+       (2,7,4,2.5,0.7),(2,-8.5,4,4.2,1.1),(0.5,-12,4,2.7,0.7),
+       (-17.5,-12,4,4.5,1.0),(-20,-10,2.8,3.5,0.8),(-24,-3,1.8,3.5,0.8),
+       (-26,0,1.5,2,0.5)]
+i=0; command('goto','--north',route[0][0],'--east',route[0][1],'--height',4,'--speed',4.5)
+while True:
+    d,a=observe(); n,e,h=a['north'],a['east'],a['height']; t=d['sim_time']
+    speed=math.sqrt(sum(a['velocity_'+x]**2 for x in ['north','east','up']))
+    if a['state']=='crashed' or h>13.3 or speed>8.2:
+        print('HUTIAN_WAKE: A2 safety intervention needed '+json.dumps(d),flush=True); command('hover'); raise SystemExit(2)
+    target=route[i]; distance=math.hypot(n-target[0],e-target[1])
+    print(f't={t:.2f} leg={i} N={n:.2f} E={e:.2f} H={h:.2f} speed={speed:.2f} targetdist={distance:.2f}',flush=True)
+    if distance<=target[4] and i<len(route)-1:
+        i+=1; target=route[i]
+        command('goto','--north',target[0],'--east',target[1],'--height',target[2],'--speed',target[3])
+        if i in (2,4,6,7):
+            try: cli('camera','A2','--pitch',-10,'--output',ROOT/f'a2-leg{i}.jpg','--depth',ROOT/f'a2-leg{i}.npy')
+            except RuntimeError as exc: log.write(json.dumps({'camera_error':str(exc)})+'\n')
+            print(f'HUTIAN_WAKE: A2 reached leg {i} at t={t:.2f}, N={n:.2f}, E={e:.2f}, H={h:.2f}',flush=True)
+    elif i==len(route)-1 and distance<0.6 and math.hypot(a['velocity_north'],a['velocity_east'])<0.3 and abs(a['velocity_up'])<0.25:
+        command('hover'); print(f'HUTIAN_WAKE: A2 goal hover acquired at t={t:.2f}',flush=True)
+        for _ in range(3): step(); observe()
+        d,a=observe()
+        if a['distance_to_goal']<1.0 and math.hypot(a['velocity_north'],a['velocity_east'])<0.35:
+            command('land'); print('A2 stabilized; landing',flush=True)
+            while True:
+                step(); d,a=observe()
+                if a.get('arrived'):
+                    print('HUTIAN_WAKE: A2 arrived '+json.dumps(d),flush=True); raise SystemExit
+        else:
+            command('goto','--north',-26,'--east',0,'--height',1.5,'--speed',1.5)
+    step()

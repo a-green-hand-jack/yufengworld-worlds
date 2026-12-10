@@ -1,0 +1,137 @@
+import heapq
+import json
+import math
+import os
+from pathlib import Path
+import subprocess
+import time
+import urllib.request
+
+import numpy as np
+
+
+BASE = subprocess.check_output(['ht-resource', 'url', 'airspace'], text=True).strip()
+AUTH = {'Authorization': 'Bearer ' + os.environ['HT_RESOURCE_TOKEN']}
+RES = 0.75
+
+
+def request(route, **body):
+    data = json.dumps(body).encode() if body else None
+    req = urllib.request.Request(BASE + '/member/' + route, data,
+                                 headers={**AUTH, 'Content-Type': 'application/json'})
+    with urllib.request.urlopen(req, timeout=1.0) as response:
+        return response.read(), response.headers
+
+
+def command(action, **body):
+    return json.loads(request('command', aircraft='A1', action=action, **body)[0])
+
+
+def cell(north, east):
+    return round(north / RES), round(east / RES)
+
+
+def route(start, end, blocked, side):
+    queue = [(0, 0, start)]
+    parents = {start: None}
+    costs = {start: 0}
+    while queue:
+        _, cost, point = heapq.heappop(queue)
+        if point == end:
+            path = []
+            while point is not None:
+                path.append(point)
+                point = parents[point]
+            return path[::-1]
+        if cost != costs[point]:
+            continue
+        for dn, de in ((1, 0), (0, 1), (0, -1), (-1, 0), (1, 1), (1, -1), (-1, 1), (-1, -1)):
+            nxt = (point[0] + dn, point[1] + de)
+            if not -6 <= nxt[0] <= end[0] + 4 or not side[0] <= nxt[1] <= side[1]:
+                continue
+            if nxt in blocked or (dn and de and ((point[0], nxt[1]) in blocked or (nxt[0], point[1]) in blocked)):
+                continue
+            score = cost + math.hypot(dn, de)
+            if score < costs.get(nxt, math.inf):
+                costs[nxt], parents[nxt] = score, point
+                heapq.heappush(queue, (score + math.dist(nxt, end), score, nxt))
+    return []
+
+
+def run():
+    start = json.loads(request('status')[0])['aircraft'][0]
+    goal = start['goal']
+    side = tuple(round(value / RES) for value in json.loads(os.environ['SURVEY_INTERIOR']))
+    hits = {}
+    lens = (np.arange(4, 640, 8) - 320) / 320
+    offsets = [(dn, de) for dn in range(-3, 4) for de in range(-3, 4) if dn * dn + de * de <= 9]
+    last_rgb = -10
+    while True:
+        try:
+            status = json.loads(request('status')[0])
+            if status['phase'] != 'flying':
+                print(status, flush=True)
+                return
+            bird = status['aircraft'][0]
+            now = status['sim_time']
+            n, e = bird['north'], bird['east']
+            yaw = (bird['heading_deg'] + 180) % 360 - 180
+            pos = cell(n, e)
+            distance = math.dist((n, e), goal)
+            if distance < 1.05 and math.hypot(bird['velocity_north'], bird['velocity_east']) < 1.3:
+                print('landing', now, n, e, command('land'), flush=True)
+                return
+            if now - last_rgb >= 1:
+                rgb, _ = request('camera/A1.jpg')
+                if not rgb.startswith(b'\xff\xd8'):
+                    raise ValueError('RGB stream is not JPEG')
+                Path('/hutian/repo/flight-view.jpg').write_bytes(rgb)
+                last_rgb = now
+            raw, headers = request('camera/A1.depth')
+            frame = np.frombuffer(raw, dtype='<f4').reshape(360, 640)
+            strip = frame[125:221:4, 4::8].copy()
+            strip[strip <= 0] = np.nan
+            depths = np.nanmedian(strip, axis=0)
+            ang = math.radians(yaw + bird['camera_yaw_deg'])
+            for depth, lateral in zip(depths, lens):
+                if 0.7 < depth < 39:
+                    right = depth * lateral
+                    forward = depth + 0.25
+                    key = cell(n + forward * math.cos(ang) - right * math.sin(ang),
+                               e + forward * math.sin(ang) + right * math.cos(ang))
+                    hits[key] = now
+            hits = {point: stamp for point, stamp in hits.items() if now - stamp < 17}
+            occupied = set(hits)
+            for scan in bird['obstacles']:
+                if 0.9 < scan['distance'] < 5 and scan['rises_to'] > bird['height'] + 0.5:
+                    angle = math.radians(yaw + scan['bearing_deg'])
+                    occupied.add(cell(n + scan['distance'] * math.cos(angle), e + scan['distance'] * math.sin(angle)))
+            blocked = {(pn + dn, pe + de) for pn, pe in occupied for dn, de in offsets}
+            blocked.discard(pos)
+            path = route(pos, cell(*goal), blocked, side)
+            target = np.array((n, e))
+            for point in path[1:8]:
+                candidate = np.array(point) * RES
+                if any(cell(*(target_test)) in blocked for target_test in np.linspace((n, e), candidate, 18)[1:]):
+                    break
+                target = candidate
+            if path and target[0] == n and target[1] == e and len(path) > 1:
+                target = np.array(path[1]) * RES
+            if distance < 2.5 and path:
+                target = np.array(goal)
+            delta = target - (n, e)
+            speed = min(4.25, np.linalg.norm(delta) * 1.6)
+            vel = delta * speed / max(np.linalg.norm(delta), 0.001)
+            heading = math.radians(yaw)
+            command('stick', forward=float(vel[0] * math.cos(heading) + vel[1] * math.sin(heading)),
+                    right=float(-vel[0] * math.sin(heading) + vel[1] * math.cos(heading)),
+                    up=float(np.clip(1.25 * (3.0 - bird['height']), -1, 1)),
+                    yaw_rate=float(np.clip(-3 * yaw, -85, 85)), seconds=0.6)
+            print(f'{now:.1f} {n:.1f} {e:.1f} yaw {yaw:.1f} to {target} vel {vel} plan {len(path)}', flush=True)
+        except (OSError, ValueError) as error:
+            print(type(error).__name__, str(error), flush=True)
+        time.sleep(0.13)
+
+
+if __name__ == '__main__':
+    run()

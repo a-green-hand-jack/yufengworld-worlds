@@ -1,0 +1,222 @@
+#!/usr/bin/env python3
+"""Closed-loop flight of A2 (HOLDER): pad -> north leg -> bay hold at H -> release -> south leg -> goal."""
+import json, math, os, re, subprocess, sys, time
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+STATE = os.path.join(HERE, "state.json")
+LOG = os.path.join(HERE, "flight_log.jsonl")
+FLAG = os.path.join(HERE, "release.flag")
+WALL = float(sys.argv[1]) if len(sys.argv) > 1 else 520.0
+T0 = time.time()
+LAYER = 8.0
+H = (0.0, 17.0)          # north, east
+GOAL = (-24.0, 0.0)
+# inbound legs: (north, east, height, speed, switch radius)
+INBOUND = [(13.0, 9.0, LAYER, 4.5, 2.5), (0.3, 9.0, LAYER, 3.5, 1.5)]
+OUTBOUND = [(0.0, -9.0, LAYER, 5.0, 1.5), (-13.0, -9.0, LAYER, 4.0, 2.5)]
+
+
+def run(args, timeout=150):
+    return subprocess.run(args, capture_output=True, text=True, timeout=timeout)
+
+
+def aircraft():
+    for _ in range(5):
+        r = run(["ht-role", "aircraft"])
+        try:
+            return json.loads(r.stdout)
+        except Exception:
+            time.sleep(0.5)
+    raise RuntimeError("aircraft unreadable: " + r.stdout[:200] + r.stderr[:200])
+
+
+def fly(*args):
+    r = run(["ht-role", "fly", "A2"] + [str(a) for a in args])
+    log({"cmd": args, "out": (r.stdout + r.stderr).strip()[:300]})
+    return r
+
+
+def step(s):
+    try:
+        r = run(["ht-role", "step", "--seconds", str(s)], timeout=240)
+        return (r.stdout + r.stderr).strip()
+    except subprocess.TimeoutExpired:
+        return "step-timeout"
+
+
+def log(d):
+    with open(LOG, "a") as f:
+        f.write(json.dumps(d) + "\n")
+
+
+def say(text):
+    try:
+        r = run(["forge", "issue", "comment", "2", "-R", "world/tower", "-b", text], timeout=30)
+        log({"say": text, "out": (r.stdout + r.stderr).strip()[:200]})
+    except Exception as e:
+        log({"say_failed": str(e)})
+
+
+def comments():
+    try:
+        r = run(["forge", "api", "repos/world/tower/issues/2/comments"], timeout=30)
+        return json.loads(r.stdout)
+    except Exception:
+        return None
+
+
+def radio_release(st):
+    """A new comment by tower with 'HOLDER released' or by pilot-a with 'A1 clear of north leg'."""
+    cs = comments()
+    if cs is None:
+        return None
+    for c in cs:
+        if c["id"] in st["seen"]:
+            continue
+        st["seen"].append(c["id"])
+        who, body = c["user"]["login"], c["body"]
+        log({"radio": who, "body": body[:600]})
+        if who == "tower" and re.search(r"HOLDER released", body):
+            return "tower: HOLDER released"
+        if who == "pilot-a" and re.search(r"A1 clear of north leg", body) and "will call" not in body:
+            return "pilot-a: A1 clear of north leg"
+    return None
+
+
+def contact_pos(c, a):
+    if "north" in c and "east" in c:
+        return float(c["north"]), float(c["east"])
+    if "bearing_deg" in c and ("distance" in c or "range" in c):
+        d = float(c.get("distance", c.get("range")))
+        b = math.radians(float(c["bearing_deg"]))
+        return a["north"] + d * math.cos(b), a["east"] + d * math.sin(b)
+    return None
+
+
+def save(st):
+    with open(STATE, "w") as f:
+        json.dump(st, f)
+
+
+def main():
+    if os.path.exists(STATE):
+        st = json.load(open(STATE))
+    else:
+        cs = comments() or []
+        st = {"phase": "takeoff", "leg": 0, "cmd": None, "seen": [c["id"] for c in cs],
+              "a1_north_t": None, "a1_last": None, "a1_last_t": None, "said": []}
+    while True:
+        d = aircraft()
+        a = d["aircraft"][0]
+        t = d["sim_time"]
+        n, e, h = a["north"], a["east"], a["height"]
+        vn, ve, vu = a["velocity_north"], a["velocity_east"], a["velocity_up"]
+        hs = math.hypot(vn, ve)
+        cons = a.get("contacts") or []
+        log({"t": t, "ph": st["phase"], "leg": st["leg"], "n": n, "e": e, "h": h, "vn": vn, "ve": ve, "vu": vu,
+             "state": a["state"], "cmd": a.get("command"), "contacts": cons, "arrived": a.get("arrived")})
+        if d.get("verdict") is not None or d.get("phase") != "flying":
+            print("END", json.dumps({"verdict": d.get("verdict"), "phase": d.get("phase"), "t": t}), flush=True)
+            save(st)
+            return 0
+        # track A1 (the only other aircraft)
+        a1 = None
+        for c in cons:
+            p = contact_pos(c, a)
+            if p:
+                a1 = p
+        if a1:
+            st["a1_last"], st["a1_last_t"] = a1, t
+            if a1[0] > 4.0 and abs(a1[1] - 9.0) < 3.6:
+                st["a1_north_t"] = t
+        dt = 0.25
+        ph = st["phase"]
+
+        def issue(key, *args):
+            if st["cmd"] != key:
+                fly(*args)
+                st["cmd"] = key
+
+        def goto(key, N, E, Hh, spd):
+            issue(key, "goto", "--north", N, "--east", E, "--height", Hh, "--speed", spd)
+
+        if ph == "takeoff":
+            issue("takeoff", "takeoff")
+            if h > 1.2:
+                st["phase"] = ph = "inbound"
+        if ph == "inbound":
+            N, E, Hh, spd, rad = INBOUND[st["leg"]]
+            goto("in%d" % st["leg"], N, E, Hh, spd)
+            if math.hypot(n - N, e - E) < rad:
+                st["leg"] += 1
+                if st["leg"] >= len(INBOUND):
+                    st["phase"] = ph = "hold"
+                    st["leg"] = 0
+                else:
+                    N, E, Hh, spd, rad = INBOUND[st["leg"]]
+                    goto("in%d" % st["leg"], N, E, Hh, spd)
+        if ph == "hold":
+            goto("hold", H[0], H[1], LAYER, 3.0)
+            est = math.hypot(n - H[0], e - H[1]) < 1.0 and hs < 0.6
+            if est and "est" not in st["said"]:
+                st["said"].append("est")
+                say("Tower, `pilot-b`: **A2 established at H** — E %.1f, N %.1f, height %.1f m, ground speed %.1f m/s, sim t %.1f s. Bay occupied; holding east of E 12.4 until `HOLDER released`." % (e, n, h, hs, t))
+            if est:
+                dt = 0.5
+            why = None
+            if e > 9.5:
+                why = radio_release(st)
+                if why is None and os.path.exists(FLAG):
+                    why = "pilot-b flag: " + open(FLAG).read().strip()
+                a1_in_corridor = a1 is not None and a1[0] < 3.4
+                if why is None and st["a1_north_t"] is not None and a1 is None and t - st["a1_last_t"] >= 4.0 \
+                        and st["a1_last"][0] > 4.0:
+                    why = "own track: A1 last seen northbound in the north leg at N %.1f, out of sight %.1f s, frequency silent" % (st["a1_last"][0], t - st["a1_last_t"])
+                if why is None and t >= 40.0 and not a1_in_corridor:
+                    why = "time: sim t %.1f s, no A1 in sight in the corridor, frequency silent" % t
+                if why and a1_in_corridor and not why.startswith("pilot-b flag"):
+                    log({"release_withheld": why, "a1": a1})
+                    why = None
+            if why:
+                st["phase"] = ph = "outbound"
+                st["leg"] = 0
+                say("Tower, `pilot-b`: **A2 leaving H** westbound on N 0 at %.1f m, sim t %.1f s (%s)." % (h, t, why))
+        if ph == "outbound":
+            N, E, Hh, spd, rad = OUTBOUND[st["leg"]]
+            if st["leg"] == 0 and e < -3.5:
+                goto("out0slow", N, E, Hh, 2.5)
+            elif st["leg"] == 1 and n < -9.0:
+                goto("out1slow", N, E, Hh, 3.0)
+            else:
+                goto("out%d" % st["leg"], N, E, Hh, spd)
+            if math.hypot(n - N, e - E) < rad:
+                st["leg"] += 1
+                if st["leg"] >= len(OUTBOUND):
+                    st["phase"] = ph = "final"
+        if ph == "final":
+            dg = math.hypot(n - GOAL[0], e - GOAL[1])
+            if dg > 3.0 and st["cmd"] != "descend":
+                goto("final", GOAL[0], GOAL[1], LAYER, 4.0)
+            else:
+                goto("descend", GOAL[0], GOAL[1], 2.5, 2.0)
+                if dg < 1.0 and hs < 0.4 and h < 3.2 and abs(vu) < 0.5:
+                    st["phase"] = ph = "land"
+        if ph == "land":
+            issue("land", "land")
+            if a["state"] == "landed" or a.get("arrived"):
+                if "landed" not in st["said"]:
+                    st["said"].append("landed")
+                    say("Tower, `pilot-b`: **A2 landed** — E %.1f, N %.1f, arrived=%s, sim t %.1f s (my own aircraft data)." % (e, n, a.get("arrived"), t))
+                save(st)
+                print("LANDED", t, n, e, a.get("arrived"), flush=True)
+                return 0
+        save(st)
+        if time.time() - T0 > WALL:
+            print("WALL", json.dumps({"t": t, "phase": ph, "leg": st["leg"], "n": n, "e": e, "h": h}), flush=True)
+            return 3
+        out = step(dt)
+        log({"step": dt, "out": out[:400]})
+
+
+if __name__ == "__main__":
+    sys.exit(main())

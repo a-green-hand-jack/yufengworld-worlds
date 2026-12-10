@@ -1,0 +1,214 @@
+"""Closed-loop corridor flight for A1: depth-camera gap finding + wind-compensated position control."""
+import json, os, sys, time
+import numpy as np
+import air
+
+UNTIL = float(sys.argv[1]) if len(sys.argv) > 1 else 1e9
+SF = 'state.json'
+DT = 0.1
+GOAL = (44.0, 0.0)
+HREF = 2.3
+NB = 4
+
+S = dict(k=0, lastN=-10.0, cur=None, p=None, vf=[0, 0], bi=[0.0, 0.0], phase='corridor', hist=[], search=0)
+if os.path.exists(SF):
+    S = json.load(open(SF))
+log = open('flight.log', 'a')
+
+def colscan(d):
+    band = d[60:150].astype(float)
+    band[band < 0.2] = np.nan
+    cnt = np.isfinite(band).sum(0)
+    z = np.nanmedian(np.where(cnt[None, :] >= 15, band, 0.0), axis=0)
+    z[cnt < 15] = np.nan
+    idx = np.arange(z.size)
+    ok = np.isfinite(z)
+    if ok.sum() < 50:
+        return None
+    z = np.interp(idx, idx[ok], z[ok])
+    pad = np.pad(z, 2, mode='edge')
+    z = np.median(np.stack([pad[i:i + z.size] for i in range(5)]), axis=0)
+    return z
+
+U = (np.arange(640) - 320 + 0.5) / 320.0
+
+def find_baffle(z, zlo, zhi):
+    zc = max(zlo, 0.8)
+    while zc < zhi:
+        w = max(0.7, 0.08 * zc)
+        m = (z >= zc) & (z < zc + w)
+        if (z[m] / 320.0).sum() >= 1.5:
+            return float(np.median(z[m]))
+        zc += 0.2
+    return None
+
+def find_gap(z, zb, e0, sh, ch):
+    """gap runs at depth zb -> (L, R, Lvalid, Rvalid) in world east, widest run."""
+    g = z > zb + max(0.8, 0.1 * zb)
+    best = None
+    c = 0
+    while c < 640:
+        if not g[c]:
+            c += 1; continue
+        c0 = c
+        while c < 640 and g[c]:
+            c += 1
+        c1 = c - 1
+        def edge(nb, cb):
+            if nb < 0 or nb > 639:
+                return e0 + zb * sh + U[cb] * zb * ch, False
+            x = e0 + z[nb] * sh + U[nb] * z[nb] * ch
+            occl = z[nb] < zb - 1.0 and abs(x) < 6.0
+            if occl:
+                return e0 + zb * sh + U[cb] * zb * ch, False
+            return x, True
+        L, lv = edge(c0 - 1, c0)
+        R, rv = edge(c1 + 1, c1)
+        if R - L >= 1.0 and (best is None or R - L > best[1] - best[0]):
+            best = (L, R, lv, rv)
+    return best
+
+def save():
+    json.dump(S, open(SF, 'w'))
+
+def pose_at(t):
+    h = S['hist']
+    if not h:
+        return None
+    return min(h, key=lambda r: abs(r[0] - t))
+
+last_depth_t = -1
+blocked = False
+it = 0
+t0 = time.time()
+while True:
+    s, a = air.status()
+    t = s['sim_time']
+    if s.get('verdict') is not None or s.get('phase') != 'flying':
+        print('END', json.dumps(s)[:800]); save(); break
+    if t >= UNTIL:
+        save(); print('paused at', t, 'wall', round(time.time() - t0, 1)); break
+    pm = (a['north'], a['east']); vm = (a['velocity_north'], a['velocity_east'])
+    if S['p'] is None:
+        S['p'] = list(pm); S['vf'] = list(vm); S['t'] = t
+    else:
+        dt = max(t - S['t'], 0.0); S['t'] = t
+        for i in (0, 1):
+            S['vf'][i] = 0.5 * S['vf'][i] + 0.5 * vm[i]
+            pred = S['p'][i] + S['vf'][i] * dt
+            S['p'][i] = pred + 0.2 * (pm[i] - pred)
+    n, e = S['p']
+    S['hist'] = (S['hist'] + [[t, n, e, a['heading_deg']]])[-8:]
+    # ---- perception
+    det = None
+    if S['phase'] == 'corridor' and it % 2 == 0:
+        d, td = air.depth()
+        z = colscan(d) if td != last_depth_t else None
+        last_depth_t = td
+        if z is not None:
+            ps = pose_at(td)
+            n0, e0, hd = ps[1], ps[2], np.radians(ps[3])
+            sh, ch = np.sin(hd), np.cos(hd)
+            near = z[(np.abs(U * z) < 0.7)]
+            blocked = bool((near < 1.8).sum() > 10)
+            cur = S['cur']
+            if cur is None:
+                zb = find_baffle(z, S['lastN'] + 3.0 - n0 - 0.25, 30.0)
+                if zb is not None:
+                    N = n0 + 0.25 + zb
+                    if N > GOAL[0] - 1.5:
+                        S['phase'] = 'goal'
+                    else:
+                        cur = S['cur'] = dict(N=N, L=None, R=None, nobs=0)
+            else:
+                ze = cur['N'] - n0 - 0.25
+                zb = find_baffle(z, ze - 1.5, ze + 1.5) if ze > 1.0 else None
+                if zb is not None:
+                    cur['N'] += 0.25 * (n0 + 0.25 + zb - cur['N'])
+            if cur is not None and zb is not None:
+                gp = find_gap(z, zb, e0, sh, ch)
+                det = (round(zb, 2), None if gp is None else [round(float(x), 2) for x in gp[:2]] + list(gp[2:]))
+                if gp is not None:
+                    L, R, lv, rv = gp
+                    if cur['L'] is None:
+                        cur['L'], cur['R'] = float(L), float(R)
+                    else:
+                        # overlapping run only
+                        if R > cur['L'] and L < cur['R']:
+                            cur['L'] = cur['L'] + 0.3 * (L - cur['L']) if lv else min(cur['L'], float(L))
+                            cur['R'] = cur['R'] + 0.3 * (R - cur['R']) if rv else max(cur['R'], float(R))
+                    cur['nobs'] += 1
+    # ---- guidance
+    cur = S['cur']
+    vmax_n = 3.0
+    mode = ''
+    if S['phase'] == 'corridor' and S['k'] >= NB:
+        S['phase'] = 'goal'
+    if S['phase'] == 'corridor':
+        if cur is None:
+            nt, et = n + 1.2, e; mode = 'seek'
+        elif cur['L'] is None or cur['R'] - cur['L'] < 1.2:
+            nt = min(n, cur['N'] - 5.0)
+            if S['search'] == 0:
+                S['search'] = -1 if e > 0 else 1
+            et = S['search'] * 4.5; mode = 'search'
+        else:
+            S['search'] = 0
+            G = 0.5 * (cur['L'] + cur['R']); hw = 0.5 * (cur['R'] - cur['L'])
+            tol = min(max(hw - 0.9, 0.25), 0.6)
+            et = G
+            err = abs(e - G)
+            if n < cur['N'] - 2.5:
+                go = err < tol and abs(S['vf'][1]) < 1.0 and cur['nobs'] >= 3
+                nt = cur['N'] + 1.8 if go else cur['N'] - 2.5
+                mode = 'appr-go' if go else 'appr'
+            else:
+                vmax_n = 2.2
+                if err < max(hw - 0.6, 0.3) or n > cur['N'] - 0.8:
+                    nt = cur['N'] + 1.8; mode = 'pass'
+                else:
+                    nt = cur['N'] - 2.6; mode = 'backoff'
+            if n > cur['N'] + 1.5:
+                S['k'] += 1; S['lastN'] = cur['N']; S['cur'] = None; mode = 'passed'
+        if blocked and mode not in ('pass',):
+            vmax_n = -0.3
+    if S['phase'] in ('goal', 'descend'):
+        nt, et = GOAL; mode = S['phase']
+    if S['phase'] == 'land':
+        r = air.step(0.2)
+        print(round(t, 2), 'landing', a['state'], a['height'], round(a['distance_to_goal'], 2), a['arrived'], r.get('events'))
+        log.write(json.dumps(dict(t=t, mode='land', pm=pm, h=a['height'], state=a['state'], dg=a['distance_to_goal'], ev=r.get('events'))) + '\n')
+        it += 1
+        continue
+    en, ee = nt - n, et - e
+    vn = float(np.clip(1.2 * en, -1.5, vmax_n))
+    ve = float(np.clip(1.3 * ee, -3.0, 3.0))
+    # wind integral near target
+    for i, er in ((0, en), (1, ee)):
+        if abs(er) < 1.5:
+            S['bi'][i] = float(np.clip(S['bi'][i] + 0.5 * DT * er, -1.5, 1.5))
+    vn += S['bi'][0]; ve += S['bi'][1]
+    up = float(np.clip(1.5 * (HREF - a['height']), -1.0, 1.0))
+    if S['phase'] == 'goal' and np.hypot(en, ee) < 0.6 and np.hypot(*S['vf']) < 0.7:
+        S['phase'] = 'descend'
+    if S['phase'] == 'descend':
+        up = -1.2 if a['agl_m'] > 1.2 else -0.6
+        if a['agl_m'] < 0.45:
+            S['phase'] = 'land'
+            air.cmd('land')
+            continue
+    sp = np.hypot(vn, ve)
+    if sp > 4.5:
+        vn, ve = vn * 4.5 / sp, ve * 4.5 / sp
+    rec = dict(t=t, mode=mode, k=S['k'], pm=pm, p=[round(n, 2), round(e, 2)], vm=vm, h=a['height'], cmd=[round(vn, 2), round(ve, 2), round(up, 2)],
+               cur=cur, det=det, bi=[round(x, 2) for x in S['bi']], att=[a['roll_deg'], a['pitch_deg'], a['heading_deg']], blocked=blocked,
+               obs=[[o['bearing_deg'], o['distance']] for o in a['obstacles']])
+    log.write(json.dumps(rec) + '\n'); log.flush()
+    if it % 5 == 0:
+        print(round(t, 2), mode, S['k'], 'p', round(n, 2), round(e, 2), 'h', a['height'], 'v', vm, 'cmd', rec['cmd'],
+              'cur', None if cur is None else [round(cur['N'], 2), cur['L'] and round(cur['L'], 2), cur['R'] and round(cur['R'], 2)], 'det', det, 'blk', blocked)
+    r = air.cmd('velocity', north=vn, east=ve, up=up, seconds=1.0, step_seconds=DT)
+    if r.get('events'):
+        print('EVENTS', r['events'])
+    it += 1
+    save()

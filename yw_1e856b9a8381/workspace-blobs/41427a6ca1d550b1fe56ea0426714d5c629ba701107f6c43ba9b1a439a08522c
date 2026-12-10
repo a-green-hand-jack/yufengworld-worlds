@@ -1,0 +1,48 @@
+# Flight & Obstacle-Avoidance Review — `pilot-a` (`A1`)
+
+## 1. Mission Overview
+- **Scene**: `s2-asymmetric-blind-labyrinth` (privileged lockstep mode; MuJoCo 500 Hz physics / 50 Hz control; `resets: 0`)
+- **Aircraft**: Quadrotor `A1` (`nominal_mass_kg = 1.22`, `hover_thrust = 0.4545`)
+- **Start / Goal**: Start `(0.0, 0.0)` → Goal `(56.0, -1.5)` (radius `2.5 m`)
+- **Environment & Limits**: Steady wind `[-1.1, -2.7, 0.0] m/s` (headwind + westward crosswind), height limit `9.5 m`, speed limit `7.0 m/s`, crash speed `2.5 m/s`, time limit `90.0 s`, low battery `20.0%`.
+- **Controller**: [`fly_labyrinth.py`](./fly_labyrinth.py) — lockstep closed-loop world-frame velocity control (`dt = 0.25 s`) combining corridor-centered waypoint geometry, cross-track PD tracking with gap-centering speed gating, anti-windup velocity-lag compensation (`wind_comp`), dual map + live LiDAR safety barrier (`SAFE_BARRIER_DIST = 1.8 m`), and forward metric depth-camera checkpoint probes.
+
+## 2. Asymmetric Corridor Plan & Clearance Verification
+The four full-height internal baffle walls (`top = 16.0 m > 9.5 m` ceiling) were traversed strictly centered through each opening at cruise altitude `3.0 m`:
+
+| Segment | Time (`s`) | Planned Target `(N, E)` | Gap / Zone Geometry | Min Geometric Clearance (`m`) | Min Live LiDAR Wall Dist (`m`) | Max 3D Speed (`m/s`) | Max Cross-Track Error (`m`) |
+| :--- | :---: | :---: | :--- | :---: | :---: | :---: | :---: |
+| Takeoff | `0.30–7.60` | `(0.00, 0.00)` | Zone 0 (`N ∈ [-8, 10]`) | `7.90` | `—` (`>4.2 m`) | `2.21` | `0.00` |
+| Pre-Gap 1 | `7.90–11.30` | `(7.00, 8.40)` | Align to Wall 1 East gap | `2.50` | `2.60` | `4.06` | `0.14` |
+| **Post-Gap 1** | `11.50–14.10` | `(15.50, 8.40)` | **Wall 1** (`N∈[10,12]`, gap `E∈[5.8,11.0]`, half-width `2.60 m`) | **`2.40`** | **`2.40`** | `3.80` | `0.20` |
+| Pre-Gap 2 | `14.40–18.50` | `(18.50, -4.15)` | Zone 1 diagonal + align | `2.70` | `2.70` | `4.28` | `0.37` |
+| **Post-Gap 2** | `18.80–21.40` | `(27.00, -4.15)` | **Wall 2** (`N∈[22,24]`, gap `E∈[-6.7,-1.6]`, half-width `2.55 m`) | **`2.50`** | **`2.50`** | `3.71` | `0.15` |
+| Pre-Gap 3 | `21.70–25.00` | `(29.50, 4.35)` | Zone 2 diagonal + align | `3.58` | `3.60` | `4.23` | `0.55` |
+| **Post-Gap 3** | `25.30–27.90` | `(38.00, 4.35)` | **Wall 3** (`N∈[32.5,34.5]`, gap `E∈[1.8,6.9]`, half-width `2.55 m`) | **`2.50`** | **`2.50`** | `3.72` | `0.25` |
+| Pre-Gap 4 | `28.20–31.80` | `(41.50, -8.40)` | Zone 3 diagonal + align | `2.60` | `2.60` | `4.29` | `0.31` |
+| **Post-Gap 4** | `32.10–34.70` | `(50.50, -8.40)` | **Wall 4** (`N∈[45,47]`, gap `E∈[-11.0,-5.8]`, half-width `2.60 m`) | **`2.30`** | **`2.30`** | `3.73` | `0.30` |
+| Goal Hover | `34.90–38.00` | `(56.00, -1.50)` | Zone 4 approach (`h = 1.5 m`) | `2.70` | `2.70` | `4.21` | `0.32` |
+
+## 3. Onboard Perception Observations (Observed In-Flight)
+- **Live LiDAR (`4.2 m` range)**: Detected wall returns on 70 control steps during gap approaches/transits; minimum live LiDAR wall distance across the entire cruise was **`2.30 m`**, matching the geometric map clearance (`2.30 m`) to within sensor resolution. Zero contacts (`contacts == []`) across all 146 logged cruise steps.
+- **Forward Metric Depth Camera (`640×360`, level gimbal `pitch=0°, yaw=0°`)**:
+  - `post_takeoff` (`t=7.60 s`, `(0.0, 0.0, 2.1)`): center depth `9.766 m` (matching Wall 1 front face at `N=10.0 m` minus `0.25 m` camera mount offset); deepest corridor azimuth `+31.75°` (span `[30.70°, 39.63°]`, `17.737 m`), directly confirming Gap 1 on the East side.
+  - `Pre-Gap1` (`t=11.50 s`, `(7.1, 8.6, 3.0)`): center sightline `14.824 m` straight through Gap 1 to Wall 2 (`N=22.0 m`), nearest edge `4.134 m`.
+  - `Pre-Gap2` (`t=18.80 s`, `(18.5, -4.3, 3.0)`): center sightline `14.692 m` through Gap 2 toward Wall 3 (`max_corridor_depth = 28.876 m`), nearest edge `4.013 m`.
+  - `Pre-Gap3` (`t=25.30 s`, `(29.6, 4.6, 3.0)`): center sightline `16.277 m` through Gap 3 toward Wall 4, nearest edge `4.061 m`.
+  - `Pre-Gap4` (`t=32.10 s`, `(41.5, -8.7, 3.0)`): open corridor depth `23.702 m` through Gap 4 to the North outer wall (`N=64.0 m`), nearest edge `4.441 m`.
+  - `GoalHover` (`t=38.00 s`, `(56.0, -1.5, 1.6)`): center depth `8.764 m`, nearest wall `6.712 m`, hovering directly over goal (`distance_to_goal = 0.000 m`, `spd = 0.10 m/s`).
+
+## 4. Control Performance & Safety Margins (Through Cruise Hover at `t = 38.00 s`)
+- **Constraint Compliance**:
+  - Max 3D speed: `4.295 m/s` (limit `7.0 m/s`, margin `2.705 m/s`)
+  - Max height: `3.00 m` (limit `9.5 m`, margin `6.50 m`)
+  - Min obstacle clearance: `2.30 m` (zero contacts)
+  - Battery remaining at goal hover: `99.9%` (limit `20.0%`)
+  - Elapsed time at goal hover: `38.00 s` (limit `90.0 s`, remaining budget `52.0 s` for final touchdown)
+- **Wind Compensation**: Under steady wind `[-1.1, -2.7, 0.0] m/s`, cross-track PD feedback combined with the anti-windup velocity-lag integrator (`wind_comp_final = [-0.126, -0.100] m/s`) held gap cross-track error within `0.15–0.30 m` across all four narrow openings without overshoot.
+- **Full Telemetry**: Recorded step-by-step in [`flight_log.jsonl`](./flight_log.jsonl).
+
+## 5. Final Touchdown & Environment Verdict
+- **Status at commit prior to final landing**: Hovering stably over goal `(56.0, -1.5, 1.6 m)` at `t = 38.00 s`, `distance_to_goal = 0.000 m`, proceeding to controlled vertical descent (`-0.45 m/s` with horizontal goal-hold down to `agl <= 0.65 m`) followed by `ht-role fly A1 land`.
+- *(Environment verdict is issued by `airspace` upon touchdown; see subsequent commit if the turn remains active after verdict, otherwise refer to the `airspace` flight record.)*

@@ -1,0 +1,68 @@
+import json, subprocess, sys, time
+import numpy as np
+LOG = open('/hutian/repo/flight/log.txt', 'a')
+def log(*a):
+    s = ' '.join(str(x) for x in a); print(s, flush=True); LOG.write(s + '\n'); LOG.flush()
+def state():
+    d = json.loads(subprocess.check_output(['ht-role', 'aircraft']))
+    return d['sim_time'], d['aircraft'][0], d
+def fly(*args):
+    out = subprocess.check_output(['ht-role', 'fly', 'A1'] + [str(x) for x in args])
+    return out.decode().strip()
+def depth():
+    subprocess.check_output(['ht-role', 'camera', 'A1', '--pitch', '0', '--depth', '/tmp/d.npy'])
+    d = np.load('/tmp/d.npy'); r = d[150:210].copy(); r[r == 0] = np.nan
+    return np.nanmedian(r, axis=0)
+def find_gap(m, n, e):
+    u = np.arange(640); k = (u - 320) / 320.0
+    Z = m.copy()
+    lat = k * Z
+    # baffle points: lateral world |east|<5.5, forward > 1
+    ok = np.isfinite(Z) & (np.abs(e + lat) < 5.0) & (Z > 1.5)
+    if ok.sum() < 10: return None
+    zb = np.percentile(Z[ok], 20)
+    sel = ok & (np.abs(Z - zb) < 1.0)
+    zb = np.median(Z[sel])
+    free = ~(np.isfinite(Z) & (Z < zb + 0.8))
+    latb = k * zb
+    # longest free run
+    best = None; i = 0
+    while i < 640:
+        if free[i]:
+            j = i
+            while j + 1 < 640 and free[j + 1]: j += 1
+            if best is None or (j - i) > (best[1] - best[0]): best = (i, j)
+            i = j + 1
+        else: i += 1
+    if best is None: return None
+    lo, hi = e + latb[best[0]], e + latb[best[1]]
+    return n + zb + 0.25, lo, hi
+H = 2.0
+while True:
+    t, a, _ = state()
+    n, e = a['north'], a['east']
+    if n > 40: break
+    m = depth()
+    g = find_gap(m, n, e)
+    log('t=%.1f n=%.2f e=%.2f h=%.2f gap=%s' % (t, n, e, a['height'], g))
+    if g is None or g[0] - n > 14:
+        fly('goto', '--north', min(n + 4, 44), '--east', 0 if g is None else e, '--height', H, '--speed', 3); time.sleep(0.8); continue
+    nb, lo, hi = g
+    gc = (lo + hi) / 2
+    if nb - n > 3.5:
+        log(fly('path', '--point', nb - 2.5, gc, H, '--point', nb + 1.8, gc, H, '--speed', 3.0))
+        time.sleep(1.0)
+    else:
+        log(fly('goto', '--north', nb + 2.0, '--east', gc, '--height', H, '--speed', 2.5))
+        # wait until through
+        while True:
+            t, a, _ = state()
+            if a['north'] > nb + 1.2: break
+            time.sleep(0.3)
+log('final approach')
+log(fly('goto', '--north', 44, '--east', 0, '--height', H, '--speed', 2.5))
+while True:
+    t, a, _ = state()
+    if abs(a['north'] - 44) < 0.6 and abs(a['east']) < 0.6 and abs(a['velocity_north']) < 0.4: break
+    time.sleep(0.3)
+log(fly('land'))

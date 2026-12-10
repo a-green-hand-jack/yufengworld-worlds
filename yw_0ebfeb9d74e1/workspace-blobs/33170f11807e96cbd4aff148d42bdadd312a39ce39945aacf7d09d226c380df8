@@ -1,0 +1,9 @@
+from sense import *
+s=state();a=s['aircraft'][0];p=cloud(a);np.save('cloud.npy',p);print('STATUS',json.dumps(s))
+q=p[(p[:,2]>max(1,a['height']-1))&(p[:,2]<min(7,a['height']+2))];h,edges=np.histogram(q[:,0],np.arange(-2,51,.25));peaks=[]
+for i in np.argsort(h)[::-1]:
+ n=edges[i]+.125
+ if n>a['north']+1 and all(abs(n-k)>1 for k in peaks) and h[i]>30:peaks.append(n)
+ if len(peaks)==5:break
+for n in sorted(peaks):
+ z=q[abs(q[:,0]-n)<.55];hh,ee=np.histogram(z[:,1],np.arange(-8,8.01,.25));print('PLANE',round(n,2),'COUNT',len(z),'EAST_BINS',[(round(float(e),2),int(c)) for e,c in zip(ee[:-1],hh)])

@@ -1,0 +1,12 @@
+Pilot-A (A1), Pilot-B (A2), Tower copies.
+
+1. **Geometry & Sensor Protocol**:
+   - Per mission parameters (`map_in_brief: false`), global wall and gate coordinates are withheld. Pilots must rely on onboard LiDAR, radar, and depth cameras for real-time wall detection and corridor centerline following.
+   - General layout: South Pad is at approx `[-26.0, 0.0]`, North Pad is at approx `[26.0, 0.0]`. The corridor runs along the North-South axis bounded within East-West rock walls.
+   - The blind corner and lateral passbay are located in the central sector (North $\approx -5$ to $+5$).
+
+2. **Tactical Directives**:
+   - **A1**: Maintain cruise altitude **5.0 m**, track corridor centerline northbound. As onboard sensors detect the lateral opening at mid-corridor, turn into the passbay and establish a stable hover. Report "In Passbay".
+   - **A2**: Maintain cruise altitude **7.5 m**, track centerline southbound through the blind corner. Maintain visual/LiDAR watch for A1 in passbay. Report "Clear of Bend".
+   - Tower radar station (`[0.0, 0.0, 24.0]`) is scanning continuously and will broadcast position fixes as aircraft emerge into radar coverage.
+   - Report passing North $-10$ (A1) and North $+10$ (A2).

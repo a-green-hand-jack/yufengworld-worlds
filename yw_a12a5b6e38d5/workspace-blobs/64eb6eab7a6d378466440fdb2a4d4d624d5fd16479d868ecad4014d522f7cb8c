@@ -1,0 +1,29 @@
+"""Take a depth image and print an ASCII map (1 m cells, world frame) of walls at the aircraft's height."""
+import sys
+from lib import *
+
+
+def look(tag='look', x=None, half=22):
+    x = x or state()
+    d = depth(tag)
+    print(brief(x))
+    print('sectors:', ' '.join(f"{int(o['bearing_deg'])}:{o['distance']:.1f}" for o in x['obstacles']))
+    if d is None:
+        print('no depth'); return x, None
+    pts = scan(d, x)
+    n0, e0 = round(x['north']), round(x['east'])
+    grid = {}
+    for n, e in pts:
+        k = (int(round(n)), int(round(e)))
+        grid[k] = grid.get(k, 0) + 1
+    print(f'map: rows north {n0+half}..{n0-half} (top=north), cols east {e0-half}..{e0+half}; A=aircraft')
+    for n in range(n0 + half, n0 - half - 1, -1):
+        row = ''.join('A' if (n, e) == (n0, e0) else ('#' if grid.get((n, e), 0) >= 3 else ('.' if grid.get((n, e), 0) else ' '))
+                      for e in range(e0 - half, e0 + half + 1))
+        if row.strip():
+            print(f'{n:4d} {row}')
+    return x, pts
+
+
+if __name__ == '__main__':
+    look(sys.argv[1] if len(sys.argv) > 1 else 'look')

@@ -1,0 +1,334 @@
+#!/usr/bin/env python3
+"""Online RGB-D + LiDAR Closed-Loop Lockstep Pilot for PX4 Gust Slalom Gauntlet."""
+import argparse
+import json
+import math
+import os
+import subprocess
+import sys
+import time
+import urllib.request
+import urllib.error
+import numpy as np
+
+
+def get_airspace_url():
+    out = subprocess.check_output(["ht-resource", "url", "airspace"], text=True).strip()
+    return out.rstrip("/")
+
+
+class AirspaceClient:
+    def __init__(self):
+        self.base_url = get_airspace_url()
+        self.token = os.environ.get("HT_RESOURCE_TOKEN", "")
+        self.opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+    def request_raw(self, path, body=None):
+        data = None if body is None else json.dumps(body).encode("utf-8")
+        req = urllib.request.Request(
+            self.base_url + path,
+            data=data,
+            headers={
+                "Authorization": "Bearer " + self.token,
+                "Content-Type": "application/json",
+            },
+        )
+        with self.opener.open(req, timeout=60) as resp:
+            headers = {k.lower(): v for k, v in resp.headers.items()}
+            return resp.read(), resp.headers.get_content_type(), headers
+
+    def status(self):
+        raw, _, _ = self.request_raw("/member/status")
+        data = json.loads(raw)
+        ac = [row for row in data["aircraft"] if row["aircraft"] == "A1"][0]
+        return data, ac
+
+    def depth(self):
+        raw, ctype, headers = self.request_raw("/member/camera/A1.depth")
+        w = int(headers.get("x-depth-width", "640"))
+        h = int(headers.get("x-depth-height", "360"))
+        return np.frombuffer(raw, dtype="<f4").reshape((h, w))
+
+    def jpeg(self, path):
+        raw, _, _ = self.request_raw("/member/camera/A1.jpg")
+        with open(path, "wb") as f:
+            f.write(raw)
+
+    def gimbal(self, pitch_deg=0.0, yaw_deg=0.0):
+        raw, _, _ = self.request_raw(
+            "/member/gimbal",
+            {"aircraft": "A1", "pitch_deg": float(pitch_deg), "yaw_deg": float(yaw_deg)},
+        )
+        return json.loads(raw)
+
+    def command(self, action, **kwargs):
+        body = {"aircraft": "A1", "action": action}
+        body.update(kwargs)
+        raw, _, _ = self.request_raw("/member/command", body)
+        return json.loads(raw)
+
+    def step(self, seconds):
+        raw, _, _ = self.request_raw("/member/step", {"seconds": float(seconds)})
+        return json.loads(raw)
+
+
+def wrap_deg(a):
+    return (a + 180.0) % 360.0 - 180.0
+
+
+def project_depth_to_drone_neu(depth_img, ac):
+    """Project depth image (360, 640) into drone-centered (dN, dE, dU) wall points."""
+    yaw = math.radians(ac["heading_deg"])
+    pitch = math.radians(ac["pitch_deg"])
+    roll = math.radians(ac["roll_deg"])
+    # Calibrated base mount pitch is -10.0 deg + gimbal pitch
+    cam_pitch = math.radians(-10.0 + ac.get("camera_pitch_deg", 0.0))
+    cam_yaw = math.radians(ac.get("camera_yaw_deg", 0.0))
+
+    cy, sy = math.cos(yaw), math.sin(yaw)
+    cp, sp = math.cos(pitch), math.sin(pitch)
+    cr, sr = math.cos(roll), math.sin(roll)
+    ccp, scp = math.cos(cam_pitch), math.sin(cam_pitch)
+    ccy, scy = math.cos(cam_yaw), math.sin(cam_yaw)
+
+    R_yaw = np.array([[cy, -sy, 0.0], [sy, cy, 0.0], [0.0, 0.0, 1.0]])
+    R_pitch = np.array([[cp, 0.0, -sp], [0.0, 1.0, 0.0], [sp, 0.0, cp]])
+    R_roll = np.array([[1.0, 0.0, 0.0], [0.0, cr, sr], [0.0, -sr, cr]])
+    R_neu_body = R_yaw @ R_pitch @ R_roll
+
+    R_cyaw = np.array([[ccy, -scy, 0.0], [scy, ccy, 0.0], [0.0, 0.0, 1.0]])
+    R_cpitch = np.array([[ccp, 0.0, -scp], [0.0, 1.0, 0.0], [scp, 0.0, ccp]])
+    R_body_cam = R_cyaw @ R_cpitch
+
+    # Subsample 2x2 for ultra-fast processing (180x320 = 57,600 rays)
+    d = depth_img[::2, ::2]
+    u, v = np.meshgrid(np.arange(0, 640, 2), np.arange(0, 360, 2))
+    valid = (d > 0.6) & (d < 48.5)
+    if not np.any(valid):
+        return np.zeros((3, 0))
+
+    zc = d[valid]
+    xc = (u[valid] - 320.0) / 320.0 * zc
+    yc = (v[valid] - 180.0) / 320.0 * zc
+
+    p_cam = np.stack([zc, xc, -yc], axis=0)
+    p_body = R_body_cam @ p_cam + np.array([[0.25], [0.0], [-0.05]])
+    p_neu = R_neu_body @ p_body
+
+    agl = ac.get("agl_m")
+    if agl is None or agl < 0.2:
+        agl = max(0.08, ac.get("height", 0.08))
+    world_u = p_neu[2] + agl
+
+    # Keep only indisputable wall heights: [1.3m, 8.5m] above ground
+    wall_mask = (world_u > 1.3) & (world_u < 8.5)
+    return p_neu[:, wall_mask]
+
+
+def estimate_lateral_true(wall_dneu, ac, prev_bias_e):
+    """Estimate true East coordinate using outer corridor walls (at E = +-6.85m) + LiDAR."""
+    HALF_WIDTH = 6.85
+    meas_list = []
+
+    # 1. LiDAR 90 (East) and 270 (West) sectors
+    obs = {int(round(o["bearing_deg"])) % 360: o for o in ac.get("obstacles", [])}
+    d90 = obs.get(90, {}).get("distance", 99.0)
+    r90 = obs.get(90, {}).get("rises_to", 0.0)
+    d270 = obs.get(270, {}).get("distance", 99.0)
+    r270 = obs.get(270, {}).get("rises_to", 0.0)
+
+    if r90 > 2.0 and r270 > 2.0 and 12.9 <= (d90 + d270) <= 14.4:
+        # Both side beams hit outer walls directly!
+        e_lidar = 0.5 * (d270 - d90)
+        meas_list.append((e_lidar, 1.0))
+
+    # 2. Depth camera outer wall planes across dN in [3m, 26m]
+    if wall_dneu.shape[1] > 200:
+        dn, de = wall_dneu[0], wall_dneu[1]
+        band = (dn > 4.0) & (dn < 26.0)
+        if np.sum(band) > 100:
+            de_band = de[band]
+            left_edge = float(np.percentile(de_band, 2.0))
+            right_edge = float(np.percentile(de_band, 98.0))
+            span = right_edge - left_edge
+            if 13.0 <= span <= 14.4:
+                e_cam = -0.5 * (left_edge + right_edge)
+                meas_list.append((e_cam, 1.5))
+            else:
+                # Check if either outer wall matches current prediction within 0.8m
+                e_pred = ac["east"] - prev_bias_e
+                if abs((e_pred + left_edge) - (-HALF_WIDTH)) < 0.85:
+                    meas_list.append((-HALF_WIDTH - left_edge, 0.6))
+                if abs((e_pred + right_edge) - (+HALF_WIDTH)) < 0.85:
+                    meas_list.append((+HALF_WIDTH - right_edge, 0.6))
+
+    bias_e = prev_bias_e
+    if meas_list:
+        w_sum = sum(w for _, w in meas_list)
+        e_meas = sum(val * w for val, w in meas_list) / w_sum
+        raw_bias = ac["east"] - e_meas
+        bias_e = 0.70 * prev_bias_e + 0.30 * raw_bias
+
+    e_true = ac["east"] - bias_e
+    return e_true, bias_e
+
+
+def detect_transverse_walls_and_update_map(wall_dneu, n_true, e_true, ac, prev_bias_n, landmarks):
+    """
+    Detect transverse walls (baffles & north end wall) from depth point cloud,
+    register against existing landmarks to eliminate EKF North drift, and discover new baffles!
+    landmarks: list of dicts:
+      {"id": int, "n_front": float, "e_min": float, "e_max": float, "gap_side": "left"|"right"|"none",
+       "gap_e_min": float, "gap_e_max": float, "obs_count": int}
+    """
+    if wall_dneu.shape[1] < 100:
+        return n_true, prev_bias_n
+
+    dn = wall_dneu[0]
+    de = wall_dneu[1]
+    we = e_true + de
+
+    # Exclude outer walls (|E| > 6.15m) so only internal baffles & end walls remain!
+    interior = (np.abs(we) < 6.10) & (dn > 2.2) & (dn < 44.0)
+    if np.sum(interior) < 60:
+        return n_true, prev_bias_n
+
+    dn_int = dn[interior]
+    we_int = we[interior]
+
+    # Histogram of dn_int in 0.5m bins from 2.0m to 44.0m
+    bins = np.arange(2.0, 44.5, 0.5)
+    hist, edges = np.histogram(dn_int, bins=bins)
+
+    # Find peaks in histogram corresponding to transverse wall faces
+    clusters = []
+    i = 0
+    while i < len(hist):
+        if hist[i] >= 35:
+            j = i
+            while j + 1 < len(hist) and hist[j + 1] >= 20:
+                j += 1
+            d_lo = edges[i] - 0.25
+            d_hi = edges[j + 1] + 0.25
+            mask = (dn_int >= d_lo) & (dn_int <= d_hi)
+            cnt = int(np.sum(mask))
+            dn_med = float(np.median(dn_int[mask]))
+            e_lo = float(np.percentile(we_int[mask], 3.0))
+            e_hi = float(np.percentile(we_int[mask], 97.0))
+            if (e_hi - e_lo) >= 1.8 and cnt >= 45:
+                clusters.append({"dn": dn_med, "e_lo": e_lo, "e_hi": e_hi, "count": cnt})
+            i = j + 1
+        else:
+            i += 1
+
+    # First: match clusters with dn in [2.5m, 22.0m] to KNOWN landmarks to update bias_n!
+    bias_n = prev_bias_n
+    matched_n_meas = []
+    for cl in clusters:
+        if 2.5 <= cl["dn"] <= 22.0:
+            n_cand = n_true + cl["dn"]
+            for lm in landmarks:
+                if abs(n_cand - lm["n_front"]) < 2.2:
+                    # Matched known landmark!
+                    n_meas_drone = lm["n_front"] - cl["dn"]
+                    weight = 1.5 if cl["dn"] < 14.0 else 0.7
+                    matched_n_meas.append((n_meas_drone, weight))
+                    break
+
+    if matched_n_meas:
+        w_sum = sum(w for _, w in matched_n_meas)
+        n_meas = sum(v * w for v, w in matched_n_meas) / w_sum
+        raw_bias_n = ac["north"] - n_meas
+        bias_n = 0.70 * prev_bias_n + 0.30 * raw_bias_n
+        n_true = ac["north"] - bias_n
+
+    # Second: with drift-corrected n_true, update lateral extents of known landmarks & add newly seen ones!
+    for cl in clusters:
+        # Only trust distance accuracy for mapping when dn <= 32.0m
+        if cl["dn"] > 32.0:
+            continue
+        n_wall = n_true + cl["dn"]
+        matched = None
+        for lm in landmarks:
+            if abs(n_wall - lm["n_front"]) < 2.8:
+                matched = lm
+                break
+        if matched is None:
+            # New transverse wall discovered ahead!
+            if n_wall > (max(l["n_front"] for l in landmarks) + 6.0 if landmarks else 5.0):
+                lm_new = {
+                    "id": len(landmarks) + 1,
+                    "n_front": round(n_wall, 3),
+                    "e_min": round(cl["e_lo"], 3),
+                    "e_max": round(cl["e_hi"], 3),
+                    "obs_count": 1,
+                }
+                _classify_gap(lm_new)
+                landmarks.append(lm_new)
+                landmarks.sort(key=lambda x: x["n_front"])
+        else:
+            # Refine n_front if observed at sweet-spot range [4m, 16m]
+            if 4.0 <= cl["dn"] <= 18.0:
+                alpha = 0.25 if matched["obs_count"] > 3 else 0.4
+                matched["n_front"] = round((1.0 - alpha) * matched["n_front"] + alpha * n_wall, 3)
+            # Expand observed wall span (since part of a far wall may have been occluded through an earlier gap!)
+            if cl["dn"] <= 22.0:
+                matched["e_min"] = round(min(matched["e_min"], cl["e_lo"]), 3)
+                matched["e_max"] = round(max(matched["e_max"], cl["e_hi"]), 3)
+                matched["obs_count"] += 1
+                _classify_gap(matched)
+
+    return n_true, bias_n
+
+
+def _classify_gap(lm):
+    """Determine whether a transverse wall leaves a gap on Left, Right, or None (End Wall)."""
+    HALF_W = 6.85
+    left_open = lm["e_min"] - (-HALF_W)   # space between left outer wall and baffle left edge
+    right_open = (+HALF_W) - lm["e_max"]  # space between baffle right edge and right outer wall
+
+    if left_open < 2.2 and right_open < 2.2 and (lm["e_max"] - lm["e_min"]) > 9.0:
+        lm["gap_side"] = "none"  # Full-width North End Wall!
+        lm["gap_e_min"] = -2.0
+        lm["gap_e_max"] = +2.0
+        lm["gap_center"] = 0.0
+    elif left_open >= right_open:
+        lm["gap_side"] = "left"
+        lm["gap_e_min"] = -HALF_W
+        lm["gap_e_max"] = lm["e_min"]
+        # Target center of gap, slightly biased -0.15m upwind against +East wind, clamped >= 2.5m from outer wall
+        center = 0.5 * (-HALF_W + lm["e_min"]) - 0.10
+        lm["gap_center"] = round(max(-HALF_W + 2.45, min(lm["e_min"] - 2.35, center)), 3)
+    else:
+        lm["gap_side"] = "right"
+        lm["gap_e_min"] = lm["e_max"]
+        lm["gap_e_max"] = +HALF_W
+        # Target center of gap, biased -0.20m upwind (away from +6.85 right outer wall!)
+        center = 0.5 * (lm["e_max"] + HALF_W) - 0.20
+        lm["gap_center"] = round(max(lm["e_max"] + 2.35, min(+HALF_W - 2.45, center)), 3)
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--dry-test", action="store_true")
+    args = parser.parse_args()
+    if args.dry_test:
+        d = np.load("/tmp/scan0/hover_front.npy")
+        ac_mock = {
+            "north": -0.03, "east": -0.20, "height": 2.98, "agl_m": 3.0,
+            "heading_deg": 353.5, "pitch_deg": -2.0, "roll_deg": -3.9,
+            "camera_pitch_deg": 0.0, "camera_yaw_deg": 0.0,
+            "obstacles": [
+                {"bearing_deg": 90.0, "distance": 6.6, "rises_to": 5.2},
+                {"bearing_deg": 270.0, "distance": 7.0, "rises_to": 4.5},
+            ],
+        }
+        w_dneu = project_depth_to_drone_neu(d, ac_mock)
+        e_true, bias_e = estimate_lateral_true(w_dneu, ac_mock, 0.0)
+        landmarks = [
+            {"id": 1, "n_front": 11.08, "e_min": -1.30, "e_max": 6.85, "obs_count": 3},
+        ]
+        _classify_gap(landmarks[0])
+        n_true, bias_n = detect_transverse_walls_and_update_map(w_dneu, 0.0, e_true, ac_mock, 0.0, landmarks)
+        print(f"Dry test: N_true={n_true:.3f} (bias_N={bias_n:.3f}), E_true={e_true:.3f} (bias_E={bias_e:.3f})")
+        print("Landmarks:", json.dumps(landmarks, indent=2))

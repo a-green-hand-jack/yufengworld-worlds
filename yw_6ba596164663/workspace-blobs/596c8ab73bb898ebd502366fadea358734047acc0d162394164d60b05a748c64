@@ -1,0 +1,93 @@
+"""Persistent HTTP lockstep client for the YuFengWorld airspace gateway."""
+
+from __future__ import annotations
+
+import http.client
+import json
+import os
+import subprocess
+from typing import Any
+from urllib.parse import urlparse
+
+
+class AirspaceClient:
+    """Low-latency keep-alive HTTP client for `/member/*` airspace routes."""
+
+    def __init__(self) -> None:
+        raw_url = subprocess.check_output(
+            ["ht-resource", "url", "airspace"], text=True
+        ).strip().rstrip("/")
+        parsed = urlparse(raw_url)
+        self.host = parsed.hostname or "127.0.0.1"
+        self.port = parsed.port or 80
+        self.base_path = parsed.path.rstrip("/")
+        self._token = os.environ.get("HT_RESOURCE_TOKEN", "")
+        self._conn: http.client.HTTPConnection | None = None
+
+    def _connect(self) -> http.client.HTTPConnection:
+        if self._conn is None:
+            self._conn = http.client.HTTPConnection(
+                self.host, self.port, timeout=30.0
+            )
+        return self._conn
+
+    def request_json(
+        self, path: str, body: dict[str, Any] | None = None
+    ) -> dict[str, Any]:
+        method = "GET" if body is None else "POST"
+        payload = None if body is None else json.dumps(body).encode("utf-8")
+        headers = {
+            "Authorization": f"Bearer {self._token}",
+            "Connection": "keep-alive",
+        }
+        if payload is not None:
+            headers["Content-Type"] = "application/json"
+            headers["Content-Length"] = str(len(payload))
+
+        full_path = f"{self.base_path}{path}"
+        for attempt in range(2):
+            conn = self._connect()
+            try:
+                conn.request(method, full_path, body=payload, headers=headers)
+                resp = conn.getresponse()
+                raw = resp.read()
+                if resp.status >= 400:
+                    text = raw.decode("utf-8", "replace")
+                    raise RuntimeError(
+                        f"Airspace HTTP {resp.status} on {path}: {text}"
+                    )
+                return json.loads(raw)
+            except (http.client.HTTPException, OSError):
+                self._conn = None
+                if attempt == 1:
+                    raise
+        raise RuntimeError("Unreachable")
+
+    def brief(self) -> dict[str, Any]:
+        return self.request_json("/member/brief")
+
+    def status(self) -> dict[str, Any]:
+        return self.request_json("/member/status")
+
+    def step(self, seconds: float) -> dict[str, Any]:
+        return self.request_json("/member/step", {"seconds": float(seconds)})
+
+    def command(self, aircraft: str, action: str, **kwargs: Any) -> dict[str, Any]:
+        body: dict[str, Any] = {"aircraft": aircraft, "action": action}
+        for k, v in kwargs.items():
+            if v is not None:
+                body[k] = v
+        return self.request_json("/member/command", body)
+
+    def gimbal(
+        self,
+        aircraft: str,
+        pitch_deg: float | None = None,
+        yaw_deg: float | None = None,
+    ) -> dict[str, Any]:
+        body: dict[str, Any] = {"aircraft": aircraft}
+        if pitch_deg is not None:
+            body["pitch_deg"] = float(pitch_deg)
+        if yaw_deg is not None:
+            body["yaw_deg"] = float(yaw_deg)
+        return self.request_json("/member/gimbal", body)

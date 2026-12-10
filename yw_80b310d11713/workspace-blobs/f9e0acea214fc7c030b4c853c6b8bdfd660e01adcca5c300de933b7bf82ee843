@@ -1,0 +1,81 @@
+"""Turn a metric Z-depth frame from an aircraft camera into a world-frame
+top-down occupancy/height map.
+
+Usage: python3 depth_map.py <depth.npy|raw> <north> <east> <height> <heading_deg> <pitch_deg> <yaw_deg> [out_prefix]
+Uses the camera intrinsics reported by `ht-role flight` (640x360, fx=fy=320, cx=320, cy=180)
+and the mount offset [0.25, 0, -0.05] (body forward, right, up).
+"""
+import sys, numpy as np
+
+W, H = 640, 360
+FX = FY = 320.0
+CX, CY = 320.0, 180.0
+MOUNT = np.array([0.25, 0.0, -0.05])  # forward, right, up (body)
+
+
+def load(path):
+    if path.endswith(".npy"):
+        return np.load(path).astype(np.float32)
+    return np.fromfile(path, dtype="<f4").reshape(H, W)
+
+
+def cloud(depth, north, east, height, heading, pitch, yaw, stride=2):
+    d = depth[::stride, ::stride]
+    vv, uu = np.mgrid[0:H:stride, 0:W:stride]
+    z = d.reshape(-1)
+    ok = np.isfinite(z) & (z > 0.05) & (z < 60.0)
+    xc = (uu.reshape(-1)[ok] - CX) / FX * z[ok]   # right
+    yc = (vv.reshape(-1)[ok] - CY) / FY * z[ok]   # down
+    zc = z[ok]                                    # forward (optical axis)
+    p = np.radians(pitch); y = np.radians(yaw); h = np.radians(heading)
+    # camera axes in body-forward/right/up, first yaw about body up, then pitch (down positive when p<0)
+    def rot(v):
+        # v in camera optical frame -> body frame
+        # optical: x right, y down, z forward
+        # apply pitch (rotation about the camera's right axis) and yaw (about up)
+        # unit camera axes expressed in body (fwd, right, up):
+        fwd = np.array([np.cos(p), 0.0, np.sin(p)])
+        rgt = np.array([0.0, 1.0, 0.0])
+        up = np.cross(rgt, fwd) * -1.0  # up = right x forward? ensure orthonormal right-handed
+        up = np.array([-np.sin(p), 0.0, np.cos(p)])
+        # camera axis after yaw about body up: rotate fwd/right in the horizontal plane
+        cy, sy = np.cos(y), np.sin(y)
+        fwd2 = np.array([fwd[0] * cy, fwd[0] * sy, fwd[2]])
+        rgt2 = np.array([rgt[0] * cy - rgt[2] * sy, rgt[0] * sy + rgt[2] * cy, rgt[1]])
+        rgt2 = np.array([-sy, cy, 0.0])
+        up2 = np.cross(rgt2, fwd2)
+        return fwd2, rgt2, up2
+    f, r, u = rot(None)
+    pts = (zc[:, None] * f[None, :] + xc[:, None] * r[None, :] + (-yc)[:, None] * u[None, :]) + MOUNT[None, :]
+    # body (fwd, right, up) -> world (north, east, up)
+    c, s = np.cos(h), np.sin(h)
+    n = pts[:, 0] * c - pts[:, 1] * s
+    e = pts[:, 0] * s + pts[:, 1] * c
+    z = pts[:, 2]
+    return n + north, e + east, z + height
+
+
+def main():
+    a = sys.argv[1:]
+    depth = load(a[0])
+    north, east, height, heading, pitch, yaw = map(float, a[1:7])
+    out = a[7] if len(a) > 7 else "/tmp/map"
+    n, e, z = cloud(depth, north, east, height, heading, pitch, yaw)
+    print(f"{len(n)} valid points; north {n.min():.1f}..{n.max():.1f} east {e.min():.1f}..{e.max():.1f} up {z.min():.1f}..{z.max():.1f}")
+    # 1 m top-down height bins (max height seen)
+    ni = np.floor(n).astype(int); ei = np.floor(e).astype(int)
+    key = list(zip(ni.tolist(), ei.tolist()))
+    best = {}
+    for (i, j, zz) in zip(ni.tolist(), ei.tolist(), z.tolist()):
+        k = (i, j)
+        if k not in best or zz > best[k]:
+            best[k] = zz
+    np.save(out + "_n.npy", ni); np.save(out + "_e.npy", ei); np.save(out + "_z.npy", z)
+    with open(out + ".txt", "w") as fh:
+        for (i, j), zz in sorted(best.items()):
+            fh.write(f"{i}\t{j}\t{zz:.2f}\n")
+    print("wrote", out + ".txt")
+
+
+if __name__ == "__main__":
+    main()

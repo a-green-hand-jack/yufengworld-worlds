@@ -1,0 +1,8 @@
+import json,subprocess,sys,math
+a=json.loads(subprocess.run(['ht-role','aircraft'],capture_output=True,text=True).stdout)
+x=a['aircraft'][0]
+print('t',a['sim_time'],'N%.1f E%.1f H%.1f vN%.1f vE%.1f vU%.1f hdg%.0f'%(x['north'],x['east'],x['height'],x['velocity_north'],x['velocity_east'],x['velocity_up'],x['heading_deg']),x['state'],(x['command'] or {}).get('action'),(x['command'] or {}).get('status'),'up',x['clearance_up_m'],'dn',x['clearance_down_m'],'dgoal',x['distance_to_goal'],'verdict',a['verdict'])
+print('contacts',x['contacts'])
+for o in x['obstacles']:
+    b=math.radians(o['bearing_deg']);d=o['distance']
+    print(' brg%3d d%5.1f top%5.1f -> N%6.1f E%6.1f'%(o['bearing_deg'],d,o['rises_to'],x['north']+d*math.cos(b),x['east']+d*math.sin(b)))

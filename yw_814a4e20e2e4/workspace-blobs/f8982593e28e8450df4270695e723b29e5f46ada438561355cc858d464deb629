@@ -1,0 +1,30 @@
+import subprocess,json,math,pathlib
+root=pathlib.Path('/hutian/repo')
+def call(*args):
+ p=subprocess.run(['ht-role',*args],capture_output=True,text=True)
+ if p.returncode: raise RuntimeError(p.stderr+p.stdout)
+ return json.loads(p.stdout)
+def go(n,e,h,s): return call('fly','A2','goto','--north',str(n),'--east',str(e),'--height',str(h),'--speed',str(s))
+route=[(14,6,8,3),(0,6,8,3.5),(0,-6,8,3),(-14,-6,8,3.5),(-20,3,3,4),(-20,3,0.9,1.5)]
+idx=-1; landing=False; last_report=-5; announced=False
+with (root/'a2_flight.jsonl').open('a',buffering=1) as log:
+ while True:
+  st=call('aircraft'); log.write(json.dumps(st)+'\n'); a=st['aircraft'][0]; t=st['sim_time']
+  if t-last_report>=2:
+   print(json.dumps({'t':t,'phase':st['phase'],'leg':idx,'N':a['north'],'E':a['east'],'H':a['height'],'v':[a['velocity_north'],a['velocity_east'],a['velocity_up']]}),flush=True);last_report=t
+  if st['phase']!='flying' or a['arrived']:
+   print('HUTIAN_WAKE: A2 terminal '+json.dumps(st),flush=True);break
+  if idx<0:
+   if not announced and abs(a['north']-14)<0.6 and abs(a['height']-8)<0.6:
+    print('HUTIAN_WAKE: A2 established outside hold N14 E11 H8',flush=True); announced=True
+   if (root/'a2_release').exists():
+    idx=0; go(*route[idx]);print('A2 cleared release file consumed',flush=True)
+  elif not landing:
+   n,e,h,s=route[idx]; dist=math.sqrt((a['north']-n)**2+(a['east']-e)**2+(a['height']-h)**2)
+   speed=math.sqrt(sum(a[k]**2 for k in ('velocity_north','velocity_east','velocity_up')))
+   if dist<0.65 and speed<1.2:
+    idx+=1
+    if idx==len(route):
+     call('fly','A2','land');landing=True;print('A2 landing',flush=True)
+    else: go(*route[idx]);print('A2 leg '+str(idx),flush=True)
+  call('step','--seconds','0.5')

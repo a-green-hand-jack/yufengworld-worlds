@@ -1,0 +1,46 @@
+import json
+import os
+import sys
+import time
+import urllib.request
+
+TOKEN = os.environ.get('HT_RESOURCE_TOKEN', '')
+HEADERS = {'Authorization': f'Bearer {TOKEN}', 'Content-Type': 'application/json'}
+URL_BASE = 'http://172.17.0.1:41767/r/airspace'
+
+def api_get(path):
+    req = urllib.request.Request(f"{URL_BASE}{path}", headers=HEADERS)
+    with urllib.request.urlopen(req, timeout=60) as resp:
+        return json.loads(resp.read().decode())
+
+def api_post(path, body):
+    data = json.dumps(body).encode()
+    req = urllib.request.Request(f"{URL_BASE}{path}", data=data, headers=HEADERS)
+    with urllib.request.urlopen(req, timeout=120) as resp:
+        return json.loads(resp.read().decode())
+
+print("Stepping until flight finishes...", flush=True)
+
+for i in range(100):
+    try:
+        step_res = api_post('/member/step', {'seconds': 1.0})
+    except Exception as e:
+        print(f"Step exception (might have completed): {e}", flush=True)
+        break
+
+    sim_time = step_res.get('sim_time')
+    phase = step_res.get('phase')
+    events = step_res.get('events', [])
+    print(f"Step {i+1}: sim_time={sim_time}, phase={phase}, events={events}", flush=True)
+
+    status = api_get('/member/status')
+    verdict = status.get('verdict')
+    phase = status.get('phase')
+    a1 = status['aircraft'][0]
+    print(f"Status: phase={phase}, verdict={verdict}, A1 landed={a1.get('state')} arrived={a1.get('arrived')}", flush=True)
+
+    if verdict is not None or phase == 'finished':
+        print(f"Flight finished! Verdict: {verdict}", flush=True)
+        break
+
+print("Done stepping.", flush=True)

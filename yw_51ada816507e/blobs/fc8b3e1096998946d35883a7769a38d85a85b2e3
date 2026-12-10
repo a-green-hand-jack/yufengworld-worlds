@@ -1,0 +1,14 @@
+from flight_control import run
+import sys,json,math
+n,e,h,duration=map(float,sys.argv[1:5])
+speed=float(sys.argv[5]) if len(sys.argv)>5 else 3.0
+print(json.dumps(run('fly','A1','goto','--north',n,'--east',e,'--height',h,'--speed',speed)),flush=True)
+for i in range(round(duration/.2)):
+    result=run('step','--seconds',.2)
+    state=run('aircraft')
+    a=state['aircraft'][0]
+    print(json.dumps({'t':state['sim_time'],'p':[a['north'],a['east'],a['height']],'v':[a['velocity_north'],a['velocity_east'],a['velocity_up']],'phase':state['phase'],'events':result.get('events',[]),'verdict':state.get('verdict')}),flush=True)
+    if state['phase']!='flying': break
+    speed_now=math.sqrt(sum(a[k]**2 for k in ['velocity_north','velocity_east','velocity_up']))
+    if speed_now>6.5 or a['height']>8 or abs(a['east'])>5.5:
+        print(run('fly','A1','hover'));break

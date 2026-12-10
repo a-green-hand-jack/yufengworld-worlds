@@ -1,0 +1,19 @@
+#!/bin/sh
+# loop.sh N [SECONDS]: before each step read the frequency; stop if a new comment by someone else appears
+n=$1; s=${2:-1}
+last=$(cat /tmp/lastc 2>/dev/null || echo 0)
+i=0
+while [ $i -lt $n ]; do
+  out=$(forge api repos/world/tower/issues/2/comments | python3 -c "
+import sys,json
+last=int(sys.argv[1]); cs=json.load(sys.stdin)
+new=[c for c in cs if c['id']>last and c['user']['login']!='pilot-b']
+for c in new: print('--',c['id'],c['user']['login'],':',c['body'][:1500])
+print(max([c['id'] for c in cs]+[last]))" $last)
+  newlast=$(echo "$out" | tail -1)
+  if [ "$newlast" != "$last" ] && [ $(echo "$out" | wc -l) -gt 1 ]; then echo "$out"; echo $newlast > /tmp/lastc; echo "NEW RADIO - stopped before step"; exit 0; fi
+  echo $newlast > /tmp/lastc
+  timeout 300 ht-role step --seconds $s | tail -c 200; echo
+  tools/st.sh
+  i=$((i+1))
+done

@@ -1,0 +1,149 @@
+[
+  {
+    "stage": "stage1_baffle1_scan",
+    "sim_time_s": 3.9,
+    "aircraft_pose_neh": [
+      4.9,
+      4.6,
+      4.0
+    ],
+    "aircraft_attitude_rpy_deg": [
+      -13.8,
+      -22.2,
+      2.3
+    ],
+    "lidar_summary": {
+      "min_distance_m": 4.5,
+      "nearest_bearing_deg": 90.0,
+      "sectors": 12
+    },
+    "camera": {
+      "pitch_deg": 20.0,
+      "yaw_deg": -2.3,
+      "image": "perception/images/stage1_baffle1_scan.jpg"
+    },
+    "detected_baffle1_north_m": 11.96,
+    "detected_baffle1_east_edge_m": 3.03,
+    "detected_corridor_east_wall_m": 9.03,
+    "detected_gap_window_east_m": [
+      3.03,
+      9.03
+    ],
+    "recommended_gap_center_east_m": 6.03
+  },
+  {
+    "stage": "stage2_portal_beam_detect",
+    "sim_time_s": 7.0,
+    "aircraft_pose_neh": [
+      15.0,
+      6.0,
+      3.9
+    ],
+    "aircraft_attitude_rpy_deg": [
+      -23.8,
+      9.2,
+      357.3
+    ],
+    "lidar_summary": {
+      "min_distance_m": 3.0,
+      "nearest_bearing_deg": 90.0,
+      "sectors": 12
+    },
+    "camera": {
+      "pitch_deg": 3.4,
+      "yaw_deg": -43.0,
+      "image": "perception/images/stage2_portal_beam_detect.jpg"
+    },
+    "detected_partition_north_m": 25.1,
+    "detected_portal_west_pillar_east_m": -5.97,
+    "detected_portal_east_pillar_east_m": -0.65,
+    "detected_overhead_beam_bottom_m": 3.9,
+    "detected_portal_center_east_m": -3.31,
+    "vertical_profile_decision": "Current cruise height 3.90m exceeds/approaches beam bottom 3.90m; actively descending to 1.80m and aligning East=-3.31m"
+  },
+  {
+    "stage": "stage3_portal_aligned_verify",
+    "sim_time_s": 10.9,
+    "aircraft_pose_neh": [
+      22.0,
+      -3.4,
+      1.9
+    ],
+    "aircraft_attitude_rpy_deg": [
+      10.2,
+      -13.2,
+      3.8
+    ],
+    "lidar_summary": {
+      "min_distance_m": 4.1,
+      "nearest_bearing_deg": 30.0,
+      "sectors": 12
+    },
+    "camera": {
+      "pitch_deg": 17.6,
+      "yaw_deg": -8.8,
+      "image": "perception/images/stage3_portal_aligned_verify.jpg"
+    },
+    "verified_beam_bottom_m": 3.83,
+    "live_vertical_margin_to_beam_m": 1.93,
+    "live_ground_clearance_m": 1.9,
+    "through_portal_visible_north_m": 37.99
+  },
+  {
+    "stage": "stage4_baffle2_scan",
+    "sim_time_s": 16.6,
+    "aircraft_pose_neh": [
+      34.8,
+      4.9,
+      3.3
+    ],
+    "aircraft_attitude_rpy_deg": [
+      -11.1,
+      2.4,
+      0.1
+    ],
+    "lidar_summary": {
+      "min_distance_m": 3.7,
+      "nearest_bearing_deg": 330.0,
+      "sectors": 12
+    },
+    "camera": {
+      "pitch_deg": -0.9,
+      "yaw_deg": -7.5,
+      "image": "perception/images/stage4_baffle2_scan.jpg"
+    },
+    "detected_baffle2_east_edge_m": 3.03,
+    "detected_open_gap_east_m": [
+      3.03,
+      9.0
+    ],
+    "through_gap_far_north_m": 60.01
+  },
+  {
+    "stage": "stage5_landing_zone_verify",
+    "sim_time_s": 21.5,
+    "aircraft_pose_neh": [
+      48.3,
+      1.5,
+      1.8
+    ],
+    "aircraft_attitude_rpy_deg": [
+      -1.6,
+      -9.4,
+      6.5
+    ],
+    "lidar_summary": {
+      "min_distance_m": 7.5,
+      "nearest_bearing_deg": 90.0,
+      "sectors": 12
+    },
+    "camera": {
+      "pitch_deg": -15.2,
+      "yaw_deg": -27.4,
+      "image": "perception/images/stage5_landing_zone_verify.jpg"
+    },
+    "landing_pad_ground_height_m": 0.072,
+    "obstacles_in_goal_radius_count": 0,
+    "pad_clear_for_landing": true
+  }
+]

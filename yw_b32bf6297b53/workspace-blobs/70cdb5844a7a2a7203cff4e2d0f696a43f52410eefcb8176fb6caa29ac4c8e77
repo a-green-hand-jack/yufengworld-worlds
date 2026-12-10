@@ -1,0 +1,17 @@
+import fl, math
+a = None; ok = False
+for k in range(40):
+    fl.step(0.2); a = fl.status()
+    sp = math.hypot(a['velocity_north'], a['velocity_east'])
+    mind = min(o['distance'] for o in a['obstacles']) if a['obstacles'] else 99
+    if k % 2 == 0: print(fl.brief(a), 'dist=%.2f' % a['distance_to_goal'])
+    if a['verdict'] or a['state'] != 'flying' or mind < 1.0: print('STOP', a['verdict'], mind); break
+    if a['distance_to_goal'] < 0.8 and sp < 0.8: ok = True; break
+print(fl.brief(a), 'dist=%.2f' % a['distance_to_goal'])
+if ok:
+    print(fl.cmd('land'))
+    for k in range(60):
+        r = fl.step(0.2); a = fl.status()
+        if k % 2 == 0 or r.get('events'): print(fl.brief(a), 'dist=%.2f' % a['distance_to_goal'], r.get('events'))
+        if a['verdict'] or a['arrived'] or a['phase'] != 'flying': break
+    print(fl.brief(a), 'dist=%.2f' % a['distance_to_goal'], 'arrived', a['arrived'], 'phase', a['phase'], 'verdict', a['verdict'])

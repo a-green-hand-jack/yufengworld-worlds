@@ -1,0 +1,20 @@
+# A1 corridor flight record
+
+Objective: pilot-a issue #1. Commitment: pilot-a issue #2. Single pilot owns flying; no controller or other active member is present. No resets available.
+
+Source: direct `ht-role flight`, `ht-role aircraft`, camera, and lockstep command outputs, captured during the flight. Camera NPY files are metric Z-depth. These observations are samples, not a continuous maximum-speed or minimum-clearance audit. Environment verdict is authoritative.
+
+The active privileged specification publicly exposes exact obstacle coordinates, disables added sensor noise, and reports wind [0.3, 1.2, 0] m/s with gust amplitude [0, 0, 0]. The general objective's noisy/gusty description is superseded by this actual runtime specification.
+
+Planned and commanded route (north, east, height; metres): takeoff; (10,9,4); (25,9,4); (33,-9,4); (48,-9,4); (58,0,4); hover; land. Cruise command speed 3 m/s, reduced to 2.5 m/s for final approach. Gap centers E=9 and E=-9 each give nominal 5 m lateral clearance from the side wall and partition edge. Altitude 4 m is well below the 14 m limit. Time limit 78 s, speed limit 9 m/s, goal radius 3 m.
+
+Observed during flight:
+- Initial front depth central patch: 14.24 m, corresponding to first partition ahead.
+- At N10.1,E9.1,H4.0 (t6.74): first gap forward camera central depth 28.44 m; side wall sensor reading 4.9 m. First gap visibly open ahead, with the second partition beyond.
+- At N25.1,E9.0,H4.0 (t12.60): first wall passed; cross-corridor camera central depth 25.12 m before diagonal to N33,E-9.
+- At N33.0,E-9.1,H4.0 (t20.18): second gap forward depth 32.92 m; landing marker visible beyond. Side wall sensor reading 4.9 m.
+- At N48.1,E-9.0,H4.0 (t26.08): second wall passed.
+- At N58.0,E0.0,H4.0 (t32.24): target overhead position reached. Down camera subsequently shows landing marker and center depth 4.11 m.
+- All saved airborne checkpoints up to target approach report no contacts. Positions and velocities come from contemporaneous aircraft telemetry, rather than image inference.
+
+No final outcome is inferred from reaching overhead. Final landing command and environment verdict, when available, are recorded separately.

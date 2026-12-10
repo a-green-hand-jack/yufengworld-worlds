@@ -1,0 +1,28 @@
+#!/usr/bin/env python3
+"""Project a depth map to world N/E using the aircraft pose; print a wall profile per image column.
+usage: depth.py FILE.npy NORTH EAST HEIGHT HEADING_DEG [PITCH_DEG=-10]"""
+import sys, numpy as np
+f, n0, e0, h0, hdg = sys.argv[1], *map(float, sys.argv[2:6])
+pitch = float(sys.argv[6]) if len(sys.argv) > 6 else -10.0
+d = np.load(f)
+H, W = d.shape
+fx = 320.0; cx = 320.0; cy = 180.0
+p = np.radians(pitch); y = np.radians(hdg)
+for u in range(0, W, 32):
+    col = d[:, u]
+    out = []
+    for v in range(0, H, 12):
+        z = col[v]
+        if z <= 0: continue
+        xc = (u - cx) / fx * z; yc = (v - cy) / fx * z  # camera: x right, y down, z forward
+        fwd = z * np.cos(p) + yc * np.sin(p); up = z * np.sin(p) - yc * np.cos(p)
+        hh = h0 + up
+        if hh < 1.0: continue  # skip ground
+        n = n0 + fwd * np.cos(y) - xc * np.sin(y); e = e0 + fwd * np.sin(y) + xc * np.cos(y)
+        out.append((n, e, hh))
+    if out:
+        a = np.array(out)
+        # nearest-wall summary: median of points in the 2..6 m height band
+        band = a[(a[:, 2] > 2) & (a[:, 2] < 7)]
+        b = band if len(band) else a
+        print(f"u={u:3d} brg={np.degrees(np.arctan((u-cx)/fx))+hdg:6.1f} N={np.median(b[:,0]):6.1f} E={np.median(b[:,1]):6.1f} top={a[:,2].max():4.1f} n={len(b)}")

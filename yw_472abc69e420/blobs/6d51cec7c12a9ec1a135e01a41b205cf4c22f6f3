@@ -1,0 +1,23 @@
+"""Feedback velocity controller: replan at surveyed corners; 5 Hz position/velocity feedback."""
+from pilot import *
+import sys
+waypoints=json.loads(sys.argv[1]);dt=.2
+for waypoint in waypoints:
+ goal=np.array(waypoint,float); print('target',goal.tolist(),flush=True)
+ for k in range(220):
+  s=status();a=s['aircraft'][0]
+  if s['phase']!='flying': print('TERMINAL',json.dumps(s),flush=True);sys.exit(1)
+  p=np.array([a['north'],a['east'],a['height']]);vel=np.array([a['velocity_north'],a['velocity_east'],a['velocity_up']]);err=goal-p
+  if np.linalg.norm(err[:2])<.30 and abs(err[2])<.25 and np.linalg.norm(vel[:2])<.6:break
+  v=.95*err; norm=np.linalg.norm(v[:2]);v[:2]*=min(1,2.2/max(norm,1e-6));v[2]=np.clip(v[2],-.7,.7)
+  # Feedback damps velocity tracking lag and gusts, while the onboard velocity loop handles attitude.
+  v+=np.clip(.18*(v-vel),-.35,.35);v[2]=np.clip(v[2],-.8,.8)
+  r=command('velocity',north=float(v[0]),east=float(v[1]),up=float(v[2]),seconds=.5,step_seconds=dt)
+  with (LOG/'commands.jsonl').open('a') as f:f.write(json.dumps({'time':s['sim_time'],'target':waypoint,'v':v.tolist(),'response':r})+'\n')
+  if k%10==0: print('track',s['sim_time'],np.round(p,2).tolist(),np.round(vel,2).tolist(),flush=True)
+  if s['sim_time']>100: print('TIME RESERVE EXHAUSTED',flush=True);sys.exit(2)
+ else:raise RuntimeError('waypoint convergence timeout')
+ print('reached',s['sim_time'],p.tolist(),flush=True)
+command('velocity',north=0,east=0,up=0,seconds=2)
+s,p=capture('scan-'+str(s['step'])); planes(p)
+print('HUTIAN_WAKE: segment complete; sensor map ready',flush=True)

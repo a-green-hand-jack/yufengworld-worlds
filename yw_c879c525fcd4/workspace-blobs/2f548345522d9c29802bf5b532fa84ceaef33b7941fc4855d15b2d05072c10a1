@@ -1,0 +1,60 @@
+import subprocess,json,math,time,traceback,os,urllib.request
+from pathlib import Path
+ROOT=Path('/hutian/repo/flight'); ROOT.mkdir(exist_ok=True)
+log=(ROOT/'a1-telemetry.jsonl').open('a',buffering=1)
+gateway=subprocess.check_output(['ht-resource','url','airspace'],text=True).strip()
+opener=urllib.request.build_opener(urllib.request.ProxyHandler({}))
+def ask(path,body=None):
+    req=urllib.request.Request(gateway+path,data=None if body is None else json.dumps(body).encode(),headers={'Authorization':'Bearer '+os.environ.get('HT_RESOURCE_TOKEN',''),'Content-Type':'application/json'})
+    with opener.open(req,timeout=180) as response:return json.load(response)
+def run(*args):
+    if args[0]=='aircraft':return ask('/member/status')
+    if args[0]=='step':return ask('/member/step',{'seconds':float(args[2])})
+    if args[0]=='fly':
+      body={'aircraft':args[1],'action':args[2]}
+      for i in range(3,len(args),2):body[args[i][2:]]=float(args[i+1])
+      return ask('/member/command',body)
+def obs():
+    o=run('aircraft');log.write(json.dumps(o)+'\n')
+    a=o['aircraft'][0]
+    (ROOT/'latest-flight-record.md').write_text('# A1 最新环境记录\n\n时间 '+str(o['sim_time'])+' s；位置 '+str([a['north'],a['east'],a['height']])+' m；速度 '+str([a['velocity_north'],a['velocity_east'],a['velocity_up']])+' m/s；状态 '+str(a['state'])+'；arrived='+str(a['arrived'])+'。\n\n环境 phase='+str(o.get('phase'))+'；verdict='+json.dumps(o.get('verdict'),ensure_ascii=False)+'。\n\n当时所见为本机状态；路线、传感故障与协作约定见 flight-notes.md，完整逐步记录见 a1-telemetry.jsonl。\n')
+    return o
+waypoints=[(-15,-5.6,8),(5.5,-5.6,8),(5.5,5.6,8),(15,5.6,8),(23.5,0,8)]
+stage=-1
+last_report=-5
+try:
+  for k in range(160):
+    o=obs();a=o['aircraft'][0];t=o['sim_time']
+    if o.get('verdict') is not None or o.get('phase')!='flying':
+      print('HUTIAN_WAKE: flight ended '+json.dumps(o),flush=True);break
+    n,e,h=a['north'],a['east'],a['height']
+    speed=math.sqrt(sum(a[x]**2 for x in ['velocity_north','velocity_east','velocity_up']))
+    if t-last_report>=2:
+      print(json.dumps({'t':t,'stage':stage,'p':[n,e,h],'v':speed,'command':a.get('command'),'contacts':a.get('contacts')}),flush=True);last_report=t
+    if speed>7.5 or h>10.8:
+      run('fly','A1','hover');print('HUTIAN_WAKE: safety hover '+json.dumps(o),flush=True);break
+    if stage==-1 and h>7.2:
+      stage=0
+      w=waypoints[stage];run('fly','A1','goto','--north',w[0],'--east',w[1],'--height',w[2],'--speed',3.5)
+      print('waypoint '+str(stage)+' '+str(w),flush=True)
+    elif 0<=stage<len(waypoints):
+      w=waypoints[stage]
+      distance=math.dist([n,e,h],w)
+      if distance<0.65 and speed<1.0:
+        stage+=1
+        if stage==len(waypoints):
+          run('fly','A1','land');print('landing',flush=True)
+        else:
+          w=waypoints[stage];run('fly','A1','goto','--north',w[0],'--east',w[1],'--height',w[2],'--speed',3.5)
+          print('waypoint '+str(stage)+' '+str(w),flush=True)
+    elif stage==len(waypoints) and a.get('arrived'):
+      print('HUTIAN_WAKE: A1 arrived '+json.dumps(o),flush=True)
+      break
+    if t>=73.5:
+      print('HUTIAN_WAKE: near deadline '+json.dumps(o),flush=True)
+    run('step','--seconds',0.5)
+except Exception:
+  print('HUTIAN_WAKE: controller exception '+traceback.format_exc(),flush=True)
+  raise
+finally:
+  log.close()

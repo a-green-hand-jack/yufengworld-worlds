@@ -1,0 +1,425 @@
+#!/usr/bin/env python3
+"""Closed-loop lockstep corridor gate traversal and precision landing controller for A1.
+
+Combines:
+- C1 cubic Hermite 3D reference spline aligned exactly along each gate's forward normal
+  axis ([-2.2 m, +2.0 m] zero-curvature corridor through G1, G2, G3 centers).
+- Cascaded PI + velocity-feedforward + acceleration-lead outer trajectory tracker
+  converting world-frame velocity commands into body-frame `stick` + critically-damped
+  `yaw-rate` commands to compensate steady wind [-1.2, +2.6, 0.0] m/s and ground effect.
+- Real-time active depth-camera aperture verification (`ht-role camera`) and 360-deg
+  LiDAR clearance monitoring (`ht-role aircraft`) on approach to each gate.
+"""
+
+import argparse
+import json
+import math
+from pathlib import Path
+import subprocess
+import sys
+import numpy as np
+
+
+GATES = [
+    {"name": "G1", "pos": np.array([14.0, -2.5, 3.0]), "heading_deg": -16.0, "w": 2.5, "h": 2.1, "th": 0.3},
+    {"name": "G2", "pos": np.array([27.0,  2.5, 5.4]), "heading_deg":  18.0, "w": 2.5, "h": 2.1, "th": 0.3},
+    {"name": "G3", "pos": np.array([40.0, -2.5, 2.8]), "heading_deg": -18.0, "w": 2.5, "h": 2.1, "th": 0.3},
+]
+GOAL_NE = np.array([52.0, 0.0])
+GOAL_RADIUS_M = 1.8
+
+
+def run_json(cmd):
+    out = subprocess.check_output(cmd, text=True)
+    return json.loads(out)
+
+
+def gate_normal(deg):
+    rad = math.radians(deg)
+    return np.array([math.cos(rad), math.sin(rad), 0.0], dtype=float)
+
+
+def wrap_deg(angle_deg):
+    return (angle_deg + 180.0) % 360.0 - 180.0
+
+
+def build_spline_waypoints(pos0, vel0):
+    n1 = gate_normal(GATES[0]["heading_deg"])
+    n2 = gate_normal(GATES[1]["heading_deg"])
+    n3 = gate_normal(GATES[2]["heading_deg"])
+
+    vg = 2.60
+    d_in = 2.20
+    d_out = 2.00
+
+    return [
+        (0.0,                   np.array(pos0, dtype=float),         np.array(vel0, dtype=float)),
+        (2.5,                   np.array([5.80, -0.75, 3.00]),       np.array([3.10, -0.45, 0.00])),
+        (4.8,                   GATES[0]["pos"] - d_in * n1,         vg * n1),
+        (4.8 + d_in / vg,       GATES[0]["pos"],                     vg * n1),
+        (4.8 + (d_in + d_out) / vg, GATES[0]["pos"] + d_out * n1,    vg * n1),
+        (8.6,                   np.array([20.50, -0.60, 4.25]),      np.array([2.50,  1.65, 0.70])),
+        (10.8,                  GATES[1]["pos"] - d_in * n2,         vg * n2),
+        (10.8 + d_in / vg,      GATES[1]["pos"],                     vg * n2),
+        (10.8 + (d_in + d_out) / vg, GATES[1]["pos"] + d_out * n2,   vg * n2),
+        (14.6,                  np.array([33.50,  0.60, 4.05]),      np.array([2.50, -1.65, -0.75])),
+        (16.8,                  GATES[2]["pos"] - d_in * n3,         vg * n3),
+        (16.8 + d_in / vg,      GATES[2]["pos"],                     vg * n3),
+        (16.8 + (d_in + d_out) / vg, GATES[2]["pos"] + d_out * n3,   vg * n3),
+        (20.8,                  np.array([47.50, -1.00, 2.00]),      np.array([2.10,  0.75, -0.35])),
+        (23.5,                  np.array([52.00,  0.00, 1.15]),      np.array([0.00,  0.00,  0.00])),
+    ]
+
+
+def eval_hermite(wps, tau):
+    if tau <= wps[0][0]:
+        return wps[0][1].copy(), wps[0][2].copy(), np.zeros(3)
+    if tau >= wps[-1][0]:
+        return wps[-1][1].copy(), np.zeros(3), np.zeros(3)
+    for i in range(len(wps) - 1):
+        t0, p0, v0 = wps[i]
+        t1, p1, v1 = wps[i + 1]
+        if t0 <= tau <= t1:
+            dt = t1 - t0
+            u = (tau - t0) / dt
+            h00 = 2 * u**3 - 3 * u**2 + 1
+            h10 = u**3 - 2 * u**2 + u
+            h01 = -2 * u**3 + 3 * u**2
+            h11 = u**3 - u**2
+            p = h00 * p0 + h10 * dt * v0 + h01 * p1 + h11 * dt * v1
+
+            dh00 = 6 * u**2 - 6 * u
+            dh10 = 3 * u**2 - 4 * u + 1
+            dh01 = -6 * u**2 + 6 * u
+            dh11 = 3 * u**2 - 2 * u
+            v = (dh00 * p0 + dh10 * dt * v0 + dh01 * p1 + dh11 * dt * v1) / dt
+
+            d2h00 = 12 * u - 6
+            d2h10 = 6 * u - 4
+            d2h01 = -12 * u + 6
+            d2h11 = 6 * u - 2
+            a = (d2h00 * p0 + d2h10 * dt * v0 + d2h01 * p1 + d2h11 * dt * v1) / (dt**2)
+            return p, v, a
+    return wps[-1][1].copy(), np.zeros(3), np.zeros(3)
+
+
+def check_gate_depth(gate_name, expected_dist_m):
+    depth_path = f"/tmp/depth_{gate_name}.npy"
+    jpg_path = f"/tmp/cam_{gate_name}.jpg"
+    run_json([
+        "ht-role", "camera", "A1",
+        "--pitch", "0", "--yaw", "0",
+        "--output", jpg_path,
+        "--depth", depth_path,
+    ])
+    d = np.load(depth_path)
+    roi = d[155:205, 290:350]
+    valid_roi = roi[roi > 0.1]
+    center_median = float(np.median(valid_roi)) if valid_roi.size > 0 else 50.0
+    # Count frame pixels near expected gate distance
+    ring_mask = (d > max(0.4, expected_dist_m - 0.8)) & (d < expected_dist_m + 0.8)
+    ring_pixels = int(np.sum(ring_mask))
+    # Clear pixels inside central image band that pass beyond gate plane
+    band = d[100:260, 200:440]
+    through_mask = (band == 0.0) | (band > expected_dist_m + 1.2)
+    ys, xs = np.where(through_mask)
+    aperture_px_offset = [0.0, 0.0]
+    if xs.size > 50:
+        u_mean = float(np.mean(xs) + 200.0)
+        v_mean = float(np.mean(ys) + 100.0)
+        aperture_px_offset = [round(u_mean - 320.0, 2), round(v_mean - 180.0, 2)]
+    return {
+        "gate": gate_name,
+        "expected_dist_m": round(float(expected_dist_m), 3),
+        "center_roi_median_depth_m": round(center_median, 3),
+        "aperture_clear_ahead": bool(center_median > expected_dist_m + 1.0 or valid_roi.size == 0),
+        "gate_frame_pixels_detected": ring_pixels,
+        "aperture_centroid_px_offset_uv": aperture_px_offset,
+    }
+
+
+def send_stick(vn, ve, vu, hdg_deg, target_hdg_deg, step_s=0.15, hold_s=0.45):
+    speed = math.sqrt(vn * vn + ve * ve + vu * vu)
+    max_cmd_speed = 5.0
+    if speed > max_cmd_speed:
+        scale = max_cmd_speed / speed
+        vn, ve, vu = vn * scale, ve * scale, vu * scale
+
+    rad = math.radians(hdg_deg)
+    vfwd = vn * math.cos(rad) + ve * math.sin(rad)
+    vrgt = -vn * math.sin(rad) + ve * math.cos(rad)
+
+    ehdg = wrap_deg(target_hdg_deg - hdg_deg)
+    yaw_rate = max(-45.0, min(45.0, 1.6 * ehdg))
+
+    return run_json([
+        "ht-role", "fly", "A1", "stick",
+        "--forward", f"{vfwd:.3f}",
+        "--right", f"{vrgt:.3f}",
+        "--up", f"{vu:.3f}",
+        "--yaw-rate", f"{yaw_rate:.2f}",
+        "--seconds", f"{hold_s:.2f}",
+        "--step-seconds", f"{step_s:.2f}",
+    ])
+
+
+def run_traverse(log_file):
+    ac0 = run_json(["ht-role", "aircraft"])
+    if ac0.get("phase") != "flying":
+        raise RuntimeError(f"Unexpected phase at traverse start: {ac0}")
+    a0 = ac0["aircraft"][0]
+    if a0["state"] == "landed":
+        run_json(["ht-role", "fly", "A1", "takeoff", "--step-seconds", "1.8"])
+        ac0 = run_json(["ht-role", "aircraft"])
+        a0 = ac0["aircraft"][0]
+
+    t_start = float(ac0["sim_time"])
+    pos0 = np.array([a0["north"], a0["east"], a0["height"]], dtype=float)
+    vel0 = np.array([a0["velocity_north"], a0["velocity_east"], a0["velocity_up"]], dtype=float)
+    wps = build_spline_waypoints(pos0, vel0)
+    tau_end = wps[-1][0]
+
+    e_int = np.zeros(3, dtype=float)
+    prev_t = t_start
+    checked_gates = set()
+    depth_checks = []
+    all_events = []
+    trace = []
+
+    print(f"[traverse] Starting at sim_time={t_start:.2f}s, pos0={np.round(pos0, 2)}, vel0={np.round(vel0, 2)}")
+
+    # Phase A: Spline traversal through G1 -> G2 -> G3 -> [52.0, 0.0, 1.15]
+    for step_idx in range(360):
+        ac = run_json(["ht-role", "aircraft"])
+        t_now = float(ac["sim_time"])
+        if ac.get("phase") != "flying" or ac.get("verdict") is not None:
+            print(f"[traverse] Flight ended early at t={t_now:.2f}s: verdict={ac.get('verdict')}")
+            break
+
+        a = ac["aircraft"][0]
+        pos = np.array([a["north"], a["east"], a["height"]], dtype=float)
+        vel = np.array([a["velocity_north"], a["velocity_east"], a["velocity_up"]], dtype=float)
+        hdg = float(a["heading_deg"])
+        tau = t_now - t_start
+        dt = max(0.0, min(0.30, t_now - prev_t))
+        prev_t = t_now
+
+        p_ref, v_ref, a_ref = eval_hermite(wps, tau)
+        err = p_ref - pos
+        if dt > 0:
+            e_int = np.clip(e_int + err * dt, -1.2, 1.2)
+
+        # Tighten proportional gain when within 2.8m of any gate center
+        near_gate = False
+        for g in GATES:
+            d_gate = float(np.linalg.norm(g["pos"] - pos))
+            n_vec = gate_normal(g["heading_deg"])
+            s_along = float(np.dot(pos - g["pos"], n_vec))
+            if d_gate < 2.8:
+                near_gate = True
+            if g["name"] not in checked_gates and -2.4 <= s_along <= -1.1 and d_gate < 2.6:
+                chk = check_gate_depth(g["name"], abs(s_along))
+                chk["sim_time"] = round(t_now, 3)
+                depth_checks.append(chk)
+                checked_gates.add(g["name"])
+                print(f"[depth-check] t={t_now:.2f}s {chk}")
+
+        kp = np.array([2.35, 2.35, 2.40]) if near_gate else np.array([1.90, 1.90, 2.05])
+        ki = np.array([0.65, 0.65, 0.65])
+        v_cmd = v_ref + 0.10 * a_ref + kp * err + ki * e_int
+
+        # Keep safe altitude bounds
+        if pos[2] > 7.8 and v_cmd[2] > 0:
+            v_cmd[2] = 0.0
+
+        horiz_vref = math.hypot(v_ref[0], v_ref[1])
+        if horiz_vref > 0.35:
+            target_hdg = math.degrees(math.atan2(v_ref[1], v_ref[0]))
+        else:
+            target_hdg = 0.0
+
+        obs_list = a.get("obstacles") or []
+        min_lidar = min((o["distance"] for o in obs_list), default=99.0)
+
+        step_dt = 0.12 if near_gate else 0.15
+        resp = send_stick(v_cmd[0], v_cmd[1], v_cmd[2], hdg, target_hdg, step_s=step_dt, hold_s=0.45)
+        evs = resp.get("events") or []
+        if evs:
+            for ev in evs:
+                all_events.append({"sim_time": round(float(resp.get("sim_time", t_now)), 3), "event": ev})
+                print(f"[event] t={resp.get('sim_time'):.2f}s: {ev}")
+
+        speed_meas = float(np.linalg.norm(vel))
+        trace.append({
+            "sim_time": round(t_now, 3),
+            "tau": round(tau, 3),
+            "pos": [round(float(x), 3) for x in pos],
+            "p_ref": [round(float(x), 3) for x in p_ref],
+            "err_norm_m": round(float(np.linalg.norm(err)), 3),
+            "vel": [round(float(x), 3) for x in vel],
+            "speed_m_s": round(speed_meas, 3),
+            "hdg_deg": round(hdg, 2),
+            "min_lidar_m": round(float(min_lidar), 2),
+            "contacts": a.get("contacts") or [],
+        })
+
+        if step_idx % 12 == 0 or near_gate:
+            print(
+                f"t={t_now:5.2f}s tau={tau:5.2f}s pos=({pos[0]:5.2f},{pos[1]:5.2f},{pos[2]:4.2f}) "
+                f"ref=({p_ref[0]:5.2f},{p_ref[1]:5.2f},{p_ref[2]:4.2f}) |e|={np.linalg.norm(err):.2f}m "
+                f"|v|={speed_meas:.2f}m/s lidar_min={min_lidar:.1f}m"
+            )
+
+        if tau >= tau_end and np.linalg.norm(pos[:2] - GOAL_NE) <= 0.35 and abs(pos[2] - 1.15) <= 0.25:
+            print(f"[traverse] Reached goal hover [52.0, 0.0, 1.15] at t={t_now:.2f}s!")
+            break
+
+    # Phase B: Controlled crosswind-compensated descent over [52.0, 0.0] down to height ~ 0.40 m
+    print("[traverse] Descending with active horizontal crosswind lock to height=0.40m...")
+    ac = run_json(["ht-role", "aircraft"])
+    t_desc0 = float(ac["sim_time"])
+    h_desc0 = float(ac["aircraft"][0]["height"])
+    prev_t = t_desc0
+
+    for _ in range(60):
+        ac = run_json(["ht-role", "aircraft"])
+        t_now = float(ac["sim_time"])
+        if ac.get("phase") != "flying" or ac.get("verdict") is not None:
+            break
+        a = ac["aircraft"][0]
+        pos = np.array([a["north"], a["east"], a["height"]], dtype=float)
+        vel = np.array([a["velocity_north"], a["velocity_east"], a["velocity_up"]], dtype=float)
+        hdg = float(a["heading_deg"])
+        dt = max(0.0, min(0.30, t_now - prev_t))
+        prev_t = t_now
+
+        h_target = max(0.40, h_desc0 - 0.35 * (t_now - t_desc0))
+        v_up_ff = -0.35 if h_target > 0.40 else 0.0
+        p_ref = np.array([GOAL_NE[0], GOAL_NE[1], h_target])
+        err = p_ref - pos
+        if dt > 0:
+            e_int = np.clip(e_int + err * dt, -1.2, 1.2)
+
+        v_cmd = np.array([0.0, 0.0, v_up_ff]) + np.array([2.0, 2.0, 1.8]) * err + np.array([0.70, 0.70, 0.50]) * e_int
+        v_cmd[2] = max(-0.50, min(0.50, v_cmd[2]))
+
+        resp = send_stick(v_cmd[0], v_cmd[1], v_cmd[2], hdg, 0.0, step_s=0.15, hold_s=0.45)
+        evs = resp.get("events") or []
+        for ev in evs:
+            all_events.append({"sim_time": round(float(resp.get("sim_time", t_now)), 3), "event": ev})
+
+        trace.append({
+            "sim_time": round(t_now, 3),
+            "tau": round(t_now - t_start, 3),
+            "pos": [round(float(x), 3) for x in pos],
+            "p_ref": [round(float(x), 3) for x in p_ref],
+            "err_norm_m": round(float(np.linalg.norm(err)), 3),
+            "vel": [round(float(x), 3) for x in vel],
+            "speed_m_s": round(float(np.linalg.norm(vel)), 3),
+            "hdg_deg": round(hdg, 2),
+            "min_lidar_m": 0.0,
+            "contacts": a.get("contacts") or [],
+        })
+
+        if pos[2] <= 0.45 and np.linalg.norm(pos[:2] - GOAL_NE) <= 0.45 and np.linalg.norm(vel[:2]) <= 0.35:
+            print(f"[traverse] Stabilized over goal prior to touchdown: t={t_now:.2f}s pos={np.round(pos, 2)} vel={np.round(vel, 2)}")
+            break
+
+    ac_end = run_json(["ht-role", "aircraft"])
+    summary = compute_summary(trace, depth_checks, all_events, ac_end)
+    Path(log_file).write_text(json.dumps(summary, indent=2, ensure_ascii=False))
+    print(f"[traverse] Saved telemetry to {log_file}")
+
+
+def compute_summary(trace, depth_checks, all_events, final_ac):
+    P = np.array([row["pos"] for row in trace]) if trace else np.zeros((1, 3))
+    speeds = [row["speed_m_s"] for row in trace]
+    gate_passages = {}
+    for g in GATES:
+        dists = np.linalg.norm(P - g["pos"], axis=1)
+        idx = int(np.argmin(dists))
+        n_vec = gate_normal(g["heading_deg"])
+        rad = math.radians(g["heading_deg"])
+        r_vec = np.array([-math.sin(rad), math.cos(rad), 0.0])
+        rel = P[idx] - g["pos"]
+        gate_passages[g["name"]] = {
+            "closest_sim_time_s": trace[idx]["sim_time"],
+            "observed_pos": trace[idx]["pos"],
+            "gate_center": g["pos"].tolist(),
+            "normal_offset_m": round(float(np.dot(rel, n_vec)), 3),
+            "lateral_offset_m": round(float(np.dot(rel, r_vec)), 3),
+            "vertical_offset_m": round(float(rel[2]), 3),
+            "3d_distance_to_center_m": round(float(dists[idx]), 3),
+            "speed_at_crossing_m_s": trace[idx]["speed_m_s"],
+        }
+    return {
+        "max_speed_observed_m_s": round(max(speeds, default=0.0), 3),
+        "max_height_observed_m": round(float(np.max(P[:, 2])), 3),
+        "any_contacts": any(bool(row["contacts"]) for row in trace),
+        "gate_passages": gate_passages,
+        "depth_camera_checks": depth_checks,
+        "events": all_events,
+        "final_aircraft_snapshot": final_ac,
+        "sample_count": len(trace),
+        "trace": trace,
+    }
+
+
+def run_land(traverse_log_file, final_log_file):
+    prev_data = json.loads(Path(traverse_log_file).read_text()) if Path(traverse_log_file).exists() else {}
+    trace = list(prev_data.get("trace") or [])
+    depth_checks = list(prev_data.get("depth_camera_checks") or [])
+    all_events = list(prev_data.get("events") or [])
+
+    print("[land] Executing final soft touchdown within goal radius...")
+    last_resp = run_json(["ht-role", "fly", "A1", "land", "--step-seconds", "0.30"])
+    for ev in last_resp.get("events") or []:
+        all_events.append({"sim_time": round(float(last_resp.get("sim_time", 0.0)), 3), "event": ev})
+        print(f"[land-event] {ev}")
+
+    for _ in range(25):
+        ac = run_json(["ht-role", "aircraft"])
+        a = ac["aircraft"][0]
+        pos = [round(float(a["north"]), 3), round(float(a["east"]), 3), round(float(a["height"]), 3)]
+        vel = [round(float(a["velocity_north"]), 3), round(float(a["velocity_east"]), 3), round(float(a["velocity_up"]), 3)]
+        trace.append({
+            "sim_time": round(float(ac["sim_time"]), 3),
+            "tau": 0.0,
+            "pos": pos,
+            "p_ref": [52.0, 0.0, 0.0],
+            "err_norm_m": round(math.hypot(pos[0] - 52.0, pos[1] - 0.0), 3),
+            "vel": vel,
+            "speed_m_s": round(math.sqrt(sum(v * v for v in vel)), 3),
+            "hdg_deg": round(float(a["heading_deg"]), 2),
+            "min_lidar_m": 0.0,
+            "contacts": a.get("contacts") or [],
+        })
+        print(f"[land] t={ac['sim_time']:.2f}s phase={ac.get('phase')} state={a['state']} arrived={a['arrived']} pos={pos} vel={vel} verdict={ac.get('verdict')}")
+        if ac.get("verdict") is not None or ac.get("phase") != "flying" or a.get("arrived") or a.get("state") == "landed":
+            break
+        step_resp = run_json(["ht-role", "step", "--seconds", "0.30"])
+        for ev in step_resp.get("events") or []:
+            all_events.append({"sim_time": round(float(step_resp.get("sim_time", ac["sim_time"])), 3), "event": ev})
+            print(f"[land-event] {ev}")
+
+    final_ac = run_json(["ht-role", "aircraft"])
+    summary = compute_summary(trace, depth_checks, all_events, final_ac)
+    Path(final_log_file).write_text(json.dumps(summary, indent=2, ensure_ascii=False))
+    print(f"[land] Saved final flight record and verdict to {final_log_file}")
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--stage", choices=["traverse", "land"], required=True)
+    parser.add_argument("--traverse-log", default="telemetry_traverse.json")
+    parser.add_argument("--final-log", default="telemetry_final.json")
+    args = parser.parse_args()
+
+    if args.stage == "traverse":
+        run_traverse(args.traverse_log)
+    else:
+        run_land(args.traverse_log, args.final_log)
+
+
+if __name__ == "__main__":
+    main()

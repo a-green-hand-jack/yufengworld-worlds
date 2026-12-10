@@ -1,0 +1,14 @@
+#!/usr/bin/env python3
+"""Compact state of A2: `st.py` prints one line plus obstacle sectors and contacts."""
+import json, subprocess, sys
+d = json.loads(subprocess.run(["ht-role", "aircraft"], capture_output=True, text=True).stdout)
+a = d["aircraft"][0]
+print("t=%.2f %s N=%.2f E=%.2f H=%.2f agl=%.2f vN=%.2f vE=%.2f vU=%.2f hdg=%.0f cmd=%s up=%s" % (
+    d["sim_time"], a["state"], a["north"], a["east"], a["height"], a["agl_m"], a["velocity_north"],
+    a["velocity_east"], a["velocity_up"], a["heading_deg"],
+    (a["command"] or {}).get("action", "-") + ":" + str((a["command"] or {}).get("status")), a["clearance_up_m"]))
+print("obs " + " ".join("%d:%.1f/%.0f" % (o["bearing_deg"], o["distance"], o["rises_to"]) for o in a["obstacles"]))
+if a["contacts"]:
+    print("contacts", json.dumps(a["contacts"]))
+if d.get("verdict"):
+    print("verdict", d["verdict"])

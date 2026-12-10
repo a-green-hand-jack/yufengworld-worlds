@@ -1,0 +1,5 @@
+"""Select the installed YuFeng CLI domain explicitly in compute containers."""
+from hutian.definition import named, running
+from hutian.repo_graph.worker_cli import main
+with running(named('yufeng')):
+    raise SystemExit(main())

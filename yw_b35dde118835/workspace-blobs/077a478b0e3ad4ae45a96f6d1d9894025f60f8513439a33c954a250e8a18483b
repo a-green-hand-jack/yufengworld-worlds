@@ -1,0 +1,78 @@
+import json, subprocess, sys, os, math
+import numpy as np
+W='/tmp/w'
+G=os.path.join(W,'grid.npy')
+N0,N1,E0,E1,RES=-8.0,48.0,-13.0,13.0,0.5
+def sh(*a):
+    r=subprocess.run(['ht-role',*map(str,a)],capture_output=True,text=True)
+    return r.stdout.strip() or r.stderr.strip()
+def state():
+    d=json.loads(sh('aircraft')); a=d['aircraft'][0]; a['t']=d['sim_time']; a['verdict']=d['verdict']; a['phase']=d['phase']
+    return a
+def line(a):
+    sp=math.hypot(a['velocity_north'],a['velocity_east'])
+    c=a.get('command') or {}
+    return "t=%.2f N=%.2f E=%.2f H=%.2f vN=%.2f vE=%.2f vU=%.2f sp=%.2f hdg=%.1f r/p=%.1f/%.1f cmd=%s/%s st=%s v=%s"%(a['t'],a['north'],a['east'],a['height'],a['velocity_north'],a['velocity_east'],a['velocity_up'],sp,a['heading_deg'],a['roll_deg'],a['pitch_deg'],c.get('action'),c.get('status'),a['state'],a['verdict'])
+def obs(a):
+    return ' '.join("%d:%.1f"%(o['bearing_deg'],o['distance']) for o in a['obstacles'])
+def grid():
+    return np.load(G) if os.path.exists(G) else np.zeros((int((N1-N0)/RES),int((E1-E0)/RES)),np.int32)
+def scan(yaws=(-60,0,60),maxd=24.0):
+    a=state(); g=grid()
+    for y in yaws:
+        f=os.path.join(W,'d.npy'); sh('camera','A1','--pitch',0,'--yaw',y,'--depth',f)
+        d=np.load(f)[60:300:6, ::2]
+        cols=np.arange(0,640,2); rows=np.arange(60,300,6)
+        gy=math.radians(y); ps=math.radians(a['heading_deg']); th=math.radians(a['pitch_deg']); ph=math.radians(a['roll_deg'])
+        Rz=np.array([[math.cos(ps),-math.sin(ps),0],[math.sin(ps),math.cos(ps),0],[0,0,1]])
+        Ry=np.array([[math.cos(th),0,math.sin(th)],[0,1,0],[-math.sin(th),0,math.cos(th)]])
+        Rx=np.array([[1,0,0],[0,math.cos(ph),-math.sin(ph)],[0,math.sin(ph),math.cos(ph)]])
+        R=Rz@Ry@Rx
+        for row,rr in zip(d,rows):
+            m=(row>0.3)&(row<maxd)
+            z=row[m]; x=z*(cols[m]-320)/320.0; yd=z*(rr-180)/320.0
+            fb=z*math.cos(gy)-x*math.sin(gy)+0.25; rb=z*math.sin(gy)+x*math.cos(gy)
+            w=R@np.vstack([fb,rb,yd])
+            hh=a['height']-w[2]
+            k=(hh>0.8)&(hh<7.5)
+            n=a['north']+w[0][k]; e=a['east']+w[1][k]
+            i=((n-N0)/RES).astype(int); j=((e-E0)/RES).astype(int)
+            ok=(i>=0)&(i<g.shape[0])&(j>=0)&(j<g.shape[1])
+            np.add.at(g,(i[ok],j[ok]),1)
+    np.save(G,g); return a,g
+def show(g,a,thr=6):
+    ai=int((a['north']-N0)/RES); aj=int((a['east']-E0)/RES)
+    gi=int((42-N0)/RES); gj=int((0-E0)/RES)
+    print('     E:'+''.join('%-4d'%int(E0+k*RES) for k in range(0,g.shape[1],4)))
+    for i in range(g.shape[0]-1,-1,-1):
+        if not (g[i]>=thr).any() and i not in (ai,gi): continue
+        s=''.join('#' if v>=thr else ('.' if v>0 else ' ') for v in g[i])
+        s=list(s)
+        if i==gi: s[gj]='G'
+        if i==ai: s[aj]='A'
+        print('%6.1f |%s|'%(N0+i*RES,''.join(s)))
+def go(args,T,dt=0.5,stop_done=True):
+    print(sh('fly','A1',*args)[:200])
+    t=0
+    while t<T-1e-6:
+        r=sh('step','--seconds',dt); t+=dt
+        a=state(); mo=min(a["obstacles"],key=lambda o:o["distance"]) if a["obstacles"] else None; print(line(a), "min", mo and (mo["bearing_deg"],mo["distance"]))
+        if a['verdict'] or a['phase']!='flying': print(r[:600]); break
+        c=a.get('command') or {}
+        if stop_done and c.get('status')=='done': break
+    print('obs',obs(a)); return a
+if __name__=='__main__':
+    c=sys.argv[1]
+    if c=='scan':
+        ys=[int(v) for v in sys.argv[2:]] or (-60,0,60)
+        a,g=scan(ys); print(line(a)); print('obs',obs(a)); show(g,a)
+    elif c=='go':
+        T=float(sys.argv[2]); go(sys.argv[3:],T)
+    elif c=='st':
+        a=state(); print(line(a)); print('obs',obs(a))
+    elif c=='scanb':
+        a=state(); ys=[]
+        for b in sys.argv[2:]:
+            y=(float(b)-a['heading_deg']+180)%360-180
+            if abs(y)<=90: ys.append(int(round(y)))
+        a,g=scan(ys); print(line(a),'yaws',ys); print('obs',obs(a)); show(g,a)

@@ -1,0 +1,61 @@
+import json, subprocess, math, numpy as np, time
+def sh(*a):
+    return subprocess.run(a, capture_output=True, text=True).stdout
+def state():
+    return json.loads(sh('ht-role','aircraft'))
+def main():
+    t0=time.time()
+    last=None
+    while True:
+        s=state(); a=s['aircraft'][0]; st=s['sim_time']
+        if a.get('arrived') or a['state']=='landed' and st>20: break
+        n,e,h,hd=a['north'],a['east'],a['height'],math.radians(a['heading_deg'])
+        if a['distance_to_goal']<4:
+            break
+        sh('ht-role','camera','A1','--pitch','0','--depth','/tmp/d.npy')
+        d=np.load('/tmp/d.npy')
+        sub=d[:,:]
+        valid=sub[sub>0.5]
+        w=np.percentile(valid,8)
+        mask=(d>w+2.5)
+        mask[:20]=False  # top
+        colfrac=mask[40:300].mean(axis=0)
+        ok=colfrac>0.3
+        # largest run
+        best=(0,0,0); i=0
+        while i<640:
+            if ok[i]:
+                j=i
+                while j<640 and ok[j]: j+=1
+                if j-i>best[0]: best=(j-i,i,j)
+                i=j
+            else: i+=1
+        wid,c0,c1=best
+        if w>30 or wid<20:
+            # no wall near: head to goal
+            tn,te,th,sp=54,0,2.5,5
+            msg='free'
+        else:
+            cc=(c0+c1)/2
+            rows=np.where(mask[:,c0:c1].mean(axis=1)>0.3)[0]
+            rc=np.median(rows) if len(rows) else 180
+            lat=(cc-320)/320*w
+            vert=(180-rc)/320*w
+            gw=wid/320*w
+            ahead=w+2.0
+            fwd=(math.cos(hd),math.sin(hd)); rt=(-math.sin(hd),math.cos(hd))
+            tn=n+fwd[0]*ahead+rt[0]*lat; te=e+fwd[1]*ahead+rt[1]*lat
+            th=min(max(h+vert,1.0),8.0)
+            sp=3.5 if abs(lat)<0.6 else 2.0
+            if w<2.5: sp=2.5
+            msg='w=%.1f lat=%.2f vert=%.2f gw=%.1f'%(w,lat,vert,gw)
+        sh('ht-role','fly','A1','goto','--north','%.2f'%tn,'--east','%.2f'%te,'--height','%.2f'%th,'--speed','%.1f'%sp)
+        print('t=%.1f pos=%.1f,%.1f,%.1f hd=%.0f %s -> %.1f,%.1f,%.1f'%(st,n,e,h,a['heading_deg'],msg,tn,te,th),flush=True)
+    print('final approach',flush=True)
+    sh('ht-role','fly','A1','goto','--north','54','--east','0','--height','1.5','--speed','3')
+    while True:
+        a=state()['aircraft'][0]
+        print(a['north'],a['east'],a['height'],a['distance_to_goal'],flush=True)
+        if a['distance_to_goal']<1.2: break
+    print(sh('ht-role','fly','A1','land'))
+main()

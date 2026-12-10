@@ -1,0 +1,164 @@
+#!/usr/bin/env python3
+"""
+Closed-loop lockstep guidance, LiDAR/Depth-camera gap perception, and obstacle
+clearance monitor for PX4 quadrotor A1 in s7-walled-px4-corridor.
+"""
+import json
+import math
+import os
+import subprocess
+from typing import Dict, List, Optional, Tuple
+import numpy as np
+
+
+OBSTACLES = [
+    {"name": "east_wall", "north": [-13.0, 69.0], "east": [14.0, 38.0], "bottom": 0.0, "top": 16.0},
+    {"name": "west_wall", "north": [-13.0, 69.0], "east": [-38.0, -14.0], "bottom": 0.0, "top": 16.0},
+    {"name": "south_wall", "north": [-13.0, -9.0], "east": [-14.0, 14.0], "bottom": 0.0, "top": 16.0},
+    {"name": "north_wall", "north": [65.0, 69.0], "east": [-14.0, 14.0], "bottom": 0.0, "top": 16.0},
+    {"name": "baffle_1", "north": [16.0, 20.0], "east": [-14.0, 5.0], "bottom": 0.0, "top": 16.0},
+    {"name": "baffle_2", "north": [36.0, 40.0], "east": [-5.0, 14.0], "bottom": 0.0, "top": 16.0},
+]
+
+TELEMETRY_PATH = "/hutian/repo/telemetry.jsonl"
+
+
+def run_json(cmd: List[str]) -> Dict:
+    out = subprocess.check_output(cmd, text=True)
+    return json.loads(out)
+
+
+def get_aircraft(name: str = "A1") -> Tuple[Dict, Dict]:
+    data = run_json(["ht-role", "aircraft"])
+    for ac in data.get("aircraft", []):
+        if ac.get("aircraft") == name:
+            return ac, data
+    raise RuntimeError(f"Aircraft {name} not found in {data}")
+
+
+def point_to_aabb_2d(n: float, e: float, box: Dict) -> float:
+    dn = max(box["north"][0] - n, 0.0, n - box["north"][1])
+    de = max(box["east"][0] - e, 0.0, e - box["east"][1])
+    return math.hypot(dn, de)
+
+
+def compute_clearances(n: float, e: float) -> Dict[str, float]:
+    dists = {obs["name"]: round(point_to_aabb_2d(n, e, obs), 3) for obs in OBSTACLES}
+    dists["min_all"] = min(dists.values())
+    dists["min_baffle"] = min(dists["baffle_1"], dists["baffle_2"])
+    return dists
+
+
+def log_step(ac: Dict, world: Dict, stage: str) -> Dict:
+    n = float(ac["north"])
+    e = float(ac["east"])
+    h = float(ac["height"])
+    vn = float(ac["velocity_north"])
+    ve = float(ac["velocity_east"])
+    vu = float(ac["velocity_up"])
+    speed_horiz = math.hypot(vn, ve)
+    speed_3d = math.sqrt(vn * vn + ve * ve + vu * vu)
+    clearances = compute_clearances(n, e)
+    lidar_min = min((o["distance"] for o in ac.get("obstacles", [])), default=60.0)
+    rec = {
+        "sim_time": round(float(world["sim_time"]), 3),
+        "step": int(world["step"]),
+        "stage": stage,
+        "state": ac["state"],
+        "north": round(n, 3),
+        "east": round(e, 3),
+        "height": round(h, 3),
+        "vn": round(vn, 3),
+        "ve": round(ve, 3),
+        "vu": round(vu, 3),
+        "speed_horiz": round(speed_horiz, 3),
+        "speed_3d": round(speed_3d, 3),
+        "roll_deg": round(float(ac["roll_deg"]), 2),
+        "pitch_deg": round(float(ac["pitch_deg"]), 2),
+        "heading_deg": round(float(ac["heading_deg"]), 2),
+        "distance_to_goal": round(float(ac["distance_to_goal"]), 3),
+        "lidar_min_m": round(float(lidar_min), 3),
+        "min_clearance_m": clearances["min_all"],
+        "min_baffle_m": clearances["min_baffle"],
+        "clearances": clearances,
+        "contacts": ac.get("contacts", []),
+        "arrived": ac.get("arrived", False),
+        "verdict": world.get("verdict"),
+    }
+    with open(TELEMETRY_PATH, "a", encoding="utf-8") as f:
+        f.write(json.dumps(rec) + "\n")
+    return rec
+
+
+def detect_gap_from_depth(
+    depth_file: str,
+    ac_north: float,
+    ac_east: float,
+    ac_heading_deg: float,
+    cam_yaw_deg: float,
+    target_wall_north: float,
+    fx: float = 320.0,
+    cx: float = 320.0,
+) -> Dict:
+    """
+    Analyze horizontal mid-band of metric Z-depth map to locate corridor baffle
+    versus lateral opening (gap) in world coordinates.
+    """
+    depth = np.load(depth_file)
+    # Average central horizontal band around horizon (rows 150..190) to reject ground/ceiling
+    band = depth[150:190, :]
+    valid_band = np.where(band > 0.1, band, np.nan)
+    z_profile = np.nanmedian(valid_band, axis=0)  # shape (640,)
+
+    total_yaw_rad = math.radians(ac_heading_deg + cam_yaw_deg)
+    cos_y = math.cos(total_yaw_rad)
+    sin_y = math.sin(total_yaw_rad)
+
+    gap_easts = []
+    wall_easts = []
+    for u in range(0, depth.shape[1], 2):
+        z = float(z_profile[u])
+        if math.isnan(z) or z <= 0.2:
+            continue
+        # Camera frame: Z forward, X right
+        x_cam = (u - cx) / fx * z
+        # Rotate into world (North, East)
+        dn = z * cos_y - x_cam * sin_y
+        de = z * sin_y + x_cam * cos_y
+        wn = ac_north + dn
+        we = ac_east + de
+        # Points reaching beyond target_wall_north + 4.2m (past the 4m thick baffle, or hitting side wall inside/beyond gap)
+        if wn > target_wall_north + 1.0:
+            # Check ray east coordinate at front face (target_wall_north) and back face (target_wall_north + 4.0)
+            if dn > 0.5 and wn > target_wall_north + 4.2:
+                t_mid = ((target_wall_north + 2.0) - ac_north) / dn
+                e_mid = ac_east + t_mid * de
+                if -13.9 < e_mid < 13.9:
+                    gap_easts.append(e_mid)
+            elif dn > 0.5 and abs(abs(we) - 14.0) < 0.4 and wn > target_wall_north + 0.5:
+                # Ray passed front face of baffle and hit outer corridor wall (east=+-14) inside or beyond gap!
+                t_front = (target_wall_north - ac_north) / dn
+                e_front = ac_east + t_front * de
+                if -14.0 <= e_front <= 14.0:
+                    gap_easts.append(max(-13.9, min(13.9, we)))
+        elif abs(wn - target_wall_north) < 2.0:
+            wall_easts.append(we)
+
+    if gap_easts:
+        e_min = float(min(gap_easts))
+        e_max = float(max(gap_easts))
+        e_center = 0.5 * (e_min + e_max)
+    else:
+        e_min, e_max, e_center = float("nan"), float("nan"), float("nan")
+
+    return {
+        "target_wall_north": target_wall_north,
+        "detected_gap_east_range": [round(e_min, 2), round(e_max, 2)],
+        "detected_gap_center_east": round(e_center, 2),
+        "detected_wall_east_samples": len(wall_easts),
+        "detected_gap_ray_samples": len(gap_easts),
+    }
+
+
+def step_sim(seconds: float) -> Dict:
+    return run_json(["ht-role", "step", "--seconds", str(seconds)])

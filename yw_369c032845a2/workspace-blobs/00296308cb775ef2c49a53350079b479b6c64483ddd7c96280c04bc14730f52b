@@ -1,0 +1,73 @@
+import sys; sys.path.insert(0, '/hutian/work')
+from nav import *
+import collections
+STOP = sys.argv[1] if len(sys.argv) > 1 else 'end'
+GATE0 = int(sys.argv[2]) if len(sys.argv) > 2 else 1
+PREVN = float(sys.argv[3]) if len(sys.argv) > 3 else -100.0
+DT = 0.15; PRE = 3.5; POST = 2.5
+log = open('/hutian/work/flight.log', 'a')
+def P(*x):
+    s = ' '.join(str(v) for v in x); print(s, flush=True); log.write(s + '\n'); log.flush()
+pos = collections.deque(maxlen=5)
+def tick(dt=DT):
+    step(dt); a = ac(); pos.append((a['north'], a['east']))
+    if a['verdict'] or a['state'] not in ('flying',):
+        P('END?', a['t'], a['state'], a['verdict'], a['phase'])
+        if a['verdict']: sys.exit(0)
+    return a
+def mp():
+    return np.median(np.array(pos), 0)
+last = [None]
+def goto(n, e, h, v, force=False):
+    tgt = np.array([n, e, h])
+    if force or last[0] is None or np.linalg.norm(tgt - last[0]) > 0.12:
+        cmd('goto', north=float(n), east=float(e), height=float(h), speed=v); last[0] = tgt
+a = ac(); pos.append((a['north'], a['east'])); prevN = PREVN
+for gi in range(GATE0, 5):
+    obs = collections.deque(maxlen=9); est = None; phase = 'app'; t0 = a['t']; nfull = 0
+    while True:
+        o = see2(a)
+        ok = 'ctr' in o and o['full'] and o['rng'] > 2.8 and o['ctr'][0] > prevN + 6 and 2.0 < o['w'] < 4.5 and o['nsel'] > 150
+        if ok and est is not None and len(obs) >= 4 and (np.linalg.norm(o['ctr'] - est[0]) > 2.0 or abs(o['h'] - est[1]) > 1.2): ok = False
+        if ok:
+            obs.append((o['ctr'][0], o['ctr'][1], o['h'], math.atan2(o['n'][1], o['n'][0]), o['w'])); nfull += 1
+            M = np.median(np.array(obs), 0); est = (M[:2], M[2], np.array([math.cos(M[3]), math.sin(M[3])]))
+        p = mp()
+        P(f"t={a['t']:.2f} G{gi} {phase} p=({a['north']:.2f},{a['east']:.2f},{a['height']:.2f}) agl={a['agl_m']} v=({a['velocity_north']:.1f},{a['velocity_east']:.1f},{a['velocity_up']:.1f}) hd={a['heading_deg']:.0f} ok={ok} gf={o.get('gf')} "
+          + (f"obs=({o['ctr'][0]:.2f},{o['ctr'][1]:.2f},{o['h']:.2f}) w={o['w']:.2f} rng={o['rng']:.1f} full={o['full']} " if 'ctr' in o else f"npx={o['npx']} ")
+          + (f"est=({est[0][0]:.2f},{est[0][1]:.2f},{est[1]:.2f}) n=({est[2][0]:.2f},{est[2][1]:.2f})" if est else ''))
+        if est is None:
+            cmd('hover'); last[0] = None
+            if a['t'] - t0 > 6: P('NO GATE FOUND, stopping'); sys.exit(2)
+            a = tick(); continue
+        c, h, n = est
+        # limit how oblique the pass direction may be
+        A = c - PRE * n; B = c + POST * n
+        s = (p - c) @ n
+        if phase == 'app':
+            goto(A[0], A[1], h, 3.0)
+            if np.linalg.norm(p - A) < 0.45 and abs((a['agl_m'] or a['height']) - h) < 0.35 and nfull >= 5:
+                if STOP == f'A{gi}': P('stop at A', gi); cmd('hover'); sys.exit(0)
+                phase = 'pass'; goto(B[0], B[1], h, 2.2, force=True)
+        else:
+            goto(B[0], B[1], h, 2.2)
+            if s > 1.6:
+                P(f'PASSED G{gi} s={s:.2f}'); prevN = c[0]; break
+        if a['t'] - t0 > 30: P('TIMEOUT in gate loop'); cmd('hover'); sys.exit(3)
+        a = tick()
+    if STOP == f'G{gi}': cmd('hover'); P('stop after gate', gi, 'prevN', prevN); sys.exit(0)
+# to the goal
+g = a['goal']; hh = a['agl_m'] or a['height']
+P('to goal', g)
+cmd('goto', north=g[0], east=g[1], height=min(hh, 2.5), speed=3.5)
+t0 = a['t']
+while True:
+    a = tick(0.2); p = mp()
+    P(f"t={a['t']:.2f} goal p=({a['north']:.2f},{a['east']:.2f},{a['height']:.2f}) agl={a['agl_m']} d={a['distance_to_goal']} obs0={a['obstacles'][0] if a['obstacles'] else None}")
+    if np.linalg.norm(p - np.array(g)) < 0.4 or a['t'] - t0 > 20: break
+cmd('land')
+for _ in range(100):
+    a = tick(0.2)
+    P(f"t={a['t']:.2f} land p=({a['north']:.2f},{a['east']:.2f},{a['height']:.2f}) agl={a['agl_m']} vu={a['velocity_up']} state={a['state']} arrived={a['arrived']} verdict={a['verdict']}")
+    if a['verdict'] or a['state'] == 'landed': break
+P(json.dumps(status())[:600])

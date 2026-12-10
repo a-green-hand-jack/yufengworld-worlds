@@ -1,0 +1,20 @@
+# A1 flight observations
+
+Objective: pilot-a issue #1. Commitment: pilot-a issue #3. Crossing agreement: pilot-a issue #2 and pilot-b issue #3.
+
+pilot-a owns A1 flying and agreed crossing coordination; pilot-b owns B1 flying. Both aircraft launched at time zero and advanced concurrently. A1 took first passage. B1 held forward at N10,E-4,H4, rather than waiting on its start pad.
+
+Published map: walls N[-6,6] have opening E[-1.4,7.4]; central block N[-2.2,2.2], E[-1.4,0.8]. A1 used E4.1,H4, 3.3m geometric center clearance from the central block and eastern wall. Waypoints: (-10,4.1,4), (10,4.1,4), (19,0,4), then land; commanded speed4m/s.
+
+Live observations (not a final verdict):
+- t1.4: takeoff finished at actual H2.1 despite requested H4; approach goto then established H4.
+- t5.0: A1 N-9.8,E4.2,H4, south approach reached.
+- t7.3: radar showed B1 at N9.9,E-4,H4, stationary,14.7m away.
+- t9.3: A1 N5.8,E4.2,H4, speed4m/s. Right-side lidar clearance3.2m.
+- t11.04: A1 throat exit goto finished, position N10.2,E4.1,H4. B1 lidar range7.9m. Commanded A1 north-goal departure, then released B1 to align and cross south.
+- t13.04: A1 N15.8,E1.5,H4. Lidar contact near N10,E-0.5 at6m, consistent with B1 eastward alignment.
+- t14.64: A1 reached N19.2,E0,H4,0.2m horizontal goal error; commanded landing.
+
+RGB/depth requests at t0 and t1.4 failed with environment HTTP503 RuntimeError KeyError B1. Pilot-b separately reported KeyError A1. No depth-derived observation is claimed. Map, lidar, and radar supplied usable observations.
+
+`flight-record.jsonl` contains unedited aircraft responses beginning t13.04; `flight-events.jsonl` contains unedited step/command responses beginning the north-goal arrival. Earlier observations above were transcribed from live tool output and posted to the commitment issue. At t18.46 the environment emitted both A1 finished land and A1 has landed at its goal. Later own status at t20.08 confirmed arrived=true, landed, N19.5,E-0.1,H0.3 and distance_to_goal0.5m. No global environment verdict has yet been observed at this revision.

@@ -1,0 +1,473 @@
+#!/usr/bin/env python3
+"""Closed-loop C1 trajectory tracking controller for A1 in lockstep mode."""
+
+import argparse
+import json
+import math
+import os
+import subprocess
+import sys
+import time
+import urllib.request
+import numpy as np
+
+
+GATES = [
+    {"name": "G1", "pos": np.array([15.0, -3.6, 2.8]), "hdg": -18.0, "w": 2.4, "h": 2.2},
+    {"name": "G2", "pos": np.array([30.0,  3.6, 4.8]), "hdg":  20.0, "w": 2.4, "h": 2.2},
+    {"name": "G3", "pos": np.array([45.0, -3.6, 3.2]), "hdg": -22.0, "w": 2.4, "h": 2.2},
+    {"name": "G4", "pos": np.array([60.0,  3.6, 5.6]), "hdg":  20.0, "w": 2.4, "h": 2.2},
+]
+
+OBSTACLES = [
+    {"name": "west",  "n": [-14.0, 86.0], "e": [-40.0, -7.0], "z": [0.0, 15.0]},
+    {"name": "east",  "n": [-14.0, 86.0], "e": [  7.0, 40.0], "z": [0.0, 15.0]},
+    {"name": "south", "n": [-18.0,-10.0], "e": [-40.0, 40.0], "z": [0.0, 15.0]},
+    {"name": "north", "n": [ 82.0, 90.0], "e": [-40.0, 40.0], "z": [0.0, 15.0]},
+    {"name": "baf1",  "n": [ 14.2, 15.8], "e": [ -1.2,  7.2], "z": [0.0, 15.0]},
+    {"name": "baf2",  "n": [ 29.2, 30.8], "e": [ -7.2,  1.2], "z": [0.0, 15.0]},
+    {"name": "baf3",  "n": [ 44.2, 45.8], "e": [ -1.2,  7.2], "z": [0.0, 15.0]},
+    {"name": "baf4",  "n": [ 59.2, 60.8], "e": [ -7.2,  1.2], "z": [0.0, 15.0]},
+]
+
+GOAL_XY = np.array([73.0, 0.0])
+GOAL_HOVER = np.array([73.0, 0.0, 2.0])
+
+
+def box_dist(p: np.ndarray, b: dict) -> float:
+    dn = max(b["n"][0] - p[0], 0.0, p[0] - b["n"][1])
+    de = max(b["e"][0] - p[1], 0.0, p[1] - b["e"][1])
+    dz = max(b["z"][0] - p[2], 0.0, p[2] - b["z"][1])
+    return math.sqrt(dn * dn + de * de + dz * dz)
+
+
+def min_obs_dist(p: np.ndarray):
+    return min((box_dist(p, b), b["name"]) for b in OBSTACLES)
+
+
+def hermite(p0, t0, p1, t1, u):
+    h00 = 2 * u**3 - 3 * u**2 + 1
+    h10 = u**3 - 2 * u**2 + u
+    h01 = -2 * u**3 + 3 * u**2
+    h11 = u**3 - u**2
+    return h00 * p0 + h10 * t0 + h01 * p1 + h11 * t1
+
+
+def build_trajectory(start_pos: np.ndarray, start_tangent: np.ndarray,
+                     v_open: float = 4.0, v_gate: float = 3.0, ds: float = 0.05):
+    """Build arc-length resampled C1 trajectory with straight tunnels through gates."""
+    d_in = 3.0
+    d_out = 2.5
+
+    raw_pts = []
+    raw_v = []
+
+    p_cur = start_pos.copy()
+    t_cur = start_tangent / max(np.linalg.norm(start_tangent), 1e-6)
+
+    for g in GATES:
+        rad = math.radians(g["hdg"])
+        n_hat = np.array([math.cos(rad), math.sin(rad), 0.0])
+        p_in = g["pos"] - d_in * n_hat
+        p_out = g["pos"] + d_out * n_hat
+
+        # Hermite transition to gate entry
+        L = float(np.linalg.norm(p_in - p_cur))
+        n_samp = max(50, int(L / 0.05))
+        for u in np.linspace(0.0, 1.0, n_samp, endpoint=False):
+            raw_pts.append(hermite(p_cur, 0.8 * L * t_cur, p_in, 0.8 * L * n_hat, u))
+            # Smoothly blend speed down toward v_gate in last 30% of approach
+            if u > 0.7:
+                alpha = (u - 0.7) / 0.3
+                raw_v.append(v_open * (1.0 - alpha) + v_gate * alpha)
+            else:
+                raw_v.append(v_open)
+
+        # Straight tunnel through gate along exact normal
+        L_g = d_in + d_out
+        n_samp_g = max(40, int(L_g / 0.05))
+        for u in np.linspace(0.0, 1.0, n_samp_g, endpoint=False):
+            raw_pts.append(p_in + u * (p_out - p_in))
+            raw_v.append(v_gate)
+
+        p_cur = p_out
+        t_cur = n_hat
+
+    # Final Hermite from G4_out to GOAL_HOVER
+    t_goal = np.array([1.0, -0.3, -0.1])
+    t_goal = t_goal / np.linalg.norm(t_goal)
+    L_end = float(np.linalg.norm(GOAL_HOVER - p_cur))
+    n_samp_end = max(60, int(L_end / 0.05))
+    for u in np.linspace(0.0, 1.0, n_samp_end + 1):
+        raw_pts.append(hermite(p_cur, 0.8 * L_end * t_cur, GOAL_HOVER, 0.6 * L_end * t_goal, u))
+        # Decelerate smoothly over the final 40%
+        if u > 0.6:
+            alpha = (u - 0.6) / 0.4
+            raw_v.append(max(0.5, 3.5 * (1.0 - alpha)))
+        else:
+            raw_v.append(3.5)
+
+    raw_pts = np.array(raw_pts)
+    raw_v = np.array(raw_v)
+
+    # Arc-length resample uniformly at spacing ds
+    diffs = np.diff(raw_pts, axis=0)
+    seg_lens = np.linalg.norm(diffs, axis=1)
+    cum_s = np.concatenate([[0.0], np.cumsum(seg_lens)])
+    total_s = float(cum_s[-1])
+
+    s_grid = np.arange(0.0, total_s, ds)
+    if s_grid[-1] < total_s:
+        s_grid = np.append(s_grid, total_s)
+
+    pts = np.column_stack([
+        np.interp(s_grid, cum_s, raw_pts[:, 0]),
+        np.interp(s_grid, cum_s, raw_pts[:, 1]),
+        np.interp(s_grid, cum_s, raw_pts[:, 2]),
+    ])
+    v_prof = np.interp(s_grid, cum_s, raw_v)
+
+    # Compute unit tangents
+    tangents = np.zeros_like(pts)
+    tangents[:-1] = pts[1:] - pts[:-1]
+    tangents[-1] = tangents[-2]
+    norms = np.linalg.norm(tangents, axis=1, keepdims=True)
+    tangents = tangents / np.maximum(norms, 1e-9)
+
+    return pts, tangents, v_prof, s_grid
+
+
+class AirspaceClient:
+    def __init__(self):
+        self.url = subprocess.check_output(
+            ["ht-resource", "url", "airspace"], text=True
+        ).strip()
+        self.token = os.environ["HT_RESOURCE_TOKEN"]
+
+    def get_status(self) -> dict:
+        req = urllib.request.Request(
+            f"{self.url}/member/status",
+            headers={"Authorization": f"Bearer {self.token}"},
+        )
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            return json.loads(resp.read().decode())
+
+    def fly_velocity(self, vn: float, ve: float, vu: float, seconds: float, step_s: float) -> dict:
+        cmd = [
+            "ht-role", "fly", "A1", "velocity",
+            "--north", f"{vn:.3f}",
+            "--east", f"{ve:.3f}",
+            "--up", f"{vu:.3f}",
+            "--seconds", f"{seconds:.2f}",
+            "--step-seconds", f"{step_s:.2f}",
+        ]
+        out = subprocess.check_output(cmd, text=True)
+        return json.loads(out)
+
+    def fly_land(self, step_s: float) -> dict:
+        cmd = ["ht-role", "fly", "A1", "land", "--step-seconds", f"{step_s:.2f}"]
+        out = subprocess.check_output(cmd, text=True)
+        return json.loads(out)
+
+    def step(self, step_s: float) -> dict:
+        cmd = ["ht-role", "step", "--seconds", f"{step_s:.2f}"]
+        out = subprocess.check_output(cmd, text=True)
+        return json.loads(out)
+
+
+class MockSimClient:
+    """First-order quadrotor + steady wind offset model for dry-run verification."""
+
+    def __init__(self, pos, vel, sim_time=2.4):
+        self.pos = np.array(pos, dtype=float)
+        self.vel = np.array(vel, dtype=float)
+        self.sim_time = sim_time
+        self.state = "flying"
+        self.arrived = False
+        self.phase = "flying"
+        self.verdict = None
+        self.wind_bias = np.array([-0.15, 0.25, 0.0])  # slightly harsher than observed
+        self.tau = 0.35
+
+    def get_status(self) -> dict:
+        return {
+            "phase": self.phase,
+            "sim_time": round(self.sim_time, 2),
+            "verdict": self.verdict,
+            "aircraft": [{
+                "aircraft": "A1",
+                "north": round(float(self.pos[0]), 1),
+                "east": round(float(self.pos[1]), 1),
+                "height": round(float(self.pos[2]), 1),
+                "agl_m": round(float(self.pos[2]), 1),
+                "velocity_north": round(float(self.vel[0]), 1),
+                "velocity_east": round(float(self.vel[1]), 1),
+                "velocity_up": round(float(self.vel[2]), 1),
+                "state": self.state,
+                "arrived": self.arrived,
+                "battery_percent": 98.0,
+                "roll_deg": 0.0,
+                "pitch_deg": 0.0,
+                "heading_deg": 0.0,
+            }],
+        }
+
+    def fly_velocity(self, vn: float, ve: float, vu: float, seconds: float, step_s: float) -> dict:
+        v_cmd = np.array([vn, ve, vu]) + self.wind_bias
+        sub = 20
+        dt = step_s / sub
+        for _ in range(sub):
+            self.vel += (v_cmd - self.vel) * (dt / self.tau)
+            self.pos += self.vel * dt
+            self.pos[2] = max(0.0, self.pos[2])
+        self.sim_time += step_s
+        return {"accepted": True, "events": [], "phase": self.phase, "sim_time": round(self.sim_time, 2)}
+
+    def fly_land(self, step_s: float) -> dict:
+        return self.step(step_s)
+
+    def step(self, step_s: float) -> dict:
+        self.vel = np.array([0.0, 0.0, -0.5])
+        self.pos[2] = max(0.0, self.pos[2] - 0.5 * step_s)
+        self.sim_time += step_s
+        if self.pos[2] <= 0.01:
+            self.state = "landed"
+            self.vel[:] = 0.0
+            if np.linalg.norm(self.pos[:2] - GOAL_XY) <= 1.8:
+                self.arrived = True
+                self.phase = "ended"
+                self.verdict = {"outcome": "pass"}
+        return {"events": [], "phase": self.phase, "sim_time": round(self.sim_time, 2)}
+
+
+def gate_frame(g: dict):
+    rad = math.radians(g["hdg"])
+    n_hat = np.array([math.cos(rad), math.sin(rad), 0.0])
+    r_hat = np.array([-math.sin(rad), math.cos(rad), 0.0])  # wait: clockwise 90 deg from (cos, sin) is (-sin, cos)?
+    # Let's check: heading=0 -> n=(1,0), right=East=(0,1). (-sin 0, cos 0) = (0, 1).
+    # heading=90 -> n=(0,1), right=South=(-1,0). (-sin 90, cos 90) = (-1, 0). YES!
+    return n_hat, r_hat
+
+
+def run_flight(client, log_path: str, max_steps: int = 600):
+    st = client.get_status()
+    a = st["aircraft"][0]
+    p0 = np.array([a["north"], a["east"], a["height"]], dtype=float)
+    v0 = np.array([a["velocity_north"], a["velocity_east"], a["velocity_up"]], dtype=float)
+    t0 = v0 if np.linalg.norm(v0) > 0.3 else np.array([1.0, 0.0, 0.0])
+
+    pts, tangents, v_prof, s_grid = build_trajectory(p0, t0, v_open=4.0, v_gate=3.0, ds=0.05)
+    print(f"Trajectory built: {len(pts)} pts, total length={s_grid[-1]:.2f}m, start={p0}, v0={v0}", flush=True)
+
+    # Controller gains (critically damped for tau_v ~ 0.35s)
+    kp = 1.4
+    ki = 0.35
+    int_err = np.zeros(3)
+    int_clamp = 0.85 / ki  # max +/- 0.85 m/s integral action per axis
+
+    last_idx = 0
+    prev_gate_signed = []
+    for g in GATES:
+        n_hat, _ = gate_frame(g)
+        prev_gate_signed.append(float(np.dot(p0 - g["pos"], n_hat)))
+    gates_crossed = [False] * len(GATES)
+
+    log_records = []
+    max_speed_seen = 0.0
+    max_height_seen = p0[2]
+    min_obs_clr_seen = 999.0
+
+    # Phase 1: Track C1 trajectory to GOAL_HOVER
+    for step_i in range(max_steps):
+        st = client.get_status()
+        if st.get("phase") != "flying" or st.get("verdict") is not None:
+            print(f"Flight ended during cruise: phase={st.get('phase')}, verdict={st.get('verdict')}", flush=True)
+            break
+
+        a = st["aircraft"][0]
+        pos = np.array([a["north"], a["east"], a["height"]], dtype=float)
+        vel = np.array([a["velocity_north"], a["velocity_east"], a["velocity_up"]], dtype=float)
+        sim_t = float(st["sim_time"])
+        spd = float(np.linalg.norm(vel))
+        max_speed_seen = max(max_speed_seen, spd)
+        max_height_seen = max(max_height_seen, pos[2])
+        clr, clr_name = min_obs_dist(pos)
+        min_obs_clr_seen = min(min_obs_clr_seen, clr)
+
+        # Detect gate crossings
+        for gi, g in enumerate(GATES):
+            n_hat, r_hat = gate_frame(g)
+            rel = pos - g["pos"]
+            s_n = float(np.dot(rel, n_hat))
+            if not gates_crossed[gi] and prev_gate_signed[gi] < 0.0 <= s_n:
+                lat = float(np.dot(rel, r_hat))
+                dz = float(rel[2])
+                vn_gate = float(np.dot(vel, n_hat))
+                gates_crossed[gi] = True
+                print(
+                    f"*** CROSSED {g['name']} at t={sim_t:.2f}s | pos={np.round(pos,2)} | "
+                    f"lat_err={lat:+.2f}m (lim ±1.20), z_err={dz:+.2f}m (lim ±1.10) | "
+                    f"v_normal={vn_gate:.2f}m/s, spd={spd:.2f}m/s ***",
+                    flush=True,
+                )
+            prev_gate_signed[gi] = s_n
+
+        # Search local window for closest path index
+        lo = max(0, last_idx - 20)
+        hi = min(len(pts), last_idx + 120)
+        dists = np.linalg.norm(pts[lo:hi] - pos, axis=1)
+        idx = lo + int(np.argmin(dists))
+        last_idx = idx
+
+        # Check completion of cruise phase
+        dist_to_goal_hover = float(np.linalg.norm(pos - GOAL_HOVER))
+        if idx >= len(pts) - 5 and dist_to_goal_hover < 0.8:
+            print(f"Reached GOAL_HOVER zone at t={sim_t:.2f}s, pos={np.round(pos,2)}, vel={np.round(vel,2)}", flush=True)
+            break
+
+        # Nominal reference point, tangent, and speed
+        p_ref = pts[idx]
+        t_ref = tangents[idx]
+        v_nom = float(v_prof[idx])
+
+        # Gate-entry alignment safety gatekeeper + adaptive dt
+        near_gate = False
+        for gi, g in enumerate(GATES):
+            if gates_crossed[gi]:
+                continue
+            n_hat, r_hat = gate_frame(g)
+            rel = pos - g["pos"]
+            s_n = float(np.dot(rel, n_hat))
+            if -3.5 <= s_n <= 2.5:
+                near_gate = True
+            # If approaching gate plane within [0.4, 3.0] m ahead, check alignment!
+            if -3.0 <= s_n <= -0.3:
+                lat_err = abs(float(np.dot(rel, r_hat)))
+                z_err = abs(float(rel[2]))
+                if lat_err > 0.30 or z_err > 0.25:
+                    v_nom = min(v_nom, 0.8)
+                    print(
+                        f"  [GATEKEEPER {g['name']}] t={sim_t:.2f}s s_n={s_n:.2f} lat={lat_err:.2f} z={z_err:.2f} -> slowing v_nom={v_nom}",
+                        flush=True,
+                    )
+
+        dt = 0.10 if near_gate or idx >= len(pts) - 60 else 0.20
+
+        # Position error + anti-windup integral
+        e_pos = p_ref - pos
+        int_err = np.clip(int_err + e_pos * dt, -int_clamp, int_clamp)
+
+        v_cmd = v_nom * t_ref + kp * e_pos + ki * int_err
+
+        # Safety clamps: vertical speed, total speed, altitude ceiling
+        v_cmd[2] = float(np.clip(v_cmd[2], -2.0, 2.0))
+        if pos[2] > 7.5 and v_cmd[2] > 0.0:
+            v_cmd[2] = 0.0
+
+        max_cmd_spd = 5.5 if spd < 6.2 else 4.0
+        cmd_spd = float(np.linalg.norm(v_cmd))
+        if cmd_spd > max_cmd_spd:
+            v_cmd = v_cmd * (max_cmd_spd / cmd_spd)
+
+        log_records.append({
+            "t": sim_t, "pos": pos.tolist(), "vel": vel.tolist(),
+            "p_ref": p_ref.tolist(), "v_cmd": v_cmd.tolist(),
+            "err": float(np.linalg.norm(e_pos)), "clr": clr, "bat": a.get("battery_percent"),
+        })
+
+        if step_i % 10 == 0 or near_gate:
+            print(
+                f"t={sim_t:5.2f}s idx={idx:4d}/{len(pts)} pos=({pos[0]:5.1f},{pos[1]:5.1f},{pos[2]:4.1f}) "
+                f"vel=({vel[0]:4.1f},{vel[1]:4.1f},{vel[2]:4.1f}) spd={spd:4.1f} err={np.linalg.norm(e_pos):.2f}m "
+                f"clr={clr:.2f}m({clr_name}) bat={a.get('battery_percent', 0):.1f}%",
+                flush=True,
+            )
+
+        client.fly_velocity(float(v_cmd[0]), float(v_cmd[1]), float(v_cmd[2]), seconds=1.0, step_s=dt)
+
+    # Phase 2: Precision hover & controlled descent to agl <= 0.6m over GOAL_XY
+    print("=== Phase 2: Precision alignment & descent over goal [73.0, 0.0] ===", flush=True)
+    for k in range(80):
+        st = client.get_status()
+        if st.get("phase") != "flying" or st.get("verdict") is not None:
+            break
+        a = st["aircraft"][0]
+        pos = np.array([a["north"], a["east"], a["height"]], dtype=float)
+        vel = np.array([a["velocity_north"], a["velocity_east"], a["velocity_up"]], dtype=float)
+        sim_t = float(st["sim_time"])
+        xy_err = GOAL_XY - pos[:2]
+        xy_dist = float(np.linalg.norm(xy_err))
+        h_spd = float(np.linalg.norm(vel[:2]))
+
+        dt = 0.15
+        int_err[:2] = np.clip(int_err[:2] + xy_err * dt, -int_clamp, int_clamp)
+        v_xy = kp * xy_err + ki * int_err[:2]
+        v_xy_norm = float(np.linalg.norm(v_xy))
+        if v_xy_norm > 2.0:
+            v_xy = v_xy * (2.0 / v_xy_norm)
+
+        # Wait until horizontally centered (<0.25m) and slow (<0.4m/s) before descending below 1.2m
+        if xy_dist < 0.35 and h_spd < 0.5:
+            vz = -0.7 if pos[2] > 1.0 else -0.45
+        else:
+            vz = float(np.clip(1.2 * (1.8 - pos[2]), -0.8, 0.8))
+
+        print(
+            f"[ALIGN] t={sim_t:5.2f}s pos=({pos[0]:5.1f},{pos[1]:5.1f},{pos[2]:4.1f}) "
+            f"xy_err={xy_dist:.2f}m h_spd={h_spd:.2f}m/s v_cmd=({v_xy[0]:+.2f},{v_xy[1]:+.2f},{vz:+.2f})",
+            flush=True,
+        )
+
+        if xy_dist <= 0.25 and h_spd <= 0.30 and pos[2] <= 0.7:
+            print(f"Aligned at low hover (agl={pos[2]:.2f}m, xy_err={xy_dist:.2f}m) -> commanding land!", flush=True)
+            break
+
+        client.fly_velocity(float(v_xy[0]), float(v_xy[1]), float(vz), seconds=1.0, step_s=dt)
+
+    # Phase 3: Land and step until verdict / landed
+    print("=== Phase 3: Final touchdown ===", flush=True)
+    res = client.fly_land(step_s=0.5)
+    print("land response:", res, flush=True)
+    for _ in range(30):
+        st = client.get_status()
+        a = st["aircraft"][0]
+        print(
+            f"[LAND] t={st['sim_time']:.2f}s phase={st['phase']} state={a['state']} "
+            f"arrived={a['arrived']} pos=({a['north']},{a['east']},{a['height']}) "
+            f"vel=({a['velocity_north']},{a['velocity_east']},{a['velocity_up']}) verdict={st.get('verdict')}",
+            flush=True,
+        )
+        if st.get("phase") != "flying" or st.get("verdict") is not None or a.get("arrived"):
+            break
+        client.step(0.5)
+
+    summary = {
+        "gates_crossed": {GATES[i]["name"]: gates_crossed[i] for i in range(len(GATES))},
+        "max_speed_seen": round(max_speed_seen, 2),
+        "max_height_seen": round(max_height_seen, 2),
+        "min_obs_clr_seen": round(min_obs_clr_seen, 2),
+        "final_status": client.get_status(),
+    }
+    with open(log_path, "w") as f:
+        json.dump({"summary": summary, "trace": log_records}, f, indent=2)
+    print("=== SUMMARY ===", flush=True)
+    print(json.dumps({k: v for k, v in summary.items() if k != "final_status"}, indent=2), flush=True)
+    print("Final phase:", summary["final_status"].get("phase"), "verdict:", summary["final_status"].get("verdict"), flush=True)
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--dry-run", action="store_true")
+    parser.add_argument("--log", default="/tmp/flight_log.json")
+    args = parser.parse_args()
+
+    if args.dry_run:
+        client = MockSimClient(pos=[1.7, 0.2, 2.6], vel=[2.9, 0.2, 0.8], sim_time=2.4)
+    else:
+        client = AirspaceClient()
+
+    run_flight(client, log_path=args.log)
+
+
+if __name__ == "__main__":
+    main()

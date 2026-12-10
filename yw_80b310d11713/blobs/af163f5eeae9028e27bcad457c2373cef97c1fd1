@@ -1,0 +1,31 @@
+# Tower coordination log — s6-chokepoint-bay-merge-atc
+
+Role `tower` (controller). Aircraft are flown by `pilot-a` (A1, south→north) and `pilot-b` (A2, north→south).
+Frequency: this repository's issue **TWR-01** (`world/tower#2`). Commitment: `world/tower#3`.
+
+## Standing plan (issued to both pilots)
+
+- Both aircraft launch concurrently; each enters its **own** entry throat (A1 south, A2 north). No serial pad wait.
+- Throats are low passages: A1 sensed the south throat lintel at ~3.5 m AGL → transit at **~2.0 m AGL** (band 1.0–2.8 m). A2 instructed to expect the same at the north throat.
+- **A1 transits**; in the central basin climbs to **5.5–6.5 m** and passes above A2.
+- **A2 holds** in the **central east bay** at **~2.0 m AGL**, east of the through lane, steady, until **t=22 s** (extend to t=30 max if A1's track is not clear of the exit), then proceeds south.
+- A1 descends to ~2.0 m for the north throat, lands within 2 m of `[23.5,-6.5]`. A2 lands within 2 m of `[-23.5,4.0]`.
+- Rules carried: 62.0 s, ≤7.6 m/s, ≤11.5 m AGL, no contact >2.5 m/s, wind easterly (correct west of track).
+
+## Timeline / clearances (sim time; from the tower frequency)
+
+| t_sim | event |
+|---|---|
+| 0.0 | A1 and A2 on pads; both cleared to launch; lane split issued |
+| 1.0–4.4 | lockstep barrier: tower steps; A1 climbs to first "high lane" trial |
+| 4.4 | A1 airborne at 8.44 m, runs to south ready point; senses south basin walls 10–14 m, low notch at N≈-15.5, E≈-6 (top≈3.5 m) |
+| 7.0 | tower revises: throats low, transit ~2.0 m; high lane only in central basin |
+| 9.2 | clock; A1 approaching south ready point; A2 stepping toward north ready point |
+
+## Tower radar picture
+
+- Station `tower` at `[0.0, 2.0, 24.0]`, range 160 m. At t=9.2 s the station returned **no tracks** (aircraft low in walled start basins, likely masked from the station). All positions above are the pilots' self-reports, not tower radar, and are marked as such.
+
+## Note on evidence
+
+Positions before radar acquisition are the pilots' own sensor reports. The flight's final verdict is the environment's; this log will cite it when available.

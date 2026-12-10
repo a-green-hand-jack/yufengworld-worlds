@@ -1,0 +1,33 @@
+import json, subprocess, math, time
+def sh(*a):
+    return subprocess.run(a, capture_output=True, text=True).stdout
+def ac():
+    return json.loads(sh("ht-role","aircraft"))["aircraft"][0]
+sh("ht-role","fly","A1","takeoff")
+prev=None; gv=[0.0,0.0]; landed=False
+H=4.0
+while True:
+    a=ac(); t=time.time()
+    if a.get("verdict") or a["state"]=="landed" and landed: print(a["state"],a.get("verdict")); break
+    gn,ge=a["goal"]; n,e=a["north"],a["east"]
+    if prev:
+        dt=t-prev[2]
+        if dt>0.05:
+            k=0.3
+            gv[0]=(1-k)*gv[0]+k*(gn-prev[0])/dt; gv[1]=(1-k)*gv[1]+k*(ge-prev[1])/dt
+            prev=(gn,ge,t)
+    else: prev=(gn,ge,t)
+    dn,de=gn-n,ge-e; d=math.hypot(dn,de); h=a["height"]
+    print(f"{a['sim_time']:.1f} d={d:.1f} h={h:.1f} gv={gv[0]:.2f},{gv[1]:.2f} st={a['state']}",flush=True)
+    if h<1.0 and a["state"]=="landed" and d>5 and not landed:
+        sh("ht-role","fly","A1","takeoff"); continue
+    lead=min(d/4,3.0)
+    tn,te=dn+gv[0]*lead,de+gv[1]*lead
+    if d<2.0 and h<2.5 or landed:
+        sh("ht-role","fly","A1","land"); landed=True; time.sleep(0.5); continue
+    sp=min(5.0,max(0.5,0.8*d))
+    m=math.hypot(tn,te) or 1
+    vn=tn/m*sp+0.0; ve=te/m*sp
+    if d<6: vn=gv[0]+tn*0.5; ve=gv[1]+te*0.5
+    up=(H if d>8 else max(1.5,min(H,d*0.5))) - h
+    sh("ht-role","fly","A1","velocity","--north",f"{vn:.2f}","--east",f"{ve:.2f}","--up",f"{max(-1,min(2,up)):.2f}","--seconds","1.0")

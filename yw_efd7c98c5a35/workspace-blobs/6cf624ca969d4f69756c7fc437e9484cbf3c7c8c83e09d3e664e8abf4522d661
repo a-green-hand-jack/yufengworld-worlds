@@ -1,0 +1,104 @@
+"""Online depth mapping and conservative receding-horizon flight, no prior map."""
+import argparse, heapq, json, math, pathlib, subprocess, os, urllib.request
+import numpy as np
+ROOT=pathlib.Path('/hutian/repo'); LOG=ROOT/'flight-log.jsonl'
+RES=.5; N0=-15; E0=-35; SHAPE=(171,141); MARGIN=2.2
+
+BASE=subprocess.check_output(['ht-resource','url','airspace'],text=True).strip()
+OPENER=urllib.request.build_opener(urllib.request.ProxyHandler({}))
+def request(path,body=None,raw=False):
+    req=urllib.request.Request(BASE+path,data=None if body is None else json.dumps(body).encode(),headers={'Authorization':'Bearer '+os.environ['HT_RESOURCE_TOKEN'],'Content-Type':'application/json'})
+    with OPENER.open(req,timeout=60) as r:
+        data=r.read()
+        return (data,r.headers) if raw else json.loads(data)
+def cli(*args):
+    if args[0]=='aircraft': return request('/member/status')
+    opts={str(args[i])[2:].replace('-','_'):args[i+1] for i in range(3,len(args),2)} if args[0]=='fly' else {str(args[i])[2:]:args[i+1] for i in range(2,len(args),2)}
+    if args[0]=='fly': return request('/member/command',dict(aircraft=args[1],action=args[2],**opts))
+    if args[0]=='camera':
+        request('/member/gimbal',{'aircraft':args[1],'pitch_deg':opts['pitch'],'yaw_deg':opts['yaw']})
+        data,h=request('/member/camera/'+args[1]+'.depth',raw=True)
+        np.save(opts['depth'],np.frombuffer(data,dtype='<f4').reshape(int(h['X-Depth-Height']),int(h['X-Depth-Width'])))
+        data,h=request('/member/camera/'+args[1]+'.jpg',raw=True)
+        pathlib.Path(opts['output']).write_bytes(data)
+        return {}
+    raise ValueError(args)
+def record(kind,data):
+    with LOG.open('a') as f: f.write(json.dumps({'kind':kind,'data':data})+'\n')
+def cell(n,e): return (round((n-N0)/RES),round((e-E0)/RES))
+def world(c): return (N0+c[0]*RES,E0+c[1]*RES)
+def sense():
+    s=cli('aircraft'); record('telemetry',s); a=s['aircraft'][0]
+    occupied=np.load(ROOT/'occupied.npy') if (ROOT/'occupied.npy').exists() else np.zeros(SHAPE,bool)
+    for yaw in [-90,0,90]:
+        name=f"sensor-{s['step']}-{yaw}"
+        cli('camera','A1','--pitch',0,'--yaw',yaw,'--depth',ROOT/(name+'.npy'),'--output',ROOT/(name+'.jpg'))
+        d=np.load(ROOT/(name+'.npy'))
+        # Median bands reject stereo speckle; level optical rays see vertical walls.
+        # A 2.2 m inflated envelope also covers telemetry and small attitude error.
+        angle=math.radians(a['heading_deg']+yaw)
+        z=np.median(d[165:195,:],axis=0)
+        for u in range(3,637,3):
+            depth=float(np.median(z[u-2:u+3]))
+            if not 0.4<depth<48: continue
+            right=(u-320)*depth/320
+            n=a['north']+.25*math.cos(math.radians(a['heading_deg']))+depth*math.cos(angle)-right*math.sin(angle)
+            e=a['east']+.25*math.sin(math.radians(a['heading_deg']))+depth*math.sin(angle)+right*math.cos(angle)
+            c=cell(n,e)
+            if 0<=c[0]<SHAPE[0] and 0<=c[1]<SHAPE[1]: occupied[c]=True
+    np.save(ROOT/'occupied.npy',occupied)
+    return s,a,occupied
+
+def plan(a,occ):
+    blocked=np.zeros(SHAPE,bool)
+    for di in range(-5,6):
+        for dj in range(-5,6):
+            if math.hypot(di,dj)*RES<=MARGIN:
+                src=(slice(max(0,-di),min(SHAPE[0],SHAPE[0]-di)),slice(max(0,-dj),min(SHAPE[1],SHAPE[1]-dj)))
+                dst=(slice(max(0,di),min(SHAPE[0],SHAPE[0]+di)),slice(max(0,dj),min(SHAPE[1],SHAPE[1]+dj)))
+                blocked[dst]|=occ[src]
+    start=cell(a['north'],a['east']); end=cell(*a['goal'])
+    if blocked[start]: raise RuntimeError('Aircraft inside conservative map margin; manual review required')
+    q=[(0,0,start)]; costs={start:0}; prev={}
+    while q:
+        _,g,c=heapq.heappop(q)
+        if c==end: break
+        if g>costs[c]: continue
+        for di,dj in [(1,0),(-1,0),(0,1),(0,-1),(1,1),(1,-1),(-1,1),(-1,-1)]:
+            t=(c[0]+di,c[1]+dj)
+            if not(0<=t[0]<SHAPE[0] and 0<=t[1]<SHAPE[1]) or blocked[t]: continue
+            if blocked[c[0]+di,c[1]] or blocked[c[0],c[1]+dj]: continue
+            ng=g+math.hypot(di,dj)
+            if ng<costs.get(t,1e9):
+                costs[t]=ng; prev[t]=c
+                heapq.heappush(q,(ng+math.dist(t,end),ng,t))
+    else: raise RuntimeError('No safe path in observed map')
+    path=[end]
+    while path[-1]!=start: path.append(prev[path[-1]])
+    path=path[::-1]
+    # Choose at most 4 m of visible, collision-checked lookahead.
+    target=path[1]
+    for t in path[1:]:
+        if math.dist(world(t),(a['north'],a['east']))>4: break
+        ray=np.linspace(start,t,max(2,int(math.dist(start,t)*4))).round().astype(int)
+        if blocked[ray[:,0],ray[:,1]].any(): break
+        target=t
+    record('plan',{'target':world(target),'path':[world(c) for c in path]})
+    return world(target),[world(c) for c in path]
+
+def main():
+    p=argparse.ArgumentParser();p.add_argument('--steps',type=int,default=0);args=p.parse_args()
+    for i in range(max(1,args.steps)):
+        s,a,occ=sense()
+        if s['verdict'] is not None: print(s,flush=True);return
+        target,path=plan(a,occ)
+        print(json.dumps({'time':s['sim_time'],'position':[a['north'],a['east'],a['height']],'target':target,'remaining_path_m':len(path)*RES,'lidar_min':min(o['distance'] for o in a['obstacles'])}),flush=True)
+        if not args.steps:return
+        if a['distance_to_goal']<1.0:
+            print('HUTIAN_WAKE: At goal; landing review required',flush=True);return
+        if min(o['distance'] for o in a['obstacles'])<2.0:
+            cli('fly','A1','hover');raise RuntimeError('Lidar safety hold')
+        r=cli('fly','A1','goto','--north',target[0],'--east',target[1],'--height',5,'--speed',2.5,'--step-seconds',.8)
+        record('command_result',r)
+        if r.get('phase')!='flying': print(r,flush=True);return
+if __name__=='__main__':main()

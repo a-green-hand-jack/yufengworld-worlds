@@ -1,0 +1,22 @@
+import json, subprocess, time, math
+LOG = '/hutian/repo/flight_log.jsonl'
+def sh(*a, timeout=300):
+    r = subprocess.run(['ht-role', *map(str, a)], capture_output=True, text=True, timeout=timeout)
+    out = r.stdout.strip() or r.stderr.strip()
+    try: return json.loads(out)
+    except Exception: return {'raw': out}
+def state():
+    s = sh('aircraft'); a = s['aircraft'][0]
+    a['sim_time'] = s['sim_time']; a['phase'] = s.get('phase'); a['verdict'] = s.get('verdict')
+    return a
+def fly(*a): return sh('fly', 'B1', *a)
+def step(sec): return sh('step', '--seconds', sec)
+def obs(a): return {int(o['bearing_deg']): o['distance'] for o in a['obstacles']}
+def brief(a):
+    o = obs(a)
+    return ('t%5.2f N%6.2f E%6.2f H%4.2f v(%5.2f,%5.2f,%5.2f) hd%4.0f %s | ' % (a['sim_time'], a['north'], a['east'], a['height'],
+        a['velocity_north'], a['velocity_east'], a['velocity_up'], a['heading_deg'], a['state'])
+        + ' '.join('%d:%.1f' % (b, o[b]) for b in sorted(o)) + ' | C ' + json.dumps(a['contacts']))
+def log(a, note=''):
+    with open(LOG, 'a') as f: f.write(json.dumps({'note': note, **a}) + '\n')
+    print(brief(a), note, flush=True)

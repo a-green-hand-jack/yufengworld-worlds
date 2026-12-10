@@ -1,0 +1,93 @@
+import json
+import os
+import sys
+import time
+import urllib.request
+import urllib.error
+
+from hutian.resource_cli import _context, _entry
+
+def get_airspace_url():
+    entry = _entry(_context(), 'airspace')
+    return entry['url'].rstrip('/')
+
+def ask(path, body=None):
+    url = get_airspace_url() + path
+    headers = {
+        'Authorization': 'Bearer ' + os.environ.get('HT_RESOURCE_TOKEN', ''),
+        'Content-Type': 'application/json'
+    }
+    data = json.dumps(body).encode() if body is not None else None
+    req = urllib.request.Request(url, data=data, headers=headers)
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    try:
+        with opener.open(req, timeout=70) as resp:
+            return json.loads(resp.read().decode())
+    except urllib.error.HTTPError as e:
+        err_msg = e.read().decode('utf-8', 'replace')
+        print(f"HTTPError {e.code}: {err_msg}", file=sys.stderr)
+        raise
+
+def main():
+    print("Starting ATC Stepper & Surveillance Loop...", flush=True)
+    tracks_log = []
+    last_reported_time = -10.0
+
+    while True:
+        try:
+            # Advance step horizon by 2.0 seconds
+            step_res = ask('/member/step', {'seconds': 2.0})
+        except Exception as e:
+            print(f"Step exception: {e}", file=sys.stderr, flush=True)
+            time.sleep(1)
+            continue
+
+        sim_time = step_res.get('sim_time', 0.0)
+        phase = step_res.get('phase', 'unknown')
+        waiting = step_res.get('waiting_for', [])
+        events = step_res.get('events', [])
+
+        # Fetch radar tracks
+        try:
+            tracks_res = ask('/member/tracks')
+        except Exception as e:
+            print(f"Tracks exception: {e}", file=sys.stderr, flush=True)
+            tracks_res = {}
+
+        stations = tracks_res.get('stations', {})
+        tower_tracks = stations.get('tower', [])
+        verdict = tracks_res.get('verdict') or step_res.get('verdict')
+
+        log_entry = {
+            'sim_time': sim_time,
+            'phase': phase,
+            'tracks': tower_tracks,
+            'events': events,
+            'verdict': verdict
+        }
+        tracks_log.append(log_entry)
+
+        # Print periodic progress
+        if sim_time - last_reported_time >= 2.0 or tower_tracks or verdict:
+            last_reported_time = sim_time
+            track_str = ", ".join([f"{t.get('aircraft')}: pos={t.get('position')} v={t.get('speed'):.2f} h={t.get('height'):.2f}" for t in tower_tracks]) if tower_tracks else "no tracks in beam"
+            print(f"[ATC T={sim_time:5.1f}s | phase={phase}] {track_str} (waiting: {waiting})", flush=True)
+
+        if verdict is not None or phase not in ('flying', 'active'):
+            print(f"\n================ FLIGHT FINISHED ================", flush=True)
+            print(f"Final sim_time: {sim_time}s", flush=True)
+            print(f"Verdict: {json.dumps(verdict, indent=2)}", flush=True)
+            print(f"=================================================\n", flush=True)
+            with open('/hutian/repo/final_verdict.json', 'w') as f:
+                json.dump({'verdict': verdict, 'sim_time': sim_time, 'events': events}, f, indent=2)
+            break
+
+        if sim_time >= 54.0:
+            print("Reached simulation time limit 54.0s", flush=True)
+            break
+
+    with open('/hutian/repo/flight_tracks_log.json', 'w') as f:
+        json.dump(tracks_log, f)
+
+if __name__ == '__main__':
+    main()

@@ -1,0 +1,121 @@
+"""Closed-loop guidance/landing on the moving deck for A1."""
+import json
+import math
+import sys
+import time
+
+import sky
+
+DT = 0.05
+KP = 1.4            # position -> velocity (1/s)
+TAU = 0.30          # prediction horizon (s)
+VMAX_H = 6.3        # horizontal speed cap (m/s)
+VMAX = 6.8          # total speed cap
+A_EMA = 0.35        # smoothing for goal velocity
+
+state = {'p': None, 'v': None, 't': None}
+
+
+def quant(a, n=3):
+    return [round(x, n) for x in a]
+
+
+def step_once():
+    d = sky.status()
+    sim = d['sim_time']
+    a = d['aircraft'][0]
+    return sim, d, a
+
+
+def main(max_sim):
+    d = sky.status()
+    sim = d['sim_time']
+    a = d['aircraft'][0]
+    print('start t=%.2f pos=(%.2f,%.2f,%.2f) goal=%s goal_ground=%.2f dist=%.2f state=%s'
+          % (sim, a['north'], a['east'], a['height'], quant(a['goal']),
+             a['goal_ground_m'], a['distance_to_goal'], a['state']))
+    prev_goal = list(a['goal'])
+    prev_t = sim
+    vg = [0.0, 0.0]
+    t_last_print = -1
+    log = []
+    while True:
+        sim, d, a = step_once()
+        if a['state'] == 'landed' or a.get('arrived'):
+            print('LANDED t=%.2f pos=(%.3f,%.3f,%.3f) goal=%s dist=%.3f arrived=%s'
+                  % (sim, a['north'], a['east'], a['height'], quant(a['goal']),
+                     a['distance_to_goal'], a['arrived']))
+            break
+        if sim >= max_sim:
+            print('time cap t=%.2f pos=(%.2f,%.2f,%.2f) dist=%.2f'
+                  % (sim, a['north'], a['east'], a['height'], a['distance_to_goal']))
+            break
+        dt = max(1e-3, sim - prev_t)
+        rawn = (a['goal'][0] - prev_goal[0]) / dt
+        rawe = (a['goal'][1] - prev_goal[1]) / dt
+        vg[0] += A_EMA * (rawn - vg[0])
+        vg[1] += A_EMA * (rawe - vg[1])
+        prev_goal = list(a['goal'])
+        prev_t = sim
+
+        pn, pe, ph = a['north'], a['east'], a['height']
+        gn, ge = a['goal']
+        # predicted goal
+        pgn = gn + vg[0] * TAU
+        pge = ge + vg[1] * TAU
+        dn, de = pgn - pn, pge - pe
+        dist = math.hypot(dn, de)
+
+        # relative velocity of the deck w.r.t. us
+        vn, ve, vu = a['velocity_north'], a['velocity_east'], a['velocity_up']
+        rvx, rvy = vg[0] - vn, vg[1] - ve
+        rel = math.hypot(rvx, rvy)
+
+        if dist > 5.0:
+            phase, h_tgt, desc = 'TRANSIT', 3.0, 1.5
+        elif dist > 2.2:
+            phase, h_tgt, desc = 'ACQUIRE', 1.4, 1.1
+        else:
+            phase, h_tgt, desc = 'LAND', None, 0.85
+            if rel < 0.9 and dist < 1.4:
+                h_tgt = 0.55
+
+        # horizontal desired velocity
+        vdn = vg[0] + KP * dn
+        vde = vg[1] + KP * de
+        m = math.hypot(vdn, vde)
+        if m > VMAX_H:
+            vdn *= VMAX_H / m
+            vde *= VMAX_H / m
+
+        # vertical
+        if h_tgt is None:
+            vup = -desc
+        else:
+            dvh = h_tgt - ph
+            vup = max(-desc, min(1.2, 0.8 * dvh))
+        # total speed cap
+        tot = math.sqrt(vdn * vdn + vde * vde + vup * vup)
+        if tot > VMAX:
+            s = VMAX / tot
+            vdn *= s
+            vde *= s
+            vup *= s
+
+        sky.command({'aircraft': 'A1', 'action': 'velocity',
+                     'north': vdn, 'east': vde, 'up': vup, 'seconds': 1.0})
+        sky.step(DT)
+
+        if sim - t_last_print >= 0.5:
+            t_last_print = sim
+            print('t=%.1f %-7s p=(%6.2f,%6.2f,%5.2f) g=(%6.2f,%6.2f) d=%5.2f '
+                  'vg=(%5.2f,%5.2f) cmd=(%5.2f,%5.2f,%5.2f) agl=%.2f cd=%s'
+                  % (sim, phase, pn, pe, ph, gn, ge, dist, vg[0], vg[1],
+                     vdn, vde, vup, a['agl_m'], a['clearance_down_m']))
+        log.append((sim, phase, pn, pe, ph, gn, ge, dist, vg[0], vg[1], vdn, vde, vup))
+    with open('/hutian/repo/tools/flight_log.json', 'w') as f:
+        json.dump(log, f)
+
+
+if __name__ == '__main__':
+    main(float(sys.argv[1]) if len(sys.argv) > 1 else 37.0)

@@ -1,0 +1,6 @@
+exec(open('/hutian/repo/fly_route.py').read().split('for w in route:')[0])
+while True:
+    call(['step','--seconds','1'])
+    d,s=read()
+    if d['sim_time']>=float(os.environ.get('HOLD_UNTIL','25')):break
+print('HUTIAN_WAKE: A2 hold window ended, ready for next tower decision',flush=True)

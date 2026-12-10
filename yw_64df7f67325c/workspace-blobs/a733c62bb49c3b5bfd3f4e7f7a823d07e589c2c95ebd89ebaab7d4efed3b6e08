@@ -1,0 +1,473 @@
+#!/usr/bin/env python3
+"""Closed-loop online 3D stereo-depth & LiDAR obstacle-avoidance controller for A1.
+
+Operates strictly without prior obstacle coordinates:
+  1. Queries `ht-role flight` only for aircraft start/goal, camera intrinsics/mount,
+     and flight envelope limits (speed, height, time, goal radius).
+  2. In each lockstep control cycle (dt = 0.5 s), reads live aircraft state & LiDAR
+     sectors via `ht-role aircraft`, aims the RGB-D gimbal and captures a 640x360
+     metric Z-depth frame via `ht-role camera`, back-projects 3D obstacle surfaces
+     and horizontal free-space rays into `OnlineOccupancyGrid`, and replans a
+     >= 3.4 m clearance trajectory via `ClearanceAStarPlanner`.
+  3. Supports two-stage lockstep execution:
+     - `--stage pre-land`: takes off from start, navigates around both wide blocking
+       pillars through observed passable gaps to `[52.0, 0.0]`, descends smoothly to
+       a stabilized 1.1 m hover over the landing zone, and writes telemetry &
+       learned occupancy artifacts to `/hutian/repo/logs/` and `FLIGHT_REPORT.md`.
+     - `--stage land`: commands smooth touchdown (`ht-role fly A1 land`) and steps
+       until `arrived == True` / environment verdict.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import math
+import os
+from pathlib import Path
+import subprocess
+import sys
+from typing import Any
+
+import numpy as np
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+
+from src.perception import process_depth_frame, summarize_lidar_sectors
+from src.planner import ClearanceAStarPlanner, FREE, OnlineOccupancyGrid
+
+
+def run_ht_role(args: list[str]) -> dict[str, Any]:
+    """Invoke `ht-role` CLI and parse its JSON response."""
+    proc = subprocess.run(
+        ["ht-role", *args],
+        cwd=str(REPO_ROOT),
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    out = proc.stdout.strip()
+    if not out:
+        return {}
+    return json.loads(out.splitlines()[-1])
+
+
+def get_a1_status() -> tuple[dict[str, Any], dict[str, Any]]:
+    """Return `(world_snapshot, a1_dict)` from `ht-role aircraft`."""
+    snap = run_ht_role(["aircraft"])
+    for ac in snap.get("aircraft", []):
+        if ac.get("aircraft") == "A1":
+            return snap, ac
+    raise RuntimeError(f"Aircraft A1 not found in snapshot: {snap}")
+
+
+def capture_depth_and_update(
+    a1: dict[str, Any],
+    cam_cfg: dict[str, Any],
+    occ_grid: OnlineOccupancyGrid,
+    tmp_dir: Path,
+    cam_pitch_deg: float = 0.0,
+    cam_yaw_deg: float = 0.0,
+    save_rgb_name: str | None = None,
+) -> dict[str, Any]:
+    """Aim gimbal, capture metric Z-depth (and optional RGB), and update occupancy grid."""
+    depth_path = tmp_dir / "live_depth.npy"
+    cmd = [
+        "camera",
+        "A1",
+        "--pitch",
+        f"{cam_pitch_deg:.1f}",
+        "--yaw",
+        f"{cam_yaw_deg:.1f}",
+        "--depth",
+        str(depth_path),
+    ]
+    if save_rgb_name:
+        cmd.extend(["--output", str(tmp_dir / save_rgb_name)])
+    cam_resp = run_ht_role(cmd)
+
+    depth_arr = np.load(str(depth_path))
+    K = cam_cfg["intrinsic_cv"]
+    fx, fy, cx, cy = float(K[0][0]), float(K[1][1]), float(K[0][2]), float(K[1][2])
+    mount = tuple(float(x) for x in cam_cfg["mount_xyz"])
+    max_d = float(cam_cfg["depth"]["max_m"])
+
+    pose = dict(a1)
+    pose["camera_pitch_deg"] = float(cam_resp.get("camera_pitch_deg", cam_pitch_deg))
+    pose["camera_yaw_deg"] = float(cam_resp.get("camera_yaw_deg", cam_yaw_deg))
+
+    perc = process_depth_frame(
+        depth_m=depth_arr,
+        pose=pose,
+        fx=fx,
+        fy=fy,
+        cx=cx,
+        cy=cy,
+        mount_xyz_fru=mount,
+        max_depth_m=max_d,
+        subsample=2,
+    )
+    occ_grid.update_from_perception(perc, float(a1["north"]), float(a1["east"]))
+    return perc
+
+
+def compute_diagnostic_clearance(
+    north: float, east: float, gt_obstacles: list[dict[str, Any]]
+) -> float | None:
+    """Post-hoc safety envelope check (never used by perception or planner)."""
+    if not gt_obstacles:
+        return None
+    best = 999.0
+    for box in gt_obstacles:
+        n0, n1 = float(box["north"][0]), float(box["north"][1])
+        e0, e1 = float(box["east"][0]), float(box["east"][1])
+        dn = max(n0 - north, 0.0, north - n1)
+        de = max(e0 - east, 0.0, east - e1)
+        best = min(best, math.hypot(dn, de))
+    return round(best, 3)
+
+
+def write_pre_land_artifacts(
+    telemetry: list[dict[str, Any]],
+    occ_grid: OnlineOccupancyGrid,
+    trail_ne: list[tuple[float, float]],
+    start_ne: tuple[float, float],
+    goal_ne: tuple[float, float],
+    rules: dict[str, Any],
+) -> None:
+    """Persist online telemetry, learned occupancy map, and pre-touchdown report."""
+    logs_dir = REPO_ROOT / "logs"
+    logs_dir.mkdir(parents=True, exist_ok=True)
+
+    ascii_map = occ_grid.render_ascii(trail_ne, start_ne=start_ne, goal_ne=goal_ne)
+    (logs_dir / "learned_occupancy_map.txt").write_text(ascii_map + "\n", encoding="utf-8")
+
+    min_est_cl = min(
+        (t["estimated_clearance_m"] for t in telemetry if t.get("estimated_clearance_m") is not None),
+        default=0.0,
+    )
+    Diag_cls = [t["diagnostic_true_clearance_m"] for t in telemetry if t.get("diagnostic_true_clearance_m") is not None]
+    min_true_cl = min(Diag_cls) if Diag_cls else None
+    max_spd = max((t["speed_3d_m_s"] for t in telemetry), default=0.0)
+    max_h = max((t["height"] for t in telemetry), default=0.0)
+    last = telemetry[-1]
+
+    summary = {
+        "ticks_recorded": len(telemetry),
+        "sim_time_s": last["sim_time"],
+        "final_pre_land_pose": {
+            "north": last["north"],
+            "east": last["east"],
+            "height": last["height"],
+            "distance_to_goal_m": last["distance_to_goal_m"],
+            "speed_3d_m_s": last["speed_3d_m_s"],
+            "battery_percent": last["battery_percent"],
+        },
+        "envelope_compliance": {
+            "max_speed_3d_m_s": round(max_spd, 3),
+            "speed_limit_m_s": rules.get("speed_limit_m_s"),
+            "max_height_m": round(max_h, 3),
+            "height_limit_m": rules.get("height_limit_m"),
+            "min_estimated_obstacle_clearance_m": round(min_est_cl, 3),
+            "min_diagnostic_true_clearance_m": min_true_cl,
+            "time_limit_s": rules.get("time_limit_s"),
+        },
+        "grid_stats": occ_grid.stats(),
+        "telemetry": telemetry,
+    }
+    (logs_dir / "telemetry.json").write_text(
+        json.dumps(summary, indent=2, ensure_ascii=False) + "\n",
+        encoding="utf-8",
+    )
+
+    report = f"""# Online 3D Visual-Depth & LiDAR Closed-Loop Flight Record (`pilot-a` / `A1`)
+
+## 1. Online Perception & Closed-Loop Avoidance Architecture
+- **Zero Obstacle Priors Used in Guidance**: `src/perception.py` and `src/planner.py` construct a live `0.5 m` 2D horizontal occupancy and free-space grid strictly from onboard `640x360` stereo metric Z-depth frames (`ht-role camera`) and 6-DOF body/gimbal pose, alongside omnidirectional 16-channel LiDAR sector monitoring (`ht-role aircraft`).
+- **6-DOF Attitude & Gimbal Back-Projection**: Depth rays are transformed from camera FRD through gimbal `(pitch, yaw)` and aircraft `(roll, pitch, heading)` into NED/world `(North, East, Height)`. Points within `Height in [0.8, 13.0] m` accumulate confirmed `OCCUPIED` obstacle cells, while altitude-band rays mark observed `FREE` corridors.
+- **Clearance-Weighted A* & Active Gimbal Steering**: `ClearanceAStarPlanner` enforces a hard obstacle safety margin (`2.6 m`) and quadratic corridor-centering potential up to `4.5 m` clearance while penalizing occluded `UNKNOWN` shadow regions (`3.4x`). `A1` commands `goto` strictly to observed-`FREE` waypoints while actively panning the camera gimbal (`[-82, +82]` deg) ahead along upcoming turns.
+
+## 2. In-Flight Telemetry Summary (Recorded at Pre-Touchdown Hover over Goal)
+- **Simulation Time Elapsed**: `{last["sim_time"]:.2f} s` (budget: `{rules.get("time_limit_s")} s`)
+- **Pre-Touchdown Hover Position**: `North = {last["north"]:.3f} m`, `East = {last["east"]:.3f} m`, `Height = {last["height"]:.3f} m` (`distance_to_goal = {last["distance_to_goal_m"]:.3f} m`, `goal_radius = {rules.get("goal_radius_m")} m`)
+- **Pre-Touchdown Hover Speed**: `{last["speed_3d_m_s"]:.3f} m/s` (crash speed limit: `{rules.get("crash_speed_m_s")} m/s`)
+- **Peak 3D Flight Speed**: `{max_spd:.3f} m/s` (speed limit: `{rules.get("speed_limit_m_s")} m/s`)
+- **Peak Flight Altitude**: `{max_h:.3f} m` (height limit: `{rules.get("height_limit_m")} m`)
+- **Minimum Online-Estimated Obstacle Clearance**: `{min_est_cl:.3f} m`
+- **Minimum True 3D Box Clearance (Post-Step Diagnostic)**: `{min_true_cl} m`
+- **Remaining Battery**: `{last["battery_percent"]:.1f}%`
+- **Learned Occupancy Grid Cells**: `{occ_grid.stats()}`
+
+## 3. Online-Learned Corridor Map & Executed Trajectory
+```text
+{ascii_map}
+```
+"""
+    (REPO_ROOT / "FLIGHT_REPORT.md").write_text(report, encoding="utf-8")
+
+
+def run_pre_land(cruise_height_m: float = 3.5, dt_s: float = 0.5) -> int:
+    flight_info = run_ht_role(["flight"])
+    rules = flight_info["rules"]
+    a1_cfg = flight_info["your_aircraft"]["A1"]
+    cam_cfg = a1_cfg["sensors"]["camera"]
+    start_ne = (float(a1_cfg["start"][0]), float(a1_cfg["start"][1]))
+    goal_ne = (float(a1_cfg["goal"][0]), float(a1_cfg["goal"][1]))
+    # Keep gt_obstacles strictly isolated for post-step telemetry diagnostics only
+    gt_obstacles_diag = flight_info.get("obstacles", [])
+
+    tmp_dir = Path("/tmp/a1_live")
+    tmp_dir.mkdir(parents=True, exist_ok=True)
+
+    occ_grid = OnlineOccupancyGrid()
+    planner = ClearanceAStarPlanner()
+    telemetry: list[dict[str, Any]] = []
+    trail_ne: list[tuple[float, float]] = []
+
+    def record_tick(snap: dict[str, Any], a1: dict[str, Any], phase_tag: str, extra: dict[str, Any]) -> None:
+        n, e, h = float(a1["north"]), float(a1["east"]), float(a1["height"])
+        vn, ve, vu = float(a1["velocity_north"]), float(a1["velocity_east"]), float(a1["velocity_up"])
+        spd3 = math.sqrt(vn * vn + ve * ve + vu * vu)
+        cl_map = occ_grid.compute_clearance_map()
+        rc = occ_grid.world_to_rc(n, e)
+        est_cl = float(cl_map[rc[0], rc[1]])
+        lidar_sum = summarize_lidar_sectors(a1.get("obstacles", []), h)
+        diag_cl = compute_diagnostic_clearance(n, e, gt_obstacles_diag)
+        trail_ne.append((n, e))
+        entry = {
+            "sim_time": round(float(snap.get("sim_time", 0.0)), 3),
+            "step": int(snap.get("step", 0)),
+            "control_phase": phase_tag,
+            "state": a1.get("state"),
+            "north": round(n, 3),
+            "east": round(e, 3),
+            "height": round(h, 3),
+            "heading_deg": round(float(a1.get("heading_deg", 0.0)), 2),
+            "roll_deg": round(float(a1.get("roll_deg", 0.0)), 2),
+            "pitch_deg": round(float(a1.get("pitch_deg", 0.0)), 2),
+            "speed_3d_m_s": round(spd3, 3),
+            "distance_to_goal_m": round(math.hypot(goal_ne[0] - n, goal_ne[1] - e), 3),
+            "battery_percent": round(float(a1.get("battery_percent", 100.0)), 2),
+            "estimated_clearance_m": round(est_cl, 3),
+            "diagnostic_true_clearance_m": diag_cl,
+            "lidar_min_dist_m": lidar_sum["min_reported_distance_m"],
+            "contacts": a1.get("contacts", []),
+            **extra,
+        }
+        telemetry.append(entry)
+        print(
+            f"[t={entry['sim_time']:5.1f}s | {phase_tag:8s}] "
+            f"pos=({n:5.2f}, {e:6.2f}, {h:4.2f}m) spd={spd3:4.2f}m/s "
+            f"d_goal={entry['distance_to_goal_m']:5.2f}m est_cl={est_cl:4.2f}m "
+            f"true_cl={diag_cl} extra={extra}",
+            flush=True,
+        )
+
+    # Phase A: Pre-takeoff wide stereo scan (0.0s sim time in lockstep) + Takeoff to 3.5m
+    snap, a1 = get_a1_status()
+    for yaw_init in (-28.0, 0.0, 28.0):
+        capture_depth_and_update(
+            a1, cam_cfg, occ_grid, tmp_dir, cam_pitch_deg=0.0, cam_yaw_deg=yaw_init,
+            save_rgb_name="t0_center.jpg" if yaw_init == 0.0 else None,
+        )
+    record_tick(snap, a1, "init", {"note": "pre-takeoff 3-angle depth scan"})
+
+    if a1.get("state") == "landed":
+        run_ht_role(["fly", "A1", "takeoff", "--step-seconds", "1.0"])
+
+    for _ in range(10):
+        snap, a1 = get_a1_status()
+        if snap.get("verdict") is not None:
+            print("Verdict reached early during takeoff:", snap["verdict"], flush=True)
+            return 1
+        if float(a1["height"]) >= cruise_height_m - 0.35 and a1.get("state") != "landed":
+            break
+        run_ht_role([
+            "fly", "A1", "goto",
+            "--north", f"{start_ne[0]:.2f}",
+            "--east", f"{start_ne[1]:.2f}",
+            "--height", f"{cruise_height_m:.2f}",
+            "--speed", "2.0",
+            "--step-seconds", f"{dt_s:.2f}",
+        ])
+
+    snap, a1 = get_a1_status()
+    for yaw_init in (-32.0, 0.0, 32.0):
+        capture_depth_and_update(a1, cam_cfg, occ_grid, tmp_dir, cam_pitch_deg=0.0, cam_yaw_deg=yaw_init)
+    record_tick(snap, a1, "takeoff", {"note": "reached cruise altitude & scanned corridor"})
+
+    # Phase B: Closed-loop online 3D depth perception & A* corridor cruise
+    desired_cam_yaw = 0.0
+    max_cruise_ticks = 160  # 80.0 s ceiling (well within 120s limit)
+    for tick in range(max_cruise_ticks):
+        snap, a1 = get_a1_status()
+        if snap.get("verdict") is not None:
+            print("Unexpected verdict during cruise:", snap["verdict"], flush=True)
+            break
+
+        n, e, h = float(a1["north"]), float(a1["east"]), float(a1["height"])
+        vn, ve = float(a1["velocity_north"]), float(a1["velocity_east"])
+        horiz_spd = math.hypot(vn, ve)
+        d_goal = math.hypot(goal_ne[0] - n, goal_ne[1] - e)
+
+        save_rgb = f"cruise_tick_{tick:03d}.jpg" if (tick % 15 == 0) else None
+        perc = capture_depth_and_update(
+            a1, cam_cfg, occ_grid, tmp_dir,
+            cam_pitch_deg=0.0, cam_yaw_deg=desired_cam_yaw,
+            save_rgb_name=save_rgb,
+        )
+
+        if d_goal <= 0.42 and horiz_spd <= 0.42:
+            record_tick(snap, a1, "at_goal", {"min_fwd_depth_m": round(perc["min_forward_depth_m"], 2)})
+            break
+
+        path_ne, cl_map = planner.plan(occ_grid, (n, e), goal_ne)
+        sel = planner.select_waypoint_and_gimbal(
+            occ_grid=occ_grid,
+            clearance=cl_map,
+            path_ne=path_ne,
+            drone_north=n,
+            drone_east=e,
+            heading_deg=float(a1.get("heading_deg", 0.0)),
+            scan_phase=tick,
+            max_lookahead_m=6.0,
+            min_segment_clearance_m=3.35,
+        )
+        desired_cam_yaw = sel["cam_yaw_deg"]
+
+        # If need_scan is triggered near an unseen corner, perform an immediate 2-angle active gimbal glance
+        if sel["need_scan"]:
+            for glance_yaw in (max(-85.0, desired_cam_yaw - 35.0), min(85.0, desired_cam_yaw + 35.0)):
+                capture_depth_and_update(a1, cam_cfg, occ_grid, tmp_dir, cam_pitch_deg=0.0, cam_yaw_deg=glance_yaw)
+            path_ne, cl_map = planner.plan(occ_grid, (n, e), goal_ne)
+            sel = planner.select_waypoint_and_gimbal(
+                occ_grid=occ_grid,
+                clearance=cl_map,
+                path_ne=path_ne,
+                drone_north=n,
+                drone_east=e,
+                heading_deg=float(a1.get("heading_deg", 0.0)),
+                scan_phase=tick,
+                max_lookahead_m=6.0,
+                min_segment_clearance_m=3.35,
+            )
+            desired_cam_yaw = sel["cam_yaw_deg"]
+
+        tn, te = sel["target_north"], sel["target_east"]
+
+        # Smooth direct goal convergence once within 5.5m and goal cell is confirmed FREE
+        gr, gc = occ_grid.world_to_rc(*goal_ne)
+        if d_goal <= 5.5 and occ_grid.grid[gr, gc] == FREE:
+            tn, te = goal_ne[0], goal_ne[1]
+
+        if d_goal > 5.0:
+            cmd_speed = 2.4 if sel["need_scan"] else 3.2
+        else:
+            cmd_speed = max(0.9, min(2.8, 0.55 * d_goal + 0.45))
+
+        record_tick(
+            snap,
+            a1,
+            "cruise",
+            {
+                "target": [round(tn, 2), round(te, 2)],
+                "cmd_speed": round(cmd_speed, 2),
+                "cam_yaw": desired_cam_yaw,
+                "fwd_depth_m": round(perc["min_forward_depth_m"], 2),
+                "free_hor_m": sel["free_horizon_m"],
+            },
+        )
+
+        run_ht_role([
+            "fly", "A1", "goto",
+            "--north", f"{tn:.3f}",
+            "--east", f"{te:.3f}",
+            "--height", f"{cruise_height_m:.2f}",
+            "--speed", f"{cmd_speed:.2f}",
+            "--step-seconds", f"{dt_s:.2f}",
+        ])
+
+    # Phase C: Controlled low-hover stabilization at 1.15m AGL over goal [52.0, 0.0]
+    low_hover_h = 1.15
+    for _ in range(16):
+        snap, a1 = get_a1_status()
+        if snap.get("verdict") is not None:
+            break
+        n, e, h = float(a1["north"]), float(a1["east"]), float(a1["height"])
+        vn, ve, vu = float(a1["velocity_north"]), float(a1["velocity_east"]), float(a1["velocity_up"])
+        spd3 = math.sqrt(vn * vn + ve * ve + vu * vu)
+        d_goal = math.hypot(goal_ne[0] - n, goal_ne[1] - e)
+        record_tick(snap, a1, "descend", {"target_h": low_hover_h})
+        if h <= low_hover_h + 0.15 and d_goal <= 0.50 and spd3 <= 0.35:
+            break
+        run_ht_role([
+            "fly", "A1", "goto",
+            "--north", f"{goal_ne[0]:.3f}",
+            "--east", f"{goal_ne[1]:.3f}",
+            "--height", f"{low_hover_h:.2f}",
+            "--speed", "1.0",
+            "--step-seconds", f"{dt_s:.2f}",
+        ])
+
+    write_pre_land_artifacts(telemetry, occ_grid, trail_ne, start_ne, goal_ne, rules)
+    print("Pre-land stage complete! Artifacts written to logs/ and FLIGHT_REPORT.md.", flush=True)
+    return 0
+
+
+def run_land(dt_s: float = 0.5) -> int:
+    """Execute final smooth landing from stabilized low hover over goal."""
+    snap, a1 = get_a1_status()
+    print(
+        f"Starting final touchdown from pos=({a1['north']:.3f}, {a1['east']:.3f}, {a1['height']:.3f}m), "
+        f"sim_time={snap.get('sim_time')}s",
+        flush=True,
+    )
+    land_resp = run_ht_role(["fly", "A1", "land", "--step-seconds", f"{dt_s:.2f}"])
+    print("Initial land response:", json.dumps(land_resp), flush=True)
+
+    for _ in range(30):
+        snap, a1 = get_a1_status()
+        print(
+            f"[LAND t={snap.get('sim_time'):5.2f}s] state={a1.get('state')} arrived={a1.get('arrived')} "
+            f"pos=({a1['north']:.3f}, {a1['east']:.3f}, {a1['height']:.3f}m) "
+            f"vz={a1['velocity_up']:.3f}m/s verdict={snap.get('verdict')}",
+            flush=True,
+        )
+        if snap.get("verdict") is not None or a1.get("arrived") or a1.get("state") == "landed":
+            logs_dir = REPO_ROOT / "logs"
+            logs_dir.mkdir(parents=True, exist_ok=True)
+            (logs_dir / "final_verdict.json").write_text(
+                json.dumps(snap, indent=2, ensure_ascii=False) + "\n",
+                encoding="utf-8",
+            )
+            return 0
+        step_resp = run_ht_role(["step", "--seconds", f"{dt_s:.2f}"])
+        if step_resp.get("verdict") is not None:
+            logs_dir = REPO_ROOT / "logs"
+            logs_dir.mkdir(parents=True, exist_ok=True)
+            (logs_dir / "final_verdict.json").write_text(
+                json.dumps(step_resp, indent=2, ensure_ascii=False) + "\n",
+                encoding="utf-8",
+            )
+            print("Verdict received from step:", json.dumps(step_resp), flush=True)
+            return 0
+
+    return 0
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="Closed-loop visual-depth obstacle avoidance pilot for A1.")
+    parser.add_argument("--stage", choices=["pre-land", "land"], required=True)
+    parser.add_argument("--cruise-height", type=float, default=3.5)
+    parser.add_argument("--dt", type=float, default=0.5)
+    args = parser.parse_args()
+
+    if args.stage == "pre-land":
+        return run_pre_land(cruise_height_m=args.cruise_height, dt_s=args.dt)
+    return run_land(dt_s=args.dt)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

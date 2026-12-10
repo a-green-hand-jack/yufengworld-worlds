@@ -1,0 +1,31 @@
+# A1 flight record — south pad to north goal
+
+Aircraft: `A1` (quadrotor), flown by `pilot-a`.
+Contract: `pilot-a`#2. Objective: `pilot-a`#1 (s6: two offset narrow chokepoints + central east avoidance bay).
+
+## Task
+Take off from `[-23.5, 4.0]`, cross the south chokepoint (slit east in (-10, -3)), the central
+bay, and the north chokepoint (slit east in (-3, 4)), and land within 2.0 m of `[23.5, -6.5]`.
+
+## Split agreed with the other seats
+- `tower` (TWR): A1 cruises 8.5 m, direct through both gates, no hold in the bay; A2 (3.5 m)
+  holds at H = `[0.0, 11.0, 3.5]` and is released south once A1 is north of +16.
+- `pilot-b` (A2) had proposed the same order first; I confirmed A1 takes the northbound pass
+  first (`pilot-a`#3). Tower's clearance superseded the exact altitudes (8.5 m / 3.5 m).
+
+## What I flew (my own readings while flying)
+- Vertical climb at the pad to 8.5 m, then waypoints
+  `(-18.0, -6.5)` -> `(-6.5, -6.5)` -> `(6.5, 0.5)` -> `(16.0, 0.5)` -> `(23.5, -6.5)` at 8.5 m.
+- t = 17.3 s: A1 at north 16.1 / east 0.5 / 8.5 m AGL — cleared the north chokepoint (G3, limit 24 s).
+- No hold, no reversal, no deviation instruction received on my side.
+
+## Final state (read from `ht-role aircraft`)
+- t = 26.66 s: `land` command done; environment reported `A1 finished land` and
+  `A1 has landed at its goal`.
+- t = 30.2 s: `state: landed`, `arrived: true`, north 24.1 / east -7.0 / height 0.3 m AGL,
+  `distance_to_goal` 0.8 m (< 2.0 m), velocity 0, no crash event reported.
+- `ht-role step` then returned `waiting_for: ["pilot-b"]` (A1 no longer advances the lockstep clock).
+
+## Limits of this record
+This is A1's side only. A2's track, the full height/spacing sampling and the flight verdict
+belong to `tower` (radar) and the environment; the final verdict is the environment's, not this file's.

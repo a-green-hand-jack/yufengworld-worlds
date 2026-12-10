@@ -1,0 +1,9 @@
+import json, pathlib, math
+root=pathlib.Path(__file__).resolve().parent
+rows=[json.loads(l) for l in (root/'telemetry.jsonl').read_text().splitlines()]
+samples={r['status']['step']:r['status'] for r in rows if 'status' in r}
+ordered=[samples[k] for k in sorted(samples)]
+a=[s['aircraft'][0] for s in ordered]
+summary={'source':'onboard telemetry; sampled values are not the environment verdict','observations':len(a),'last_step':ordered[-1]['step'],'last_time_s':ordered[-1]['step']*.02,'max_observed_speed_m_s':max(math.sqrt(sum(x[k]**2 for k in ('velocity_north','velocity_east','velocity_up'))) for x in a),'max_observed_height_m':max(x['height'] for x in a),'latest_aircraft':a[-1], 'environment_verdict':ordered[-1].get('verdict')}
+(root/'observed_summary.json').write_text(json.dumps(summary,indent=2)+'\n')
+print(json.dumps(summary,indent=2))

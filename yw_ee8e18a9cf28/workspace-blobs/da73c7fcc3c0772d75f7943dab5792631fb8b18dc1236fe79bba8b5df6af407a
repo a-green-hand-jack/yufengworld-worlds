@@ -1,0 +1,47 @@
+import json, math, subprocess, sys
+from pathlib import Path
+
+LOG=Path('/hutian/repo/flight-records/telemetry.jsonl')
+def cli(*args):
+    p=subprocess.run(['ht-role',*map(str,args)],capture_output=True,text=True,check=True)
+    return json.loads(p.stdout)
+def observe():
+    return cli('aircraft')
+def command(vn,ve,vu,dt=.1):
+    return cli('fly','A1','velocity','--north',vn,'--east',ve,'--up',vu,'--seconds',.5,'--step-seconds',dt)
+
+def run(until):
+    state=observe()
+    prev=None
+    maxspeed=0
+    while state['phase']=='flying' and state['sim_time']<until-1e-6:
+        a=state['aircraft'][0]; t=state['sim_time']
+        gn,ge=a['goal']; n,e,h=a['north'],a['east'],a['height']
+        if prev:
+            d=t-prev[0]
+            gv=[(gn-prev[1])/d,(ge-prev[2])/d]
+        else:
+            gv=[.5,0.]
+        err=[gn-n,ge-e]; distance=math.hypot(*err)
+        # Feed forward observed platform motion, with proportional position closure.
+        vn=gv[0]+.8*err[0]; ve=gv[1]+.8*err[1]
+        mag=math.hypot(vn,ve)
+        vmax=3.8
+        if mag>vmax: vn*=vmax/mag; ve*=vmax/mag
+        height_target=3.
+        vu=max(-.7,min(1.2,1.4*(height_target-h)))
+        # Keep combined commanded speed below the airspace limit.
+        total=math.sqrt(vn*vn+ve*ve+vu*vu)
+        if total>4.05:
+            scale=math.sqrt((4.05**2-vu*vu)/(vn*vn+ve*ve));vn*=scale;ve*=scale
+        row={'t':t,'observed':a,'goal_velocity_estimate':gv,'command':[vn,ve,vu]}
+        with LOG.open('a') as f:f.write(json.dumps(row)+'\n')
+        speed=math.sqrt(sum(a[k]**2 for k in ['velocity_north','velocity_east','velocity_up']))
+        maxspeed=max(speed,maxspeed)
+        if round(t*10)%10==0: print(json.dumps({'t':t,'p':[n,e,h],'v':[a['velocity_north'],a['velocity_east'],a['velocity_up']],'goal':[gn,ge],'distance':distance,'max_speed':maxspeed}),flush=True)
+        prev=[t,gn,ge]
+        result=command(vn,ve,vu,min(.1,until-t))
+        if result.get('events'): print(json.dumps(result),flush=True)
+        state=observe()
+    print(json.dumps({'last':state,'max_speed':maxspeed}),flush=True)
+if __name__=='__main__':run(float(sys.argv[1]))

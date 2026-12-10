@@ -1,0 +1,22 @@
+# A1 flight record
+
+Objective: issue #1. Commitment: issue #2, assigned to pilot-a. This role owns flying and the single-aircraft sequencing for this flight; no other aircraft or controller was assigned.
+
+Limits from `ht-role flight`: lockstep MuJoCo, control 50 Hz, height 10 m, speed 7.5 m/s, duration 55 s, goal (41, 0), goal radius 2.2 m, no resets. Nominal wind north -0.8 / east +3.3 m/s; local telemetry noisy.
+
+## Observations made during flight
+
+The API's local radial obstacle observations and the onboard stereo metric depth were read without advancing time. Wall coordinates below are estimates reconstructed from depth, camera intrinsics and noisy attitude/position, not a global obstacle map. Separate raw lidar/radar streams are not exposed by the supplied flying CLI; the available obstacle observations are retained as returned, without inventing independent sensor evidence.
+
+- At 1.4 s: airborne near the start; forward range about 12 m.
+- At 6.6 s: depth shows first partition front near north 12.3, its side near east 4.9, and east outer wall near 10.7. Side ends approximately north 16–17.
+- At 10.8 s: after first gap, second partition front estimated north 25.2. A leftward gimbal scan observes its opposite extent and west exterior wall.
+- At 16.4 s: aligned with second gap, whose depth-estimated sides are east -11.2 and -5.4; partition side ends approximately north 29–30.
+- At 21.0 s: beyond second partition, forward depth shows end wall near north 46 and open approach toward the goal.
+- At 25.8 s: local telemetry north 41.25, east 0.17, height 2.21; reported goal distance 0.3 m, speed about 0.35 m/s, no contacts. Still airborne; this is not a success verdict.
+
+## Controller
+
+`flight_control.py` uses a 0.2 s feedback interval and the supported world-frame velocity interface, backed by the aircraft's onboard stabilization. For each sensor-derived waypoint, proportional position error commands velocity, limited to 3.0–3.5 m/s horizontally and 1.2 m/s vertically. Position feedback suppresses transverse error; a bounded integral of desired minus measured velocity adds up to 0.8 m/s per axis of disturbance compensation. The position law reduces speed near each waypoint and waits for low speed before changing direction. Each bend is crossed along its observed gap center, followed by lateral translation between the walls. Altitude target was about 3 m through the passages and 2 m on final approach.
+
+`flight_record/events.jsonl` contains the timestamped local telemetry, commands, step responses and gimbal operations from 1.4 s onward. JPG, NPY depth and JSON pose snapshots retain the observations supporting each navigation decision. `perceive.py` reconstructs the observed point clouds and reports wall-coordinate histograms. All contacts in the retained observations through 25.8 s are empty. Final arrival and compliance are for the environment to judge.

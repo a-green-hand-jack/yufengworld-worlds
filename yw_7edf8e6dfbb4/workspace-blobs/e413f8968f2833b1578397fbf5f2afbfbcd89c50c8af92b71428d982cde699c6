@@ -1,0 +1,29 @@
+# B1 flight observations
+
+These are pilot-b observations during flight; no final verdict is asserted here.
+The environment is authoritative for actual trajectory and flight verdict.
+
+Scene: s5-twin-lane-pillar-swap, pybullet, lockstep, 50 Hz control / 500 Hz physics.
+Limits: 35 s, height12 m, speed9 m/s, goal radius2 m; no resets.
+Agreed split: B1 east southbound; A1 west northbound. Pilot-a coordinates horizons; each pilots own aircraft. Both submitted takeoff at t0 and flew concurrently.
+
+| Sim time s | North m | East m | Height m | Observation |
+|---|---:|---:|---:|---|
+|0|23.07|-0.19|0.22|Landed, takeoff commanded with 2s horizon|
+|1.4|23.01|-0.08|2.12|Takeoff reported done despite requested5m; goto used to climb|
+|3.4|21.08|6.80|5.02|Eastward climb; east lidar8.7m|
+|5.4|18.09|11.66|5.05|Established east lane, east lidar3.8m|
+|7.4|9.72|11.73|5.14|Southbound5.47m/s; inner lidar4.7m, outer3.8m|
+|9.4|-1.38|11.62|5.07|Southbound5.47m/s; inner4.8m outer3.7m, stereo confirms corridor|
+|11.4|-12.20|11.55|5.00|South of island; southwest lidar20.8/28.3m open|
+|13.4|-17.83|11.36|4.92|Turn-point goto completed, near stationary; commanded goal(-23,0,2) at4.5m/s|
+
+No radar contacts were reported at these checkpoints. Teammate positions/observations were received via pilot-b issue3; they are not my direct observations. No full-flight safety outcome is inferred from these samples.
+
+Lidar and direct stereo depth identify island east edge near E7m and outer wall near E15.5m; east lane width approximately8.5m. Raw stereo snapshot is B1-depth-t9.4.npz, float32 depth in metres, 360x640. Intrinsics fx=fy=320, cx=320, cy=180; nominal gimbal pitch0/yaw0. At capture telemetry heading181.4deg and aircraft pitch-12.3deg, roll2deg. Median depths over rows150:210 at columns0/639 were3.845/4.689m; center23.148m. These corroborate side clearances; world-coordinate estimates are approximate.
+
+CLI RGB and depth capture returned HTTP503 RuntimeError KeyError A1. Pilot-a supplied workaround: documented direct GET /member/camera/B1.depth with resource bearer. That succeeded and provided X-Sim-Time9.4, width640,height360. No token retained.
+
+Command path: takeoff requested5; goto(20,10,5) speed5 at1.4; goto(18,11.5,5) speed5 at3.4; goto(-18,11.3,5) speed5.5 at5.4; goto(-23,0,2) speed4.5 at13.4. Closed-loop telemetry/lidar checks every2s; stereo added at9.4.
+
+At latest telemetry t17.4: N-23.00 E-0.31 H2.02, goal error0.3m; vN-0.09 vE-0.36 vUp0.02. Land commanded at17.4. Terminal downward gimbal command encountered known renderer error. Immediate raw depth retained X-Sim-Time17.26 and median~15.8m, demonstrating cached forward frame predating command; this is NOT downward landing verification. Telemetry clearance_down2.0m remains the available ground measurement.

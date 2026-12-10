@@ -1,0 +1,20 @@
+"""Finish the landing and preserve the environment's authoritative verdict."""
+import json, subprocess, math
+from control import call, ROOT, LOG
+r=call('fly','A1','land','--step-seconds',.5)
+for _ in range(30):
+ s=call('aircraft')
+ (ROOT/'verdict.json').write_text(json.dumps(s,ensure_ascii=False,indent=2)+'\n')
+ if s.get('verdict') is not None or s.get('phase')!='flying':break
+ r=call('step','--seconds',.5)
+else:raise RuntimeError('Landing has not completed; inspect state')
+# All final claims derive from the environment response, separate from observations.
+a=s.get('aircraft',[{}])[0]
+summary={'environment_phase':s.get('phase'),'sim_time':s.get('sim_time'),'verdict':s.get('verdict'),'aircraft':a}
+(ROOT/'result.json').write_text(json.dumps(summary,ensure_ascii=False,indent=2)+'\n')
+with (ROOT/'README.md').open('a') as f:
+ f.write('\n## 环境最终记录（后验）\n\n```json\n'+json.dumps(summary,ensure_ascii=False,indent=2)+'\n```\n')
+print(json.dumps(summary,ensure_ascii=False),flush=True)
+subprocess.run(['git','add','flight'],check=True)
+subprocess.run(['git','commit','-m','Record A1 landing verdict and flight debrief'],check=True)
+subprocess.run(['git','push','origin','HEAD:main'],check=True)

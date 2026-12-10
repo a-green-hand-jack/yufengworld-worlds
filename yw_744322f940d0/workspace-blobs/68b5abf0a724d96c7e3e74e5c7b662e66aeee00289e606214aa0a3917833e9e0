@@ -1,0 +1,487 @@
+#!/usr/bin/env python3
+"""Closed-loop corridor flight controller for A1 in s1-shear-step-dogleg (lockstep)."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import math
+import subprocess
+import sys
+import time
+from dataclasses import dataclass
+from typing import Any
+
+
+@dataclass(frozen=True)
+class Box2D:
+    name: str
+    n_min: float
+    n_max: float
+    e_min: float
+    e_max: float
+
+    def signed_distance_and_normal(self, n: float, e: float) -> tuple[float, float, float]:
+        """Return (distance, away_n, away_e) from point (n, e) to this AABB."""
+        cn = min(max(n, self.n_min), self.n_max)
+        ce = min(max(e, self.e_min), self.e_max)
+        dn = n - cn
+        de = e - ce
+        dist = math.hypot(dn, de)
+        if dist > 1e-9:
+            return dist, dn / dist, de / dist
+        # Inside box: push toward nearest face
+        pen_n_lo = n - self.n_min
+        pen_n_hi = self.n_max - n
+        pen_e_lo = e - self.e_min
+        pen_e_hi = self.e_max - e
+        m = min(pen_n_lo, pen_n_hi, pen_e_lo, pen_e_hi)
+        if m == pen_n_lo:
+            return -m, -1.0, 0.0
+        if m == pen_n_hi:
+            return -m, 1.0, 0.0
+        if m == pen_e_lo:
+            return -m, 0.0, -1.0
+        return -m, 0.0, 1.0
+
+
+OBSTACLES = [
+    Box2D("east_wall", -9.0, 50.0, 11.0, 41.0),
+    Box2D("west_wall", -9.0, 50.0, -41.0, -11.0),
+    Box2D("south_wall", -9.0, -5.0, -11.0, 11.0),
+    Box2D("north_wall", 46.0, 50.0, -11.0, 11.0),
+    Box2D("baffle_1", 12.0, 16.0, -11.0, 5.2),
+    Box2D("baffle_2", 25.0, 29.0, -5.2, 11.0),
+]
+
+GOAL_N = 41.0
+GOAL_E = 0.0
+GOAL_RADIUS = 2.2
+
+# Polyline centered through both 5.8 m gaps (E=+8.1 and E=-8.1) with >= 2.90 m clearance everywhere.
+WAYPOINTS: list[tuple[float, float]] = [
+    (0.3, 0.5),
+    (9.5, 8.1),
+    (18.5, 8.1),
+    (22.5, -8.1),
+    (31.5, -8.1),
+    (41.0, 0.0),
+]
+
+
+def min_obstacle_clearance(n: float, e: float) -> tuple[float, str, float, float]:
+    best_dist = float("inf")
+    best_name = ""
+    best_an = 0.0
+    best_ae = 0.0
+    for box in OBSTACLES:
+        d, an, ae = box.signed_distance_and_normal(n, e)
+        if d < best_dist:
+            best_dist = d
+            best_name = box.name
+            best_an = an
+            best_ae = ae
+    return best_dist, best_name, best_an, best_ae
+
+
+class PolylinePath:
+    def __init__(self, pts: list[tuple[float, float]]) -> None:
+        self.pts = pts
+        self.cum_s = [0.0]
+        for i in range(len(pts) - 1):
+            ds = math.hypot(pts[i + 1][0] - pts[i][0], pts[i + 1][1] - pts[i][1])
+            self.cum_s.append(self.cum_s[-1] + ds)
+        self.total_length = self.cum_s[-1]
+
+    def sample(self, s: float) -> tuple[float, float, float, float]:
+        """Return (n, e, tangent_n, tangent_e) at arc-length s."""
+        s = min(max(s, 0.0), self.total_length)
+        for i in range(len(self.pts) - 1):
+            s0, s1 = self.cum_s[i], self.cum_s[i + 1]
+            if s <= s1 or i == len(self.pts) - 2:
+                seg_len = max(s1 - s0, 1e-9)
+                t = (s - s0) / seg_len
+                n0, e0 = self.pts[i]
+                n1, e1 = self.pts[i + 1]
+                n = n0 + t * (n1 - n0)
+                e = e0 + t * (e1 - e0)
+                return n, e, (n1 - n0) / seg_len, (e1 - e0) / seg_len
+        raise RuntimeError("unreachable")
+
+    def project(self, n: float, e: float, s_min: float = 0.0) -> tuple[float, float, float, float, float]:
+        """Return (best_s, proj_n, proj_e, tang_n, tang_e) restricted to s >= s_min."""
+        best_dist2 = float("inf")
+        best = (s_min, *self.sample(s_min))
+        for i in range(len(self.pts) - 1):
+            s0, s1 = self.cum_s[i], self.cum_s[i + 1]
+            if s1 < s_min:
+                continue
+            n0, e0 = self.pts[i]
+            n1, e1 = self.pts[i + 1]
+            dn, de = n1 - n0, e1 - e0
+            seg_len2 = dn * dn + de * de
+            seg_len = math.sqrt(seg_len2)
+            t = ((n - n0) * dn + (e - e0) * de) / max(seg_len2, 1e-9)
+            t_min = max(0.0, (s_min - s0) / max(seg_len, 1e-9))
+            t = min(max(t, t_min), 1.0)
+            pn = n0 + t * dn
+            pe = e0 + t * de
+            d2 = (n - pn) ** 2 + (e - pe) ** 2
+            if d2 < best_dist2:
+                best_dist2 = d2
+                best = (s0 + t * seg_len, pn, pe, dn / seg_len, de / seg_len)
+        return best
+
+    def upcoming_turn_angle_rad(self, s: float, horizon_m: float = 4.5) -> float:
+        """Max heading change between current tangent and tangents up to s + horizon_m."""
+        _, _, tn0, te0 = self.sample(s)
+        max_ang = 0.0
+        steps = 9
+        for k in range(1, steps + 1):
+            sk = min(s + horizon_m * k / steps, self.total_length)
+            _, _, tnk, tek = self.sample(sk)
+            dot = max(-1.0, min(1.0, tn0 * tnk + te0 * tek))
+            ang = math.acos(dot)
+            if ang > max_ang:
+                max_ang = ang
+        return max_ang
+
+
+def run_json_cmd(args: list[str]) -> dict[str, Any]:
+    res = subprocess.run(args, capture_output=True, text=True, check=True)
+    return json.loads(res.stdout)
+
+
+def get_aircraft_state() -> tuple[dict[str, Any], dict[str, Any]]:
+    data = run_json_cmd(["ht-role", "aircraft"])
+    ac = data["aircraft"][0]
+    return data, ac
+
+
+def send_velocity(vn: float, ve: float, vu: float, hold_s: float, step_s: float) -> dict[str, Any]:
+    return run_json_cmd(
+        [
+            "ht-role",
+            "fly",
+            "A1",
+            "velocity",
+            "--north",
+            f"{vn:.4f}",
+            "--east",
+            f"{ve:.4f}",
+            "--up",
+            f"{vu:.4f}",
+            "--seconds",
+            f"{hold_s:.2f}",
+            "--step-seconds",
+            f"{step_s:.2f}",
+        ]
+    )
+
+
+def send_land(step_s: float) -> dict[str, Any]:
+    return run_json_cmd(["ht-role", "fly", "A1", "land", "--step-seconds", f"{step_s:.2f}"])
+
+
+def step_sim(step_s: float) -> dict[str, Any]:
+    return run_json_cmd(["ht-role", "step", "--seconds", f"{step_s:.2f}"])
+
+
+def clamp(v: float, lo: float, hi: float) -> float:
+    return max(lo, min(hi, v))
+
+
+def dry_run_check() -> None:
+    path = PolylinePath(WAYPOINTS)
+    print(f"Total path length: {path.total_length:.2f} m")
+    min_c = float("inf")
+    worst_info = None
+    n_samples = 600
+    for k in range(n_samples + 1):
+        s = path.total_length * k / n_samples
+        n, e, _, _ = path.sample(s)
+        c, name, _, _ = min_obstacle_clearance(n, e)
+        if c < min_c:
+            min_c = c
+            worst_info = (s, n, e, name, c)
+    assert worst_info is not None
+    print(
+        f"Minimum obstacle clearance along entire path: {min_c:.3f} m "
+        f"at s={worst_info[0]:.2f} (N={worst_info[1]:.2f}, E={worst_info[2]:.2f}, nearest={worst_info[3]})"
+    )
+    if min_c < 2.5:
+        print("ERROR: clearance below 2.5 m!", file=sys.stderr)
+        sys.exit(1)
+    print("Dry-run geometry check PASSED.")
+
+
+def execute_flight(log_path: str) -> None:
+    path = PolylinePath(WAYPOINTS)
+
+    # Controller parameters
+    cruise_h = 3.2
+    dt_cruise = 0.20
+    dt_terminal = 0.15
+    lookahead_m = 2.2
+    v_cruise = 3.5
+    v_turn_min = 2.0
+    k_ct = 1.15
+    k_vi = 0.85
+    k_z = 1.25
+    k_zi = 0.35
+
+    s_progress = 0.0
+    v_int_n = 0.0
+    v_int_e = 0.0
+    z_int = 0.0
+    prev_vref_n: float | None = None
+    prev_vref_e: float | None = None
+
+    phase_mode = "cruise"  # cruise -> align_hover -> descend -> land_cmd
+    align_stable_count = 0
+    land_sent = False
+
+    telemetry_log: list[dict[str, Any]] = []
+    min_clearance_seen = float("inf")
+    max_speed_seen = 0.0
+    max_height_seen = 0.0
+
+    t_wall0 = time.monotonic()
+
+    while True:
+        world_data, ac = get_aircraft_state()
+        sim_time = float(world_data["sim_time"])
+        world_phase = world_data.get("phase")
+        verdict = world_data.get("verdict")
+
+        n = float(ac["north"])
+        e = float(ac["east"])
+        h = float(ac["height"])
+        agl = float(ac["agl_m"])
+        vn = float(ac["velocity_north"])
+        ve = float(ac["velocity_east"])
+        vu = float(ac["velocity_up"])
+        ac_state = ac["state"]
+        arrived = bool(ac["arrived"])
+        contacts = ac.get("contacts", [])
+        battery = float(ac["battery_percent"])
+
+        speed_3d = math.sqrt(vn * vn + ve * ve + vu * vu)
+        speed_xy = math.hypot(vn, ve)
+        dist_goal = math.hypot(GOAL_N - n, GOAL_E - e)
+        clear_d, clear_name, away_n, away_e = min_obstacle_clearance(n, e)
+
+        min_clearance_seen = min(min_clearance_seen, clear_d)
+        max_speed_seen = max(max_speed_seen, speed_3d)
+        max_height_seen = max(max_height_seen, h)
+
+        lidar_min = None
+        if h > 1.2 and ac.get("obstacles"):
+            lidar_min = min(float(o["distance"]) for o in ac["obstacles"])
+
+        entry = {
+            "sim_time": sim_time,
+            "mode": phase_mode,
+            "ac_state": ac_state,
+            "arrived": arrived,
+            "n": n,
+            "e": e,
+            "h": h,
+            "agl": agl,
+            "vn": vn,
+            "ve": ve,
+            "vu": vu,
+            "speed_3d": round(speed_3d, 3),
+            "dist_goal": round(dist_goal, 3),
+            "clearance_m": round(clear_d, 3),
+            "nearest_obs": clear_name,
+            "lidar_min": round(lidar_min, 2) if lidar_min is not None else None,
+            "battery": battery,
+            "contacts": contacts,
+            "world_phase": world_phase,
+            "verdict": verdict,
+        }
+        telemetry_log.append(entry)
+
+        print(
+            f"t={sim_time:5.2f}s [{phase_mode:11s}] pos=({n:5.2f},{e:6.2f},{h:4.2f}) "
+            f"vel=({vn:5.2f},{ve:5.2f},{vu:5.2f}) spd={speed_3d:4.2f} "
+            f"clr={clear_d:4.2f}({clear_name}) goal_d={dist_goal:5.2f} "
+            f"vint=({v_int_n:+.2f},{v_int_e:+.2f}) st={ac_state} arr={arrived}",
+            flush=True,
+        )
+
+        if arrived or verdict is not None or world_phase not in ("flying", "running", None):
+            print(f"Flight loop ended: phase={world_phase}, arrived={arrived}, verdict={verdict}")
+            break
+        if sim_time >= 54.0:
+            print("Approaching time limit, stopping loop.")
+            break
+
+        # Update velocity tracking integrator using previous reference
+        dt_step = dt_cruise if phase_mode == "cruise" else dt_terminal
+        if prev_vref_n is not None and prev_vref_e is not None and phase_mode != "land_cmd":
+            v_int_n = clamp(v_int_n + k_vi * (prev_vref_n - vn) * dt_step, -2.5, 2.5)
+            v_int_e = clamp(v_int_e + k_vi * (prev_vref_e - ve) * dt_step, -2.5, 2.5)
+
+        if phase_mode == "cruise":
+            s_proj, pn, pe, _, _ = path.project(n, e, s_min=max(0.0, s_progress - 0.5))
+            s_progress = max(s_progress, s_proj)
+            rem_s = path.total_length - s_progress
+
+            # Switch to precision alignment once within 2.5 m of goal and near end of path
+            if dist_goal < 2.2 and rem_s < 3.0:
+                phase_mode = "align_hover"
+                align_stable_count = 0
+                continue
+
+            # Lookahead carrot
+            la = min(lookahead_m, max(1.0, rem_s))
+            ln, le, _, _ = path.sample(s_progress + la)
+            dn_l, de_l = ln - n, le - e
+            d_l = max(math.hypot(dn_l, de_l), 1e-6)
+            un, ue = dn_l / d_l, de_l / d_l
+
+            # Speed scheduling: slow before turns and approaching goal
+            turn_ang = path.upcoming_turn_angle_rad(s_progress, horizon_m=4.5)
+            turn_factor = clamp(turn_ang / (math.pi / 2.0), 0.0, 1.0)
+            v_des = v_cruise - turn_factor * (v_cruise - v_turn_min)
+            if rem_s < 7.0:
+                v_des = min(v_des, max(1.2, 0.55 * rem_s))
+            if clear_d < 2.2:
+                v_des = min(v_des, 2.0)
+
+            # Cross-track correction toward projection point
+            ct_n = pn - n
+            ct_e = pe - e
+
+            vref_n = v_des * un + k_ct * ct_n
+            vref_e = v_des * ue + k_ct * ct_e
+
+            # Wall barrier repulsion if ever closer than 2.0 m
+            if clear_d < 2.0:
+                push = 2.2 * (2.0 - clear_d)
+                vref_n += push * away_n
+                vref_e += push * away_e
+
+            # Clamp horizontal reference speed safely below 7.5 m/s limit
+            vref_xy = math.hypot(vref_n, vref_e)
+            if vref_xy > 4.2:
+                scale = 4.2 / vref_xy
+                vref_n *= scale
+                vref_e *= scale
+
+            # Altitude hold
+            h_err = cruise_h - h
+            z_int = clamp(z_int + k_zi * h_err * dt_step, -0.6, 0.6)
+            vref_z = clamp(k_z * h_err + z_int, -1.5, 1.5)
+            if h > 8.0:
+                vref_z = min(vref_z, -1.5)
+            elif h < 1.5:
+                vref_z = max(vref_z, 1.2)
+
+            vcmd_n = vref_n + v_int_n
+            vcmd_e = vref_e + v_int_e
+            vcmd_z = vref_z
+
+            # Hard clamp on commanded 3D velocity
+            cmd_mag = math.sqrt(vcmd_n**2 + vcmd_e**2 + vcmd_z**2)
+            if cmd_mag > 5.5:
+                s_c = 5.5 / cmd_mag
+                vcmd_n *= s_c
+                vcmd_e *= s_c
+                vcmd_z *= s_c
+
+            prev_vref_n, prev_vref_e = vref_n, vref_e
+            res = send_velocity(vcmd_n, vcmd_e, vcmd_z, hold_s=1.0, step_s=dt_step)
+            if res.get("events"):
+                print(f"  events: {res['events']}", flush=True)
+
+        elif phase_mode == "align_hover":
+            # Hold over goal (41.0, 0.0) at H = 2.0 m until centered and slow
+            target_h = 2.0
+            en = GOAL_N - n
+            ee = GOAL_E - e
+            vref_n = clamp(1.1 * en, -2.0, 2.0)
+            vref_e = clamp(1.1 * ee, -2.0, 2.0)
+            h_err = target_h - h
+            z_int = clamp(z_int + k_zi * h_err * dt_step, -0.6, 0.6)
+            vref_z = clamp(1.2 * h_err + z_int, -1.2, 1.2)
+
+            if dist_goal < 0.45 and speed_xy < 0.45 and abs(h - target_h) < 0.45:
+                align_stable_count += 1
+            else:
+                align_stable_count = 0
+
+            if align_stable_count >= 2:
+                phase_mode = "descend"
+                continue
+
+            vcmd_n = clamp(vref_n + v_int_n, -3.5, 3.5)
+            vcmd_e = clamp(vref_e + v_int_e, -3.5, 3.5)
+            prev_vref_n, prev_vref_e = vref_n, vref_e
+            res = send_velocity(vcmd_n, vcmd_e, vref_z, hold_s=1.0, step_s=dt_step)
+            if res.get("events"):
+                print(f"  events: {res['events']}", flush=True)
+
+        elif phase_mode == "descend":
+            # Controlled soft descent down to H = 0.75 m while tightly holding goal XY
+            # Slight upwind bias (-0.10 E) to compensate any drift during final land command
+            en = GOAL_N - n
+            ee = (GOAL_E - 0.10) - e
+            vref_n = clamp(1.2 * en, -1.5, 1.5)
+            vref_e = clamp(1.2 * ee, -1.5, 1.5)
+            vref_z = -0.65 if h > 1.1 else -0.45
+
+            if h <= 0.75 and dist_goal < 0.65 and speed_xy < 0.45:
+                phase_mode = "land_cmd"
+                continue
+
+            vcmd_n = clamp(vref_n + v_int_n, -3.0, 3.0)
+            vcmd_e = clamp(vref_e + v_int_e, -3.0, 3.0)
+            prev_vref_n, prev_vref_e = vref_n, vref_e
+            res = send_velocity(vcmd_n, vcmd_e, vref_z, hold_s=1.0, step_s=dt_step)
+            if res.get("events"):
+                print(f"  events: {res['events']}", flush=True)
+
+        elif phase_mode == "land_cmd":
+            if not land_sent:
+                res = send_land(step_s=0.25)
+                land_sent = True
+            else:
+                res = step_sim(step_s=0.25)
+            if res.get("events"):
+                print(f"  events: {res['events']}", flush=True)
+
+    wall_s = time.monotonic() - t_wall0
+    summary = {
+        "wall_seconds": round(wall_s, 2),
+        "samples": len(telemetry_log),
+        "min_clearance_m": round(min_clearance_seen, 3),
+        "max_speed_m_s": round(max_speed_seen, 3),
+        "max_height_m": round(max_height_seen, 3),
+        "final": telemetry_log[-1] if telemetry_log else None,
+        "telemetry": telemetry_log,
+    }
+    with open(log_path, "w", encoding="utf-8") as f:
+        json.dump(summary, f, indent=2)
+    print(
+        f"Saved telemetry to {log_path} | wall={wall_s:.1f}s | "
+        f"min_clearance={min_clearance_seen:.3f}m | max_speed={max_speed_seen:.3f}m/s | "
+        f"max_height={max_height_seen:.3f}m"
+    )
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--dry-run", action="store_true")
+    parser.add_argument("--log", default="/hutian/repo/flight_telemetry.json")
+    args = parser.parse_args()
+    if args.dry_run:
+        dry_run_check()
+    else:
+        execute_flight(args.log)
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,33 @@
+import sys, os, json, math, time
+sys.path.insert(0, '/tmp/opencode/scan')
+import numpy as np
+from ctl import *
+
+LOG = open('/tmp/opencode/scan/flight.jsonl', 'a')
+def log(**kw):
+    kw['wall'] = round(time.time(), 2); LOG.write(json.dumps(kw) + '\n'); LOG.flush()
+
+def seg(n, e, speed, h=1.9, tol=0.55, maxt=1.2):
+    t0 = status()['sim_time']
+    while True:
+        st = status(); a = st['aircraft'][0]
+        d = math.hypot(n - a['north'], e - a['east'])
+        log(ev='seg', sim=round(st['sim_time'], 2), pos=[round(a['north'], 2), round(a['east'], 2), round(a['height'], 2)],
+            d=round(d, 2), tgt=[n, e], sp=speed, ring=[(o['bearing_deg'], o['distance']) for o in a['obstacles'] if o['distance'] < 2.5])
+        if st.get('phase') != 'flying' or a.get('arrived'):
+            return st
+        if d < tol or st['sim_time'] - t0 > maxt:
+            return st
+        try:
+            call('/member/command', {'aircraft': 'A1', 'action': 'goto', 'north': n, 'east': e,
+                                     'height': h, 'speed': speed, 'step_seconds': 0.25})
+        except urllib.error.HTTPError as ex:
+            log(ev='err', msg=ex.read().decode()[:200]); return st
+
+if __name__ == '__main__':
+    n, e, sp = float(sys.argv[1]), float(sys.argv[2]), float(sys.argv[3])
+    h = float(sys.argv[4]) if len(sys.argv) > 4 else 1.9
+    st = seg(n, e, sp, h)
+    a = st['aircraft'][0]
+    print(json.dumps({'sim': st['sim_time'], 'pos': [round(a['north'], 2), round(a['east'], 2), round(a['height'], 2)],
+                      'phase': st.get('phase'), 'arrived': a.get('arrived')}))

@@ -1,0 +1,94 @@
+#!/usr/bin/env python3
+"""Low-latency keep-alive HTTP client for the YuFeng lockstep airspace gateway."""
+import http.client
+import json
+import os
+import subprocess
+import urllib.parse
+
+
+class AirspaceClient:
+    def __init__(self):
+        url = subprocess.check_output(["ht-resource", "url", "airspace"], text=True).strip().rstrip("/")
+        parsed = urllib.parse.urlparse(url)
+        self.host = parsed.hostname
+        self.port = parsed.port or (443 if parsed.scheme == "https" else 80)
+        self.base_path = parsed.path.rstrip("/")
+        self.scheme = parsed.scheme
+        self.token = os.environ.get("HT_RESOURCE_TOKEN", "")
+        self._conn = None
+
+    def _connect(self):
+        if self.scheme == "https":
+            self._conn = http.client.HTTPSConnection(self.host, self.port, timeout=60)
+        else:
+            self._conn = http.client.HTTPConnection(self.host, self.port, timeout=60)
+
+    def request(self, method: str, path: str, body=None):
+        payload = None if body is None else json.dumps(body).encode("utf-8")
+        headers = {
+            "Authorization": f"Bearer {self.token}",
+            "Connection": "keep-alive",
+        }
+        if payload is not None:
+            headers["Content-Type"] = "application/json"
+            headers["Content-Length"] = str(len(payload))
+        full_path = self.base_path + path
+        for attempt in range(2):
+            if self._conn is None:
+                self._connect()
+            try:
+                self._conn.request(method, full_path, body=payload, headers=headers)
+                resp = self._conn.getresponse()
+                raw = resp.read()
+                resp_headers = {k.lower(): v for k, v in resp.getheaders()}
+                if resp.status >= 400:
+                    raise RuntimeError(f"HTTP {resp.status} on {path}: {raw.decode('utf-8', 'replace')}")
+                return raw, resp_headers
+            except (http.client.HTTPException, OSError):
+                self._conn = None
+                if attempt == 1:
+                    raise
+
+    def brief(self):
+        raw, _ = self.request("GET", "/member/brief")
+        return json.loads(raw)
+
+    def status(self):
+        raw, _ = self.request("GET", "/member/status")
+        return json.loads(raw)
+
+    def command(self, aircraft: str, action: str, **kwargs):
+        body = {"aircraft": aircraft, "action": action}
+        body.update({k: v for k, v in kwargs.items() if v is not None})
+        raw, _ = self.request("POST", "/member/command", body)
+        return json.loads(raw)
+
+    def step(self, seconds: float):
+        raw, _ = self.request("POST", "/member/step", {"seconds": float(seconds)})
+        return json.loads(raw)
+
+    def gimbal(self, aircraft: str, pitch_deg=None, yaw_deg=None):
+        body = {"aircraft": aircraft}
+        if pitch_deg is not None:
+            body["pitch_deg"] = float(pitch_deg)
+        if yaw_deg is not None:
+            body["yaw_deg"] = float(yaw_deg)
+        raw, _ = self.request("POST", "/member/gimbal", body)
+        return json.loads(raw)
+
+    def depth(self, aircraft: str):
+        import numpy as np
+        raw, headers = self.request("GET", f"/member/camera/{aircraft}.depth")
+        w = int(headers.get("x-depth-width", "0") or 0)
+        h = int(headers.get("x-depth-height", "0") or 0)
+        arr = np.frombuffer(raw, dtype="<f4")
+        if w > 0 and h > 0:
+            arr = arr.reshape((h, w))
+        return arr, float(headers.get("x-sim-time", "0") or 0.0)
+
+
+if __name__ == "__main__":
+    c = AirspaceClient()
+    st = c.status()
+    print("Connected OK! sim_time =", st["sim_time"], "step =", st["step"], "goal =", st["aircraft"][0]["goal"])

@@ -1,0 +1,15 @@
+"""Summarize sampled telemetry; never substitutes for the environment verdict."""
+import json,math
+from pathlib import Path
+root=Path(__file__).resolve().parent
+rows=[json.loads(s) for s in (root/'telemetry.jsonl').read_text().splitlines()]
+obs=[r['observation'] for r in rows if 'observation' in r]
+checks={}
+for name,lo,hi in [('first_wall',12,14),('low_portal',25.1,26.9),('last_wall',38,40)]:
+ selected=[s for s in obs if lo<=s['aircraft'][0]['north']<=hi]
+ if not selected:checks[name]={'observed':False};continue
+ ac=[s['aircraft'][0] for s in selected]
+ checks[name]={'observed':True,'time_range_s':[selected[0]['sim_time'],selected[-1]['sim_time']],'east_range_m':[min(a['east'] for a in ac),max(a['east'] for a in ac)],'height_range_m':[min(a['height'] for a in ac),max(a['height'] for a in ac)],'min_reported_clearance_up_m':min((a['clearance_up_m'] for a in ac if a['clearance_up_m'] is not None),default=None),'contact_samples':sum(bool(a['contacts']) for a in ac)}
+checks['note']='Sampled state only, quantized by the member API. Environment verdict is authoritative.'
+(root/'crossing_checks.json').write_text(json.dumps(checks,indent=2))
+print(json.dumps(checks,indent=2))

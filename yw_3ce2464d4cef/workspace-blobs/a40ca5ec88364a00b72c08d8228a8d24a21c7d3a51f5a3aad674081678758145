@@ -1,0 +1,459 @@
+#!/usr/bin/env python3
+"""Closed-loop lockstep flight controller for pilot-b (aircraft B1) in s5-offset-throat-relay."""
+
+import json
+import math
+import subprocess
+from pathlib import Path
+
+DT = 0.25
+CMD_DURATION = 0.60  # slightly > DT so command never expires mid-step
+CRUISE_H = 5.2       # 1.7 m above A1's 3.5 m; keeps A1 inside +-15 deg radar elevation FOV
+MAX_CMD_SPEED = 4.6  # safe margin below 5.5 m/s speed limit
+HARD_MEAS_SPEED = 4.75
+
+# Key coordinates
+START_N, START_E = 19.0, -0.5
+GOAL_N, GOAL_E = -18.0, 2.0
+VIA_N, VIA_E = 9.5, 10.0
+POCKET_N, POCKET_E = 8.5, 15.5
+THROAT_IN_N, THROAT_IN_E = 7.0, 7.0
+THROAT_OUT_N, THROAT_OUT_E = -5.5, 7.0
+
+LOG_PATH = Path("/hutian/repo/b1_flight_log.jsonl")
+
+
+def run_json(cmd):
+    p = subprocess.run(cmd, capture_output=True, text=True, check=False)
+    if p.returncode != 0:
+        print(
+            f"[ERROR] cmd={' '.join(cmd)} rc={p.returncode} "
+            f"stderr={p.stderr.strip()} stdout={p.stdout.strip()}",
+            flush=True,
+        )
+        return None
+    out = p.stdout.strip()
+    if not out:
+        return {}
+    try:
+        return json.loads(out)
+    except json.JSONDecodeError:
+        print(f"[WARN] non-json output for {' '.join(cmd)}: {out[:200]}", flush=True)
+        return {"raw": out}
+
+
+def get_aircraft_state():
+    return run_json(["ht-role", "aircraft"])
+
+
+def fly_stick_and_step(fwd, right, up, yaw_rate, dt=DT):
+    cmd = [
+        "ht-role", "fly", "B1", "stick",
+        "--forward", f"{fwd:.4f}",
+        "--right", f"{right:.4f}",
+        "--up", f"{up:.4f}",
+        "--yaw-rate", f"{yaw_rate:.3f}",
+        "--seconds", f"{CMD_DURATION:.2f}",
+        "--step-seconds", f"{dt:.2f}",
+    ]
+    return run_json(cmd)
+
+
+def fly_action_and_step(action, dt=DT):
+    cmd = ["ht-role", "fly", "B1", action, "--step-seconds", f"{dt:.2f}"]
+    return run_json(cmd)
+
+
+def step_only(dt=DT):
+    return run_json(["ht-role", "step", "--seconds", f"{dt:.2f}"])
+
+
+def clamp(val, lo, hi):
+    return max(lo, min(hi, val))
+
+
+def wrap_deg(angle):
+    return ((angle + 180.0) % 360.0) - 180.0
+
+
+def parse_contacts(ac):
+    """Extract list of (cN, cE, cH, raw) for all contacts from aircraft state."""
+    bN = ac["north"]
+    bE = ac["east"]
+    bH = ac["height"]
+    parsed = []
+    for c in ac.get("contacts") or []:
+        if not isinstance(c, dict):
+            continue
+        if "north" in c and "east" in c:
+            cN = float(c["north"])
+            cE = float(c["east"])
+            cH = float(c.get("height", 3.5))
+            parsed.append((cN, cE, cH, c))
+        else:
+            brg = c.get("bearing_deg", c.get("bearing"))
+            dist = c.get("distance", c.get("range_m", c.get("range")))
+            if brg is not None and dist is not None:
+                rad = math.radians(float(brg))
+                d = float(dist)
+                elev = c.get("elevation_deg")
+                if elev is not None:
+                    er = math.radians(float(elev))
+                    hd = d * math.cos(er)
+                    cH = bH + d * math.sin(er)
+                else:
+                    hd = d
+                    cH = float(c.get("height", 3.5))
+                cN = bN + hd * math.cos(rad)
+                cE = bE + hd * math.sin(rad)
+                parsed.append((cN, cE, cH, c))
+    return parsed
+
+
+def world_to_body(vN, vE, heading_deg):
+    rad = math.radians(heading_deg)
+    c = math.cos(rad)
+    s = math.sin(rad)
+    fwd = vN * c + vE * s
+    right = -vN * s + vE * c
+    return fwd, right
+
+
+def main():
+    phase = "TAKEOFF"
+    takeoff_sent = False
+    land_sent = False
+    pocket_enter_t = None
+    a1_seen_north = False
+    a1_clear_nw = False
+    last_a1_pos = None
+
+    # Disturbance estimator (measured_v - commanded_v) updated only at steady speed
+    bias_N, bias_E = 0.0, 0.0
+    prev_cmd_v = None
+    prev_cmd_v2 = None
+    prev_meas_v = None
+
+    max_speed_seen = 0.0
+    min_throat_wall_clr = 99.0
+    pocket_reached = False
+    pocket_max_dist_from_start = 0.0
+
+    log_f = LOG_PATH.open("w")
+
+    try:
+        for step_idx in range(260):  # up to 65 s sim time
+            data = get_aircraft_state()
+            if not data or "aircraft" not in data:
+                print(f"[STOP] Failed to read aircraft state at step_idx={step_idx}", flush=True)
+                break
+
+            sim_phase = data.get("phase")
+            verdict = data.get("verdict")
+            sim_t = float(data.get("sim_time", 0.0))
+            ac = data["aircraft"][0]
+
+            N = float(ac["north"])
+            E = float(ac["east"])
+            H = float(ac["height"])
+            agl = float(ac.get("agl_m", H))
+            vN = float(ac["velocity_north"])
+            vE = float(ac["velocity_east"])
+            vU = float(ac["velocity_up"])
+            hdg = float(ac["heading_deg"])
+            state = ac.get("state", "")
+            arrived = bool(ac.get("arrived", False))
+            spd3d = math.sqrt(vN * vN + vE * vE + vU * vU)
+            spd2d = math.hypot(vN, vE)
+            max_speed_seen = max(max_speed_seen, spd3d)
+
+            if -4.0 <= N <= 4.0:
+                clr = min(E - 4.0, 10.0 - E)
+                min_throat_wall_clr = min(min_throat_wall_clr, clr)
+
+            if 4.0 <= N <= 14.5 and 13.5 <= E <= 21.0:
+                pocket_reached = True
+                pocket_max_dist_from_start = max(
+                    pocket_max_dist_from_start,
+                    math.hypot(N - START_N, E - START_E),
+                )
+
+            # Update disturbance bias estimate only when velocity & command are steady
+            if (
+                prev_cmd_v is not None
+                and prev_cmd_v2 is not None
+                and prev_meas_v is not None
+                and phase not in ("TAKEOFF", "LAND", "DONE")
+            ):
+                cmd_delta = math.hypot(prev_cmd_v[0] - prev_cmd_v2[0], prev_cmd_v[1] - prev_cmd_v2[1])
+                vel_delta = math.hypot(vN - prev_meas_v[0], vE - prev_meas_v[1])
+                if cmd_delta < 0.5 and vel_delta < 0.45:
+                    errN = vN - prev_cmd_v[0]
+                    errE = vE - prev_cmd_v[1]
+                    bias_N = clamp(0.75 * bias_N + 0.25 * errN, -1.5, 1.5)
+                    bias_E = clamp(0.75 * bias_E + 0.25 * errE, -1.5, 1.5)
+            prev_meas_v = (vN, vE, vU)
+
+            # Parse contacts (A1)
+            contacts = parse_contacts(ac)
+            a1_in_danger = False
+            for (cN, cE, cH, raw_c) in contacts:
+                last_a1_pos = (cN, cE, cH)
+                if cN >= 3.0:
+                    a1_seen_north = True
+                if -4.5 <= cN <= 7.5 and 4.2 <= cE <= 12.5:
+                    a1_in_danger = True
+                if cN >= 6.0 and cE <= 4.6 and math.hypot(cN - THROAT_IN_N, cE - THROAT_IN_E) >= 3.5:
+                    a1_clear_nw = True
+
+            rec = {
+                "sim_t": round(sim_t, 3),
+                "sim_phase": sim_phase,
+                "verdict": verdict,
+                "phase": phase,
+                "state": state,
+                "arrived": arrived,
+                "N": round(N, 3),
+                "E": round(E, 3),
+                "H": round(H, 3),
+                "agl": round(agl, 3),
+                "vN": round(vN, 3),
+                "vE": round(vE, 3),
+                "vU": round(vU, 3),
+                "spd3d": round(spd3d, 3),
+                "hdg": round(hdg, 1),
+                "bias": [round(bias_N, 2), round(bias_E, 2)],
+                "contacts_raw": ac.get("contacts", []),
+                "a1_seen_north": a1_seen_north,
+                "a1_clear_nw": a1_clear_nw,
+            }
+            log_f.write(json.dumps(rec) + "\n")
+            log_f.flush()
+
+            c_str = ""
+            if contacts:
+                cN, cE, cH, _ = contacts[0]
+                c_str = f" A1=({cN:.1f},{cE:.1f},{cH:.1f})"
+            print(
+                f"t={sim_t:5.2f} [{phase:15s}] st={state:9s} pos=({N:6.2f},{E:6.2f},{H:4.2f}) "
+                f"v=({vN:5.2f},{vE:5.2f},{vU:5.2f}) spd={spd3d:4.2f} hdg={hdg:5.1f}{c_str}",
+                flush=True,
+            )
+
+            if verdict is not None or sim_phase != "flying":
+                print(f"[END] sim_phase={sim_phase} verdict={json.dumps(verdict)}", flush=True)
+                break
+
+            if arrived:
+                phase = "DONE"
+                step_only(DT)
+                continue
+
+            # State transitions
+            if phase == "TAKEOFF":
+                if not takeoff_sent:
+                    takeoff_sent = True
+                    fly_action_and_step("takeoff", DT)
+                    continue
+                if agl >= 1.1 or sim_t >= 1.25:
+                    phase = "TO_POCKET_VIA"
+                else:
+                    step_only(DT)
+                    continue
+
+            if phase == "TO_POCKET_VIA":
+                if math.hypot(N - VIA_N, E - VIA_E) <= 2.3 or (E >= 8.5 and N <= 11.5):
+                    phase = "TO_POCKET"
+
+            if phase == "TO_POCKET":
+                if E >= 14.3 and math.hypot(N - POCKET_N, E - POCKET_E) <= 1.25:
+                    phase = "HOLD_POCKET"
+                    pocket_enter_t = sim_t
+
+            if phase == "HOLD_POCKET":
+                hold_dur = sim_t - (pocket_enter_t if pocket_enter_t is not None else sim_t)
+                if not a1_in_danger and (
+                    (a1_clear_nw and hold_dur >= 0.5)
+                    or (sim_t >= 12.5 and hold_dur >= 2.0)
+                ):
+                    phase = "APPROACH_THROAT"
+                    print(
+                        f"[RELAY GO] t={sim_t:.2f} hold_dur={hold_dur:.2f} a1_clear_nw={a1_clear_nw} "
+                        f"last_a1={last_a1_pos}",
+                        flush=True,
+                    )
+
+            if phase == "APPROACH_THROAT":
+                if abs(E - THROAT_IN_E) <= 0.95 and N <= 8.5 and abs(vE) <= 2.3:
+                    phase = "THROAT_SOUTH"
+
+            if phase == "THROAT_SOUTH":
+                if N <= -5.2:
+                    phase = "TO_GOAL"
+
+            if phase == "TO_GOAL":
+                gdist = math.hypot(GOAL_N - N, GOAL_E - E)
+                if gdist <= 0.85 and spd2d <= 1.1 and H <= 2.4:
+                    phase = "FINAL_DESCENT"
+
+            if phase == "FINAL_DESCENT":
+                gdist = math.hypot(GOAL_N - N, GOAL_E - E)
+                if agl <= 0.80 and gdist <= 0.65 and spd2d <= 0.60:
+                    phase = "LAND"
+
+            if phase == "LAND":
+                if not land_sent:
+                    land_sent = True
+                    fly_action_and_step("land", DT)
+                else:
+                    step_only(DT)
+                continue
+
+            # Compute desired world velocity (vN_des, vE_des, vU_des) and target heading
+            target_hdg = 260.0
+            vN_des, vE_des, vU_des = 0.0, 0.0, 0.0
+
+            if phase == "TO_POCKET_VIA":
+                dN = VIA_N - N
+                dE = VIA_E - E
+                dist = math.hypot(dN, dE)
+                spd = 4.3
+                if dist > 1e-3:
+                    vN_des = spd * dN / dist
+                    vE_des = spd * dE / dist
+                vU_des = clamp(1.2 * (CRUISE_H - H), -1.5, 2.0)
+                target_hdg = 260.0
+
+            elif phase == "TO_POCKET":
+                dN = POCKET_N - N
+                dE = POCKET_E - E
+                dist = math.hypot(dN, dE)
+                if dist > 2.5:
+                    spd = min(4.3, 1.35 * dist)
+                    vN_des = spd * dN / dist
+                    vE_des = spd * dE / dist
+                else:
+                    vN_des = clamp(1.4 * dN - 0.35 * vN, -3.5, 3.5)
+                    vE_des = clamp(1.4 * dE - 0.35 * vE, -3.5, 3.5)
+                vU_des = clamp(1.2 * (CRUISE_H - H), -1.5, 1.8)
+                target_hdg = 260.0
+
+            elif phase == "HOLD_POCKET":
+                dN = POCKET_N - N
+                dE = POCKET_E - E
+                vN_des = clamp(1.5 * dN - 0.45 * vN, -2.5, 2.5)
+                vE_des = clamp(1.5 * dE - 0.45 * vE, -2.5, 2.5)
+                vU_des = clamp(1.2 * (CRUISE_H - H), -1.2, 1.2)
+                target_hdg = 260.0
+
+            elif phase == "APPROACH_THROAT":
+                dN = THROAT_IN_N - N
+                dE = THROAT_IN_E - E
+                dist = math.hypot(dN, dE)
+                if dist > 2.5:
+                    spd = min(4.3, 1.3 * dist)
+                    vN_des = spd * dN / dist
+                    vE_des = spd * dE / dist
+                else:
+                    vN_des = clamp(1.4 * dN - 0.4 * vN, -3.2, 3.2)
+                    vE_des = clamp(1.5 * dE - 0.45 * vE, -3.5, 3.5)
+                if E > 8.5 and N < 6.5 and vN_des < 0.0:
+                    vN_des = 0.0
+                vU_des = clamp(1.2 * (CRUISE_H - H), -1.2, 1.2)
+                target_hdg = 260.0 if E > 10.5 else 180.0
+
+            elif phase == "THROAT_SOUTH":
+                e_err = THROAT_OUT_E - E
+                vE_des = clamp(2.1 * e_err - 0.5 * vE, -2.5, 2.5)
+                if abs(e_err) <= 0.8:
+                    vN_des = -4.5
+                elif abs(e_err) <= 1.3:
+                    vN_des = -3.0
+                else:
+                    vN_des = -1.5
+                vU_des = clamp(1.2 * (CRUISE_H - H), -1.2, 1.2)
+                target_hdg = 180.0
+
+            elif phase == "TO_GOAL":
+                dN = GOAL_N - N
+                dE = GOAL_E - E
+                dist = math.hypot(dN, dE)
+                if dist > 3.0:
+                    spd = min(4.4, 1.25 * dist)
+                    vN_des = spd * dN / dist
+                    vE_des = spd * dE / dist
+                else:
+                    vN_des = clamp(1.35 * dN - 0.40 * vN, -3.5, 3.5)
+                    vE_des = clamp(1.35 * dE - 0.40 * vE, -3.5, 3.5)
+                target_h = clamp(1.6 + 0.28 * dist, 1.6, CRUISE_H)
+                vU_des = clamp(1.2 * (target_h - H), -1.5, 1.2)
+                target_hdg = 200.0
+
+            elif phase == "FINAL_DESCENT":
+                dN = GOAL_N - N
+                dE = GOAL_E - E
+                vN_des = clamp(1.6 * dN - 0.45 * vN, -1.5, 1.5)
+                vE_des = clamp(1.6 * dE - 0.45 * vE, -1.5, 1.5)
+                vU_des = -0.85
+                target_hdg = 200.0
+
+            # Virtual wall safety clamps
+            if H > 8.5 and vU_des > 0:
+                vU_des = 0.0
+            if E > 19.0 and vE_des > 0:
+                vE_des = 0.0
+            if N > 22.0 and vN_des > 0:
+                vN_des = 0.0
+            if N < -22.0 and vN_des < 0:
+                vN_des = 0.0
+
+            # Speed limit cap on desired ground velocity
+            des_spd = math.sqrt(vN_des**2 + vE_des**2 + vU_des**2)
+            cap = MAX_CMD_SPEED
+            if spd3d > HARD_MEAS_SPEED:
+                cap = 3.9
+            if des_spd > cap:
+                scale = cap / des_spd
+                vN_des *= scale
+                vE_des *= scale
+                vU_des *= scale
+
+            # Wind/disturbance feedforward compensation
+            vN_cmd = vN_des - 0.65 * bias_N
+            vE_cmd = vE_des - 0.65 * bias_E
+            vU_cmd = vU_des
+
+            # Ensure commanded + bias doesn't overshoot speed limit
+            est_N = vN_cmd + bias_N
+            est_E = vE_cmd + bias_E
+            est_spd = math.sqrt(est_N**2 + est_E**2 + vU_cmd**2)
+            if est_spd > cap:
+                scale = cap / est_spd
+                vN_cmd = est_N * scale - bias_N
+                vE_cmd = est_E * scale - bias_E
+                vU_cmd = vU_cmd * scale
+
+            # Yaw rate control
+            hdg_err = wrap_deg(target_hdg - hdg)
+            yaw_rate = clamp(1.6 * hdg_err, -50.0, 50.0)
+            hdg_mid = hdg + 0.5 * yaw_rate * DT
+
+            fwd, right = world_to_body(vN_cmd, vE_cmd, hdg_mid)
+
+            prev_cmd_v2 = prev_cmd_v
+            prev_cmd_v = (vN_cmd, vE_cmd, vU_cmd)
+
+            fly_stick_and_step(fwd, right, vU_cmd, yaw_rate, DT)
+
+        print(
+            f"[SUMMARY] max_speed={max_speed_seen:.2f} m/s, "
+            f"min_throat_wall_clr={min_throat_wall_clr:.2f} m, "
+            f"pocket_reached={pocket_reached}, pocket_max_dist_from_start={pocket_max_dist_from_start:.2f} m",
+            flush=True,
+        )
+    finally:
+        log_f.close()
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,77 @@
+"""Closed-loop flight of A1: take off, throat on centreline, break north-west, land at goal."""
+import json, subprocess, sys, time, math
+
+LOG = open('/hutian/repo/flight/a1_log.jsonl', 'a')
+H = 3.0
+SPEED = 4.2
+CL = 7.1  # throat centreline east (from B1's depth camera, pilot-a#3)
+WPS = [(-9.0, CL), (7.5, CL), (12.0, 1.0), (18.0, -7.0)]
+GOAL = (18.0, -7.0)
+
+def run(*args):
+    out = subprocess.run(['ht-role', *args], capture_output=True, text=True).stdout
+    try:
+        return json.loads(out)
+    except Exception:
+        return {'raw': out}
+
+def state():
+    d = run('aircraft')
+    a = d['aircraft'][0]
+    return d, a
+
+def step(s):
+    while True:
+        r = run('step', '--seconds', str(s))
+        if r.get('waiting_for'):
+            time.sleep(0.15)
+            continue
+        return r
+
+def log(**kw):
+    LOG.write(json.dumps(kw) + '\n'); LOG.flush()
+
+def goto(n, e, h=H, speed=SPEED):
+    r = run('fly', 'A1', 'goto', '--north', f'{n:.2f}', '--east', f'{e:.2f}', '--height', f'{h:.2f}', '--speed', f'{speed}')
+    log(cmd='goto', n=n, e=e, h=h, r=r)
+
+i = -1  # -1: taking off
+landing = False
+target = None
+while True:
+    d, a = state()
+    t = d['sim_time']
+    obs = {round(o['bearing_deg']): o['distance'] for o in a['obstacles']}
+    log(t=t, st=a['state'], n=a['north'], e=a['east'], h=a['height'], vn=a['velocity_north'], ve=a['velocity_east'],
+        cmd=(a['command'] or {}).get('action'), cs=(a['command'] or {}).get('status'), obs=obs,
+        contacts=a['contacts'], arrived=a['arrived'], verdict=d['verdict'], phase=d['phase'])
+    if d['verdict'] is not None or d['phase'] != 'flying':
+        break
+    n, e, h = a['north'], a['east'], a['height']
+    if a['arrived']:
+        step(1.0); continue
+    if i == -1:
+        if h > 1.2:
+            i = 0; target = WPS[0]; goto(*target)
+    elif not landing:
+        tn, te = target
+        # lateral correction inside the throat from lidar side ranges
+        if i == 1 and -4.0 < n < 4.0:
+            de, dw = obs.get(90), obs.get(270)
+            if de and dw and 3.5 < de + dw < 8.0 and min(de, dw) > 1.05:
+                e_c = e + (de - dw) / 2.0  # reported east of the measured centreline
+                if abs(e_c - te) > 0.4:
+                    target = (tn, e_c); goto(*target); tn, te = target
+        dist = math.hypot(tn - n, te - e)
+        last = i == len(WPS) - 1
+        if (not last and dist < 2.0) or (last and dist < 0.5 and math.hypot(a['velocity_north'], a['velocity_east']) < 0.8):
+            if last:
+                landing = True
+                log(cmd='land', r=run('fly', 'A1', 'land'))
+            else:
+                i += 1; target = WPS[i]
+                goto(*target, speed=SPEED if i < len(WPS) - 1 else 3.5)
+    r = step(0.2)
+    if r.get('events'):
+        log(events=r['events'])
+print('done')

@@ -1,0 +1,13 @@
+# A1 flight record
+
+Objective: repository issue #1. Execution commitment: issue #2.
+
+Environment reports: MuJoCo, lockstep, 500 Hz physics / 50 Hz control, no resets; maximum 3D speed 7.0 m/s, height 16.0 m, flight duration 46.0 s, goal radius 1.7 m. Initial goal [32.0, 2.0], wind [-1.2, 2.8, 0.0] m/s. Telemetry is noisy and biased.
+
+`flight_control.py` reads the aircraft's local telemetry at 10 Hz, fits a quadratic to the most recent 1.2 seconds of reported goal positions to estimate velocity and acceleration, and combines predicted target velocity, position correction, and bounded integral correction. A complementary position estimate combines measured velocity with measured position. Commands include speed and slew limits. The approach starts at 2.5 m and transitions to low formation flight near the target.
+
+`flight_record.jsonl` preserves observations, estimates and commands available during the flight. It is not an independent truth record. Environment verdict and the environment's flight record will be cited separately when available.
+
+During flight, t=12.0 s telemetry reported distance 0.5 m, height 1.44 m (downward clearance 1.3 m), and speed about 2.0 m/s. At t=18.9 s independent local telemetry monitoring reported distance 0.3 m and downward clearance 0.8 m. These are noisy onboard observations, not the environment's final assessment.
+
+The terminal controller waits for estimated target speed below 0.85 m/s, decreasing target speed, horizontal tracking error below 0.8 m, and measured relative horizontal speed below 0.8 m/s. It then commands 0.32 m/s descent while continuing predictive horizontal tracking, issuing the land command at downward clearance at most 0.42 m if target speed remains below 1.0 m/s and tracking error below 0.9 m. Raw last environment status and command response are saved separately from estimated telemetry.

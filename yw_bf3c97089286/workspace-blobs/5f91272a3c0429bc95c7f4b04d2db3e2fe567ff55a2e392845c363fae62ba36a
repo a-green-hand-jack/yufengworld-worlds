@@ -1,0 +1,268 @@
+#!/usr/bin/env python3
+import json
+import math
+import subprocess
+import sys
+import time
+
+OBSTACLES = [
+    {"east": [-44.0, -24.0], "north": [-42.0, 42.0]},
+    {"east": [24.0, 44.0], "north": [-42.0, 42.0]},
+    {"east": [-26.0, 26.0], "north": [-42.0, -38.0]},
+    {"east": [-26.0, 26.0], "north": [38.0, 42.0]},
+    {"east": [-24.0, -14.6], "north": [-15.0, 15.0]},
+    {"east": [14.6, 24.0], "north": [-15.0, 15.0]},
+    {"east": [-6.2, 14.6], "north": [-15.0, -4.2]},
+    {"east": [-14.6, 6.2], "north": [4.2, 15.0]},
+]
+
+GOALS = {
+    "A1": (26.0, 0.0),
+    "A2": (-26.0, 0.0),
+}
+
+
+def run_json(cmd):
+    p = subprocess.run(cmd, capture_output=True, text=True)
+    if p.returncode != 0:
+        return None, p.stderr.strip() or p.stdout.strip()
+    try:
+        return json.loads(p.stdout), None
+    except Exception as e:
+        return None, f"json parse err: {e}; raw={p.stdout[:300]}"
+
+
+def min_wall_dist(north, east):
+    best = 1e9
+    for o in OBSTACLES:
+        dn = 0.0
+        if north < o["north"][0]:
+            dn = o["north"][0] - north
+        elif north > o["north"][1]:
+            dn = north - o["north"][1]
+        de = 0.0
+        if east < o["east"][0]:
+            de = o["east"][0] - east
+        elif east > o["east"][1]:
+            de = east - o["east"][1]
+        d = math.hypot(dn, de)
+        if d < best:
+            best = d
+    return best
+
+
+def parse_track(t):
+    # Support multiple possible schemas robustly
+    name = t.get("aircraft") or t.get("id") or t.get("name") or t.get("callsign") or "UNK"
+    pos = t.get("position") or t.get("pos")
+    if isinstance(pos, (list, tuple)) and len(pos) >= 3:
+        n, e, h = float(pos[0]), float(pos[1]), float(pos[2])
+    elif isinstance(pos, dict):
+        n = float(pos.get("north", pos.get("n", 0.0)))
+        e = float(pos.get("east", pos.get("e", 0.0)))
+        h = float(pos.get("height", pos.get("up", pos.get("z", 0.0))))
+    else:
+        n = float(t.get("north", 0.0))
+        e = float(t.get("east", 0.0))
+        h = float(t.get("height", t.get("altitude", 0.0)))
+
+    spd = t.get("speed") or t.get("speed_m_s")
+    if spd is None:
+        vel = t.get("velocity") or t.get("vel")
+        if isinstance(vel, (list, tuple)) and len(vel) >= 3:
+            spd = math.sqrt(sum(float(x) ** 2 for x in vel[:3]))
+        else:
+            spd = 0.0
+    else:
+        spd = float(spd)
+
+    hdg = t.get("heading") or t.get("heading_deg") or 0.0
+    return {
+        "name": str(name),
+        "n": n,
+        "e": e,
+        "h": h,
+        "speed": spd,
+        "heading": float(hdg),
+        "wall": min_wall_dist(n, e),
+        "raw": t,
+    }
+
+
+def post_radio(body):
+    p = subprocess.run(
+        ["forge", "issue", "comment", "3", "-b", body],
+        capture_output=True,
+        text=True,
+    )
+    if p.returncode != 0:
+        print(f"[RADIO ERR] {p.stderr.strip()}", flush=True)
+    else:
+        print(f"[RADIO SENT] {p.stdout.strip()}", flush=True)
+
+
+def zone_label(n, e):
+    if n < -15.0:
+        return "SOUTH_OPEN"
+    if n > 15.0:
+        return "NORTH_OPEN"
+    if n < -4.2:
+        return "SOUTH_LEG"
+    if n > 4.2:
+        return "NORTH_LEG"
+    return "MIDDLE_CORRIDOR"
+
+
+def main():
+    step_s = 1.0
+    printed_schema = False
+    last_radio_t = -10.0
+    last_warn_t = -10.0
+    milestones = set()
+    min_sep_3d = 1e9
+    min_sep_info = None
+    min_wall = {"A1": 1e9, "A2": 1e9}
+
+    log_f = open("/hutian/repo/radar_log.jsonl", "a", buffering=1)
+
+    while True:
+        step_res, step_err = run_json(["ht-role", "step", "--seconds", str(step_s)])
+        tracks_res, tracks_err = run_json(["ht-role", "tracks"])
+
+        if tracks_err:
+            print(f"[TRACKS ERR] {tracks_err}", flush=True)
+            if step_err:
+                print(f"[STEP ERR] {step_err}", flush=True)
+            time.sleep(1.0)
+            continue
+
+        sim_t = float(tracks_res.get("sim_time", 0.0))
+        phase = tracks_res.get("phase")
+        verdict = tracks_res.get("verdict")
+        raw_tracks = (tracks_res.get("stations") or {}).get("tower") or []
+
+        if raw_tracks and not printed_schema:
+            print(f"[RAW TRACK SCHEMA @ t={sim_t:.2f}s] {json.dumps(raw_tracks)}", flush=True)
+            printed_schema = True
+
+        parsed = {}
+        for rt in raw_tracks:
+            pt = parse_track(rt)
+            parsed[pt["name"]] = pt
+
+        # Fallback: if tracks are unnamed or have different IDs, map by proximity or list order
+        names = sorted(parsed.keys())
+        summary_parts = []
+        warnings = []
+
+        for nm in names:
+            pt = parsed[nm]
+            z = zone_label(pt["n"], pt["e"])
+            goal = GOALS.get(nm)
+            g_str = ""
+            if goal:
+                gd = math.hypot(pt["n"] - goal[0], pt["e"] - goal[1])
+                g_str = f" goal={gd:.1f}m"
+            if nm in min_wall and pt["wall"] < min_wall[nm]:
+                min_wall[nm] = pt["wall"]
+            summary_parts.append(
+                f"{nm}:({pt['n']:+.1f},{pt['e']:+.1f},{pt['h']:.1f}m) v={pt['speed']:.1f} w={pt['wall']:.1f}m [{z}]{g_str}"
+            )
+            if pt["wall"] < 1.5:
+                warnings.append(f"{nm} wall clearance tight ({pt['wall']:.2f} m at N={pt['n']:+.1f}, E={pt['e']:+.1f})")
+            if pt["speed"] > 7.6:
+                warnings.append(f"{nm} high speed ({pt['speed']:.2f} m/s, limit 8.5)")
+            if pt["h"] > 12.2:
+                warnings.append(f"{nm} high altitude ({pt['h']:.2f} m, limit 13.5)")
+
+        sep_str = ""
+        if len(names) >= 2:
+            a, b = parsed[names[0]], parsed[names[1]]
+            dh = math.hypot(a["n"] - b["n"], a["e"] - b["e"])
+            dv = abs(a["h"] - b["h"])
+            d3 = math.hypot(dh, dv)
+            sep_str = f" | SEP h={dh:.1f}m v={dv:.1f}m 3D={d3:.1f}m"
+            if d3 < min_sep_3d:
+                min_sep_3d = d3
+                min_sep_info = (sim_t, dh, dv, d3)
+            if d3 < 3.2 and a["h"] > 0.5 and b["h"] > 0.5:
+                warnings.append(f"Traffic separation {d3:.2f} m (horiz {dh:.2f} m, vert {dv:.2f} m)")
+
+        waiting_for = step_res.get("waiting_for") if isinstance(step_res, dict) else None
+        line = f"t={sim_t:5.2f}s phase={phase} n_tracks={len(raw_tracks)} " + " | ".join(summary_parts) + sep_str
+        if waiting_for:
+            line += f" (wait={waiting_for})"
+        print(line, flush=True)
+
+        log_f.write(json.dumps({
+            "t": sim_t,
+            "phase": phase,
+            "verdict": verdict,
+            "step": step_res,
+            "tracks": raw_tracks,
+        }) + "\n")
+
+        # Check milestones & radio broadcasts
+        should_broadcast = False
+        reason = None
+
+        if warnings and (sim_t - last_warn_t >= 2.5):
+            should_broadcast = True
+            reason = "ADVISORY / CAUTION"
+            last_warn_t = sim_t
+        elif len(names) >= 1 and "first_radar_contact" not in milestones and sim_t >= 1.0:
+            milestones.add("first_radar_contact")
+            should_broadcast = True
+            reason = "RADAR CONTACT"
+        elif any(zone_label(parsed[nm]["n"], parsed[nm]["e"]) == "MIDDLE_CORRIDOR" for nm in names) and "middle_pass" not in milestones:
+            milestones.add("middle_pass")
+            should_broadcast = True
+            reason = "MID-CORRIDOR PASS"
+        elif all(
+            (nm == "A1" and parsed[nm]["n"] > 15.0) or (nm == "A2" and parsed[nm]["n"] < -15.0) or nm not in ("A1", "A2")
+            for nm in names
+        ) and len(names) >= 2 and "both_exited" not in milestones:
+            milestones.add("both_exited")
+            should_broadcast = True
+            reason = "CORRIDOR EXIT / LANDING CLEARANCE"
+        elif (sim_t - last_radio_t >= 8.0) and len(names) >= 1:
+            should_broadcast = True
+            reason = "RADAR POSITION CHECK"
+
+        if should_broadcast and phase == "flying" and verdict is None:
+            last_radio_t = sim_t
+            msg_lines = [
+                f"**TO:** `pilot-a` (`A1`), `pilot-b` (`A2`)",
+                f"**FROM:** `tower`",
+                f"**{reason} @ `t = {sim_t:.1f} s`:**",
+            ]
+            for sp in summary_parts:
+                msg_lines.append(f"- {sp}")
+            if sep_str:
+                msg_lines.append(f"- Separation:{sep_str.replace(' | SEP', '')}")
+            if warnings:
+                msg_lines.append("- **WARNINGS:** " + "; ".join(warnings))
+            elif reason == "CORRIDOR EXIT / LANDING CLEARANCE":
+                msg_lines.append("- Both aircraft clear of S-bend corridor. Cleared for descent, hover-stabilization inside `2.5 m` goal radius, and landing.")
+            else:
+                msg_lines.append("- All parameters nominal; continue assigned layers and right-hand lanes.")
+            post_radio("\n".join(msg_lines))
+
+        if verdict is not None or phase != "flying":
+            print(f"[FLIGHT ENDED] t={sim_t:.2f}s phase={phase} verdict={json.dumps(verdict)}", flush=True)
+            if min_sep_info:
+                print(
+                    f"[SUMMARY] min_3d_sep={min_sep_info[3]:.2f}m (h={min_sep_info[1]:.2f}m, v={min_sep_info[2]:.2f}m) @ t={min_sep_info[0]:.2f}s; min_wall={min_wall}",
+                    flush=True,
+                )
+            break
+
+        if step_err:
+            print(f"[STEP ERR] {step_err}", flush=True)
+            time.sleep(0.5)
+
+    log_f.close()
+
+
+if __name__ == "__main__":
+    main()

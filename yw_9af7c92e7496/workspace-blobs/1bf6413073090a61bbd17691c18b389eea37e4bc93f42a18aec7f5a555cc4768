@@ -1,0 +1,47 @@
+import subprocess,json,time,math
+from collections import deque
+from pathlib import Path
+log=open('/hutian/repo/flight.jsonl','a',buffering=1)
+def cli(*args):
+ p=subprocess.run(['ht-role',*map(str,args)],capture_output=True,text=True)
+ try:r=json.loads(p.stdout)
+ except:r={'error':p.stderr,'raw':p.stdout}
+ log.write(json.dumps({'wall':time.time(),'args':args,'result':r})+'\n')
+ return r
+def fly(action,**kw):
+ a=['fly','A1',action]
+ for k,v in kw.items():a.extend(['--'+k,str(v)])
+ return cli(*a)
+hist=deque(); launched=False; landing=False; start=time.time()
+Path('/hutian/repo/FLIGHT.md').write_text('# A1 flight record\n\nController: flight.py; raw observed telemetry and commands: flight.jsonl.\nOnline rolling linear regression estimates deck velocity, combined with proportional position feedback and bounded velocity. Approach at 2 m, then descend to 0.7 m while tracking. Issue land only near the deck during a low-speed window. Final environment verdict is recorded separately when available; no success is inferred from commands.\n')
+fly('takeoff')
+while time.time()-start<105:
+ r=cli('aircraft')
+ if r.get('verdict') is not None or r.get('phase') not in ('flying',None):
+  Path('/hutian/repo/verdict.json').write_text(json.dumps(r,indent=2));print('HUTIAN_WAKE: environment result '+json.dumps(r),flush=True);break
+ if not r.get('aircraft'):continue
+ a=r['aircraft'][0];t=r['sim_time'];n,e=a['goal'];h=a['height'];hist.append((t,n,e))
+ while hist and t-hist[0][0]>1.8:hist.popleft()
+ vn=ve=0
+ if len(hist)>2:
+  mt=sum(x[0] for x in hist)/len(hist);den=sum((x[0]-mt)**2 for x in hist)
+  if den>0:
+   vn=sum((x[0]-mt)*x[1] for x in hist)/den;ve=sum((x[0]-mt)*x[2] for x in hist)/den
+ dn=n-a['north'];de=e-a['east'];dist=math.hypot(dn,de);spd=math.hypot(a['velocity_north'],a['velocity_east'])
+ if a.get('arrived'):
+  Path('/hutian/repo/verdict.json').write_text(json.dumps(r,indent=2));print('HUTIAN_WAKE: arrived',flush=True);break
+ if landing:
+  if a['state']=='landed' and not a.get('arrived'):
+   fly('takeoff');landing=False
+  else:time.sleep(.08);continue
+ if time.time()-start<2:time.sleep(.1);continue
+ if dist<1.3 and h<1.15 and spd<1.9 and math.hypot(vn,ve)<1.65:
+  fly('land');landing=True;print('land window',t,dist,h,spd,vn,ve,flush=True);continue
+ target_h=0.72 if dist<4 else 2.0
+ up=max(-.75,min(1.0,(target_h-h)*1.2))
+ cn=vn+1.25*dn;ce=ve+1.25*de
+ cap=6.7 if dist>5 else 4.2
+ mag=math.hypot(cn,ce)
+ if mag>cap:cn*=cap/mag;ce*=cap/mag
+ fly('velocity',north=round(cn,3),east=round(ce,3),up=round(up,3),seconds=1.2)
+ print(json.dumps({'t':t,'d':round(dist,2),'h':h,'v':round(spd,2),'deck_v':[round(vn,2),round(ve,2)],'cmd':[round(cn,2),round(ce,2),round(up,2)]}),flush=True)

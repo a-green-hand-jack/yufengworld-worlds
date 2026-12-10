@@ -1,0 +1,75 @@
+"""Closed-loop pure-pursuit through G1..G4 then land at goal, in lockstep."""
+import json, math, subprocess, sys, time
+import numpy as np
+
+def sh(*a):
+    return subprocess.run(["ht-role", *a], capture_output=True, text=True).stdout
+
+def state():
+    a = json.loads(sh("aircraft"))
+    x = a["aircraft"][0]
+    return a, x
+
+fl = json.loads(sh("flight"))
+gates = fl["gates"]
+wps = []
+for g in gates:
+    h = math.radians(g["heading_deg"])
+    n = np.array([math.cos(h), math.sin(h), 0.0])
+    c = np.array(g["position"], float)
+    wps += [c - 3.0 * n, c - 1.2 * n, c, c + 1.2 * n, c + 2.5 * n]
+goal = np.array([73.0, 0.0, 2.0])
+wps.append(goal)
+wps = np.array(wps)
+gate_c = np.array([g["position"] for g in gates], float)
+
+seg = 0
+L = 1.6
+DT = float(sys.argv[1]) if len(sys.argv) > 1 else 0.2
+log = open("/hutian/repo/fly/log.jsonl", "a")
+while True:
+    a, x = state()
+    p = np.array([x["north"], x["east"], x["height"]])
+    if x["contacts"]:
+        print("CONTACT", x["contacts"])
+    # advance segment by projection
+    while seg < len(wps) - 2:
+        A, B = wps[seg], wps[seg + 1]
+        t = np.dot(p - A, B - A) / np.dot(B - A, B - A)
+        if t >= 1.0:
+            seg += 1
+        else:
+            break
+    A, B = wps[seg], wps[seg + 1]
+    d = B - A
+    t = np.clip(np.dot(p - A, d) / np.dot(d, d), 0, 1)
+    proj = A + t * d
+    # carrot: walk L along path from proj
+    rem = L; q = proj; k = seg
+    while True:
+        nxt = wps[k + 1]
+        dl = np.linalg.norm(nxt - q)
+        if dl >= rem or k + 1 == len(wps) - 1:
+            q = q + (nxt - q) * min(1, rem / max(dl, 1e-6)); break
+        rem -= dl; q = nxt; k += 1
+    dg = np.min(np.linalg.norm(gate_c[:, :2] - p[:2], axis=1))
+    V = 2.5 if dg < 4.0 else 3.8
+    dgoal = np.linalg.norm(goal[:2] - p[:2])
+    if seg >= len(wps) - 2:
+        V = min(V, max(0.4, 0.6 * dgoal))
+    v = q - p
+    v = V * v / max(np.linalg.norm(v), 1e-6)
+    # stronger vertical correction
+    v[2] = np.clip(1.2 * (q[2] - p[2]), -1.5, 1.5)
+    rec = dict(t=a["sim_time"], p=p.tolist(), vel=[x["velocity_north"], x["velocity_east"], x["velocity_up"]],
+               seg=seg, cmd=v.tolist(), cross=float(np.linalg.norm(p - proj)), contacts=x["contacts"], phase=a["phase"])
+    log.write(json.dumps(rec) + "\n"); log.flush()
+    print(f"t={a['sim_time']:.1f} seg={seg} p=({p[0]:.1f},{p[1]:.1f},{p[2]:.1f}) xte={rec['cross']:.2f} cmd=({v[0]:.1f},{v[1]:.1f},{v[2]:.1f})", flush=True)
+    if a["phase"] != "flying" or a.get("verdict"):
+        print("END", a.get("verdict")); break
+    if seg >= len(wps) - 2 and dgoal < 0.5 and np.linalg.norm([x["velocity_north"], x["velocity_east"]]) < 0.3:
+        print("AT GOAL, landing"); print(sh("fly", "A1", "land", "--step-seconds", "1.0")); break
+    out = sh("fly", "A1", "velocity", "--north", f"{v[0]:.2f}", "--east", f"{v[1]:.2f}", "--up", f"{v[2]:.2f}",
+             "--seconds", "0.6", "--step-seconds", str(DT))
+    if '"events": []' not in out:
+        print("EV", out.strip())

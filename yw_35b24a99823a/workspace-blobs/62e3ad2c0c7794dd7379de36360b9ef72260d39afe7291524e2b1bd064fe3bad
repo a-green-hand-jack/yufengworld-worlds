@@ -1,0 +1,53 @@
+import os
+os.environ["HT_WORLD_ID"]='yw_35b24a99823a'
+os.environ["HT_ROLE_CONTEXT"]="/hutian/.hutian/role_context.json"
+import subprocess,json,time,math,collections,traceback
+from pathlib import Path
+LOG=Path('/hutian/repo/flight.jsonl').open('a',buffering=1)
+def cli(*args):
+ p=subprocess.run(['ht-role',*map(str,args)],capture_output=True,text=True,timeout=8)
+ if p.returncode: raise RuntimeError(p.stderr+p.stdout)
+ return json.loads(p.stdout)
+def log(d):
+ LOG.write(json.dumps(d)+'\n')
+ print(json.dumps(d),flush=True)
+def command(n,e,u):
+ mag=math.sqrt(n*n+e*e+u*u)
+ if mag>6.7:n,e,u=[v*6.7/mag for v in (n,e,u)]
+ return cli('fly','A1','velocity','--north',n,'--east',e,'--up',u,'--seconds',2)
+hist=collections.deque(); last_print=-10; descent=False; filtered=None
+try:
+ s=cli('aircraft'); log({'initial':s})
+ a=s['aircraft'][0]
+ if a['state']=='landed':log({'takeoff':cli('fly','A1','takeoff')})
+ while True:
+  start=time.monotonic(); s=cli('aircraft'); t=s['sim_time'];a=s['aircraft'][0]
+  if s.get('verdict') or a.get('arrived') or s.get('phase')!='flying':log({'final':s});break
+  gn,ge=a['goal'];hist.append((t,gn,ge))
+  while len(hist)>2 and hist[0][0]<t-2.0:hist.popleft()
+  mt=sum(v[0] for v in hist)/len(hist); den=sum((v[0]-mt)**2 for v in hist)
+  if den>.04:
+   vn=sum((v[0]-mt)*v[1] for v in hist)/den;ve=sum((v[0]-mt)*v[2] for v in hist)/den
+  else:vn,ve=1.0,0.2
+  vm=math.hypot(vn,ve)
+  if vm>5.8:vn*=5.8/vm;ve*=5.8/vm
+  pn,pe=a['north'],a['east'];an,ae=a['velocity_north'],a['velocity_east'];h=a['height']; ground=a.get('goal_ground_m') or 0
+  dn,de=gn-pn,ge-pe;dist=math.hypot(dn,de);rel=math.hypot(vn-an,ve-ae)
+  # Velocity feedforward plus a short lead compensates measured actuator lag.
+  lead=.35
+  cn=vn+0.8*(dn+lead*vn)-.15*(an-vn)
+  ce=ve+0.8*(de+lead*ve)-.15*(ae-ve)
+  if dist>6: target_h=3.2
+  elif dist>2.3: target_h=1.6
+  elif rel<1.7:target_h=-.15
+  else:target_h=1.1
+  up=max(-.65,min(1.1,1.2*(ground+target_h-h)))
+  if h<ground+.6 and dist>2:up=max(up,.5)
+  cmd=command(cn,ce,up)
+  LOG.write(json.dumps({'t':t,'a':a,'goal_velocity':[vn,ve],'distance':dist,'relative_speed':rel,'target_height':target_h,'command':[cn,ce,up],'response':cmd})+'\n')
+  if t-last_print>2:
+   log({'t':t,'position':[pn,pe,h],'goal':[gn,ge],'distance':dist,'goal_velocity':[vn,ve],'relative_speed':rel,'target_height':target_h,'velocity':[an,ae,a['velocity_up']]});last_print=t
+  time.sleep(max(0,.15-(time.monotonic()-start)))
+except Exception:
+ log({'error':traceback.format_exc()})
+ raise

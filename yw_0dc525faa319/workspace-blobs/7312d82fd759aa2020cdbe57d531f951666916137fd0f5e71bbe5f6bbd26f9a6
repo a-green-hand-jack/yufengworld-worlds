@@ -1,0 +1,241 @@
+#!/usr/bin/env python3
+"""Closed-loop lockstep flight controller for B1 (West corridor, height=5.0m)."""
+import json
+import math
+import subprocess
+import sys
+from pathlib import Path
+
+GOAL_N = -23.0
+GOAL_E = 0.0
+CORRIDOR_E = -11.25
+CRUISE_H = 5.0
+
+OBSTACLES = [
+    ("west_wall", -40.0, 40.0, -41.5, -15.5),
+    ("east_wall", -40.0, 40.0, 15.5, 41.5),
+    ("south_wall", -40.0, -32.0, -42.0, 42.0),
+    ("north_wall", 32.0, 40.0, -42.0, 42.0),
+    ("central_island", -11.0, 11.0, -7.0, 7.0),
+]
+
+LOG_PATH = Path("/hutian/repo/flight_log.jsonl")
+
+
+def run_json(cmd):
+    p = subprocess.run(cmd, capture_output=True, text=True)
+    if p.returncode != 0:
+        raise RuntimeError(
+            f"Command failed ({p.returncode}): {' '.join(cmd)}\nstdout: {p.stdout}\nstderr: {p.stderr}"
+        )
+    out = p.stdout.strip()
+    if not out:
+        return {}
+    return json.loads(out)
+
+
+def box_distance_2d(n, e, n0, n1, e0, e1):
+    dn = max(n0 - n, 0.0, n - n1)
+    de = max(e0 - e, 0.0, e - e1)
+    return math.hypot(dn, de)
+
+
+def min_obstacle_clearance(n, e):
+    best_name = None
+    best_d = 1e9
+    for name, n0, n1, e0, e1 in OBSTACLES:
+        d = box_distance_2d(n, e, n0, n1, e0, e1)
+        if d < best_d:
+            best_d = d
+            best_name = name
+    return best_d, best_name
+
+
+def get_state():
+    data = run_json(["ht-role", "aircraft"])
+    ac = data["aircraft"][0]
+    return data, ac
+
+
+def log_step(data, ac, note=""):
+    vn = ac["velocity_north"]
+    ve = ac["velocity_east"]
+    vu = ac["velocity_up"]
+    speed = math.sqrt(vn * vn + ve * ve + vu * vu)
+    hspeed = math.hypot(vn, ve)
+    n, e, h = ac["north"], ac["east"], ac["height"]
+    xy_goal = math.hypot(n - GOAL_N, e - GOAL_E)
+    clr, clr_name = min_obstacle_clearance(n, e)
+    rec = {
+        "sim_time": data.get("sim_time"),
+        "step": data.get("step"),
+        "phase": data.get("phase"),
+        "verdict": data.get("verdict"),
+        "state": ac.get("state"),
+        "arrived": ac.get("arrived"),
+        "north": n,
+        "east": e,
+        "height": h,
+        "agl_m": ac.get("agl_m"),
+        "vn": vn,
+        "ve": ve,
+        "vu": vu,
+        "speed": round(speed, 3),
+        "hspeed": round(hspeed, 3),
+        "xy_goal": round(xy_goal, 3),
+        "min_clr": round(clr, 3),
+        "min_clr_obs": clr_name,
+        "contacts": ac.get("contacts", []),
+        "cmd": ac.get("command"),
+        "battery": ac.get("battery_percent"),
+        "note": note,
+    }
+    with LOG_PATH.open("a") as f:
+        f.write(json.dumps(rec) + "\n")
+    print(
+        f"t={rec['sim_time']:5.2f}s state={rec['state']:7s} pos=({n:6.2f},{e:6.2f},{h:5.2f}) "
+        f"v=({vn:5.2f},{ve:5.2f},{vu:5.2f}) |v|={speed:4.2f} goal_xy={xy_goal:5.2f} "
+        f"clr={clr:4.2f}({clr_name}) contacts={len(rec['contacts'])} {note}",
+        flush=True,
+    )
+    return rec
+
+
+def fly_cmd(args, step_s=None):
+    cmd = ["ht-role", "fly", "B1"] + args
+    if step_s is not None:
+        cmd += ["--step-seconds", f"{step_s:.2f}"]
+    return run_json(cmd)
+
+
+def step_only(step_s):
+    return run_json(["ht-role", "step", "--seconds", f"{step_s:.2f}"])
+
+
+def main():
+    max_iters = int(sys.argv[1]) if len(sys.argv) > 1 else 100
+    mode = "init"
+    data, ac = get_state()
+    log_step(data, ac, "start_loop")
+
+    for _ in range(max_iters):
+        if data.get("verdict") is not None or data.get("phase") != "flying":
+            print(f"Flight ended: phase={data.get('phase')} verdict={data.get('verdict')}", flush=True)
+            break
+
+        n, e, h = ac["north"], ac["east"], ac["height"]
+        vn, ve, vu = ac["velocity_north"], ac["velocity_east"], ac["velocity_up"]
+        speed = math.sqrt(vn * vn + ve * ve + vu * vu)
+        hspeed = math.hypot(vn, ve)
+        xy_goal = math.hypot(n - GOAL_N, e - GOAL_E)
+        arrived = ac["arrived"]
+
+        if arrived:
+            print("B1 ARRIVED! Stepping/waiting for world verdict...", flush=True)
+            try:
+                res = step_only(1.0)
+                data, ac = get_state()
+                log_step(data, ac, f"post_arrival phase={res.get('phase')}")
+            except Exception as exc:
+                print(f"Post-arrival step note: {exc}", flush=True)
+                break
+            if data.get("verdict") is not None or data.get("phase") != "flying":
+                print(f"Flight ended: phase={data.get('phase')} verdict={data.get('verdict')}", flush=True)
+                break
+            continue
+
+        note = ""
+        step_s = 0.5
+        res = None
+
+        # Hard speed safety governor (speed_limit_m_s = 9.0)
+        cruise_speed = 4.2 if speed > 7.4 else 6.0
+
+        # Once committed to landing inside safe radius, stay in land unless drifting out > 1.4m
+        if mode == "land" and xy_goal <= 1.4:
+            res = step_only(step_s)
+            note = "step:land"
+        elif xy_goal <= 0.85 and n < -21.5:
+            # Right over goal pad: align softly to 1.0m, then land
+            if h > 1.35 or hspeed > 0.7 or abs(vu) > 1.0 or xy_goal > 0.65:
+                if mode != "align_low":
+                    mode = "align_low"
+                    res = fly_cmd(
+                        ["goto", "--north", f"{GOAL_N}", "--east", f"{GOAL_E}", "--height", "1.0", "--speed", "1.5"],
+                        step_s=step_s,
+                    )
+                    note = "cmd:align_low(1.0m,1.5m/s)"
+                else:
+                    res = step_only(step_s)
+                    note = "step:align_low"
+            else:
+                mode = "land"
+                res = fly_cmd(["land"], step_s=step_s)
+                note = "cmd:land"
+        elif n < -14.2:
+            # Past south end of central island -> direct approach to goal pad
+            if xy_goal >= 8.0:
+                target_speed, target_h, tag = 5.2, 2.5, "appr_far"
+            elif xy_goal >= 3.5:
+                target_speed, target_h, tag = 3.0, 1.6, "appr_mid"
+            else:
+                target_speed, target_h, tag = 1.6, 1.0, "appr_near"
+
+            if speed > 7.4:
+                target_speed = min(target_speed, 3.8)
+                tag += "_brake"
+
+            if mode != tag:
+                mode = tag
+                res = fly_cmd(
+                    [
+                        "goto",
+                        "--north", f"{GOAL_N}",
+                        "--east", f"{GOAL_E}",
+                        "--height", f"{target_h}",
+                        "--speed", f"{target_speed}",
+                    ],
+                    step_s=step_s,
+                )
+                note = f"cmd:{tag}(h={target_h},v={target_speed})"
+            else:
+                res = step_only(step_s)
+                note = f"step:{tag}"
+        else:
+            # Transiting West corridor (east = -11.25, height = 5.0)
+            if n <= 13.5 and abs(e - CORRIDOR_E) > 1.5:
+                tag = f"recenter_{cruise_speed}"
+                mode = tag
+                res = fly_cmd(
+                    [
+                        "path",
+                        "--point", f"{max(n - 4.0, -14.5):.2f}", f"{CORRIDOR_E}", f"{CRUISE_H}",
+                        "--point", "-14.5", f"{CORRIDOR_E}", f"{CRUISE_H}",
+                        "--point", f"{GOAL_N}", f"{GOAL_E}", "2.2",
+                        "--speed", f"{cruise_speed}",
+                    ],
+                    step_s=step_s,
+                )
+                note = f"cmd:{tag}"
+            else:
+                tag = f"cruise_{cruise_speed}"
+                if mode != tag:
+                    mode = tag
+                    pts = [
+                        "--point", "-14.5", f"{CORRIDOR_E}", f"{CRUISE_H}",
+                        "--point", f"{GOAL_N}", f"{GOAL_E}", "2.2",
+                    ]
+                    res = fly_cmd(["path"] + pts + ["--speed", f"{cruise_speed}"], step_s=step_s)
+                    note = f"cmd:{tag}"
+                else:
+                    res = step_only(step_s)
+                    note = f"step:{tag}"
+
+        data, ac = get_state()
+        log_step(data, ac, note)
+        if res and res.get("events"):
+            print(f"EVENTS: {json.dumps(res['events'])}", flush=True)
+
+
+if __name__ == "__main__":
+    main()

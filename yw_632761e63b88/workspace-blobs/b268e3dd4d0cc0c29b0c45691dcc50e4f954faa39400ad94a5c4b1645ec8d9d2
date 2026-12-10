@@ -1,0 +1,81 @@
+"""Lockstep driver for A1: issue the gate path and monitor tracking against it."""
+import json, math, subprocess, sys, argparse
+
+GATES = [("G1", 14.5, -3.5, 2.7, -18.0), ("G2", 29.0, 3.5, 4.6, 20.0), ("G3", 43.5, -3.5, 6.2, -22.0),
+         ("G4", 58.0, 3.5, 4.2, 20.0), ("G5", 72.5, -3.5, 2.6, -18.0)]
+LEAD = 2.5
+GOAL = (86.0, 0.0, 1.5)
+
+
+def waypoints():
+    pts = []
+    for _, n, e, h, hd in GATES:
+        c, s = math.cos(math.radians(hd)), math.sin(math.radians(hd))
+        pts.append((n - LEAD * c, e - LEAD * s, h))
+        pts.append((n + LEAD * c, e + LEAD * s, h))
+    pts.append(GOAL)
+    return pts
+
+
+def run(*args):
+    out = subprocess.run(["ht-role", *args], capture_output=True, text=True)
+    if out.returncode != 0:
+        print("ERR", args, out.stdout, out.stderr, flush=True)
+        sys.exit(2)
+    return json.loads(out.stdout)
+
+
+def state():
+    d = run("aircraft")
+    return d, d["aircraft"][0]
+
+
+def xtrack(p, pts):
+    """Distance from p to the polyline pts (3D)."""
+    best = 1e9
+    for a, b in zip(pts[:-1], pts[1:]):
+        ab = [b[i] - a[i] for i in range(3)]
+        ap = [p[i] - a[i] for i in range(3)]
+        t = max(0.0, min(1.0, sum(x * y for x, y in zip(ab, ap)) / sum(x * x for x in ab)))
+        d = math.sqrt(sum((ap[i] - t * ab[i]) ** 2 for i in range(3)))
+        best = min(best, d)
+    return best
+
+
+ap = argparse.ArgumentParser()
+ap.add_argument("--issue", action="store_true")
+ap.add_argument("--speed", type=float, default=2.5)
+ap.add_argument("--from-north", type=float, default=None, help="drop waypoints south of this north")
+ap.add_argument("--until-north", type=float, default=1e9)
+ap.add_argument("--dt", type=float, default=0.25)
+ap.add_argument("--abort", type=float, default=0.8)
+a = ap.parse_args()
+
+d, s = state()
+pts = waypoints()
+if a.from_north is not None:
+    pts = [p for p in pts if p[0] > a.from_north]
+track = [(s["north"], s["east"], s["height"])] + pts
+if a.issue:
+    cmd = ["fly", "A1", "path", "--speed", str(a.speed)]
+    for p in pts:
+        cmd += ["--point", f"{p[0]:.2f}", f"{p[1]:.2f}", f"{p[2]:.2f}"]
+    print(run(*cmd), flush=True)
+full = [(0.0, 0.0, 2.7)] + waypoints()
+while True:
+    r = run("step", "--seconds", str(a.dt))
+    d, s = state()
+    p = (s["north"], s["east"], s["height"])
+    x = xtrack(p, full)
+    sp = math.hypot(s["velocity_north"], s["velocity_east"])
+    print(f"t={d['sim_time']:.2f} N={p[0]:.2f} E={p[1]:.2f} H={p[2]:.2f} v={sp:.2f} vu={s['velocity_up']:.2f} "
+          f"hdg={s['heading_deg']:.0f} r={s['roll_deg']:.0f} p={s['pitch_deg']:.0f} xt={x:.2f} "
+          f"cmd={s['command']['status'] if s['command'] else None} st={s['state']} ev={r.get('events')}", flush=True)
+    if d.get("verdict") or r.get("phase") != "flying":
+        print("PHASE", r.get("phase"), d.get("verdict")); break
+    if x > a.abort:
+        print("ABORT xtrack -> hover", run("fly", "A1", "hover")); break
+    if not s["command"] or s["command"]["status"] != "running":
+        print("COMMAND ENDED", s["command"]); break
+    if p[0] >= a.until_north:
+        print("REACHED until-north"); break

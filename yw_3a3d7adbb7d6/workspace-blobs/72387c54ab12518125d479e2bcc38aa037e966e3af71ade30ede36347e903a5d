@@ -1,0 +1,115 @@
+import math
+import time
+from flight_lib import (
+    get_state,
+    log_state,
+    fly_cmd,
+    step_sim,
+    full_yaw_scan,
+    print_ascii_map,
+)
+
+
+def lidar_by_bearing(ac):
+    return {int(round(o["bearing_deg"])) % 360: o["distance"] for o in ac.get("obstacles", [])}
+
+
+def check_safety(ac, min_clearance=2.6):
+    spd = math.sqrt(ac["velocity_north"]**2 + ac["velocity_east"]**2 + ac["velocity_up"]**2)
+    min_l = min((o["distance"] for o in ac.get("obstacles", [])), default=99.0)
+    if ac.get("contacts"):
+        return False, f"CONTACTS: {ac['contacts']}"
+    if ac["height"] > 12.0:
+        return False, f"HEIGHT TOO HIGH: {ac['height']:.2f}"
+    if spd > 7.8:
+        return False, f"SPEED TOO HIGH: {spd:.2f}"
+    if min_l < min_clearance:
+        return False, f"OBSTACLE TOO CLOSE: {min_l:.2f}m"
+    return True, "ok"
+
+
+def main():
+    t0 = time.time()
+    H_CRUISE = 5.0
+
+    # WP3a: move north to center of cross-corridor (N=30.5) before going West
+    # WP3b: cross corridor to Gap 2 centerline (N=30.5, E=-7.5)
+    # WP4:  go north through Gap 2 to (N=51.0, E=-7.5)
+    wp3a = (30.5, 6.5, H_CRUISE)
+    wp3b = (30.5, -7.5, H_CRUISE)
+    wp4 = (51.0, -7.5, H_CRUISE)
+    stage = "3a"
+
+    print(f"Commanding goto WP3a {wp3a} at 4.5 m/s")
+    res = fly_cmd(["goto", "--north", wp3a[0], "--east", wp3a[1], "--height", wp3a[2], "--speed", 4.5], step_seconds=0.6)
+    print("wp3a res:", res)
+
+    for k in range(40):
+        data, ac = get_state()
+        lb = lidar_by_bearing(ac)
+        spd = math.sqrt(ac["velocity_north"]**2 + ac["velocity_east"]**2 + ac["velocity_up"]**2)
+        rec = log_state(
+            f"p3_k{k}", data, ac,
+            extra={"stage": stage, "spd": round(spd, 2), "L0": lb.get(0), "L90": lb.get(90), "L180": lb.get(180), "L270": lb.get(270)},
+        )
+        print(
+            f"k={k:2d} t={rec['sim_time']:5.2f} stg={stage:2s} N={rec['N']:5.2f} E={rec['E']:+5.2f} H={rec['H']:4.2f} "
+            f"v=({rec['vN']:+4.2f},{rec['vE']:+4.2f},{rec['vU']:+4.2f}) spd={spd:4.2f} hdg={rec['hdg']:5.1f} "
+            f"L[0,90,180,270]=({lb.get(0)},{lb.get(90)},{lb.get(180)},{lb.get(270)}) minL={rec['min_lidar']}"
+        )
+
+        if data.get("verdict") is not None or data.get("phase") != "flying":
+            print("FLIGHT ENDED:", data.get("phase"), data.get("verdict"))
+            break
+
+        ok, msg = check_safety(ac, min_clearance=2.6)
+        if not ok:
+            print("SAFETY HALT:", msg)
+            fly_cmd(["hover"], step_seconds=0.6)
+            break
+
+        # Forward check during WP4 (heading North)
+        if stage == "4" and lb.get(0, 99.0) < 7.0:
+            print(f"Forward lidar L0={lb.get(0)} < 7.0m, braking to hover early!")
+            fly_cmd(["hover"], step_seconds=0.6)
+            break
+
+        # Transition 3a -> 3b once safely in center of cross-corridor
+        if stage == "3a" and ac["north"] >= 28.8:
+            stage = "3b"
+            print(f"Switching to WP3b {wp3b}")
+            fly_cmd(["goto", "--north", wp3b[0], "--east", wp3b[1], "--height", wp3b[2], "--speed", 4.5], step_seconds=0.6)
+            continue
+
+        # Transition 3b -> 4 once clearly in Gap 2 West lane
+        if stage == "3b" and ac["east"] <= -5.5:
+            stage = "4"
+            l270 = lb.get(270, 5.0)
+            target_E = -7.5
+            if 3.0 < l270 < 10.0:
+                est_true_E = -12.5 + l270
+                drift_E = ac["east"] - est_true_E
+                target_E = -7.5 + drift_E
+                print(f"Switching to WP4: l270={l270:.2f} -> est_true_E={est_true_E:.2f}, drift_E={drift_E:+.2f}, cmd_E={target_E:.2f}")
+            fly_cmd(["goto", "--north", wp4[0], "--east", round(target_E, 2), "--height", wp4[2], "--speed", 4.5], step_seconds=0.6)
+            continue
+
+        # Arrival at WP4
+        if stage == "4" and ac["north"] >= 50.3 and abs(ac["velocity_north"]) < 1.5:
+            print("Reached WP4! Braking to clean hover for scan.")
+            fly_cmd(["hover"], step_seconds=0.6)
+            break
+
+        step_sim(0.6)
+
+    data, ac = get_state()
+    print(f"\nPhase 3 complete at t={data['sim_time']:.2f}s, N={ac['north']:.2f}, E={ac['east']:.2f}, H={ac['height']:.2f}, hdg={ac['heading_deg']:.1f}, bat={ac['battery_percent']:.1f}%")
+    print("Lidar at WP4:", [(o["bearing_deg"], o["distance"]) for o in ac.get("obstacles", [])])
+
+    pts = full_yaw_scan(ac, yaws=(-90, -45, 0, 45, 90), tag_prefix="p3_wp4")
+    print_ascii_map(pts, ac, n_min=35, n_max=74, e_min=-15, e_max=15, step=1.0)
+    print(f"Wall time elapsed: {time.time() - t0:.2f}s")
+
+
+if __name__ == "__main__":
+    main()

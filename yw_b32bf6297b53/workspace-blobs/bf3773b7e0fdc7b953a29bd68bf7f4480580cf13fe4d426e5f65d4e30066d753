@@ -1,0 +1,91 @@
+"""Thin client for the airspace gateway plus depth-camera scanning for A1."""
+import json, math, os, subprocess, urllib.request
+import numpy as np
+
+URL = subprocess.run(['ht-resource', 'url', 'airspace'], capture_output=True, text=True).stdout.strip().rstrip('/')
+TOK = os.environ.get('HT_RESOURCE_TOKEN', '')
+OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+LOG = open('/hutian/repo/fly/flight_log.jsonl', 'a')
+
+
+def ask(path, body=None, raw=False):
+    req = urllib.request.Request(URL + path, data=None if body is None else json.dumps(body).encode(),
+                                 headers={'Authorization': 'Bearer ' + TOK, 'Content-Type': 'application/json'})
+    try:
+        with OPENER.open(req, timeout=60) as ans:
+            data = ans.read()
+            return data if raw else json.loads(data)
+    except urllib.error.HTTPError as err:
+        return {'error': err.code, 'said': err.read().decode('utf-8', 'replace')[:300]}
+
+
+def status():
+    s = ask('/member/status')
+    a = s['aircraft'][0]
+    a['sim_time'] = s['sim_time']; a['verdict'] = s.get('verdict'); a['phase'] = s.get('phase')
+    LOG.write(json.dumps({k: a[k] for k in ('sim_time', 'north', 'east', 'height', 'agl_m', 'heading_deg', 'roll_deg',
+                                            'pitch_deg', 'velocity_north', 'velocity_east', 'velocity_up', 'state',
+                                            'command', 'obstacles', 'verdict')}) + '\n')
+    LOG.flush()
+    return a
+
+
+def cmd(action, **kw):
+    r = ask('/member/command', dict(aircraft='A1', action=action, **kw))
+    LOG.write(json.dumps({'cmd': action, 'kw': kw, 'ans': r if 'error' in r else 'ok'}) + '\n')
+    return r
+
+
+def step(s):
+    return ask('/member/step', {'seconds': s})
+
+
+def depth(pitch=0.0, yaw=0.0):
+    ask('/member/gimbal', {'aircraft': 'A1', 'pitch_deg': pitch, 'yaw_deg': yaw})
+    raw = ask('/member/camera/A1.depth', raw=True)
+    return np.frombuffer(raw, dtype='<f4').reshape(360, 640)
+
+
+def scan(a=None, yaws=(-90, -45, 0, 45, 90)):
+    """Horizontal slice of the walls in telemetry north/east, from the depth camera at pitch 0."""
+    a = a or status()
+    pts = []
+    for yaw in yaws:
+        d = depth(0.0, yaw)
+        band = d[150:181:5, :]                      # rows at/above the horizon: walls, not ground
+        band = np.where(band > 0.3, band, np.nan)
+        z = np.nanmedian(band, axis=0)
+        u = (np.arange(640) - 320.0) / 320.0
+        ok = np.isfinite(z) & (np.abs(u) < 0.95)
+        b = np.radians(a['heading_deg'] + yaw) + np.arctan(u[ok])
+        r = z[ok] * np.sqrt(1 + u[ok] ** 2)
+        pts.append(np.c_[a['north'] + r * np.cos(b), a['east'] + r * np.sin(b), r])
+    return np.vstack(pts)
+
+
+def grid(pts, a, n0=None, n1=None, e0=-12.0, e1=12.0, dn=1.0, de=0.5):
+    n0 = math.floor(a['north'] - 3) if n0 is None else n0
+    n1 = n0 + 34 if n1 is None else n1
+    rows = int((n1 - n0) / dn); cols = int((e1 - e0) / de)
+    g = np.zeros((rows, cols), int)
+    for n, e, r in pts:
+        i = int((n - n0) / dn); j = int((e - e0) / de)
+        if 0 <= i < rows and 0 <= j < cols:
+            g[i, j] += 1
+    out = []
+    for i in range(rows - 1, -1, -1):
+        line = ''.join('#' if g[i, j] >= 3 else ('+' if g[i, j] else '.') for j in range(cols))
+        ai = int((a['north'] - n0) / dn); aj = int((a['east'] - e0) / de)
+        if i == ai and 0 <= aj < cols:
+            line = line[:aj] + 'A' + line[aj + 1:]
+        out.append('%5.1f %s' % (n0 + i * dn, line))
+    out.append('      ' + ''.join('|' if (e0 + j * de) % 5 == 0 else ' ' for j in range(cols)) + '  E from %g step %g, | every 5' % (e0, de))
+    return '\n'.join(out)
+
+
+def brief(a):
+    ob = ' '.join('%d:%.1f' % (o['bearing_deg'], o['distance']) for o in a['obstacles'])
+    return ('t=%.2f N=%.2f E=%.2f h=%.2f agl=%s hdg=%.0f v=(%.2f,%.2f,%.2f) rp=(%.0f,%.0f) %s cmd=%s | %s' % (
+        a['sim_time'], a['north'], a['east'], a['height'], a['agl_m'], a['heading_deg'], a['velocity_north'],
+        a['velocity_east'], a['velocity_up'], a['roll_deg'], a['pitch_deg'], a['state'],
+        (a['command'] or {}).get('action') if isinstance(a['command'], dict) else a['command'], ob))

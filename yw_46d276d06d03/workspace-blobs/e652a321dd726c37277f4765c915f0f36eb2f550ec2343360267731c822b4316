@@ -1,0 +1,135 @@
+#!/usr/bin/env python3
+"""Helper utilities for s5-staggered-bay-crossing flight telemetry, depth mapping, and lidar analysis."""
+import json
+import math
+import subprocess
+import sys
+from pathlib import Path
+import numpy as np
+
+
+def get_aircraft_state():
+    out = subprocess.check_output(["ht-role", "aircraft"], text=True)
+    return json.loads(out)
+
+
+def print_summary(state=None):
+    if state is None:
+        state = get_aircraft_state()
+    t = state.get("sim_time")
+    step = state.get("step")
+    phase = state.get("phase")
+    verdict = state.get("verdict")
+    print(f"t={t:.2f}s step={step} phase={phase} verdict={verdict}")
+    for ac in state.get("aircraft", []):
+        v = math.sqrt(
+            ac["velocity_north"] ** 2
+            + ac["velocity_east"] ** 2
+            + ac["velocity_up"] ** 2
+        )
+        vh = math.sqrt(ac["velocity_north"] ** 2 + ac["velocity_east"] ** 2)
+        print(
+            f"  {ac['aircraft']} [{ac['state']}] pos=({ac['north']:.2f}N, {ac['east']:.2f}E, h={ac['height']:.2f}m, agl={ac['agl_m']:.2f}m) "
+            f"vel=({ac['velocity_north']:.2f}N, {ac['velocity_east']:.2f}E, {ac['velocity_up']:.2f}U | vh={vh:.2f}, v={v:.2f}m/s) "
+            f"hdg={ac['heading_deg']:.1f} dist_goal={ac['distance_to_goal']:.2f}m batt={ac['battery_percent']:.1f}% "
+            f"clr_up={ac.get('clearance_up_m')} clr_dn={ac.get('clearance_down_m')} cmd={ac.get('command')}"
+        )
+        if ac.get("contacts"):
+            print("  CONTACTS:", json.dumps(ac["contacts"]))
+        obs = ac.get("obstacles", [])
+        if obs:
+            obs_str = " ".join(
+                f"{int(o['bearing_deg']):03d}:{o['distance']:.1f}m(z{o['rises_to']:.1f})"
+                for o in obs
+            )
+            print("  OBS:", obs_str)
+
+
+def analyze_depth(npy_path, ac_north, ac_east, ac_height, heading_deg, cam_pitch_deg, cam_yaw_deg, mount_xyz=(0.25, 0.0, -0.05)):
+    """Project stereo depth map into world (North, East, Height) coordinates and summarize horizontal slice."""
+    depth = np.load(npy_path)
+    H, W = depth.shape
+    fx, fy, cx, cy = 320.0, 320.0, 320.0, 180.0
+
+    # Sample a grid of pixels
+    u = np.arange(0, W, 2)
+    v = np.arange(0, H, 2)
+    uu, vv = np.meshgrid(u, v)
+    z_cam = depth[vv, uu]
+    valid = (z_cam > 0.5) & (z_cam < 49.0) & np.isfinite(z_cam)
+
+    zc = z_cam[valid]
+    xc = (uu[valid] - cx) * zc / fx  # right in camera
+    yc = (vv[valid] - cy) * zc / fy  # down in camera
+
+    # Camera frame (forward=zc, right=xc, up=-yc)
+    fwd_c = zc
+    right_c = xc
+    up_c = -yc
+
+    # Rotate by camera pitch (+up) and yaw (+right) relative to aircraft heading
+    p = math.radians(cam_pitch_deg)
+    cp, sp = math.cos(p), math.sin(p)
+    # Pitch around right axis (+pitch tilts forward axis up)
+    fwd_p = fwd_c * cp - up_c * sp
+    right_p = right_c
+    up_p = fwd_c * sp + up_c * cp
+
+    # Total yaw = aircraft heading + cam_yaw (clockwise from North)
+    yaw = math.radians(heading_deg + cam_yaw_deg)
+    cyaw, syaw = math.cos(yaw), math.sin(yaw)
+
+    # Mount offset rotated by aircraft heading
+    hdg = math.radians(heading_deg)
+    mx = mount_xyz[0] * math.cos(hdg) - mount_xyz[1] * math.sin(hdg)
+    my = mount_xyz[0] * math.sin(hdg) + mount_xyz[1] * math.cos(hdg)
+    mz = mount_xyz[2]
+
+    north = ac_north + mx + fwd_p * cyaw - right_p * syaw
+    east = ac_east + my + fwd_p * syaw + right_p * cyaw
+    height = ac_height + mz + up_p
+
+    # Filter obstacle points above ground (h > 1.0m) and below ceiling (h < 15.0m)
+    mask = (height > 1.0) & (height < 14.0)
+    n_obs = north[mask]
+    e_obs = east[mask]
+    h_obs = height[mask]
+
+    if len(n_obs) == 0:
+        print("No obstacle points in height range [1.0, 14.0]m")
+        return
+
+    # Build a quick 2D occupancy grid (1m cells) in N in [-30, 30], E in [-20, 20]
+    n_bins = np.arange(-25, 26, 1)
+    e_bins = np.arange(-16, 17, 1)
+    hist, _, _ = np.histogram2d(n_obs, e_obs, bins=[n_bins, e_bins])
+
+    print(f"Valid obstacle points (1<h<14m): {len(n_obs)}, N=[{n_obs.min():.1f},{n_obs.max():.1f}], E=[{e_obs.min():.1f},{e_obs.max():.1f}]")
+    # Print ASCII map for N from +20 down to -24 (rows) and E from -16 to +15 (cols)
+    print("Map (N top=+24 to bottom=-25, E left=-16 to right=+15; '#' >= 15 pts, '.' >= 3 pts):")
+    header = "     " + "".join(f"{e:+3d}" if e % 4 == 0 else "   " for e in range(-16, 16))
+    print("E:   " + "".join(str(abs(e) % 10) for e in range(-16, 16)))
+    for ni in range(len(n_bins) - 2, -1, -1):
+        n_val = n_bins[ni]
+        row = ""
+        for ei in range(len(e_bins) - 1):
+            c = hist[ni, ei]
+            if c >= 20:
+                row += "#"
+            elif c >= 5:
+                row += "+"
+            elif c >= 1:
+                row += "."
+            else:
+                row += " "
+        if row.strip():
+            print(f"N{n_val:+3d}: |{row}|")
+
+
+if __name__ == "__main__":
+    if len(sys.argv) >= 2 and sys.argv[1] == "depth":
+        npy = sys.argv[2]
+        n, e, h, hdg, pitch, yaw = map(float, sys.argv[3:9])
+        analyze_depth(npy, n, e, h, hdg, pitch, yaw)
+    else:
+        print_summary()

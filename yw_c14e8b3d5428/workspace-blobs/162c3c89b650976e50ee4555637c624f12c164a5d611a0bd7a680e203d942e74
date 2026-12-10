@@ -1,0 +1,39 @@
+import subprocess, json, time, math, sys
+def sh(*a):
+    r = subprocess.run(["ht-role", *a], capture_output=True, text=True)
+    try: return json.loads(r.stdout)
+    except Exception: return {"raw": r.stdout + r.stderr}
+log = open("/hutian/repo/ctl/log.jsonl", "a")
+pg = None; pt = None; vg = [0.0, 0.0]; integ = [0.0, 0.0]
+while True:
+    d = sh("aircraft")
+    if "aircraft" not in d:
+        print(d, flush=True); break
+    a = d["aircraft"][0]; t = d["sim_time"]
+    g = a["goal"]; n, e, h = a["north"], a["east"], a["height"]
+    if pg is not None and t > pt:
+        dt = t - pt
+        raw = [(g[0]-pg[0])/dt, (g[1]-pg[1])/dt]
+        al = 0.5
+        vg = [vg[0]+al*(raw[0]-vg[0]), vg[1]+al*(raw[1]-vg[1])]
+    pg, pt = g, t
+    lead = 0.35
+    en = g[0] + vg[0]*lead - n; ee = g[1] + vg[1]*lead - e
+    dist = math.hypot(en, ee)
+    if dist < 3.0:
+        integ[0] = max(-2, min(2, integ[0] + 0.15*en)); integ[1] = max(-2, min(2, integ[1] + 0.15*ee))
+    vn = vg[0] + 1.4*en + integ[0]; ve = vg[1] + 1.4*ee + integ[1]
+    sp = math.hypot(vn, ve); lim = 6.0
+    if sp > lim: vn, ve = vn*lim/sp, ve*lim/sp
+    deck = a.get("goal_ground_m") or 0.0
+    if dist > 4: up = 1.5*(4.0 + deck - h)
+    elif dist > 1.0: up = 1.5*(1.8 + deck - h)
+    else: up = -1.0 if a["agl_m"] > 0.6 else -0.6
+    up = max(-1.5, min(2.0, up))
+    rec = dict(t=t, n=n, e=e, h=h, agl=a["agl_m"], g=g, vg=vg, dist=dist, cmd=[vn, ve, up], state=a["state"], arrived=a["arrived"], verdict=d.get("verdict"), phase=d.get("phase"))
+    log.write(json.dumps(rec)+"\n"); log.flush()
+    print(json.dumps(rec), flush=True)
+    if d.get("verdict") or a["arrived"]: break
+    if a["state"] == "landed" and t > 20 and dist < 1.5: 
+        continue
+    sh("fly", "A1", "velocity", "--north", f"{vn:.2f}", "--east", f"{ve:.2f}", "--up", f"{up:.2f}", "--seconds", "1.0")

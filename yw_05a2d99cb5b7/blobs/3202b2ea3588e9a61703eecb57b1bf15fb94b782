@@ -1,0 +1,32 @@
+"""Advance the final landing, persist the environment's actual record and verdict."""
+import json, subprocess
+from pathlib import Path
+from control import call, state
+p=Path(__file__).resolve().parent
+result=call(['step','--seconds','2'])
+(p/'final-step.json').write_text(json.dumps(result,ensure_ascii=False,indent=2)+'\n')
+with (p/'commands.jsonl').open('a') as f:
+    f.write(json.dumps({'args':['step','--seconds','2'],'result':result},ensure_ascii=False)+'\n')
+print(json.dumps(result,ensure_ascii=False),flush=True)
+s=state()
+(p/'final-state.json').write_text(json.dumps(s,ensure_ascii=False,indent=2)+'\n')
+a=s['aircraft'][0]
+terminal=bool(a.get('arrived')) or s.get('verdict') is not None
+if terminal:
+    text=('\n## 环境终局记录\n\n'
+          f"最终状态与裁决直接来自 `final-state.json`，最终锁步事件见 `final-step.json`。环境时间 {s['sim_time']} s，"
+          f"phase={s['phase']}，verdict=`{json.dumps(s.get('verdict'),ensure_ascii=False)}`。"
+          f"A1 state={a['state']}，arrived={a.get('arrived')}，位置 (N{a['north']},E{a['east']},H{a['height']}) m，"
+          f"水平距目标 {a['distance_to_goal']} m。\n\n"
+          '前文记载的是飞行过程中当时读到的传感器与状态；本节为最终推进后收到的环境记录。'
+          '环境 verdict 是最终判定依据，离散样本净空与速度统计仅用于说明控制过程。\n')
+    with (p/'SUMMARY.md').open('a') as f:f.write(text)
+subprocess.run(['git','add','flight'],check=True)
+subprocess.run(['git','commit','-m','Record A1 landing and environment verdict'],check=True)
+subprocess.run(['git','push','origin','HEAD'],check=True)
+if terminal:
+    body=(f"环境终局记录：t={s['sim_time']} s，phase={s['phase']}，verdict={json.dumps(s.get('verdict'),ensure_ascii=False)}。"
+          f"A1 state={a['state']}，arrived={a.get('arrived')}，位置 ({a['north']},{a['east']},{a['height']}) m，距目标 {a['distance_to_goal']} m。"
+          '飞行中实测记录和最终环境记录已分别保存在 flight/telemetry.jsonl、flight/final-state.json、flight/final-step.json；总结见 flight/SUMMARY.md。')
+    subprocess.run(['forge','issue','comment','2','-b',body],check=True)
+    if a.get('arrived'):subprocess.run(['forge','issue','close','2'],check=True)

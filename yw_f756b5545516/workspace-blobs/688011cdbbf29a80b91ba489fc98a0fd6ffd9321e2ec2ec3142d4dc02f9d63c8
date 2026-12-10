@@ -1,0 +1,42 @@
+import subprocess,json,time,math,collections,os
+os.environ["HT_WORLD_ID"]="yufeng"
+log=open('/hutian/repo/flight.jsonl','a',buffering=1)
+def cli(args):
+ p=subprocess.run(['ht-role']+args,capture_output=True,text=True)
+ try:r=json.loads(p.stdout)
+ except:r={'error':p.stdout,'stderr':p.stderr}
+ log.write(json.dumps({'wall':time.time(),'args':args,'response':r})+'\n')
+ return r
+def command(action,**kw):
+ args=['fly','A1',action]
+ for k,v in kw.items():args += ['--'+k,str(v)]
+ return cli(args)
+hist=collections.deque(); landed=False
+command('takeoff')
+for i in range(250):
+ s=cli(['aircraft']); a=s.get('aircraft',[{}])[0]; t=s.get('sim_time',0)
+ if s.get('verdict') or s.get('phase') in ['ended','episode_ended']:
+  print('HUTIAN_WAKE: verdict '+json.dumps(s),flush=True);break
+ if not a or 'goal' not in a:break
+ g=a['goal'];hist.append((t,g))
+ while len(hist)>2 and t-hist[0][0]>2:hist.popleft()
+ dt=t-hist[0][0];gv=[(g[j]-hist[0][1][j])/dt if dt>.15 else 0 for j in range(2)]
+ gv=[max(-1.5,min(1.5,v)) for v in gv]
+ pos=[a['north'],a['east']];err=[g[j]-pos[j] for j in range(2)];d=math.hypot(*err)
+ v=[a['velocity_north'],a['velocity_east']];h=a['agl_m'];sp=math.hypot(*v)
+ if a.get('arrived'):
+  print('HUTIAN_WAKE: arrived '+json.dumps(s),flush=True);break
+ if landed:
+  time.sleep(.15);continue
+ if d<1.3 and h<1.1 and sp<1.9 and abs(a['velocity_up'])<.65:
+  command('land');landed=True;print('HUTIAN_WAKE: land commanded '+json.dumps({'t':t,'a':a,'goal_velocity':gv}),flush=True);continue
+ # Target feedforward with bounded position correction; descend only near platform.
+ target_h=3 if d>7 else (1.7 if d>2.6 else .75)
+ up=max(-.55,min(.9,.9*(target_h-h)))
+ vel=[gv[j]+.65*err[j] for j in range(2)]
+ cap=4.3 if d>6 else 2.1
+ mag=math.hypot(*vel)
+ if mag>cap:vel=[x*cap/mag for x in vel]
+ command('velocity',north=vel[0],east=vel[1],up=up,seconds=1.5)
+ if i%5==0:print(json.dumps({'t':t,'d':d,'h':h,'v':v,'gv':gv,'cmd':vel,'up':up}),flush=True)
+ time.sleep(.12)

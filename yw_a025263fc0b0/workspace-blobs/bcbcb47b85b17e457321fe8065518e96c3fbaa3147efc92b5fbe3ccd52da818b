@@ -1,0 +1,378 @@
+import argparse
+import json
+import math
+from pathlib import Path
+import numpy as np
+
+from src.airspace_cli import fly, get_aircraft, capture_depth, LOG_DIR
+from src.perception import OccupancyMap
+from src.planner import plan_path, get_lookahead_point
+
+STATE_DIR = LOG_DIR / "agent_state"
+STATE_DIR.mkdir(parents=True, exist_ok=True)
+
+
+class PilotAgent:
+    def __init__(self, goal_n=53.5, goal_e=0.0, cruise_h=3.0):
+        self.goal_n = goal_n
+        self.goal_e = goal_e
+        self.cruise_h = cruise_h
+        self.occ_map = OccupancyMap()
+
+        # Telemetry bias estimates (meas = true + bias)
+        self.bias_n = 0.28
+        self.bias_e = -0.23
+
+        # Velocity integral trim to cancel persistent wind & gusts
+        self.v_trim_n = 0.0
+        self.v_trim_e = 0.35  # initial feedforward against -1.9 m/s West wind
+        self.last_v_des = None
+        self.est_n = None
+        self.est_e = None
+        self.est_h = None
+        self.scan_count = 0
+
+    def save(self):
+        np.save(STATE_DIR / "occ.npy", self.occ_map.occ)
+        np.save(STATE_DIR / "free.npy", self.occ_map.free)
+        meta = {
+            "bias_n": self.bias_n,
+            "bias_e": self.bias_e,
+            "v_trim_n": self.v_trim_n,
+            "v_trim_e": self.v_trim_e,
+            "est_n": self.est_n,
+            "est_e": self.est_e,
+            "est_h": self.est_h,
+            "scan_count": self.scan_count,
+        }
+        (STATE_DIR / "meta.json").write_text(json.dumps(meta, indent=2))
+
+    def load(self):
+        if (STATE_DIR / "occ.npy").exists() and (STATE_DIR / "meta.json").exists():
+            self.occ_map.occ = np.load(STATE_DIR / "occ.npy")
+            self.occ_map.free = np.load(STATE_DIR / "free.npy")
+            meta = json.loads((STATE_DIR / "meta.json").read_text())
+            self.bias_n = meta["bias_n"]
+            self.bias_e = meta["bias_e"]
+            self.v_trim_n = meta["v_trim_n"]
+            self.v_trim_e = meta["v_trim_e"]
+            self.est_n = meta["est_n"]
+            self.est_e = meta["est_e"]
+            self.est_h = meta["est_h"]
+            self.scan_count = meta["scan_count"]
+            return True
+        return False
+
+    def bootstrap_initial_scans(self):
+        """Integrate the already-captured t=0 and t=2.4 scans into the map."""
+        t0_files = [
+            (-90.0, LOG_DIR / "t0_yawm90.npy"),
+            (-45.0, LOG_DIR / "t0_yawm45.npy"),
+            (0.0, LOG_DIR / "t0_yaw0.npy"),
+            (45.0, LOG_DIR / "t0_yawp45.npy"),
+            (90.0, LOG_DIR / "t0_yawp90.npy"),
+        ]
+        for yaw, p in t0_files:
+            if p.exists():
+                d = np.load(p)
+                self.occ_map.integrate_depth(d, 0.0, 0.0, 0.2, 0.0, -0.8, -0.3, yaw, 0.0)
+        for yaw in [-90, 0, 90]:
+            p = LOG_DIR / f"t24_y{yaw}_p0.npy"
+            if p.exists():
+                d = np.load(p)
+                self.occ_map.integrate_depth(d, 1.22, 1.73, 2.59, 1.5, 10.1, -6.6, float(yaw), 0.0)
+
+    def update_state_estimate(self, ac, dt=0.4):
+        meas_n = float(ac["north"])
+        meas_e = float(ac["east"])
+        meas_h = float(ac["height"])
+        vn = float(ac["velocity_north"])
+        ve = float(ac["velocity_east"])
+
+        raw_n = meas_n - self.bias_n
+        raw_e = meas_e - self.bias_e
+
+        if self.est_n is None:
+            self.est_n = raw_n
+            self.est_e = raw_e
+            self.est_h = meas_h
+        else:
+            # Alpha-beta style fusion: predict with velocity, fuse with bias-corrected telemetry
+            pred_n = self.est_n + vn * dt
+            pred_e = self.est_e + ve * dt
+            self.est_n = 0.65 * raw_n + 0.35 * pred_n
+            self.est_e = 0.65 * raw_e + 0.35 * pred_e
+            self.est_h = 0.7 * meas_h + 0.3 * self.est_h
+
+        # Integrate lidar obstacles immediately
+        self.occ_map.integrate_lidar(ac.get("obstacles", []), self.est_n, self.est_e)
+        return self.est_n, self.est_e, self.est_h
+
+    def scan_and_anchor(self, ac, yaws=(-90, -45, 0, 45, 90)):
+        """Perform multi-yaw stereo depth scan, anchor East bias to outer walls, and update map."""
+        hdg = float(ac["heading_deg"])
+        roll = float(ac["roll_deg"])
+        pitch = float(ac["pitch_deg"])
+        h = self.est_h
+
+        all_hits = []
+        prefix = str(LOG_DIR / f"scan_{self.scan_count:03d}")
+        for yaw in yaws:
+            d, _ = capture_depth("A1", yaw_deg=float(yaw), pitch_deg=0.0, save_prefix=prefix)
+            _, _, hits = self.occ_map.project_depth_wall_points(
+                d, self.est_n, self.est_e, h, hdg, roll, pitch, float(yaw), 0.0
+            )
+            all_hits.append((yaw, d, hits))
+
+        # Anchor East bias using outer corridor walls (at E = -11.0 and E = +11.0)
+        west_es = []
+        east_es = []
+        for yaw, _, hits in all_hits:
+            for hn_val, he_val, z_med in hits:
+                if z_med < 14.5:
+                    if -12.2 < he_val < -9.8:
+                        west_es.append(he_val)
+                    elif 9.8 < he_val < 12.2:
+                        east_es.append(he_val)
+
+        e_errs = []
+        if len(west_es) >= 12 and np.std(west_es) < 0.35:
+            e_errs.append(float(np.median(west_es)) - (-11.0))
+        if len(east_es) >= 12 and np.std(east_es) < 0.35:
+            e_errs.append(float(np.median(east_es)) - (+11.0))
+
+        if e_errs:
+            e_err = float(np.mean(e_errs))
+            if abs(e_err) < 1.2:
+                # Adjust bias_e and est_e before integrating into map!
+                corr = 0.45 * e_err
+                self.bias_e += corr
+                self.est_e -= corr
+
+        # Now integrate all depth scans into OccupancyMap using anchored (est_n, est_e)
+        for yaw, d, _ in all_hits:
+            self.occ_map.integrate_depth(
+                d, self.est_n, self.est_e, h, hdg, roll, pitch, float(yaw), 0.0
+            )
+        self.scan_count += 1
+
+    def compute_velocity_cmd(self, ac, path, clearance, dt=0.4):
+        cur_n, cur_e, cur_h = self.est_n, self.est_e, self.est_h
+        vn_meas = float(ac["velocity_north"])
+        ve_meas = float(ac["velocity_east"])
+        dist_goal = math.hypot(self.goal_n - cur_n, self.goal_e - cur_e)
+
+        # Update wind/tracking integral trim from previous desired velocity
+        if self.last_v_des is not None:
+            err_n = self.last_v_des[0] - vn_meas
+            err_e = self.last_v_des[1] - ve_meas
+            self.v_trim_n = float(np.clip(self.v_trim_n + 0.18 * err_n, -1.6, 1.6))
+            self.v_trim_e = float(np.clip(self.v_trim_e + 0.18 * err_e, -1.6, 1.6))
+
+        # Local wall clearance at current position
+        ni, ei = self.occ_map.world_to_grid(cur_n, cur_e)
+        local_clr = float(clearance[ni, ei]) if self.occ_map.in_bounds(ni, ei) else 2.0
+
+        # Pick lookahead point
+        la_dist = 2.0 if dist_goal < 6.0 else (2.6 if local_clr < 2.2 else 3.6)
+        tgt_n, tgt_e, _ = get_lookahead_point(path, cur_n, cur_e, lookahead_m=la_dist)
+
+        dn = tgt_n - cur_n
+        de = tgt_e - cur_e
+        d_tgt = math.hypot(dn, de)
+
+        # Check path curvature (compare short vs long lookahead direction)
+        la2_n, la2_e, _ = get_lookahead_point(path, cur_n, cur_e, lookahead_m=6.0)
+        d2 = math.hypot(la2_n - cur_n, la2_e - cur_e)
+        cos_turn = 1.0
+        if d_tgt > 0.3 and d2 > 0.5:
+            cos_turn = ((dn * (la2_n - cur_n)) + (de * (la2_e - cur_e))) / (d_tgt * d2)
+
+        # Speed profile (strictly well below 6.8 m/s limit!)
+        if dist_goal < 4.5:
+            v_speed = float(np.clip(0.8 * dist_goal, 0.25, 2.2))
+        else:
+            v_speed = 4.2
+            if cos_turn < 0.75:
+                v_speed = min(v_speed, 3.0)
+            if cos_turn < 0.35:
+                v_speed = min(v_speed, 2.4)
+            if local_clr < 2.2:
+                v_speed = min(v_speed, 2.8)
+            if local_clr < 1.6:
+                v_speed = min(v_speed, 1.8)
+
+        if d_tgt > 1e-3:
+            vn_des = v_speed * dn / d_tgt
+            ve_des = v_speed * de / d_tgt
+        else:
+            vn_des, ve_des = 0.0, 0.0
+
+        # Reactive lidar repulsion if any wall within 2.5m
+        rep_n, rep_e = 0.0, 0.0
+        for obs in ac.get("obstacles", []):
+            if obs.get("rises_to", 0.0) < 1.0:
+                continue
+            d_obs = float(obs["distance"])
+            if 0.2 < d_obs < 2.5:
+                b_rad = math.radians(float(obs["bearing_deg"]))
+                # Push directly away from obstacle
+                mag = 1.8 * (2.5 - d_obs)
+                rep_n -= mag * math.cos(b_rad)
+                rep_e -= mag * math.sin(b_rad)
+                # Also clip velocity component into very close obstacle (< 1.8m)
+                if d_obs < 1.8:
+                    v_into = vn_des * math.cos(b_rad) + ve_des * math.sin(b_rad)
+                    if v_into > 0:
+                        vn_des -= v_into * math.cos(b_rad)
+                        ve_des -= v_into * math.sin(b_rad)
+
+        vn_des += rep_n
+        ve_des += rep_e
+
+        # Add wind/tracking trim
+        vn_cmd = vn_des + self.v_trim_n
+        ve_cmd = ve_des + self.v_trim_e
+
+        # Hard cap commanded horizontal speed <= 5.0 m/s (safe margin under 6.8 m/s limit)
+        spd_cmd = math.hypot(vn_cmd, ve_cmd)
+        if spd_cmd > 5.0:
+            vn_cmd *= 5.0 / spd_cmd
+            ve_cmd *= 5.0 / spd_cmd
+
+        # Altitude hold
+        vu_cmd = float(np.clip(1.0 * (self.cruise_h - cur_h), -1.2, 1.2))
+        self.last_v_des = (vn_des, ve_des)
+        return vn_cmd, ve_cmd, vu_cmd, local_clr
+
+    def run(self, stop_north=None, max_steps=60, dt_step=0.4, scan_every=2, do_land=False):
+        if not self.load():
+            self.bootstrap_initial_scans()
+
+        for step_i in range(max_steps):
+            state = get_aircraft()
+            if state["phase"] != "flying" or state["verdict"] is not None:
+                print(f"[END] phase={state['phase']} verdict={state['verdict']} t={state['sim_time']:.2f}")
+                self.save()
+                return state
+
+            ac = state["aircraft"][0]
+            sim_t = float(state["sim_time"])
+            cur_n, cur_e, cur_h = self.update_state_estimate(ac, dt=dt_step)
+            dist_goal = math.hypot(self.goal_n - cur_n, self.goal_e - cur_e)
+
+            # Decide scan angles
+            if step_i % scan_every == 0 or dist_goal < 8.0:
+                yaws = (-90, -45, 0, 45, 90)
+                self.scan_and_anchor(ac, yaws=yaws)
+                cur_n, cur_e = self.est_n, self.est_e
+                dist_goal = math.hypot(self.goal_n - cur_n, self.goal_e - cur_e)
+
+            # Check checkpoint stop condition
+            if stop_north is not None and cur_n >= stop_north:
+                print(f"[CHECKPOINT] Reached N={cur_n:.2f} >= {stop_north:.2f} at t={sim_t:.2f}s (E={cur_e:.2f}, H={cur_h:.2f})")
+                path, _ = plan_path(self.occ_map, cur_n, cur_e, self.goal_n, self.goal_e)
+                print(self.occ_map.render_ascii(cur_n, cur_e, path, n_lo=max(-6.0, cur_n-18.0), n_hi=min(60.0, cur_n+24.0)))
+                self.save()
+                return state
+
+            # Check landing trigger
+            if do_land and dist_goal < 1.0:
+                # Active closed-loop descent to H=1.0m while holding Goal (53.5, 0.0), then land!
+                print(f"[GOAL] Entering precision descent at t={sim_t:.2f}s pos=({cur_n:.2f}, {cur_e:.2f}, H={cur_h:.2f}) dist={dist_goal:.2f}m")
+                self.precision_land()
+                self.save()
+                return get_aircraft()
+
+            # Plan path
+            path, clearance = plan_path(self.occ_map, cur_n, cur_e, self.goal_n, self.goal_e)
+            if path is None:
+                print(f"[WARN] No path found at t={sim_t:.2f}s pos=({cur_n:.2f}, {cur_e:.2f})! Stopping for inspection.")
+                print(self.occ_map.render_ascii(cur_n, cur_e, None))
+                self.save()
+                return state
+
+            vn_cmd, ve_cmd, vu_cmd, local_clr = self.compute_velocity_cmd(ac, path, clearance, dt=dt_step)
+            spd_actual = math.hypot(float(ac["velocity_north"]), float(ac["velocity_east"]))
+            obs_min = min([float(o["distance"]) for o in ac.get("obstacles", []) if o.get("rises_to", 0.0) >= 1.0], default=99.0)
+
+            print(
+                f"t={sim_t:5.2f} pos=({cur_n:5.2f},{cur_e:6.2f},H={cur_h:4.2f}) "
+                f"bias=({self.bias_n:+.2f},{self.bias_e:+.2f}) "
+                f"v_act={spd_actual:4.2f} cmd=({vn_cmd:+.2f},{ve_cmd:+.2f},{vu_cmd:+.2f}) "
+                f"trim=({self.v_trim_n:+.2f},{self.v_trim_e:+.2f}) clr={local_clr:4.2f} lid={obs_min:4.1f} distG={dist_goal:5.2f}"
+            )
+
+            # Safety check: if lidar < 1.3m, stop immediately for inspection!
+            if obs_min < 1.3:
+                print(f"[SAFETY STOP] Lidar obstacle at {obs_min:.2f}m!")
+                self.save()
+                return state
+
+            resp = fly(
+                "A1", "velocity",
+                ["--north", f"{vn_cmd:.2f}", "--east", f"{ve_cmd:.2f}", "--up", f"{vu_cmd:.2f}", "--seconds", "1.2"],
+                step_seconds=dt_step,
+            )
+            if resp.get("phase") != "flying":
+                print(f"[EVENT] phase={resp.get('phase')} events={resp.get('events')}")
+                self.save()
+                return get_aircraft()
+
+        self.save()
+        return get_aircraft()
+
+    def precision_land(self):
+        # Phase A: Controlled descent to H=1.0m while actively holding (goal_n, goal_e)
+        for _ in range(15):
+            state = get_aircraft()
+            if state["phase"] != "flying" or state["verdict"] is not None:
+                return
+            ac = state["aircraft"][0]
+            cur_n, cur_e, cur_h = self.update_state_estimate(ac, dt=0.35)
+            # Quick side anchor for exact E
+            self.scan_and_anchor(ac, yaws=(-90, 0, 90))
+            cur_n, cur_e = self.est_n, self.est_e
+            dn = self.goal_n - cur_n
+            de = self.goal_e - cur_e
+            dist = math.hypot(dn, de)
+            spd = math.hypot(float(ac["velocity_north"]), float(ac["velocity_east"]))
+            print(f"[DESC] t={state['sim_time']:.2f} pos=({cur_n:.2f},{cur_e:.2f},H={cur_h:.2f}) dist={dist:.2f} spd={spd:.2f}")
+            if cur_h <= 1.15 and dist < 0.9 and spd < 0.6:
+                break
+            vn = float(np.clip(1.0 * dn + self.v_trim_n, -1.8, 1.8))
+            ve = float(np.clip(1.0 * de + self.v_trim_e, -1.8, 1.8))
+            vu = -0.8 if dist < 1.2 else 0.0
+            fly("A1", "velocity", ["--north", f"{vn:.2f}", "--east", f"{ve:.2f}", "--up", f"{vu:.2f}", "--seconds", "1.0"], step_seconds=0.35)
+
+        # Phase B: Issue land command and step until landed/verdict
+        for _ in range(15):
+            resp = fly("A1", "land", step_seconds=0.6)
+            state = get_aircraft()
+            ac = state["aircraft"][0]
+            print(f"[LAND] t={state['sim_time']:.2f} state={ac['state']} H={ac['height']:.2f} agl={ac['agl_m']:.2f} phase={state['phase']} verdict={state['verdict']}")
+            if state["phase"] != "flying" or state["verdict"] is not None or ac["state"] == "landed":
+                break
+
+
+def main():
+    p = argparse.ArgumentParser()
+    p.add_argument("--stop-north", type=float, default=None)
+    p.add_argument("--max-steps", type=int, default=40)
+    p.add_argument("--dt", type=float, default=0.4)
+    p.add_argument("--scan-every", type=int, default=2)
+    p.add_argument("--land", action="store_true")
+    args = p.parse_args()
+
+    agent = PilotAgent()
+    agent.run(
+        stop_north=args.stop_north,
+        max_steps=args.max_steps,
+        dt_step=args.dt,
+        scan_every=args.scan_every,
+        do_land=args.land,
+    )
+
+
+if __name__ == "__main__":
+    main()

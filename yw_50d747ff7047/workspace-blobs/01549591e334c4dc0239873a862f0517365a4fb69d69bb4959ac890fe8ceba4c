@@ -1,0 +1,89 @@
+import argparse
+import json
+import subprocess
+
+import numpy as np
+
+
+def rays(pixels):
+    offsets = (pixels - [320.0, 180.0]) / 320.0
+    return np.column_stack((np.ones(len(offsets)), offsets[:, 0], -offsets[:, 1]))
+
+
+def unit(vector):
+    return vector / np.linalg.norm(vector)
+
+
+def gate_geometry(depth, corners, border):
+    pixels = np.concatenate([np.linspace(start, end, 85)[9:-9]
+                             for start, end in zip(border, np.roll(border, -1, axis=0))])
+    pixels = np.rint(pixels).astype(int)
+    sample_z = depth[pixels[:, 1], pixels[:, 0]]
+    sample_rays = rays(pixels)
+    typical_z = np.median(sample_z[sample_z > 0])
+    keep = (sample_z > 0) & (np.abs(sample_z - typical_z) < max(1.6, typical_z * 0.14))
+    for _ in range(4):
+        if keep.sum() < 40:
+            raise ValueError('Insufficient coplanar rim depth')
+        coefficients = np.linalg.lstsq(sample_rays[keep], 1.0 / sample_z[keep], rcond=None)[0]
+        errors = (sample_rays @ coefficients) * sample_z - 1.0
+        threshold = max(0.035, 3.0 * np.median(np.abs(errors[keep])))
+        keep &= np.abs(errors) < threshold
+    corner_rays = rays(corners)
+    points = corner_rays / (corner_rays @ coefficients)[:, None]
+    up = unit(points[0] + points[1] - points[2] - points[3])
+    right = unit(points[1] + points[2] - points[0] - points[3])
+    return points, unit(np.cross(right, up)), up, int(keep.sum())
+
+
+def matrix(yaw, pitch, roll):
+    cy, cp, cr = np.cos([yaw, pitch, roll])
+    sy, sp, sr = np.sin([yaw, pitch, roll])
+    yaw_matrix = np.array([[cy, -sy, 0], [sy, cy, 0], [0, 0, 1]])
+    pitch_matrix = np.array([[cp, 0, -sp], [0, 1, 0], [sp, 0, cp]])
+    roll_matrix = np.array([[1, 0, 0], [0, cr, sr], [0, -sr, cr]])
+    return yaw_matrix @ pitch_matrix @ roll_matrix
+
+
+def measure(depth, corners, border, aircraft):
+    points, normal, up, inliers = gate_geometry(depth, corners, border)
+    gimbal = matrix(*np.deg2rad([aircraft['camera_yaw_deg'], aircraft['camera_pitch_deg'], 0]))
+    body_up = gimbal @ up
+    pitch = np.arcsin(np.clip(body_up[0], -1, 1))
+    roll = np.arctan2(-body_up[1], body_up[2])
+    transform = matrix(np.deg2rad(aircraft['heading_deg']), pitch, roll)
+    relative = transform @ (gimbal @ points.mean(axis=0) + [0.25, 0.0, -0.05])
+    direction = transform @ gimbal @ normal
+    position = np.array([aircraft['north'], aircraft['east'], aircraft['height']])
+    return {
+        'relative': relative,
+        'center': position + relative,
+        'normal': direction,
+        'entry_4m': position + relative - 4.0 * direction,
+        'normal_distance': relative @ direction,
+        'opening': np.linalg.norm(points[[1, 3]] - points[0], axis=1),
+        'visual_pitch_roll': np.rad2deg([pitch, roll]),
+        'inliers': inliers,
+    }
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument('depth')
+    parser.add_argument('inner', nargs=8, type=float)
+    parser.add_argument('--rim', nargs=8, type=float, required=True)
+    parser.add_argument('--telemetry')
+    args = parser.parse_args()
+    if args.telemetry:
+        with open(args.telemetry) as source:
+            telemetry = json.load(source)
+    else:
+        telemetry = json.loads(subprocess.check_output(['ht-role', 'aircraft']))
+    result = measure(np.load(args.depth), np.reshape(args.inner, (4, 2)),
+                     np.reshape(args.rim, (4, 2)), telemetry['aircraft'][0])
+    for key, value in result.items():
+        print(f'{key}: {np.round(value, 3)}')
+
+
+if __name__ == '__main__':
+    main()

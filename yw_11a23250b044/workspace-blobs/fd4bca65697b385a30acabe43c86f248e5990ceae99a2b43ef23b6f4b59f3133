@@ -1,0 +1,9 @@
+import json,pathlib,numpy as np
+p=pathlib.Path('/hutian/repo/flight')
+rows=[json.loads(s) for s in (p/'record.jsonl').read_text().splitlines()]
+t=[x['data'] for x in rows if x['kind']=='telemetry'];a=[x['aircraft'][0] for x in t]
+result={'first_logged_sim_time':t[0]['sim_time'],'last_logged_sim_time':t[-1]['sim_time'],'height_range_m':[min(x['height'] for x in a),max(x['height'] for x in a)],'max_reported_speed_m_s':max(sum(x['velocity_'+d]**2 for d in ['north','east','up'])**.5 for x in a),'minimum_lidar_sector_distance_m':min(o['distance'] for x in a for o in x['obstacles']),'last':t[-1]}
+(p/'metrics.json').write_text(json.dumps(result,ensure_ascii=False,indent=2)+'\n')
+print(json.dumps({k:v for k,v in result.items() if k!='last'},ensure_ascii=False))
+selected=list(p.glob('survey-*.npy'))+list(p.glob('*-left.npy'))+list(p.glob('*-right.npy'))
+if selected:np.savez_compressed(p/'survey-depths.npz',**{f.stem:np.load(f) for f in selected})

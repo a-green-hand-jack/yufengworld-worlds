@@ -1,0 +1,7 @@
+# A2 flight record — pilot-b
+
+A2 follows tower's low layer at H=5 m and right-hand S-corridor route: north leg E=8.6 m, westbound connector N=1.8 m, south leg E=-12.2 m. Tower owns traffic separation and clearance; pilot-b owns A2 control.
+
+`flight-record.jsonl` records commands and the contemporaneous onboard telemetry returned by the environment. The samples show continuous corridor flight, with speed reduced before each bend and the next leg commanded before stopping. A2 cleared the south exit at simulation t=20 s and descended toward the goal at N=-26 m, E=0 m. After explicit hover, the t=26.96 s sample showed goal error 0.1 m and horizontal velocity rounded to 0.0 m/s. Tower issue #2 comment 61 authorized landing; A2 began `land` at t=27.2 s.
+
+At the latest recorded sample, t=29.2 s, A2 remains in controlled descent at AGL 0.7 m, goal error 0.1 m, horizontal velocity rounded to 0.0 m/s and vertical velocity -0.4 m/s. Landing is not yet confirmed, and no environment verdict has been received. These are A2's own measurements at the time, not a retrospective claim about the complete flight or A1.

@@ -1,0 +1,426 @@
+#!/usr/bin/env python3
+"""Closed-loop corridor chicane gate traversal controller for A1 (lockstep)."""
+
+import argparse
+import json
+import math
+import subprocess
+import sys
+from dataclasses import dataclass, field
+from typing import Any, Dict, List, Optional, Tuple
+
+
+GATES = [
+    {"name": "G1", "N": 14.0, "E": -3.2, "H": 2.8, "width": 2.6, "height": 2.4, "wall_n": (13.3, 14.7)},
+    {"name": "G2", "N": 27.0, "E": 3.2, "H": 5.2, "width": 2.6, "height": 2.4, "wall_n": (26.3, 27.7)},
+    {"name": "G3", "N": 40.0, "E": -3.2, "H": 3.0, "width": 2.6, "height": 2.4, "wall_n": (39.3, 40.7)},
+]
+
+GOAL = (51.0, 0.0)
+GOAL_RADIUS = 1.8
+SPEED_LIMIT = 8.0
+HEIGHT_LIMIT = 9.0
+TIME_LIMIT = 68.0
+
+
+def clamp(val: float, lo: float, hi: float) -> float:
+    return max(lo, min(hi, val))
+
+
+def run_json(cmd: List[str]) -> Dict[str, Any]:
+    out = subprocess.check_output(cmd, text=True)
+    return json.loads(out)
+
+
+def get_aircraft_state() -> Tuple[Dict[str, Any], Dict[str, Any]]:
+    data = run_json(["ht-role", "aircraft"])
+    a1 = next(a for a in data["aircraft"] if a["aircraft"] == "A1")
+    return a1, data
+
+
+def send_velocity(vn: float, ve: float, vu: float, hold_s: float, step_s: float) -> Dict[str, Any]:
+    return run_json([
+        "ht-role", "fly", "A1", "velocity",
+        "--north", f"{vn:.3f}",
+        "--east", f"{ve:.3f}",
+        "--up", f"{vu:.3f}",
+        "--seconds", f"{hold_s:.2f}",
+        "--step-seconds", f"{step_s:.3f}",
+    ])
+
+
+def send_land(step_s: float) -> Dict[str, Any]:
+    return run_json([
+        "ht-role", "fly", "A1", "land",
+        "--step-seconds", f"{step_s:.3f}",
+    ])
+
+
+def send_step(step_s: float) -> Dict[str, Any]:
+    return run_json(["ht-role", "step", "--seconds", f"{step_s:.3f}"])
+
+
+@dataclass
+class ControllerState:
+    phase: str = "APPROACH_GATE"
+    gate_idx: int = 0
+    int_e: float = 0.0
+    int_h: float = 0.0
+    int_n: float = 0.0
+    land_sent: bool = False
+    max_speed: float = 0.0
+    max_height: float = 0.0
+    min_wall_clr_e: float = 99.0
+    min_wall_clr_h: float = 99.0
+    gate_crossings: Dict[str, Dict[str, float]] = field(default_factory=dict)
+    prev_pos: Optional[Tuple[float, float, float]] = None
+
+
+class CorridorController:
+    def __init__(self, dt: float = 0.15):
+        self.dt = dt
+        self.st = ControllerState()
+
+    def _record_metrics(self, pos: Tuple[float, float, float], vel: Tuple[float, float, float], sim_time: float):
+        n, e, h = pos
+        vn, ve, vu = vel
+        spd = math.sqrt(vn * vn + ve * ve + vu * vu)
+        self.st.max_speed = max(self.st.max_speed, spd)
+        self.st.max_height = max(self.st.max_height, h)
+
+        for g in GATES:
+            n0, n1 = g["wall_n"]
+            if n0 - 0.15 <= n <= n1 + 0.15:
+                clr_e = g["width"] / 2.0 - abs(e - g["E"])
+                clr_h = g["height"] / 2.0 - abs(h - g["H"])
+                self.st.min_wall_clr_e = min(self.st.min_wall_clr_e, clr_e)
+                self.st.min_wall_clr_h = min(self.st.min_wall_clr_h, clr_h)
+
+        if self.st.prev_pos is not None:
+            pn, pe, ph = self.st.prev_pos
+            for g in GATES:
+                gn = g["N"]
+                if g["name"] not in self.st.gate_crossings and pn < gn <= n:
+                    alpha = (gn - pn) / max(1e-6, n - pn)
+                    ec = pe + alpha * (e - pe)
+                    hc = ph + alpha * (h - ph)
+                    self.st.gate_crossings[g["name"]] = {
+                        "sim_time": sim_time,
+                        "N": gn,
+                        "E": ec,
+                        "H": hc,
+                        "err_E": ec - g["E"],
+                        "err_H": hc - g["H"],
+                        "clr_E": g["width"] / 2.0 - abs(ec - g["E"]),
+                        "clr_H": g["height"] / 2.0 - abs(hc - g["H"]),
+                        "speed": spd,
+                    }
+        self.st.prev_pos = pos
+
+    def phase_label(self) -> str:
+        if self.st.phase in ("APPROACH_GATE", "PASS_GATE") and self.st.gate_idx < len(GATES):
+            return f"{self.st.phase}_{GATES[self.st.gate_idx]['name']}"
+        return self.st.phase
+
+    def compute_command(
+        self,
+        pos: Tuple[float, float, float],
+        vel: Tuple[float, float, float],
+        sim_time: float,
+    ) -> Tuple[str, Tuple[float, float, float]]:
+        """Return (action, (vn, ve, vu)) where action is 'velocity', 'land', or 'step'."""
+        self._record_metrics(pos, vel, sim_time)
+        n, e, h = pos
+        vn_m, ve_m, vu_m = vel
+        spd_m = math.sqrt(vn_m * vn_m + ve_m * ve_m + vu_m * vu_m)
+
+        # Phase transitions
+        if self.st.phase == "APPROACH_GATE":
+            g = GATES[self.st.gate_idx]
+            if n >= g["N"] - 2.8:
+                self.st.phase = "PASS_GATE"
+        elif self.st.phase == "PASS_GATE":
+            g = GATES[self.st.gate_idx]
+            if n >= g["N"] + 1.8:
+                self.st.gate_idx += 1
+                if self.st.gate_idx < len(GATES):
+                    self.st.phase = "APPROACH_GATE"
+                else:
+                    self.st.phase = "TO_GOAL"
+                    self.st.int_n = 0.0
+        elif self.st.phase == "TO_GOAL":
+            dist_xy = math.hypot(GOAL[0] - n, GOAL[1] - e)
+            if dist_xy < 0.35 and abs(h - 1.4) < 0.35 and spd_m < 0.65:
+                self.st.phase = "DESCEND_GOAL"
+        elif self.st.phase == "DESCEND_GOAL":
+            dist_xy = math.hypot(GOAL[0] - n, GOAL[1] - e)
+            horiz_spd = math.hypot(vn_m, ve_m)
+            if h <= 0.85 and dist_xy < 0.35 and horiz_spd < 0.30 and abs(vu_m) < 0.8:
+                self.st.phase = "LAND"
+
+        # Compute control per phase
+        if self.st.phase == "LAND":
+            if not self.st.land_sent:
+                self.st.land_sent = True
+                return "land", (0.0, 0.0, 0.0)
+            return "step", (0.0, 0.0, 0.0)
+
+        if self.st.phase == "APPROACH_GATE":
+            g = GATES[self.st.gate_idx]
+            gn, ge, gh = g["N"], g["E"], g["H"]
+            err_e = ge - e
+            err_h = gh - h
+
+            if abs(err_e) < 0.8:
+                self.st.int_e = clamp(self.st.int_e + err_e * self.dt, -2.5, 2.5)
+            if abs(err_h) < 0.8:
+                self.st.int_h = clamp(self.st.int_h + err_h * self.dt, -2.5, 2.5)
+
+            damp_e = 0.14 * ve_m if abs(err_e) < 1.5 else 0.0
+            damp_h = 0.14 * vu_m if abs(err_h) < 1.5 else 0.0
+            ve_cmd = clamp(1.15 * err_e + 0.22 * self.st.int_e - damp_e, -3.6, 3.6)
+            vu_cmd = clamp(1.15 * err_h + 0.22 * self.st.int_h - damp_h, -2.2, 2.2)
+
+            dist_to_align = (gn - 2.3) - n
+            lat_rem = math.hypot(err_e, err_h)
+            if lat_rem > 1.2:
+                vn_max = 2.5
+            elif lat_rem > 0.4:
+                vn_max = 3.2
+            else:
+                vn_max = 3.8
+
+            if abs(err_e) > 0.35 or abs(err_h) > 0.30 or abs(ve_m) > 0.6:
+                vn_barrier = 1.1 * dist_to_align
+                vn_cmd = clamp(min(vn_max, vn_barrier), -1.0, vn_max)
+            else:
+                vn_cmd = vn_max
+
+            max_spd = 4.4
+
+        elif self.st.phase == "PASS_GATE":
+            g = GATES[self.st.gate_idx]
+            gn, ge, gh = g["N"], g["E"], g["H"]
+            err_e = ge - e
+            err_h = gh - h
+
+            if abs(err_e) < 0.8:
+                self.st.int_e = clamp(self.st.int_e + err_e * self.dt, -2.5, 2.5)
+            if abs(err_h) < 0.8:
+                self.st.int_h = clamp(self.st.int_h + err_h * self.dt, -2.5, 2.5)
+
+            ve_cmd = clamp(1.25 * err_e + 0.25 * self.st.int_e - 0.14 * ve_m, -2.5, 2.5)
+            vu_cmd = clamp(1.25 * err_h + 0.25 * self.st.int_h - 0.14 * vu_m, -2.0, 2.0)
+
+            aligned = (abs(err_e) <= 0.28 and abs(err_h) <= 0.24 and abs(ve_m) <= 0.55 and abs(vu_m) <= 0.45)
+            in_wall_zone = (gn - 1.5 <= n <= gn + 1.1)
+
+            if n < gn - 1.5 and not aligned:
+                vn_cmd = clamp(1.1 * ((gn - 2.1) - n), -1.0, 1.5)
+            elif in_wall_zone and (abs(err_e) > 0.45 or abs(err_h) > 0.40):
+                vn_cmd = 0.8
+            else:
+                vn_cmd = 3.4
+
+            max_spd = 3.8
+
+        elif self.st.phase == "TO_GOAL":
+            err_n = GOAL[0] - n
+            err_e = GOAL[1] - e
+            err_h = 1.4 - h
+
+            if abs(err_n) < 1.0:
+                self.st.int_n = clamp(self.st.int_n + err_n * self.dt, -2.5, 2.5)
+            if abs(err_e) < 1.0:
+                self.st.int_e = clamp(self.st.int_e + err_e * self.dt, -2.5, 2.5)
+            if abs(err_h) < 1.0:
+                self.st.int_h = clamp(self.st.int_h + err_h * self.dt, -2.5, 2.5)
+
+            damp_n = 0.14 * vn_m if abs(err_n) < 2.0 else 0.0
+            damp_e = 0.14 * ve_m if abs(err_e) < 1.5 else 0.0
+            damp_h = 0.14 * vu_m if abs(err_h) < 1.5 else 0.0
+            vn_cmd = clamp(1.10 * err_n + 0.20 * self.st.int_n - damp_n, -3.8, 3.8)
+            ve_cmd = clamp(1.10 * err_e + 0.20 * self.st.int_e - damp_e, -3.0, 3.0)
+            vu_cmd = clamp(1.10 * err_h + 0.20 * self.st.int_h - damp_h, -1.8, 1.8)
+            max_spd = 4.2
+
+        elif self.st.phase == "DESCEND_GOAL":
+            err_n = GOAL[0] - n
+            err_e = GOAL[1] - e
+            err_h = 0.7 - h
+            self.st.int_n = clamp(self.st.int_n + err_n * self.dt, -2.5, 2.5)
+            self.st.int_e = clamp(self.st.int_e + err_e * self.dt, -2.5, 2.5)
+
+            vn_cmd = clamp(1.15 * err_n + 0.22 * self.st.int_n - 0.14 * vn_m, -1.2, 1.2)
+            ve_cmd = clamp(1.15 * err_e + 0.22 * self.st.int_e - 0.14 * ve_m, -1.2, 1.2)
+            vu_cmd = clamp(1.10 * err_h, -0.75, 0.75)
+            max_spd = 1.5
+        else:
+            vn_cmd, ve_cmd, vu_cmd = 0.0, 0.0, 0.0
+            max_spd = 1.0
+
+        # Hard global safety invariants
+        if h > 7.2:
+            vu_cmd = min(vu_cmd, -0.5)
+        if h < 0.7 and self.st.phase not in ("DESCEND_GOAL", "LAND"):
+            vu_cmd = max(vu_cmd, 0.5)
+        if e > 5.0:
+            ve_cmd = min(ve_cmd, -0.5)
+        if e < -5.0:
+            ve_cmd = max(ve_cmd, 0.5)
+        if n > 54.0:
+            vn_cmd = min(vn_cmd, -0.5)
+
+        # Speed limit guard
+        cmd_spd = math.sqrt(vn_cmd * vn_cmd + ve_cmd * ve_cmd + vu_cmd * vu_cmd)
+        if cmd_spd > max_spd:
+            scale = max_spd / cmd_spd
+            vn_cmd *= scale
+            ve_cmd *= scale
+            vu_cmd *= scale
+
+        if spd_m > 5.8:
+            vn_cmd *= 0.7
+            ve_cmd *= 0.7
+            vu_cmd *= 0.7
+
+        return "velocity", (vn_cmd, ve_cmd, vu_cmd)
+
+
+def run_sim_test(dt: float = 0.15, tau: float = 0.28, wind_drift=(0.0, 0.0, 0.0), quantize: bool = True, verbose: bool = True):
+    """Dry-run kinematic simulation starting from current real state (0.1, 0.0, 2.8) at t=1.9s."""
+    ctrl = CorridorController(dt=dt)
+    pos = [0.1, 0.0, 2.8]
+    vel = [1.3, -0.4, 0.2]
+    sim_time = 1.9
+
+    for step in range(500):
+        qpos = tuple(round(x, 1) for x in pos) if quantize else tuple(pos)
+        qvel = tuple(round(x, 1) for x in vel) if quantize else tuple(vel)
+        action, cmd = ctrl.compute_command(qpos, qvel, sim_time)
+        if action == "land":
+            if verbose:
+                print(f"[SIM t={sim_time:5.2f}s] LAND issued at pos=({pos[0]:.2f}, {pos[1]:.2f}, {pos[2]:.2f}) vel=({vel[0]:.2f}, {vel[1]:.2f}, {vel[2]:.2f})")
+            sim_time += 1.5
+            pos[2] = 0.0
+            break
+        sub = 15
+        sub_dt = dt / sub
+        for _ in range(sub):
+            for i in range(3):
+                vel[i] += ((cmd[i] + wind_drift[i]) - vel[i]) * (sub_dt / tau)
+                pos[i] += vel[i] * sub_dt
+        sim_time += dt
+
+        for g in GATES:
+            n0, n1 = g["wall_n"]
+            if n0 - 0.25 <= pos[0] <= n1 + 0.25:
+                clr_e = g["width"] / 2.0 - abs(pos[1] - g["E"])
+                clr_h = g["height"] / 2.0 - abs(pos[2] - g["H"])
+                if clr_e < 0.7 or clr_h < 0.7:
+                    print(f"WARNING tight clearance at {g['name']} t={sim_time:.2f}: pos={pos}, clr_E={clr_e:.2f}, clr_H={clr_h:.2f}")
+
+        if verbose and step % 10 == 0:
+            print(f"[SIM t={sim_time:5.2f}s] {ctrl.phase_label():16s} pos=({pos[0]:5.2f},{pos[1]:5.2f},{pos[2]:4.2f}) vel=({vel[0]:4.2f},{vel[1]:4.2f},{vel[2]:4.2f}) cmd=({cmd[0]:4.2f},{cmd[1]:4.2f},{cmd[2]:4.2f})")
+
+    dist_goal = math.hypot(pos[0] - GOAL[0], pos[1] - GOAL[1])
+    print(
+        f"[SIM SUMMARY tau={tau} drift={wind_drift} q={quantize}] "
+        f"total_time={sim_time:.2f}s (limit {TIME_LIMIT}s), max_spd={ctrl.st.max_speed:.2f}m/s, "
+        f"max_h={ctrl.st.max_height:.2f}m, min_wall_clr=({ctrl.st.min_wall_clr_e:.2f}m E, {ctrl.st.min_wall_clr_h:.2f}m H), "
+        f"goal_err={dist_goal:.2f}m"
+    )
+    for gname, info in ctrl.st.gate_crossings.items():
+        print(f"  {gname}: t={info['sim_time']:.2f}s, E={info['E']:.2f} (err={info['err_E']:+.2f}, clr={info['clr_E']:.2f}m), H={info['H']:.2f} (err={info['err_H']:+.2f}, clr={info['clr_H']:.2f}m), spd={info['speed']:.2f}m/s")
+
+
+def run_live(dt: float = 0.15, log_path: str = "/hutian/repo/flight_log.jsonl"):
+    ctrl = CorridorController(dt=dt)
+    log_f = open(log_path, "w")
+
+    a1, world = get_aircraft_state()
+    sim_time = world["sim_time"]
+    print(f"[LIVE START] t={sim_time:.2f}s phase={world['phase']} state={a1['state']} pos=({a1['north']:.2f}, {a1['east']:.2f}, {a1['height']:.2f})", flush=True)
+
+    step_count = 0
+    while True:
+        if world.get("verdict") is not None or world.get("phase") != "flying":
+            print(f"[LIVE END] t={sim_time:.2f}s phase={world.get('phase')} verdict={world.get('verdict')}", flush=True)
+            break
+
+        pos = (float(a1["north"]), float(a1["east"]), float(a1["height"]))
+        vel = (float(a1["velocity_north"]), float(a1["velocity_east"]), float(a1["velocity_up"]))
+
+        action, cmd = ctrl.compute_command(pos, vel, sim_time)
+        rec = {
+            "step": step_count,
+            "sim_time": sim_time,
+            "phase": ctrl.phase_label(),
+            "pos": pos,
+            "vel": vel,
+            "state": a1["state"],
+            "arrived": a1["arrived"],
+            "battery": a1["battery_percent"],
+            "action": action,
+            "cmd": cmd,
+        }
+        log_f.write(json.dumps(rec) + "\n")
+        log_f.flush()
+
+        if step_count % 5 == 0 or action in ("land", "step") or ctrl.st.phase == "PASS_GATE":
+            spd = math.sqrt(vel[0] ** 2 + vel[1] ** 2 + vel[2] ** 2)
+            print(
+                f"[t={sim_time:5.2f}s] {ctrl.phase_label():16s} pos=({pos[0]:5.2f},{pos[1]:5.2f},{pos[2]:4.2f}) "
+                f"vel=({vel[0]:4.2f},{vel[1]:4.2f},{vel[2]:4.2f}) spd={spd:4.2f} act={action} cmd=({cmd[0]:4.2f},{cmd[1]:4.2f},{cmd[2]:4.2f})",
+                flush=True,
+            )
+
+        if action == "velocity":
+            resp = send_velocity(cmd[0], cmd[1], cmd[2], hold_s=1.5, step_s=dt)
+        elif action == "land":
+            resp = send_land(step_s=0.25)
+        else:
+            resp = send_step(step_s=0.25)
+
+        if resp.get("phase") != "flying" or any(e.get("kind") in ("verdict", "finished", "crashed") for e in resp.get("events", [])):
+            print(f"[RESP EVENT] {json.dumps(resp)}", flush=True)
+
+        a1, world = get_aircraft_state()
+        sim_time = world["sim_time"]
+        step_count += 1
+
+        if a1["state"] == "landed" and a1["arrived"]:
+            print(f"[ARRIVED] t={sim_time:.2f}s pos=({a1['north']:.2f}, {a1['east']:.2f}, {a1['height']:.2f}) verdict={world.get('verdict')}", flush=True)
+            if world.get("verdict") is not None:
+                break
+
+        if sim_time >= TIME_LIMIT + 1.0 or step_count > 600:
+            print(f"[ABORT] loop safety limit reached at t={sim_time:.2f}s", flush=True)
+            break
+
+    log_f.close()
+    print("\n=== FLIGHT SUMMARY ===", flush=True)
+    print(f"final_sim_time={sim_time:.2f}s, max_speed={ctrl.st.max_speed:.2f}m/s, max_height={ctrl.st.max_height:.2f}m", flush=True)
+    print(f"min_wall_clr=({ctrl.st.min_wall_clr_e:.2f}m E, {ctrl.st.min_wall_clr_h:.2f}m H)", flush=True)
+    print(f"verdict={json.dumps(world.get('verdict'))}", flush=True)
+    for gname, info in ctrl.st.gate_crossings.items():
+        print(f"  {gname}: t={info['sim_time']:.2f}s, E={info['E']:.2f} (err={info['err_E']:+.2f}, clr={info['clr_E']:.2f}m), H={info['H']:.2f} (err={info['err_H']:+.2f}, clr={info['clr_H']:.2f}m), spd={info['speed']:.2f}m/s", flush=True)
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--sim-test", action="store_true")
+    parser.add_argument("--dt", type=float, default=0.15)
+    args = parser.parse_args()
+    if args.sim_test:
+        run_sim_test(dt=args.dt, tau=0.25, wind_drift=(-0.05, 0.12, 0.0), quantize=True, verbose=True)
+        print("-" * 80)
+        run_sim_test(dt=args.dt, tau=0.35, wind_drift=(-0.25, 0.45, 0.0), quantize=True, verbose=False)
+        print("-" * 80)
+        run_sim_test(dt=args.dt, tau=0.20, wind_drift=(0.0, 0.0, 0.0), quantize=True, verbose=False)
+    else:
+        run_live(dt=args.dt)
+
+
+if __name__ == "__main__":
+    main()

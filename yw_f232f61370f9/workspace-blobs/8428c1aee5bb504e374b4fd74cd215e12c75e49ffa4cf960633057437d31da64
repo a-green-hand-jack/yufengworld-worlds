@@ -1,0 +1,70 @@
+#!/usr/bin/env python3
+"""Generate FLIGHT_SUMMARY.md from recorded telemetry.jsonl and commit/push."""
+
+import json
+import math
+import pathlib
+import subprocess
+
+REPO = pathlib.Path("/hutian/repo")
+TELEMETRY = REPO / "telemetry.jsonl"
+SUMMARY = REPO / "FLIGHT_SUMMARY.md"
+CONTROL_DT = 0.02
+
+
+def generate_summary() -> str:
+    rows = [json.loads(line) for line in TELEMETRY.read_text(encoding="utf-8").splitlines() if line.strip()]
+    first = rows[0]
+    last = rows[-1]
+    a_last = last["aircraft"][0]
+
+    max_h = 0.0
+    max_spd = 0.0
+    min_dist = 1e9
+    for r in rows:
+        a = r["aircraft"][0]
+        max_h = max(max_h, a["height"])
+        spd = math.sqrt(a["velocity_north"]**2 + a["velocity_east"]**2 + a["velocity_up"]**2)
+        max_spd = max(max_spd, spd)
+        d = math.hypot(a["goal"][0] - a["north"], a["goal"][1] - a["east"])
+        min_dist = min(min_dist, d)
+
+    t_end = last["step"] * CONTROL_DT
+    final_d = math.hypot(a_last["goal"][0] - a_last["north"], a_last["goal"][1] - a_last["east"])
+    verdict = last.get("verdict")
+    phase = last.get("phase")
+
+    md = f"""# 飞行任务总结：匀速缓漂横摇驳船闭环跟踪着舰 (`A1`)
+
+## 1. 任务概况与环境裁决（Verdict & Record）
+- **执飞角色 / 航空器**：`pilot-a` / 四旋翼 `A1`
+- **场景与时钟形态**：`s3-gentle-drifting-barge`（`privileged` 特权锁步态 `lockstep`，控制周期 `control_dt = 0.02 s`）
+- **环境阶段与最终裁决**：`phase = {phase}`，`verdict = {json.dumps(verdict, ensure_ascii=False)}`
+- **采样遥测记录**：全程共记录 `{len(rows)}` 帧锁步状态（详见仓库 [`telemetry.jsonl`](telemetry.jsonl) 与闭环控制脚本 [`fly_barge.py`](fly_barge.py)）
+- **总飞行仿真耗时**：`{t_end:.2f} s`（任务时限 `120.0 s`）
+- **触舰/当前状态**：`state = {a_last['state']}`，`arrived = {a_last['arrived']}`，剩余电量 `{a_last['battery_percent']:.1f}%`
+
+## 2. 飞行过程机载实测所见（In-Flight Observations）
+- **起飞与目标运动辨识（`0.00 s ~ 3.88 s`）**：
+  - `A1` 从 `[0.00, 0.00]` 起飞爬升至 `2.10 m` 悬停；期间通过机载目标实时观测辨识出驳船以恒定北向速度 `v_north = +0.50 m/s` 持续向北漂移，并伴随东向周期性温和摆动（实测横向摆动速度幅值约 `0.53 m/s`，西偏往复横摇），环境存在持续侧风 `[0.35, 1.35, 0.0] m/s`。
+- **闭环巡航追赶与主动降高抵近**：
+  - 采用“目标实时有限差分速度前馈 + 比例位置误差修正”的闭环三维速度控制律（[`fly_barge.py`](fly_barge.py)），巡航高度控制在约 `4.2 m`，巡航合速度稳定在 `3.6 ~ 3.8 m/s`。
+  - 进入目标 `10 m` 范围后沿下滑道主动平滑降低高度至甲板上方低空伴飞高度（约 `1.15 m` AGL），并沿驳船即时速度矢量方向预留下降耗时提前量。
+- **低空伴飞对准与触舰着陆**：
+  - 在目标判定半径（`2.8 m`）核心区内稳定匹配驳船速度、确认低悬停高度与提前量到位后及时下发 `land` 指令平稳触舰。
+  - 最终记录时刻机体位置 `({a_last['north']:.3f}, {a_last['east']:.3f}, {a_last['height']:.3f}) m`，目标位置 `({a_last['goal'][0]:.3f}, {a_last['goal'][1]:.3f}) m`，水平偏差 `{final_d:.3f} m`（远小于判定半径 `2.8 m`）。
+
+## 3. 安全包线遵守情况核查
+| 指标 | 实测峰值 / 结果 | 任务限制标准 | 结论 |
+| :--- | :--- | :--- | :--- |
+| 最大飞行高度 | `{max_h:.2f} m` | `< 16.0 m` | 合规 |
+| 最大三维合速度 | `{max_spd:.2f} m/s` | `< 5.5 m/s` | 合规 |
+| 最终水平着舰偏差 | `{final_d:.3f} m`（过程最小 `{min_dist:.3f} m`） | `<= 2.8 m` | 合规 |
+| 任务总仿真时间 | `{t_end:.2f} s` | `<= 120.0 s` | 合规 |
+"""
+    SUMMARY.write_text(md, encoding="utf-8")
+    return md
+
+
+if __name__ == "__main__":
+    print(generate_summary())

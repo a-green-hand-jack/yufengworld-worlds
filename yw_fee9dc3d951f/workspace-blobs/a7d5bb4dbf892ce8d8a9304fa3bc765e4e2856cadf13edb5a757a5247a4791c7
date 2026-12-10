@@ -1,0 +1,10 @@
+"""Compact A1 state: step N seconds first when given."""
+import json, subprocess, sys
+if len(sys.argv) > 1:
+    r = subprocess.run(["ht-role", "step", "--seconds", sys.argv[1]], capture_output=True, text=True)
+    print(r.stdout.strip()[:600])
+d = json.loads(subprocess.check_output(["ht-role", "aircraft"])); a = d["aircraft"][0]
+print("t=%.2f N=%.2f E=%.2f H=%.2f hdg=%.0f vN=%.2f vE=%.2f vU=%.2f state=%s dgoal=%.1f up=%s down=%s" % (d["sim_time"], a["north"], a["east"], a["height"], a["heading_deg"], a["velocity_north"], a["velocity_east"], a["velocity_up"], a["state"], a["distance_to_goal"], a["clearance_up_m"], a["clearance_down_m"]))
+c = a["command"]; print("cmd", c and {k: c[k] for k in c if k in ("action", "status")}, "verdict", d["verdict"])
+print("obs", " ".join("%d:%.1f/%.0f" % (o["bearing_deg"], o["distance"], o["rises_to"]) for o in a["obstacles"]))
+print("contacts", a["contacts"])

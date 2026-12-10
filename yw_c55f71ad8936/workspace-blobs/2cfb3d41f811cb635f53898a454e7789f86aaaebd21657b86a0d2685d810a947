@@ -1,0 +1,19 @@
+import subprocess,json,time
+
+def cli(*a):
+ p=subprocess.run(['ht-role',*map(str,a)],capture_output=True,text=True);return json.loads(p.stdout)
+points=[(14,6),(14,-6),(26,-6),(26,6),(37,6),(42,0)]
+i=0
+while True:
+ s=cli('aircraft');print(json.dumps(s),flush=True)
+ if s.get('verdict') or s.get('phase')!='flying':break
+ a=s['aircraft'][0];n=a['north'];e=a['east']
+ if i<len(points):
+  x,y=points[i]
+  if ((n-x)**2+(e-y)**2)**.5<.85 and (a['velocity_north']**2+a['velocity_east']**2)**.5<1.5:
+   i+=1
+   if i<len(points):x,y=points[i]
+  if i<len(points):cli('fly','A1','goto','--north',x,'--east',y,'--height',3,'--speed',5)
+ else:
+  cli('fly','A1','land');break
+ time.sleep(.25)

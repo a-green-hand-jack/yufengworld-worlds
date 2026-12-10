@@ -1,0 +1,12 @@
+import urllib.request, json
+
+entry = 'http://172.17.0.1:39023/r/airspace'
+token = 'GyDtUEJpldqWyVw9DRM1K1fOF0PvL2l-VGij8qXr2UI'
+headers = {'Authorization': f'Bearer {token}', 'Content-Type': 'application/json'}
+
+def ask(path, body=None):
+    req = urllib.request.Request(entry + path, data=None if body is None else json.dumps(body).encode(), headers=headers)
+    with urllib.request.urlopen(req) as resp:
+        return json.loads(resp.read())
+
+print("Test status:", ask('/member/status')['aircraft'][0]['north'])

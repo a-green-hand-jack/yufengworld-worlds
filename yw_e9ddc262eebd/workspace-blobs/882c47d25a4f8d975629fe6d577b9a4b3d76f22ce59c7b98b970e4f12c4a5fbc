@@ -1,0 +1,53 @@
+"""Closed-loop deck tracking. usage: ctl.py UNTIL_SIM_TIME HEIGHT [--land]
+Appends one JSON line per 0.1 s cycle to log.jsonl; history is reloaded so the
+deck estimate survives between invocations (the lockstep clock stands still)."""
+import json, math, os, sys
+from api import status, command
+
+DT = 0.1
+VMAX = 6.3
+KP, KI, TAU = 1.2, 0.4, 0.25
+LOG = 'log.jsonl'
+
+until = float(sys.argv[1])
+height = float(sys.argv[2])
+
+hist = [json.loads(l) for l in open(LOG)] if os.path.exists(LOG) else []
+integ = hist[-1].get('integ', [0.0, 0.0]) if hist else [0.0, 0.0]
+
+while True:
+    s, a = status()
+    t = s['sim_time']
+    g = a['goal']
+    row = {'t': t, 'p': [a['north'], a['east'], a['height']], 'v': [a['velocity_north'], a['velocity_east'], a['velocity_up']],
+           'g': g, 'state': a['state'], 'agl': a['agl_m'], 'att': [a['roll_deg'], a['pitch_deg']], 'verdict': s.get('verdict'),
+           'phase': s.get('phase')}
+    if s.get('verdict') or s.get('phase') != 'flying' or t >= until:
+        print('stop', json.dumps(row))
+        break
+    # deck velocity and acceleration from the last samples of the goal
+    prev = [h for h in hist[-3:] if h['t'] < t - 1e-6]
+    vg = [0.0, 0.0]; ag = [0.0, 0.0]
+    if prev:
+        h1 = prev[-1]
+        vg = [(g[i] - h1['g'][i]) / (t - h1['t']) for i in range(2)]
+        if 'vg' in h1 and h1.get('vg_ok'):
+            ag = [(vg[i] - h1['vg'][i]) / (t - h1['t']) for i in range(2)]
+    e = [g[i] - a['north' if i == 0 else 'east'] for i in range(2)]
+    dist = math.hypot(*e)
+    if dist < 3.0:
+        integ = [max(-3.0, min(3.0, integ[i] + e[i] * DT)) for i in range(2)]
+    vc = [vg[i] + ag[i] * TAU + KP * e[i] + KI * integ[i] for i in range(2)]
+    n = math.hypot(*vc)
+    if n > VMAX:
+        vc = [x * VMAX / n for x in vc]
+    up = max(-1.0, min(2.0, 1.5 * (height - a['height'])))
+    row.update(vg=vg, vg_ok=bool(prev), ag=ag, e=e, vc=vc, integ=integ)
+    hist.append(row)
+    with open(LOG, 'a') as f:
+        f.write(json.dumps(row) + '\n')
+    r = command('velocity', step=DT, north=round(vc[0], 3), east=round(vc[1], 3), up=round(up, 3), seconds=1.0)
+    if r.get('events') or not r.get('accepted', True) or 'http_error' in r:
+        print('event', t, json.dumps(r))
+        if 'http_error' in r:
+            break

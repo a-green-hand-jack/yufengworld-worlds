@@ -1,0 +1,26 @@
+"""Run once in the pilot foreground after goal convergence; preserve environment verdict."""
+import json,math,subprocess
+from pathlib import Path
+from flight_control import ask,status,command,record,snapshot,OUT
+s,d=snapshot('pre-landing');a=s['aircraft'][0]
+distance=math.hypot(a['north']-40,a['east']);speed=math.hypot(a['velocity_north'],a['velocity_east'])
+if distance>.6 or speed>.5 or not 2.5<a['height']<3.5:
+ raise RuntimeError('Not converged for landing: '+str((distance,speed,a['height'])))
+with Path('FLIGHT_RECORD.md').open('a') as f:
+ f.write('\n着陆前实测：t='+str(s['sim_time'])+' s，位置 '+str([a['north'],a['east'],a['height']])+' m，目标水平误差 '+str(round(distance,3))+' m，水平速度 '+str(round(speed,3))+' m/s。已进入 2.5 m 着陆半径并抑制漂移，开始 land。\n')
+subprocess.run(['git','add','FLIGHT_RECORD.md','flight_control.py','finish_landing.py','evidence'],check=True)
+subprocess.run(['git','commit','-m','Record goal convergence before landing'],check=True)
+subprocess.run(['git','push','origin','HEAD'],check=True)
+record('landing_command',command('land'))
+for i in range(70):
+ result=ask('step',{'seconds':.2});record('landing_step',result)
+ (OUT/'latest-landing-event.json').write_text(json.dumps(result,indent=2))
+ s=status();record('landing_observation',s)
+ (OUT/'final-status.json').write_text(json.dumps(s,indent=2))
+ print(json.dumps(s),flush=True)
+ if s['phase']!='flying': break
+with Path('FLIGHT_RECORD.md').open('a') as f:
+ f.write('\n环境最终返回（原文见 evidence/final-status.json 与 evidence/latest-landing-event.json）：\n```json\n'+json.dumps(dict(sim_time=s['sim_time'],phase=s['phase'],verdict=s.get('verdict'),aircraft=s['aircraft']),ensure_ascii=False,indent=2)+'\n```\n此结果来自着陆后环境记录；此前路径描述和速度/位置数值是飞行时带噪观测。\n')
+subprocess.run(['git','add','FLIGHT_RECORD.md','evidence'],check=True)
+subprocess.run(['git','commit','-m','Record environment landing verdict'],check=True)
+subprocess.run(['git','push','origin','HEAD'],check=True)

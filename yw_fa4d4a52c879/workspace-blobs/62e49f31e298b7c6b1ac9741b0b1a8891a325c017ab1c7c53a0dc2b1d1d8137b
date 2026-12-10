@@ -1,0 +1,145 @@
+"""Closed-loop path follower for A1: spline through G1..G4 along each gate normal, then land at the goal."""
+import json
+import math
+import sys
+
+import numpy as np
+
+from api import ask, command, status, step
+
+DRY = '--dry' in sys.argv
+brief = ask('/member/brief')
+gates = brief['gates']
+goal = brief['your_aircraft']['A1']['goal']
+found, a = status()
+p_now = np.array([a['north'], a['east'], a['height']])
+
+D = 1.5          # straight run before and after each gate centre, along its normal
+CRUISE = 3.0     # m/s
+A_LAT = 1.8      # m/s^2 allowed in turns
+KP, KI = 1.3, 0.3
+DT = 0.1
+END_H = 2.0
+
+
+def hermite(p0, t0, p1, t1, n=120):
+    u = np.linspace(0, 1, n)[:, None]
+    h00, h10, h01, h11 = 2*u**3 - 3*u**2 + 1, u**3 - 2*u**2 + u, -2*u**3 + 3*u**2, u**3 - u**2
+    xy = h00*p0[:2] + h10*t0 + h01*p1[:2] + h11*t1
+    w = (3*u**2 - 2*u**3)
+    z = p0[2] + (p1[2] - p0[2])*w
+    return np.hstack([xy, z])
+
+
+north = np.array([1.0, 0.0])
+knots = [(p_now, north)]
+for g in gates:
+    c = np.array(g['position'], float)
+    hd = math.radians(g['heading_deg'])
+    nrm = np.array([math.cos(hd), math.sin(hd)])
+    pre, post = c.copy(), c.copy()
+    pre[:2] -= D*nrm
+    post[:2] += D*nrm
+    knots += [(pre, nrm), (post, nrm)]
+knots.append((np.array([goal[0], goal[1], END_H]), north))
+
+pieces = []
+for (p0, t0), (p1, t1) in zip(knots[:-1], knots[1:]):
+    chord = np.linalg.norm(p1[:2] - p0[:2])
+    pieces.append(hermite(p0, t0*chord*0.9, p1, t1*chord*0.9)[:-1])
+pieces.append(knots[-1][0][None, :])
+raw = np.vstack(pieces)
+# resample by arc length (horizontal+vertical) at 5 cm
+seg = np.linalg.norm(np.diff(raw, axis=0), axis=1)
+s_raw = np.concatenate([[0], np.cumsum(seg)])
+S = np.arange(0, s_raw[-1], 0.05)
+P = np.stack([np.interp(S, s_raw, raw[:, i]) for i in range(3)], axis=1)
+T = np.gradient(P, S, axis=0)
+T /= np.linalg.norm(T, axis=1)[:, None]
+K = np.linalg.norm(np.gradient(T, S, axis=0), axis=1)
+V = np.minimum(CRUISE, np.sqrt(A_LAT/np.maximum(K, 1e-3)))
+V = np.minimum(V, 0.4 + 1.0*(S[-1] - S))          # brake into the end
+# smooth speed backwards/forwards with accel limit 1.5 m/s^2
+for i in range(len(S) - 2, -1, -1):
+    V[i] = min(V[i], math.sqrt(V[i+1]**2 + 2*1.5*0.05))
+for i in range(1, len(S)):
+    V[i] = min(V[i], math.sqrt(V[i-1]**2 + 2*1.5*0.05))
+
+# clearance check against listed boxes and gate openings
+worst = 1e9
+for o in brief['obstacles']:
+    dn = np.maximum(np.maximum(o['north'][0] - P[:, 0], P[:, 0] - o['north'][1]), 0)
+    de = np.maximum(np.maximum(o['east'][0] - P[:, 1], P[:, 1] - o['east'][1]), 0)
+    worst = min(worst, float(np.min(np.hypot(dn, de))))
+print('path length %.1f m, min horizontal clearance to boxes %.2f m, max height %.2f, est time %.1f s'
+      % (S[-1], worst, P[:, 2].max(), float(np.sum(0.05/np.maximum(V, 0.3)))))
+for g in gates:
+    c = np.array(g['position'], float)
+    hd = math.radians(g['heading_deg'])
+    nrm = np.array([math.cos(hd), math.sin(hd)])
+    lat = np.array([-math.sin(hd), math.cos(hd)])
+    along = (P[:, :2] - c[:2]) @ nrm
+    i = int(np.argmin(np.abs(along)))
+    print(g['name'], 'crossing lateral offset %.3f, height offset %.3f, speed %.2f, path dir vs normal %.1f deg'
+          % ((P[i, :2] - c[:2]) @ lat, P[i, 2] - c[2], V[i],
+             math.degrees(math.acos(min(1, T[i, :2] @ nrm / np.linalg.norm(T[i, :2]))))))
+if DRY:
+    np.save('path.npy', np.hstack([S[:, None], P, V[:, None]]))
+    sys.exit(0)
+
+log = open('race.jsonl', 'w')
+idx = 0
+integ = np.zeros(3)
+vel_est = np.zeros(3)
+while True:
+    found, a = status()
+    pos = np.array([a['north'], a['east'], a['height']])
+    vel = np.array([a['velocity_north'], a['velocity_east'], a['velocity_up']])
+    if found['verdict'] is not None or a['state'] != 'flying':
+        print('STOP', found['verdict'], a['state'])
+        break
+    lo, hi = idx, min(len(S), idx + 80)
+    idx = lo + int(np.argmin(np.linalg.norm(P[lo:hi] - pos, axis=1)))
+    err = P[idx] - pos
+    err_perp = err - (err @ T[idx])*T[idx]
+    remaining = S[-1] - S[idx]
+    if remaining < 0.15 and np.linalg.norm(vel) < 0.4:
+        print('END of path', pos.tolist(), found['sim_time'])
+        break
+    integ = np.clip(integ + KI*err_perp*DT, -0.8, 0.8)
+    look = min(len(S) - 1, idx + int(V[idx]*0.25/0.05))
+    v_ff = V[idx]*T[look]
+    if remaining < 0.6:
+        v_ff = 1.0*(P[-1] - pos)
+        cmd = v_ff + integ
+    else:
+        cmd = v_ff + KP*err_perp + integ
+    n = np.linalg.norm(cmd)
+    if n > 5.0:
+        cmd *= 5.0/n
+    r = command('velocity', north=float(cmd[0]), east=float(cmd[1]), up=float(cmd[2]), seconds=1.0, step_seconds=DT)
+    row = dict(t=found['sim_time'], pos=pos.tolist(), vel=vel.tolist(), s=float(S[idx]), ref=P[idx].round(3).tolist(),
+               err=err_perp.round(3).tolist(), cmd=cmd.round(3).tolist(), events=r.get('events'))
+    log.write(json.dumps(row) + '\n'); log.flush()
+    if r.get('events'):
+        print('EVENT', found['sim_time'], r['events'])
+    if int(round(found['sim_time']/DT)) % 10 == 0:
+        print('t=%.1f s=%.1f pos=%s err=%.2f spd=%.2f' % (found['sim_time'], S[idx], pos.tolist(),
+                                                          np.linalg.norm(err_perp), np.linalg.norm(vel)))
+
+found, a = status()
+if found['verdict'] is None and a['state'] == 'flying':
+    print('before land: pos', a['north'], a['east'], a['height'], 'dist to goal', a['distance_to_goal'])
+    r = command('land', step_seconds=0.2)
+    for i in range(150):
+        found, a = status()
+        row = dict(t=found['sim_time'], pos=[a['north'], a['east'], a['height']], state=a['state'],
+                   arrived=a['arrived'], verdict=found['verdict'], events=r.get('events'))
+        log.write(json.dumps(row) + '\n'); log.flush()
+        if i % 5 == 0 or r.get('events'):
+            print(row)
+        if found['verdict'] is not None or a['state'] != 'flying':
+            break
+        r = step(0.2)
+found, a = status()
+print('FINAL', json.dumps(found)[:1500])

@@ -1,0 +1,13 @@
+# A1 moving-deck flight record
+
+Objective: pilot-a issue #1. Commitment: issue #2.
+
+The live `brief.json` is the aircraft configuration used for control. The flight is lockstep, without resets, with a 46 s deadline, 7 m/s three-dimensional speed limit, 16 m altitude limit, and 1.7 m moving goal radius. Live sensors report noise off.
+
+`control.py` reads only the exposed member status and submits member velocity commands. Each 0.04 s simulation step is followed by a new observation (25 Hz). Time is recovered from step count times 0.02 s because displayed sim_time is rounded. A rolling cubic least-squares fit estimates deck position derivatives; velocity and acceleration feedforward, position feedback, and a bounded integral term drive the horizontal controller. Commands are norm bounded, with separate vertical regulation. Telemetry and commands are retained in `telemetry.jsonl`; `controller_state.json` carries estimator and integral state between control segments. A zero-time rejected command is retained in the log rather than deleted.
+
+The initial manual takeoff command requested 2.5 m and advanced from t=0 to t=0.5 s. At t=0.5 s the onboard report was position [0.0, 0.1, 1.0] m, velocity [-0.1, 0.2, 2.2] m/s, and goal [32.754, 2.005] m. Subsequent flight is logged automatically. The environment's final verdict, when available, is authoritative; telemetry observations alone do not establish a successful landing.
+
+Runtime: Python 3.11 and NumPy 2.4.6 in the supplied environment. No additional dependencies installed.
+
+At t=23.12 s (step 1156), the pre-touchdown onboard observation was position [47.8,-2.4,0.7] m, goal [47.773,-2.378] m, velocity [-0.2,-0.4,-0.1] m/s, and reported goal distance 0.0 m (rounded). The terminal descent was authorized only when measured deck speed was below 1.5 m/s, deck velocity dot acceleration was negative, position error below 0.65 m, and relative speed below 0.6 m/s. Descent commands were capped at 0.4 m/s. Final native landing will be monitored from this low, aligned state. This paragraph records readiness, not a final verdict.

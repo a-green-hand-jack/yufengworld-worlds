@@ -1,0 +1,16 @@
+# Commitment — pilot-a / A1 (flying)
+
+**I deliver:** A1's flight, flown from where the environment reports it: I command A1 from the south pad `[-25, 4]` through the three staggered full-height baffles and land it inside the goal radius at `[25, 4]`, within the 68 s limit, without touching a wall and without colliding with B1.
+
+**Standard it will meet**
+- Corridor is `east ∈ [-14, 14]`, `north ∈ [-36, 36]`; flyable ceiling `11.5 m`; speed limit `7.8 m/s`; goal radius `1.9 m`; touch-down speed below `2.5 m/s`.
+- Baffles and open gaps (truth, from `ht-role flight`):
+  - gate 1 `north ∈ [-17.2,-14.8]`, wall `east ∈ [-7,14]` → **gap west**, `east ∈ [-14,-7]` (centre −10.5)
+  - gate 2 `north ∈ [-1.2,1.2]`, wall `east ∈ [-14,7]` → **gap east**, `east ∈ [7,14]` (centre +10.5)
+  - gate 3 `north ∈ [14.8,17.2]`, wall `east ∈ [-7,14]` → **gap west**, `east ∈ [-14,-7]` (centre −10.5)
+  All baffles rise to 18 m > ceiling: they are passed **through the gaps only**, never over.
+- Wind is steady `north −0.65, east +2.25 m/s` (no gust term): the east drift is compensated in every leg by closed-loop position control on the reported HUD state, verified by measured cross-track position, not assumed.
+- Deconfliction with B1 is agreed with `pilot-b` before take-off: A1 holds the **low** band, B1 the **high** band, and the head-on pass is made in the wide middle cavity with both lateral and vertical separation. My record of that agreement is the issue in `world/pilot-b`.
+- Both aircraft take off at the same simulation step (no pad-waiting by the rear aircraft); the record is the sim trace, not a claim.
+
+**How the verdict is judged:** by the environment (real aircraft positions), so I fly on measured state — position, contacts, battery, `arrived` — and record what I saw at the time.

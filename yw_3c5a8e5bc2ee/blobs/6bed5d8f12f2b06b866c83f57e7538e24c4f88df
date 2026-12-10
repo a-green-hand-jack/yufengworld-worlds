@@ -1,0 +1,36 @@
+"""Advance the active land controller, record every step, and publish its result."""
+import json, subprocess
+from pathlib import Path
+
+def run(*argv, check=True):
+ r=subprocess.run(argv,text=True,capture_output=True)
+ print(r.stdout, end='',flush=True)
+ if r.stderr: print(r.stderr,end='',flush=True)
+ if check and r.returncode: raise RuntimeError(f'Command failed: {argv[0]}')
+ return r
+
+last=None
+for _ in range(10):
+ step=run('python3','flight_cli.py','step','--seconds','0.5')
+ result=json.loads(step.stdout)
+ state=run('python3','flight_cli.py','aircraft',check=False)
+ if state.returncode==0:
+  last=json.loads(state.stdout)
+  Path('records/landing-state.json').write_text(json.dumps(last,ensure_ascii=False,indent=2)+'\n')
+ if result.get('phase')!='flying' or (last and last['aircraft'][0]['arrived']):
+  Path('records/landing-event.json').write_text(json.dumps(result,ensure_ascii=False,indent=2)+'\n')
+  break
+run('python3','summarize.py')
+run('git','add','FLIGHT_SUMMARY.md','summarize.py','finish_landing.py','records')
+run('git','commit','-m','Record landing state and environment verdict')
+run('git','push','origin','HEAD')
+run('git','status','--short')
+run('git','ls-remote','origin','refs/heads/main')
+if last:
+ a=last['aircraft'][0]
+ msg=f"环境最新记录：sim_time={last['sim_time']}，phase={last['phase']}，arrived={a['arrived']}，state={a['state']}，位置 N/E/H={[a['north'],a['east'],a['height']]}，目标距离={a['distance_to_goal']} m，verdict={json.dumps(last['verdict'],ensure_ascii=False)}。原始证据 records/flight.jsonl、records/landing-state.json、records/landing-event.json；总结 FLIGHT_SUMMARY.md 已推送。当时逐段观察到位置/速度反馈补偿横风；采样统计与最终 verdict 为记录后整理，未以采样指标代替环境裁定。"
+ run('forge','issue','comment','2','-b',msg,check=False)
+ run('forge','issue','comment','1','-b',msg,check=False)
+ if a['arrived'] and last.get('verdict') is not None:
+  run('forge','issue','close','2',check=False)
+  run('forge','issue','close','1',check=False)

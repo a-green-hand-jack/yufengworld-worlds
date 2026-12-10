@@ -1,0 +1,74 @@
+import os,sys,json,time,urllib.request,subprocess,math,heapq
+import numpy as np
+BASE=subprocess.check_output(['ht-resource','url','airspace'],text=True).strip()
+op=urllib.request.build_opener(urllib.request.ProxyHandler({}))
+def req(path,body=None,raw=False):
+ r=urllib.request.Request(BASE+path,data=None if body is None else json.dumps(body).encode(),headers={'Authorization':'Bearer '+os.environ['HT_RESOURCE_TOKEN'],'Content-Type':'application/json'})
+ with op.open(r,timeout=3) as f: b=f.read()
+ return b if raw else json.loads(b)
+def cmd(**kw): return req('/member/command',dict(aircraft='A1',**kw))
+G=.5; N=160; E=64; occ=np.zeros((N,E),bool)
+def ix(n,e): return int(round((n+6)/G)),int(round((e+16)/G))
+def xy(p):return p[0]*G-6,p[1]*G-16
+def add(n,e):
+ i,j=ix(n,e)
+ if 0<=i<N and 0<=j<E:occ[i,j]=True
+moves=[(i,j,math.hypot(i,j)) for i in [-1,0,1] for j in [-1,0,1] if i or j]
+def plan(pos):
+ block=np.zeros_like(occ)
+ for di in range(-3,4):
+  for dj in range(-3,4):
+   if di*di+dj*dj>10:continue
+   a=max(0,di);b=min(N,N+di);c=max(0,dj);d=min(E,E+dj)
+   block[a:b,c:d]|=occ[a-di:b-di,c-dj:d-dj]
+ start=ix(*pos);goal=ix(64,0);q=[(0,0,start)];cost={start:0};prev={}
+ while q:
+  _,g,p=heapq.heappop(q)
+  if p==goal:
+   path=[p]
+   while p!=start:p=prev[p];path.append(p)
+   return list(reversed(path)),block
+  if g>cost[p]:continue
+  for di,dj,w in moves:
+   v=(p[0]+di,p[1]+dj)
+   if not(0<=v[0]<N and 0<=v[1]<E) or block[v]:continue
+   ng=g+w
+   if ng<cost.get(v,1e9):
+    cost[v]=ng;prev[v]=p;heapq.heappush(q,(ng+math.hypot(v[0]-goal[0],v[1]-goal[1]),ng,v))
+ return [],block
+os.makedirs('/hutian/repo/record',exist_ok=True)
+f=open('/hutian/repo/record/telemetry.jsonl','a',buffering=1)
+k=0
+while True:
+ try:
+  s=req('/member/status');a=s['aircraft'][0];f.write(json.dumps(s)+'\n')
+  if s.get('verdict') or a.get('arrived'):
+   json.dump(s,open('/hutian/repo/record/final.json','w'));print('HUTIAN_WAKE: flight result '+json.dumps(s),flush=True);break
+  n,e,h=a['north'],a['east'],a['height'];yaw=math.radians(a['heading_deg']);cy,sy=math.cos(yaw),math.sin(yaw)
+  raw=req('/member/camera/A1.depth',raw=True);dep=np.frombuffer(raw,dtype='<f4').reshape(360,640)
+  z=np.median(dep[155:195:5,:],axis=0)
+  for u in range(0,640,3):
+   d=float(z[u])
+   if .6<d<48:
+    side=(u-320)/320*d;fw=d+.25;add(n+fw*cy-side*sy,e+fw*sy+side*cy)
+  for o in a['obstacles']:
+   ang=math.radians(o['bearing_deg']);d=o['distance']
+   if d>1.5:add(n+d*math.cos(ang),e+d*math.sin(ang))
+  if k%5==0:
+   open('/hutian/repo/record/camera_%03d.jpg'%k,'wb').write(req('/member/camera/A1.jpg',raw=True))
+   np.save('/hutian/repo/record/occupancy.npy',occ)
+  if math.hypot(n-64,e)<1.7:
+   cmd(action='land');print('landing',n,e,flush=True)
+  else:
+   path,block=plan((n,e))
+   if path:
+    target=path[min(7,len(path)-1)];tn,te=xy(target)
+    speed=4.8
+    cmd(action='goto',north=tn,east=te,height=3.5,speed=speed)
+    print(round(s['sim_time'],1),round(n,1),round(e,1),'->',tn,te,'path',len(path),flush=True)
+   else:
+    cmd(action='hover');print('NO PATH',n,e,flush=True)
+  k+=1
+  time.sleep(.12)
+ except Exception as ex:
+  print('ERROR',repr(ex),flush=True);time.sleep(.1)

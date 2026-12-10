@@ -1,0 +1,58 @@
+import os,json,time,subprocess,urllib.request,math
+from collections import deque
+import numpy as np
+base=subprocess.check_output(['ht-resource','url','airspace'],text=True).strip()
+opener=urllib.request.build_opener(urllib.request.ProxyHandler({}))
+def ask(path,body=None):
+    req=urllib.request.Request(base+path,data=None if body is None else json.dumps(body).encode(),headers={'Authorization':'Bearer '+os.environ.get('HT_RESOURCE_TOKEN',''),'Content-Type':'application/json'})
+    with opener.open(req,timeout=2) as r:return json.load(r)
+def command(**kw):return ask('/member/command',dict(aircraft='A1',**kw))
+def normcap(x,lim):
+    n=np.linalg.norm(x)
+    return x*min(1,lim/max(n,1e-9))
+hist=deque();integ=np.zeros(2); pv=None; pp=None; pt=None; locked=0; phase='pursuit'; lastlog=-1
+os.makedirs('records',exist_ok=True)
+f=open('records/flight.jsonl','w',buffering=1)
+s=ask('/member/status');f.write(json.dumps({'initial':s})+'\n');print(json.dumps(s),flush=True)
+if s.get('verdict') is not None:raise SystemExit(0)
+command(action='takeoff',height=2.0)
+wall=time.monotonic()
+while time.monotonic()-wall<100:
+    begin=time.monotonic();s=ask('/member/status');t=s['sim_time'];a=s['aircraft'][0]
+    if s.get('verdict') is not None or s.get('phase') in ('ended','episode_ended','finished'):
+        f.write(json.dumps({'final':s})+'\n');print('HUTIAN_WAKE: '+json.dumps(s),flush=True);break
+    if pt is not None and t<=pt:
+        time.sleep(.025);continue
+    dt=.05 if pt is None else min(.3,t-pt)
+    p=np.array([a['north'],a['east']],float);v=np.array([a['velocity_north'],a['velocity_east']],float)
+    if pp is None:pp=p.copy();pv=v.copy()
+    pp=pp+pv*dt;pp+=.3*(p-pp);pv+=.25*(v-pv)
+    g=np.array(a['goal'][:2],float);hist.append((t,g))
+    while hist and hist[0][0]<t-1.1:hist.popleft()
+    gv=np.zeros(2);ga=np.zeros(2);gf=g
+    if len(hist)>=5 and t-hist[0][0]>.2:
+        tx=np.array([h[0]-t for h in hist]);yy=np.array([h[1] for h in hist]);coef=np.linalg.lstsq(np.column_stack([np.ones(len(tx)),tx,tx*tx]),yy,rcond=None)[0]
+        gf=coef[0];gv=normcap(coef[1],7);ga=normcap(2*coef[2],8)
+    err=gf-pp;dist=np.linalg.norm(err);rel=np.linalg.norm(pv-gv)
+    integ=np.clip(integ+np.clip(err,-2,2)*dt*.12,-1.2,1.2) if dist<6 else integ*.95
+    feed=gv+.35*ga
+    desired=feed+1.1*err+integ
+    if dist>8:desired=normcap(gf+gv*.6-pp,6.0)
+    agl=a.get('agl_m',a['height']);h=a['height'];vu=a['velocity_up']
+    locked=locked+dt if dist<1.0 and rel<1.4 and agl<2.5 else max(0,locked-dt)
+    slow=np.linalg.norm(gv)<2.8 or np.dot(gv,ga)<-1.0
+    if phase=='pursuit' and locked>.25 and slow:phase='descent'
+    if phase=='descent' and (dist>1.6 or rel>3):phase='pursuit'
+    target_h=1.6 if dist<7 else 2.2
+    up=np.clip(1.6*(target_h-agl)-.25*vu,-.65,1.5)
+    if phase=='descent':up=-.45 if agl>.6 else -.24
+    if agl<.45 and phase=='pursuit':up=1.0
+    cmd=normcap(np.r_[desired,up],6.1)
+    # Compensate persistent velocity error while preserving command margin.
+    if np.linalg.norm(pv)>6.35:cmd[:2]=normcap(cmd[:2],5.6)
+    response=command(action='velocity',north=float(cmd[0]),east=float(cmd[1]),up=float(cmd[2]),seconds=.4)
+    row={'t':t,'state':a,'goal_v':gv.tolist(),'goal_a':ga.tolist(),'p_filtered':pp.tolist(),'error':dist,'relative_speed':rel,'phase':phase,'cmd':cmd.tolist()};f.write(json.dumps(row)+'\n')
+    if int(t)!=lastlog:print(json.dumps({k:row[k] for k in ('t','error','relative_speed','phase','cmd')}),flush=True);lastlog=int(t)
+    pt=t
+    time.sleep(max(0,.05-(time.monotonic()-begin)))
+f.close()

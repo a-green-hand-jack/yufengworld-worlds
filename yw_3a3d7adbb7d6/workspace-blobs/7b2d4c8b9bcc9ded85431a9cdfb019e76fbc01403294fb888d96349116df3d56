@@ -1,0 +1,172 @@
+import json
+import math
+import os
+import subprocess
+import time
+import numpy as np
+
+LOG_DIR = "/hutian/repo/flight_logs"
+os.makedirs(LOG_DIR, exist_ok=True)
+TRACE_FILE = os.path.join(LOG_DIR, "flight_trace.jsonl")
+
+# Camera intrinsics from ht-role flight
+FX, FY, CX, CY = 320.0, 320.0, 320.0, 180.0
+IMG_W, IMG_H = 640, 360
+MOUNT_XYZ = (0.25, 0.0, -0.05)
+
+
+def run_json(cmd):
+    out = subprocess.check_output(cmd).decode()
+    return json.loads(out)
+
+
+def get_state():
+    data = run_json(["ht-role", "aircraft"])
+    ac = data["aircraft"][0]
+    return data, ac
+
+
+def log_state(tag, data, ac, extra=None):
+    rec = {
+        "tag": tag,
+        "sim_time": data.get("sim_time"),
+        "step": data.get("step"),
+        "phase": data.get("phase"),
+        "verdict": data.get("verdict"),
+        "state": ac.get("state"),
+        "N": ac.get("north"),
+        "E": ac.get("east"),
+        "H": ac.get("height"),
+        "agl": ac.get("agl_m"),
+        "vN": ac.get("velocity_north"),
+        "vE": ac.get("velocity_east"),
+        "vU": ac.get("velocity_up"),
+        "hdg": ac.get("heading_deg"),
+        "pitch": ac.get("pitch_deg"),
+        "roll": ac.get("roll_deg"),
+        "bat": ac.get("battery_percent"),
+        "dist_goal": ac.get("distance_to_goal"),
+        "arrived": ac.get("arrived"),
+        "contacts": ac.get("contacts"),
+        "min_lidar": min((o["distance"] for o in ac.get("obstacles", [])), default=None),
+    }
+    if extra:
+        rec.update(extra)
+    with open(TRACE_FILE, "a") as f:
+        f.write(json.dumps(rec) + "\n")
+    return rec
+
+
+def fly_cmd(args, step_seconds=None):
+    cmd = ["ht-role", "fly", "A1"] + [str(a) for a in args]
+    if step_seconds is not None:
+        cmd += ["--step-seconds", str(step_seconds)]
+    return run_json(cmd)
+
+
+def step_sim(seconds):
+    return run_json(["ht-role", "step", "--seconds", str(seconds)])
+
+
+def capture_camera(pitch=0.0, yaw=0.0, tag="snap", save_rgb=False):
+    depth_path = os.path.join(LOG_DIR, f"depth_{tag}.npy")
+    cmd = [
+        "ht-role", "camera", "A1",
+        "--pitch", str(pitch),
+        "--yaw", str(yaw),
+        "--depth", depth_path,
+    ]
+    rgb_path = None
+    if save_rgb:
+        rgb_path = os.path.join(LOG_DIR, f"rgb_{tag}.jpg")
+        cmd += ["--output", rgb_path]
+    meta = run_json(cmd)
+    depth = np.load(depth_path)
+    return depth, meta, rgb_path
+
+
+def project_depth_horizontal_band(depth, ac, cam_yaw_deg=0.0, row_min=110, row_max=250, col_step=8):
+    """
+    Extract robust per-column 2D (N, E) obstacle points from a horizontal band
+    around the image horizon (row 180 for pitch=0).
+    Returns list of dicts: {col, Z, N, E, bearing_deg, range_m}
+    """
+    hdg_deg = float(ac["heading_deg"])
+    ac_N = float(ac["north"])
+    ac_E = float(ac["east"])
+    hdg_rad = math.radians(hdg_deg)
+    tot_yaw = math.radians(hdg_deg + cam_yaw_deg)
+
+    # Camera mount offset in world frame (forward=0.25)
+    cam_N = ac_N + MOUNT_XYZ[0] * math.cos(hdg_rad)
+    cam_E = ac_E + MOUNT_XYZ[0] * math.sin(hdg_rad)
+
+    band = depth[row_min:row_max, :]
+    pts = []
+    for c in range(0, IMG_W, col_step):
+        col_d = band[:, c]
+        valid = col_d[(col_d > 0.4) & (col_d < 49.0)]
+        if len(valid) < max(10, int(0.25 * (row_max - row_min))):
+            continue
+        Z = float(np.median(valid))
+        Xc = ((c - CX) / FX) * Z  # camera right
+        # Forward unit vector: (cos(tot_yaw), sin(tot_yaw))
+        # Right unit vector: (-sin(tot_yaw), cos(tot_yaw))
+        pN = cam_N + Z * math.cos(tot_yaw) - Xc * math.sin(tot_yaw)
+        pE = cam_E + Z * math.sin(tot_yaw) + Xc * math.cos(tot_yaw)
+        rng = math.hypot(pN - ac_N, pE - ac_E)
+        brg = (math.degrees(math.atan2(pE - ac_E, pN - ac_N))) % 360.0
+        pts.append({
+            "col": c,
+            "Z": Z,
+            "N": pN,
+            "E": pE,
+            "range_m": rng,
+            "bearing_deg": brg,
+        })
+    return pts
+
+
+def full_yaw_scan(ac, yaws=(-90, -45, 0, 45, 90), tag_prefix="scan", row_min=110, row_max=250):
+    all_pts = []
+    for yaw in yaws:
+        d, meta, _ = capture_camera(pitch=0.0, yaw=yaw, tag=f"{tag_prefix}_y{yaw}")
+        pts = project_depth_horizontal_band(d, ac, cam_yaw_deg=yaw, row_min=row_min, row_max=row_max, col_step=4)
+        all_pts.extend(pts)
+    # Return gimbal to forward (0, 0)
+    return all_pts
+
+
+def print_ascii_map(pts, ac, n_min=-12, n_max=72, e_min=-16, e_max=16, step=1.0):
+    N_arr = np.array([p["N"] for p in pts]) if pts else np.array([])
+    E_arr = np.array([p["E"] for p in pts]) if pts else np.array([])
+    n_bins = np.arange(n_min, n_max + step, step)
+    e_bins = np.arange(e_min, e_max + step, step)
+    if len(N_arr) > 0:
+        H, _, _ = np.histogram2d(N_arr, E_arr, bins=[n_bins, e_bins])
+    else:
+        H = np.zeros((len(n_bins) - 1, len(e_bins) - 1))
+
+    ac_ni = int(math.floor((ac["north"] - n_min) / step))
+    ac_ei = int(math.floor((ac["east"] - e_min) / step))
+    g_ni = int(math.floor((60.0 - n_min) / step))
+    g_ei = int(math.floor((0.0 - e_min) / step))
+
+    print("     " + "".join(f"{int(e):>2}"[-2] for e in e_bins[:-1]))
+    print("     " + "".join(f"{int(e):>2}"[-1] for e in e_bins[:-1]))
+    for i in range(len(n_bins) - 2, -1, -1):
+        row = []
+        for j in range(len(e_bins) - 1):
+            if i == ac_ni and j == ac_ei:
+                row.append("A")
+            elif i == g_ni and j == g_ei:
+                row.append("G")
+            elif H[i, j] >= 3:
+                row.append("#")
+            elif H[i, j] >= 1:
+                row.append("+")
+            else:
+                row.append(" ")
+        line = "".join(row)
+        if line.strip() or i in (ac_ni, g_ni):
+            print(f"N={int(n_bins[i]):3d}|{line}|")

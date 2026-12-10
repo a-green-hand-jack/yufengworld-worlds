@@ -1,0 +1,11 @@
+# 记录说明
+
+- `config.json`：通过 `ht-role flight` 获得的当前运行配置；包含公开真值，控制程序没有读取其中的障碍坐标。
+- `takeoff.json`：起飞事件后机载读数。
+- `telemetry.jsonl`：每次控制决策前的实际读数、目标、速度指令和近障碍分支；同时包含深度识别和航点到达事件。
+- `wall1`、`wall2`、`wall3`：在对应挡墙前采集的三个相机方向 RGB、float32 深度和重建点云。文件名中的角度是云台相对偏航角。
+- `ready_to_land.json`：飞行程序完成三墙穿越后的悬停读数。
+- `landing_start.json`：下降对准后开始自动着陆的读数。
+- `verdict.json` / `last_step.json`：若环境在最终指令后仍允许程序写盘，则保存最终状态和最后推进响应。最终任务判定以环境记录的 verdict 为准。
+
+`report.py` 只根据已有采样生成 `SUMMARY.md`，不将计划执行的动作写成已经完成。

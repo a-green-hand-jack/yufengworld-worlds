@@ -1,0 +1,32 @@
+import json, subprocess, sys, math
+def sh(*a):
+    return json.loads(subprocess.run(a, capture_output=True, text=True).stdout)
+def st():
+    a = sh('ht-role','aircraft'); return a['aircraft'][0], a['sim_time']
+DT = float(sys.argv[1]) if len(sys.argv)>1 else 0.5
+log=[]; hist=[]
+H_CRUISE=6.0
+for i in range(400):
+    a,t = st()
+    if a.get('verdict') or a['state']=='landed' and t>3: print('end',a['state']); break
+    g=a['goal']; hist.append((t,g[0],g[1]))
+    # deck velocity: fit over last ~3 s
+    w=[h for h in hist if h[0]>t-3.0]
+    if len(w)>=2:
+        vn=(w[-1][1]-w[0][1])/(w[-1][0]-w[0][0]); ve=(w[-1][2]-w[0][2])/(w[-1][0]-w[0][0])
+    else: vn=ve=0
+    lead=0.6
+    en=g[0]+vn*lead-a['north']; ee=g[1]+ve*lead-a['east']
+    d=math.hypot(en,ee)
+    kp=0.9
+    cn=vn+kp*en; ce=ve+kp*ee
+    sp=math.hypot(cn,ce)
+    if sp>7: cn*=7/sp; ce*=7/sp
+    hdes = H_CRUISE if d>6 else max(2.0, 2+ (d/6)*(H_CRUISE-2))
+    if d<1.2 and a['height']<3.2: hdes=-0.5
+    if d<1.2 and a['height']<0.9:
+        print(sh('ht-role','fly','A1','land','--step-seconds','0.5')); continue
+    up=max(-1.0,min(2.5,0.8*(hdes-a['height'])))
+    sh('ht-role','fly','A1','velocity','--north',f'{cn:.2f}','--east',f'{ce:.2f}','--up',f'{up:.2f}','--seconds','0.5','--step-seconds',str(DT))
+    print(f"t={t:.1f} pos=({a['north']:.1f},{a['east']:.1f},{a['height']:.1f}) deck=({g[0]:.1f},{g[1]:.1f}) dv=({vn:.2f},{ve:.2f}) d={d:.1f}",flush=True)
+    if i>=int(sys.argv[2] if len(sys.argv)>2 else 30): break

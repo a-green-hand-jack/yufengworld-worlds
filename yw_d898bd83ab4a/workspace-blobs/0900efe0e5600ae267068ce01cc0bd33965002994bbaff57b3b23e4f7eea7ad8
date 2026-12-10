@@ -1,0 +1,217 @@
+"""Closed-loop corridor flight for A1: depth-camera mapping, A* on an inflated grid, velocity guidance."""
+import heapq
+import json
+import math
+import os
+import subprocess
+import sys
+import time
+import urllib.request
+
+import numpy as np
+
+U = subprocess.check_output(['ht-resource', 'url', 'airspace']).decode().strip()
+TOK = os.environ['HT_RESOURCE_TOKEN']
+OP = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+GOAL = (66.0, 0.0)
+CRUISE_H = 3.0
+N0, E0, RES = -8.0, -10.0, 0.25
+HN, HE = 352, 80
+PR = 0.5
+LOG = open('/hutian/work/flight_log.jsonl', 'a')
+
+
+def req(path, body=None):
+    r = urllib.request.Request(U + path, data=None if body is None else json.dumps(body).encode(),
+                               headers={'Authorization': 'Bearer ' + TOK, 'Content-Type': 'application/json'})
+    with OP.open(r, timeout=10) as a:
+        return a.read(), a.headers
+
+
+def status():
+    return json.loads(req('/member/status')[0])
+
+
+def cmd(**b):
+    b['aircraft'] = 'A1'
+    return json.loads(req('/member/command', b)[0])
+
+
+def depth():
+    raw, h = req('/member/camera/A1.depth')
+    w, ht = int(h['X-Depth-Width']), int(h['X-Depth-Height'])
+    return np.frombuffer(raw, dtype='<f4').reshape(ht, w)
+
+
+def dil(a):
+    b = a.copy()
+    b[1:] |= a[:-1]
+    b[:-1] |= a[1:]
+    c = b.copy()
+    c[:, 1:] |= b[:, :-1]
+    c[:, :-1] |= b[:, 1:]
+    return c
+
+
+NB = [(1, 0, 1.0), (-1, 0, 1.0), (0, 1, 1.0), (0, -1, 1.0), (1, 1, 1.414), (1, -1, 1.414), (-1, 1, 1.414), (-1, -1, 1.414)]
+
+
+def astar(pen, hard, s, g):
+    H, W = hard.shape
+    openq = [(0.0, 0.0, s)]
+    gs = {s: 0.0}
+    par = {}
+    found = False
+    while openq:
+        f, gc, c = heapq.heappop(openq)
+        if c == g:
+            found = True
+            break
+        if gc > gs.get(c, 1e9):
+            continue
+        for dn, de, l in NB:
+            n = (c[0] + dn, c[1] + de)
+            if not (0 <= n[0] < H and 0 <= n[1] < W) or hard[n]:
+                continue
+            ng = gc + l * (1.0 + pen[n])
+            if ng < gs.get(n, 1e9):
+                gs[n] = ng
+                par[n] = c
+                heapq.heappush(openq, (ng + math.hypot(g[0] - n[0], g[1] - n[1]), ng, n))
+    if not found:
+        return None
+    path = [g]
+    while path[-1] != s:
+        path.append(par[path[-1]])
+    return path[::-1]
+
+
+def cell(n, e):
+    return (int(min(max((n - N0) / PR, 0), HN // 2 - 1)), int(min(max((e - E0) / PR, 0), HE // 2 - 1)))
+
+
+def main():
+    hits = np.zeros((HN, HE), dtype=np.int32)
+    pe_centres = E0 + (np.arange(HE // 2) + 0.5) * PR
+    pn_centres = N0 + (np.arange(HN // 2) + 0.5) * PR
+    bound = np.zeros((HN // 2, HE // 2), dtype=bool)
+    bound[:, np.abs(pe_centres) > 6.5] = True
+    bound[pn_centres < -4.5, :] = True
+    cols = np.arange(0, 640, 2)
+    lat_k = (cols - 320.0) / 320.0
+    mode = 'cruise'
+    t_wall0 = time.time()
+    k = 0
+    land_sent = False
+    while time.time() - t_wall0 < 420:
+        k += 1
+        try:
+            st = status()
+            a = st['aircraft'][0]
+            if st.get('verdict') is not None:
+                print('VERDICT', st['verdict'], flush=True)
+                break
+            pn, pe, h, hd = a['north'], a['east'], a['height'], math.radians(a['heading_deg'])
+            if a['state'] == 'landed' and land_sent:
+                print('LANDED', st['sim_time'], pn, pe, a.get('arrived'), flush=True)
+                time.sleep(0.5)
+                continue
+            dg = math.hypot(GOAL[0] - pn, GOAL[1] - pe)
+            sect = [(o['bearing_deg'], o['distance']) for o in a.get('obstacles', []) if o['rises_to'] > h - 0.8]
+            dmin = min([d for _, d in sect], default=99.0)
+            if mode == 'descend':
+                vn = max(-1.0, min(1.0, 1.0 * (GOAL[0] - pn)))
+                ve = max(-1.0, min(1.0, 1.0 * (GOAL[1] - pe)))
+                if a['agl_m'] < 0.7:
+                    if not land_sent:
+                        print('LAND cmd', cmd(action='land'), flush=True)
+                        land_sent = True
+                else:
+                    cmd(action='velocity', north=vn, east=ve, up=-1.6, seconds=1.0)
+                if k % 3 == 0:
+                    print('desc t=%.1f pos=(%.2f,%.2f) h=%.2f dg=%.2f' % (st['sim_time'], pn, pe, h, dg), flush=True)
+                time.sleep(0.05)
+                continue
+            # --- map from depth
+            d = depth()
+            band = d[100:150, ::2].astype(np.float64)
+            band[band <= 0.3] = np.nan
+            valid = np.sum(~np.isnan(band), axis=0)
+            with np.errstate(all='ignore'):
+                z = np.nanmedian(band, axis=0)
+            ok = (valid >= 15) & (z < 14.0) & (z > 0.6)
+            z = z[ok] + 0.25
+            lat = lat_k[ok] * z
+            wn = pn + z * math.cos(hd) - lat * math.sin(hd)
+            we = pe + z * math.sin(hd) + lat * math.cos(hd)
+            i = np.floor((wn - N0) / RES).astype(int)
+            j = np.floor((we - E0) / RES).astype(int)
+            m = (i >= 0) & (i < HN) & (j >= 0) & (j < HE)
+            cells = np.unique(np.stack([i[m], j[m]], axis=1), axis=0)
+            hits[cells[:, 0], cells[:, 1]] += 1
+            occ = (hits >= 3).reshape(HN // 2, 2, HE // 2, 2).any(axis=(1, 3)) | bound
+            d1 = dil(occ)
+            d2 = dil(d1)
+            d3 = dil(d2)
+            d4 = dil(d3)
+            d5 = dil(d4)
+            pen = d2 * 20.0 + d3 * 6.0 + d4 * 2.0 + d5 * 0.7
+            hard = d1.copy()
+            s = cell(pn, pe)
+            g = cell(*GOAL)
+            hard[g] = False
+            path = astar(pen, hard, s, g)
+            if path is None:
+                hard = occ.copy()
+                hard[g] = False
+                path = astar(pen + d1 * 80.0, hard, s, g)
+            if path is None:
+                vn = ve = 0.0
+                tgt = (pn, pe)
+                spd = 0.0
+            else:
+                pts = [(N0 + (c[0] + 0.5) * PR, E0 + (c[1] + 0.5) * PR) for c in path]
+                pts[-1] = GOAL
+                tgt = pts[min(len(pts) - 1, 5)]
+                far = pts[min(len(pts) - 1, 13)]
+                b1 = math.atan2(tgt[1] - pe, tgt[0] - pn)
+                b2 = math.atan2(far[1] - tgt[1], far[0] - tgt[0]) if far != tgt else b1
+                turn = abs((b2 - b1 + math.pi) % (2 * math.pi) - math.pi)
+                spd = 4.8
+                if turn > math.radians(40) or pen[s] > 2.5 or dmin < 2.2:
+                    spd = 3.3
+                if pen[s] > 15 or dmin < 1.3:
+                    spd = 1.5
+                spd = min(spd, 0.9 * dg + 0.2)
+                dist = math.hypot(tgt[0] - pn, tgt[1] - pe)
+                if dist < 1e-3:
+                    vn = ve = 0.0
+                else:
+                    vn = spd * (tgt[0] - pn) / dist
+                    ve = spd * (tgt[1] - pe) / dist
+            # repulsion from close lidar sectors
+            for b, dd in sect:
+                if dd < 1.6:
+                    push = (1.6 - dd) * 2.0
+                    vn -= push * math.cos(math.radians(b))
+                    ve -= push * math.sin(math.radians(b))
+            up = max(-1.0, min(1.0, 1.2 * (CRUISE_H - h)))
+            cmd(action='velocity', north=round(vn, 3), east=round(ve, 3), up=round(up, 3), seconds=1.2)
+            if dg < 1.0 and math.hypot(a['velocity_north'], a['velocity_east']) < 1.0:
+                mode = 'descend'
+            rec = dict(t=st['sim_time'], n=pn, e=pe, h=h, hd=a['heading_deg'], vn=a['velocity_north'], ve=a['velocity_east'],
+                       cn=vn, ce=ve, tgt=tgt, spd=spd, dmin=dmin, dg=dg, plen=None if path is None else len(path), mode=mode)
+            LOG.write(json.dumps(rec) + '\n')
+            LOG.flush()
+            if k % 4 == 0:
+                print('t=%.1f pos=(%.1f,%.1f) h=%.1f v=(%.1f,%.1f) tgt=(%.1f,%.1f) spd=%.1f dmin=%.1f dg=%.1f plen=%s' % (
+                    st['sim_time'], pn, pe, h, a['velocity_north'], a['velocity_east'], tgt[0], tgt[1], spd, dmin, dg,
+                    None if path is None else len(path)), flush=True)
+        except Exception as ex:  # keep the loop alive; the velocity command times out to a hold
+            print('ERR', repr(ex), flush=True)
+            time.sleep(0.1)
+    np.save('/hutian/work/hits.npy', hits)
+
+
+if __name__ == '__main__':
+    main()

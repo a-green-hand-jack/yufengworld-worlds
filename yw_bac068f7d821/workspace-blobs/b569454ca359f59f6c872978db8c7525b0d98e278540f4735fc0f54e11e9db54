@@ -1,0 +1,28 @@
+# A1 corridor flight
+
+`fly_corridor.py` plans a route from the obstacle boxes exposed by this flight's
+**privileged lockstep** interface. It does not claim to reconstruct an unknown
+map. The flight objective explicitly enables the public map and noise-free
+sensor mode for this episode. The aircraft's onboard 50 Hz position controller
+tracks individual waypoints at a commanded speed of 3 m/s and height of 5 m.
+
+The route uses the centre of each alternating interior opening. Sampled segments
+must retain at least 4.4 m of geometric clearance before flight. Every 0.5 s of
+explicitly advanced simulation, the outer loop checks observed state, lidar
+ranges, map clearance and 0.75 s extrapolated clearance. It reduces speed near
+obstacles and requests hover if the safety envelope is crossed. Every 1 s, the
+camera is aimed towards the target and RGB plus metric depth are retained;
+forward depth independently checks the braking envelope. RGB is a visual record
+for human review; numerical control uses state, lidar and depth, not RGB image
+segmentation. Ground returns during takeoff are excluded from transit guards.
+
+The transit program stops at goal hover. Landing is commanded separately after
+review. `flight_records/telemetry.jsonl` contains state, guard, camera and step
+records; `flight_records/*.jpg` are the associated visual observations. Full
+float32 depth arrays remain locally as `.npy` files. `plan.json` contains the
+route. Environmental verdicts, when available, are authoritative; a controller
+waypoint completion is not an arrival verdict.
+
+Dependencies: Python 3, NumPy 2.4.6, the environment-provided `ht-role` CLI.
+The program runs on `local-compute` using `ht-resource run`, with 1 CPU and
+1024 MB requested. It never advances time while merely reading sensors.

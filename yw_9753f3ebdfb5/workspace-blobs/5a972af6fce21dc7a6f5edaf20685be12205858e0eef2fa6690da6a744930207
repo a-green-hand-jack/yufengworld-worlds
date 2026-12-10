@@ -1,0 +1,214 @@
+#!/usr/bin/env python3
+"""Closed-loop lockstep flight controller for A2 (pilot-b)."""
+
+import argparse
+import json
+import os
+import subprocess
+import sys
+import time
+from typing import Any, Dict, List
+
+from autopilot_lib import clamp_vec3, estimate_position, get_aircraft, obs_map, run_json
+
+LOG_PATH = "/hutian/repo/flight_log.jsonl"
+STATE_PATH = "/hutian/repo/controller_state.json"
+
+
+def load_state() -> Dict[str, Any]:
+    if os.path.exists(STATE_PATH):
+        with open(STATE_PATH, "r", encoding="utf-8") as f:
+            return json.load(f)
+    # Initial pad calibration at t=0: reported (19.95, 10.86) vs true (20.0, 11.0)
+    return {
+        "bias_n": -0.05,
+        "bias_e": -0.14,
+        "int_n": 0.0,
+        "int_e": 0.0,
+        "int_h": 0.0,
+        "last_comment_id": 0,
+    }
+
+
+def save_state(st: Dict[str, Any]) -> None:
+    with open(STATE_PATH, "w", encoding="utf-8") as f:
+        json.dump(st, f, indent=2)
+
+
+def log_tick(entry: Dict[str, Any]) -> None:
+    with open(LOG_PATH, "a", encoding="utf-8") as f:
+        f.write(json.dumps(entry) + "\n")
+
+
+def fetch_new_radio(st: Dict[str, Any]) -> List[Dict[str, Any]]:
+    try:
+        out = subprocess.check_output(
+            ["forge", "api", "repos/world/tower/issues/3/comments"],
+            text=True,
+            stderr=subprocess.DEVNULL,
+        )
+        comments = json.loads(out)
+    except Exception:
+        return []
+    new_c = [c for c in comments if int(c.get("id", 0)) > int(st.get("last_comment_id", 0))]
+    if comments:
+        st["last_comment_id"] = max(int(c.get("id", 0)) for c in comments)
+    return new_c
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--target-n", type=float, required=True)
+    ap.add_argument("--target-e", type=float, required=True)
+    ap.add_argument("--target-h", type=float, required=True)
+    ap.add_argument("--stage", type=str, required=True)
+    ap.add_argument("--steps", type=int, default=5)
+    ap.add_argument("--dt", type=float, default=1.0)
+    ap.add_argument("--max-horiz", type=float, default=3.5)
+    ap.add_argument("--max-up", type=float, default=2.2)
+    ap.add_argument("--kp", type=float, default=0.85)
+    ap.add_argument("--kd", type=float, default=0.22)
+    ap.add_argument("--stop-radius", type=float, default=0.0)
+    ap.add_argument("--stop-on-clearance", action="store_true")
+    ap.add_argument("--set-bias-n", type=float, default=None)
+    ap.add_argument("--set-bias-e", type=float, default=None)
+    ap.add_argument("--reset-integrators", action="store_true")
+    args = ap.parse_args()
+
+    st = load_state()
+    if args.set_bias_n is not None:
+        st["bias_n"] = args.set_bias_n
+    if args.set_bias_e is not None:
+        st["bias_e"] = args.set_bias_e
+    if args.reset_integrators:
+        st["int_n"] = 0.0
+        st["int_e"] = 0.0
+        st["int_h"] = 0.0
+
+    # Prime comment id on first run if 0
+    if st.get("last_comment_id", 0) == 0:
+        fetch_new_radio(st)
+
+    for i in range(args.steps):
+        ac = get_aircraft()
+        sim_t = float(ac["_sim_time"])
+        if ac.get("_phase") != "flying" or ac.get("arrived"):
+            print(f"[STOP] phase={ac.get('_phase')} arrived={ac.get('arrived')} verdict={ac.get('_verdict')}")
+            break
+
+        n_est, e_est, h_est, diag = estimate_position(ac, st["bias_n"], st["bias_e"], args.stage)
+        vn_meas = float(ac.get("velocity_north", 0.0))
+        ve_meas = float(ac.get("velocity_east", 0.0))
+        vu_meas = float(ac.get("velocity_up", 0.0))
+
+        err_n = args.target_n - n_est
+        err_e = args.target_e - e_est
+        err_h = args.target_h - h_est
+        dist_h = (err_n ** 2 + err_e ** 2) ** 0.5
+
+        if args.stop_radius > 0.0 and dist_h <= args.stop_radius and abs(err_h) <= 0.6:
+            print(
+                f"[REACHED] t={sim_t:.2f}s est=({n_est:.2f},{e_est:.2f},{h_est:.2f}) "
+                f"dist_h={dist_h:.2f}m <= {args.stop_radius:.2f}m"
+            )
+            break
+
+        # Update wind/drift integrators gently when near target/line
+        if abs(err_n) < 3.0:
+            st["int_n"] = max(-0.9, min(0.9, st["int_n"] + 0.10 * err_n * args.dt))
+        if abs(err_e) < 3.0:
+            st["int_e"] = max(-0.9, min(0.9, st["int_e"] + 0.10 * err_e * args.dt))
+        if abs(err_h) < 2.0:
+            st["int_h"] = max(-0.5, min(0.5, st["int_h"] + 0.08 * err_h * args.dt))
+
+        vn_cmd = args.kp * err_n - args.kd * vn_meas + st["int_n"]
+        ve_cmd = args.kp * err_e - args.kd * ve_meas + st["int_e"]
+        vu_cmd = 1.15 * err_h - 0.30 * vu_meas + st["int_h"]
+
+        # Hard ceiling protection (strictly < 11.0 m; start strong downward clamp above 8.5 m)
+        raw_h = float(ac.get("height", h_est))
+        max_h_seen = max(h_est, raw_h)
+        if max_h_seen > 8.2:
+            vu_cmd = min(vu_cmd, -1.0)
+
+        # Emergency short-range LiDAR wall repulsion (< 1.55 m)
+        om = obs_map(ac)
+        rep_n, rep_e = 0.0, 0.0
+        import math
+        for b_deg, (d_m, r_m) in om.items():
+            if 0.2 < d_m < 1.55 and r_m > h_est + 0.4:
+                push = 1.4 * (1.55 - d_m)
+                rad = math.radians(b_deg)
+                rep_n -= push * math.cos(rad)
+                rep_e -= push * math.sin(rad)
+        vn_cmd += rep_n
+        ve_cmd += rep_e
+
+        vn_cmd, ve_cmd, vu_cmd = clamp_vec3(
+            vn_cmd, ve_cmd, vu_cmd, max_horiz=args.max_horiz, max_up=args.max_up, max_3d=5.2
+        )
+
+        cmd = [
+            "ht-role",
+            "fly",
+            "A2",
+            "velocity",
+            "--north",
+            f"{vn_cmd:.3f}",
+            "--east",
+            f"{ve_cmd:.3f}",
+            "--up",
+            f"{vu_cmd:.3f}",
+            "--seconds",
+            f"{max(1.5, args.dt * 2.0):.2f}",
+            "--step-seconds",
+            f"{args.dt:.2f}",
+        ]
+        step_res = run_json(cmd)
+        ac_after = get_aircraft()
+        sim_after = float(ac_after["_sim_time"])
+        n_a, e_a, h_a, diag_a = estimate_position(ac_after, st["bias_n"], st["bias_e"], args.stage)
+
+        log_entry = {
+            "t": sim_after,
+            "stage": args.stage,
+            "raw": [ac_after["north"], ac_after["east"], ac_after["height"], ac_after["agl_m"]],
+            "est": [round(n_a, 2), round(e_a, 2), round(h_a, 2)],
+            "vel": [ac_after["velocity_north"], ac_after["velocity_east"], ac_after["velocity_up"]],
+            "cmd": [round(vn_cmd, 2), round(ve_cmd, 2), round(vu_cmd, 2)],
+            "contacts": ac_after.get("contacts", []),
+            "diag": diag_a,
+        }
+        log_tick(log_entry)
+        print(
+            f"[t={sim_after:4.1f}s] raw=({ac_after['north']:6.2f},{ac_after['east']:6.2f},h={ac_after['height']:4.2f},agl={ac_after['agl_m']:4.2f}) "
+            f"est=({n_a:6.2f},{e_a:6.2f},{h_a:4.2f}) v=({ac_after['velocity_north']:5.2f},{ac_after['velocity_east']:5.2f},{ac_after['velocity_up']:5.2f}) "
+            f"cmd=({vn_cmd:5.2f},{ve_cmd:5.2f},{vu_cmd:5.2f}) contacts={len(ac_after.get('contacts',[]))} diag={diag_a}",
+            flush=True,
+        )
+
+        new_comments = fetch_new_radio(st)
+        cleared = False
+        for c in new_comments:
+            author = c.get("user", {}).get("login", "?")
+            body = c.get("body", "")
+            first_lines = " | ".join(line.strip() for line in body.splitlines()[:8] if line.strip())
+            print(f"  [RADIO #{c.get('id')} from {author}]: {first_lines[:260]}", flush=True)
+            u = body.upper()
+            if author == "tower" and (
+                "A2 CLEARED INTO THROAT" in u
+                or "CLEARED INTO THROAT" in u and "HOLD SHORT" not in u
+                or "A2 IS CLEARED" in u
+                or "CLEAR A2" in u
+            ):
+                cleared = True
+                print("  >>> TOWER CLEARANCE DETECTED! <<<", flush=True)
+                print(body, flush=True)
+
+        save_state(st)
+        if args.stop_on_clearance and cleared:
+            break
+
+
+if __name__ == "__main__":
+    main()

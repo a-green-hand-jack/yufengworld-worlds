@@ -1,0 +1,23 @@
+import json, os, urllib.request, urllib.error
+U=os.environ.get('AIRSPACE') or __import__('subprocess').check_output(['ht-resource','url','airspace']).decode().strip()
+T=os.environ['HT_RESOURCE_TOKEN']
+op=urllib.request.build_opener(urllib.request.ProxyHandler({}))
+def ask(path, body=None, raw=False):
+    req=urllib.request.Request(U.rstrip('/')+path, data=None if body is None else json.dumps(body).encode(),
+        headers={'Authorization':'Bearer '+T,'Content-Type':'application/json'})
+    with op.open(req, timeout=60) as r:
+        data=r.read()
+        if raw: return data, dict(r.headers)
+        return json.loads(data)
+def status(): return ask('/member/status')
+def brief(): return ask('/member/brief')
+def cmd(**kw): return ask('/member/command', kw)
+def step(s=0.1): return ask('/member/step', {'seconds':s})
+def cam(name='A1', pitch=None, yaw=None):
+    b={'aircraft':name}
+    if pitch is not None: b['pitch_deg']=pitch
+    if yaw is not None: b['yaw_deg']=yaw
+    return ask('/member/gimbal', b)
+if __name__=='__main__':
+    import sys
+    print(json.dumps(status(), indent=1))

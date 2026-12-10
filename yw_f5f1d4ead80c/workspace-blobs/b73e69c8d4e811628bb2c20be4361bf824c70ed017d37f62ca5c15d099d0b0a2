@@ -1,0 +1,569 @@
+#!/usr/bin/env python3
+"""Main online closed-loop perception & navigation program for A1 in s2-blind-pocket-switchback."""
+
+from __future__ import annotations
+
+import argparse
+import dataclasses
+import json
+import math
+from pathlib import Path
+from typing import Dict, List, Optional, Tuple
+
+import numpy as np
+
+from controller import (
+    ClosedLoopController,
+    get_aircraft_state,
+    send_land,
+    send_stick,
+    send_takeoff,
+)
+from perception import (
+    CorridorMapper,
+    OpeningAssessment,
+    capture_depth,
+    reset_gimbal,
+)
+
+
+REPO_DIR = Path("/hutian/repo")
+LOG_DIR = REPO_DIR / "logs"
+CAM_TMP_DIR = Path("/tmp/a1_cam")
+TELEMETRY_LOG = LOG_DIR / "flight_telemetry.jsonl"
+STATE_JSON = LOG_DIR / "mission_state.json"
+MAP_NPZ = LOG_DIR / "corridor_map.npz"
+ASCII_MAP_TXT = LOG_DIR / "corridor_ascii_map.txt"
+
+GOAL_N = 53.5
+GOAL_E = 0.0
+
+
+def save_persistent_state(
+    mapper: CorridorMapper,
+    ctrl: ClosedLoopController,
+    mission_meta: dict,
+    drone_pos: Optional[Tuple[float, float]] = None,
+) -> None:
+    LOG_DIR.mkdir(parents=True, exist_ok=True)
+    np.savez_compressed(
+        MAP_NPZ,
+        hit_counts=mapper.hit_counts,
+        free_counts=mapper.free_counts,
+        known_ew_walls=np.array(mapper.known_ew_walls, dtype=np.float64),
+    )
+    payload = {
+        "mapper": {
+            "bias_n": round(mapper.bias_n, 4),
+            "bias_e": round(mapper.bias_e, 4),
+            "bias_h": round(mapper.bias_h, 4),
+            "body_stabilized_gimbal": mapper.body_stabilized_gimbal,
+            "gimbal_mode_calibrated": mapper.gimbal_mode_calibrated,
+            "known_ew_walls": [round(x, 2) for x in sorted(mapper.known_ew_walls)],
+            "assessments": {
+                str(k): dataclasses.asdict(v) for k, v in mapper.assessments.items()
+            },
+        },
+        "controller": {
+            "filt_n": ctrl.filt_n,
+            "filt_e": ctrl.filt_e,
+            "filt_h": ctrl.filt_h,
+            "filt_vn": ctrl.filt_vn,
+            "filt_ve": ctrl.filt_ve,
+            "filt_vu": ctrl.filt_vu,
+            "prev_sim_time": ctrl.prev_sim_time,
+            "wind_comp_n": ctrl.wind_comp_n,
+            "wind_comp_e": ctrl.wind_comp_e,
+            "prev_cmd_vn": ctrl.prev_cmd_vn,
+            "prev_cmd_ve": ctrl.prev_cmd_ve,
+        },
+        "mission": mission_meta,
+    }
+    STATE_JSON.write_text(json.dumps(payload, indent=2, ensure_ascii=False))
+    ASCII_MAP_TXT.write_text(mapper.ascii_map(drone_pos=drone_pos) + "\n", encoding="utf-8")
+
+
+def load_persistent_state() -> Tuple[CorridorMapper, ClosedLoopController, dict]:
+    mapper = CorridorMapper()
+    ctrl = ClosedLoopController()
+    mission_meta: dict = {
+        "stage": "TAKEOFF",
+        "barrier_fronts": {"1": 10.0},
+        "barrier_norths": {},
+        "opening_sides": {},
+        "opening_centers_e": {"1": 8.0},
+        "transverse_centers_n": {},
+        "step_count": 0,
+    }
+    if STATE_JSON.exists() and MAP_NPZ.exists():
+        payload = json.loads(STATE_JSON.read_text())
+        mp = payload["mapper"]
+        mapper.bias_n = mp["bias_n"]
+        mapper.bias_e = mp["bias_e"]
+        mapper.bias_h = mp["bias_h"]
+        mapper.body_stabilized_gimbal = mp["body_stabilized_gimbal"]
+        mapper.gimbal_mode_calibrated = mp["gimbal_mode_calibrated"]
+        for k, v in mp.get("assessments", {}).items():
+            mapper.assessments[int(k)] = OpeningAssessment(**v)
+
+        npz = np.load(MAP_NPZ)
+        mapper.hit_counts = npz["hit_counts"]
+        mapper.free_counts = npz["free_counts"]
+        mapper.known_ew_walls = [float(x) for x in npz["known_ew_walls"]]
+
+        cp = payload["controller"]
+        ctrl.filt_n = cp["filt_n"]
+        ctrl.filt_e = cp["filt_e"]
+        ctrl.filt_h = cp["filt_h"]
+        ctrl.filt_vn = cp["filt_vn"]
+        ctrl.filt_ve = cp["filt_ve"]
+        ctrl.filt_vu = cp["filt_vu"]
+        ctrl.prev_sim_time = cp["prev_sim_time"]
+        ctrl.wind_comp_n = min(0.45, max(-0.45, float(cp["wind_comp_n"])))
+        ctrl.wind_comp_e = min(0.55, max(-0.55, float(cp["wind_comp_e"])))
+        ctrl.prev_cmd_vn = cp["prev_cmd_vn"]
+        ctrl.prev_cmd_ve = cp["prev_cmd_ve"]
+
+        saved_m = payload.get("mission", {})
+        # Migrate list barrier_fronts if from calibrate v1
+        if isinstance(saved_m.get("barrier_fronts"), list):
+            saved_m["barrier_fronts"] = {"1": 10.0}
+        mission_meta.update(saved_m)
+    return mapper, ctrl, mission_meta
+
+
+def perform_stereo_scan(
+    aircraft: str,
+    yaws_deg: List[float],
+    pitch_deg: float = 0.0,
+) -> List[Tuple[float, float, np.ndarray]]:
+    CAM_TMP_DIR.mkdir(parents=True, exist_ok=True)
+    scans: List[Tuple[float, float, np.ndarray]] = []
+    for idx, yaw in enumerate(yaws_deg):
+        d_path = CAM_TMP_DIR / f"scan_{idx}_{int(round(yaw))}.npy"
+        depth = capture_depth(aircraft, pitch_deg=pitch_deg, yaw_deg=yaw, depth_path=d_path)
+        scans.append((pitch_deg, yaw, depth))
+    reset_gimbal(aircraft, pitch_deg=0.0, yaw_deg=0.0)
+    return scans
+
+
+def select_scan_yaws(stage: str, pos_e: float) -> List[float]:
+    """Choose multi-angle stereo scan yaws appropriate for the current corridor geometry."""
+    if stage in ("APPROACH_B1", "TRANSVERSE_12", "TRANSVERSE_23"):
+        return [-90.0, -32.0, 0.0, 32.0, 90.0]
+    if stage in ("PASS_B1", "PASS_B2", "PASS_B3"):
+        if pos_e >= 0.0:
+            return [-90.0, -58.0, -28.0, 0.0, 90.0]
+        return [-90.0, 0.0, 28.0, 58.0, 90.0]
+    return [-90.0, 0.0, 90.0]
+
+
+def append_log(entry: dict) -> None:
+    LOG_DIR.mkdir(parents=True, exist_ok=True)
+    with TELEMETRY_LOG.open("a", encoding="utf-8") as f:
+        f.write(json.dumps(entry, ensure_ascii=False) + "\n")
+
+
+def run_calibrate_takeoff() -> None:
+    """Phase 0/1: Initialize start bias, scan Barrier 1, take off to cruise altitude, calibrate gimbal & wind."""
+    mapper, ctrl, meta = load_persistent_state()
+    world, tel = get_aircraft_state("A1")
+    sim_time = float(world["sim_time"])
+
+    if sim_time == 0.0 and meta["step_count"] == 0:
+        mapper.init_bias_at_start(tel)
+        scans = perform_stereo_scan("A1", [-90.0, -45.0, -28.0, 0.0, 28.0, 45.0, 90.0], pitch_deg=0.0)
+        pos, _ = mapper.integrate_scan(scans, tel, update_slam=True)
+        ctrl.update_state(sim_time, pos, tel)
+        b1_front = mapper.find_next_barrier_front(2.0) or 10.0
+        assess1 = mapper.classify_barrier_openings(1, b1_front)
+        meta["barrier_fronts"]["1"] = round(b1_front, 2)
+        meta["opening_sides"]["1"] = assess1.chosen_side
+        meta["opening_centers_e"]["1"] = assess1.opening_center_e
+
+    send_takeoff("A1", step_seconds=1.2)
+    world, tel = get_aircraft_state("A1")
+    sim_time = float(world["sim_time"])
+    scans = perform_stereo_scan("A1", [-90.0, 0.0, 90.0], pitch_deg=0.0)
+    pos, _ = mapper.integrate_scan(scans, tel, update_slam=True)
+    ctrl.update_state(sim_time, pos, tel)
+    meta["step_count"] += 1
+
+    e_open1 = float(meta["opening_centers_e"].get("1", 8.0))
+    fwd, right, up, yr, diag = ctrl.compute_velocity_command(
+        target_n=3.5,
+        target_e=0.5 * e_open1,
+        target_h=ctrl.cruise_height_m,
+        tel=tel,
+        target_heading_deg=0.0,
+        speed_limit=3.2,
+        brake_at_target=False,
+    )
+    send_stick("A1", fwd, right, up, yr, cmd_seconds=1.5, step_seconds=0.8)
+    world, tel = get_aircraft_state("A1")
+    sim_time = float(world["sim_time"])
+
+    CAM_TMP_DIR.mkdir(parents=True, exist_ok=True)
+    d_floor = capture_depth("A1", pitch_deg=-18.0, yaw_deg=0.0, depth_path=CAM_TMP_DIR / "calib_floor.npy")
+    mapper.maybe_calibrate_gimbal_mode(d_floor, mapper.corrected_pose(tel), tel, cam_pitch_deg=-18.0)
+
+    scans = perform_stereo_scan("A1", [-90.0, 0.0, 90.0], pitch_deg=0.0)
+    pos, _ = mapper.integrate_scan(scans, tel, update_slam=True)
+    fpos = ctrl.update_state(sim_time, pos, tel)
+    meta["stage"] = "APPROACH_B1"
+    meta["step_count"] += 1
+    save_persistent_state(mapper, ctrl, meta, drone_pos=(fpos[0], fpos[1]))
+
+
+def run_navigate(
+    stop_stage: str = "FINAL_HOVER",
+    max_steps: int = 130,
+    dt_step: float = 0.45,
+) -> None:
+    """Execute closed-loop stereo-depth SLAM & switchback navigation up to stop_stage."""
+    mapper, ctrl, meta = load_persistent_state()
+
+    for step_idx in range(max_steps):
+        world, tel = get_aircraft_state("A1")
+        sim_time = float(world["sim_time"])
+        if world.get("verdict") is not None or tel.get("state") == "crashed":
+            print(f"[t={sim_time:.2f}s] Flight ended early: state={tel.get('state')}, verdict={world.get('verdict')}")
+            break
+        if tel.get("contacts"):
+            print(f"[t={sim_time:.2f}s] WARNING contacts reported: {tel.get('contacts')}")
+
+        stage = meta["stage"]
+        prior_e = ctrl.filt_e if ctrl.filt_e is not None else float(tel["east"]) - mapper.bias_e
+        yaws = select_scan_yaws(stage, prior_e)
+        scans = perform_stereo_scan("A1", yaws, pitch_deg=0.0)
+        slam_pos, _ = mapper.integrate_scan(scans, tel, update_slam=True)
+        fn, fe, fh = ctrl.update_state(sim_time, slam_pos, tel)
+
+        # --- Stage transitions and online barrier/corridor perception updates ---
+        b1_front = float(meta["barrier_fronts"].get("1", 10.0))
+        b1_ref = mapper.find_next_barrier_front(2.0, search_max_dn=12.0)
+        if b1_ref is not None and abs(b1_ref - 10.0) <= 1.0:
+            b1_front = b1_ref
+            meta["barrier_fronts"]["1"] = round(b1_front, 2)
+
+        if stage == "APPROACH_B1":
+            assess1 = mapper.classify_barrier_openings(1, b1_front)
+            e_open1 = assess1.opening_center_e
+            meta["opening_sides"]["1"] = assess1.chosen_side
+            meta["opening_centers_e"]["1"] = e_open1
+            if abs(fe - e_open1) < 1.35 and fn >= b1_front - 3.8:
+                stage = "PASS_B1"
+                meta["stage"] = stage
+                print(f"[t={sim_time:.2f}s] -> PASS_B1 via {assess1.chosen_side.upper()} (E={e_open1:.2f}m)")
+
+        if stage == "PASS_B1":
+            e_open1 = float(meta["opening_centers_e"]["1"])
+            if fn >= b1_front + 4.8:
+                b1_north, b2_front, corr12_n = mapper.find_transverse_corridor_bounds(b1_front)
+                if b1_north is not None:
+                    meta["barrier_norths"]["1"] = round(b1_north, 2)
+                if b2_front is not None and corr12_n is not None:
+                    meta["barrier_fronts"]["2"] = round(b2_front, 2)
+                    meta["transverse_centers_n"]["12"] = round(corr12_n, 2)
+                    assess2 = mapper.classify_barrier_openings(2, b2_front)
+                    meta["opening_sides"]["2"] = assess2.chosen_side
+                    meta["opening_centers_e"]["2"] = assess2.opening_center_e
+                    if fn >= corr12_n - 1.05:
+                        stage = "TRANSVERSE_12"
+                        meta["stage"] = stage
+                        print(
+                            f"[t={sim_time:.2f}s] -> TRANSVERSE_12 @ N={corr12_n:.2f}m "
+                            f"(B1_north={b1_north:.2f}, B2_front={b2_front:.2f}); "
+                            f"B2 chosen={assess2.chosen_side.upper()} (E={assess2.opening_center_e:.2f}, "
+                            f"L_bw={assess2.left_backwall_n}, R_bw={assess2.right_backwall_n})"
+                        )
+
+        if stage == "TRANSVERSE_12":
+            b1_north, b2_front, corr12_n = mapper.find_transverse_corridor_bounds(b1_front)
+            if b2_front is not None and corr12_n is not None:
+                meta["barrier_fronts"]["2"] = round(b2_front, 2)
+                meta["transverse_centers_n"]["12"] = round(corr12_n, 2)
+                assess2 = mapper.classify_barrier_openings(2, b2_front)
+                meta["opening_sides"]["2"] = assess2.chosen_side
+                meta["opening_centers_e"]["2"] = assess2.opening_center_e
+            e_open2 = float(meta["opening_centers_e"].get("2", -8.0))
+            if abs(fe - e_open2) < 1.20:
+                # Head-on confirmation at opening entrance
+                b2_f = float(meta["barrier_fronts"]["2"])
+                assess2 = mapper.classify_barrier_openings(2, b2_f)
+                chosen_bw = (
+                    assess2.left_backwall_n
+                    if assess2.chosen_side == "left"
+                    else assess2.right_backwall_n
+                )
+                if chosen_bw is None:
+                    stage = "PASS_B2"
+                    meta["stage"] = stage
+                    print(
+                        f"[t={sim_time:.2f}s] -> PASS_B2 CONFIRMED {assess2.chosen_side.upper()} "
+                        f"(E={e_open2:.2f}m, L_pen={assess2.left_penetration_n:.1f}, R_pen={assess2.right_penetration_n:.1f}, "
+                        f"L_bw={assess2.left_backwall_n}, R_bw={assess2.right_backwall_n})"
+                    )
+
+        if stage == "PASS_B2":
+            b2_front = float(meta["barrier_fronts"]["2"])
+            if fn >= b2_front + 4.8:
+                b2_north, b3_front, corr23_n = mapper.find_transverse_corridor_bounds(b2_front)
+                if b2_north is not None:
+                    meta["barrier_norths"]["2"] = round(b2_north, 2)
+                if b3_front is not None and corr23_n is not None:
+                    meta["barrier_fronts"]["3"] = round(b3_front, 2)
+                    meta["transverse_centers_n"]["23"] = round(corr23_n, 2)
+                    assess3 = mapper.classify_barrier_openings(3, b3_front)
+                    meta["opening_sides"]["3"] = assess3.chosen_side
+                    meta["opening_centers_e"]["3"] = assess3.opening_center_e
+                    if fn >= corr23_n - 1.05:
+                        stage = "TRANSVERSE_23"
+                        meta["stage"] = stage
+                        print(
+                            f"[t={sim_time:.2f}s] -> TRANSVERSE_23 @ N={corr23_n:.2f}m "
+                            f"(B2_north={b2_north:.2f}, B3_front={b3_front:.2f}); "
+                            f"B3 chosen={assess3.chosen_side.upper()} (E={assess3.opening_center_e:.2f}, "
+                            f"L_bw={assess3.left_backwall_n}, R_bw={assess3.right_backwall_n})"
+                        )
+
+        if stage == "TRANSVERSE_23":
+            b2_front = float(meta["barrier_fronts"]["2"])
+            b2_north, b3_front, corr23_n = mapper.find_transverse_corridor_bounds(b2_front)
+            if b3_front is not None and corr23_n is not None:
+                meta["barrier_fronts"]["3"] = round(b3_front, 2)
+                meta["transverse_centers_n"]["23"] = round(corr23_n, 2)
+                assess3 = mapper.classify_barrier_openings(3, b3_front)
+                meta["opening_sides"]["3"] = assess3.chosen_side
+                meta["opening_centers_e"]["3"] = assess3.opening_center_e
+            e_open3 = float(meta["opening_centers_e"].get("3", 8.0))
+            if abs(fe - e_open3) < 1.20:
+                b3_f = float(meta["barrier_fronts"]["3"])
+                assess3 = mapper.classify_barrier_openings(3, b3_f)
+                chosen_bw = (
+                    assess3.left_backwall_n
+                    if assess3.chosen_side == "left"
+                    else assess3.right_backwall_n
+                )
+                if chosen_bw is None:
+                    stage = "PASS_B3"
+                    meta["stage"] = stage
+                    print(
+                        f"[t={sim_time:.2f}s] -> PASS_B3 CONFIRMED {assess3.chosen_side.upper()} "
+                        f"(E={e_open3:.2f}m, L_pen={assess3.left_penetration_n:.1f}, R_pen={assess3.right_penetration_n:.1f}, "
+                        f"L_bw={assess3.left_backwall_n}, R_bw={assess3.right_backwall_n})"
+                    )
+
+        if stage == "PASS_B3":
+            b3_front = float(meta["barrier_fronts"]["3"])
+            if fn >= b3_front + 4.8:
+                b3_north, north_end_wall, _ = mapper.find_transverse_corridor_bounds(b3_front)
+                if b3_north is not None:
+                    meta["barrier_norths"]["3"] = round(b3_north, 2)
+                if north_end_wall is not None:
+                    meta["north_perimeter_wall_n"] = round(north_end_wall, 2)
+                b3_n_val = b3_north if b3_north is not None else b3_front + 5.0
+                if fn >= b3_n_val + 2.2:
+                    stage = "APPROACH_GOAL"
+                    meta["stage"] = stage
+                    print(
+                        f"[t={sim_time:.2f}s] -> APPROACH_GOAL in Final Bay "
+                        f"(B3_north={b3_n_val:.2f}m, N_end={north_end_wall})"
+                    )
+
+        if stage == "APPROACH_GOAL":
+            dist_goal = math.hypot(GOAL_N - fn, GOAL_E - fe)
+            speed_now = math.hypot(ctrl.filt_vn, ctrl.filt_ve)
+            if dist_goal < 0.55 and speed_now < 0.55 and fh < 1.65:
+                stage = "FINAL_HOVER"
+                meta["stage"] = stage
+                print(
+                    f"[t={sim_time:.2f}s] -> FINAL_HOVER reached over goal! "
+                    f"pos=({fn:.2f}, {fe:.2f}, {fh:.2f}), dist_goal={dist_goal:.2f}m, speed={speed_now:.2f}m/s"
+                )
+
+        # Check if requested stop_stage reached before sending next motion step
+        if stage == stop_stage:
+            save_persistent_state(mapper, ctrl, meta, drone_pos=(fn, fe))
+            print(f"[t={sim_time:.2f}s] Reached requested stop_stage={stop_stage}. Pausing in lockstep.")
+            return
+
+        # --- Compute target waypoint & control mode for active stage ---
+        target_h = ctrl.cruise_height_m
+        corridor_axis: Optional[str] = None
+        brake_at_target = True
+        speed_limit = ctrl.max_speed_m_s
+
+        if stage == "APPROACH_B1":
+            e_open1 = float(meta["opening_centers_e"]["1"])
+            target_n = b1_front - 3.0
+            target_e = e_open1
+            # Smoothly blend into northward entry without full stop once aligned within 2.2m in E
+            brake_at_target = abs(fe - e_open1) > 2.2
+            speed_limit = 3.7
+
+        elif stage == "PASS_B1":
+            e_open1 = float(meta["opening_centers_e"]["1"])
+            corr12_n = float(meta["transverse_centers_n"].get("12", b1_front + 8.5))
+            target_n = corr12_n
+            target_e = e_open1
+            corridor_axis = "N"
+            brake_at_target = True
+            speed_limit = 3.9
+
+        elif stage == "TRANSVERSE_12":
+            corr12_n = float(meta["transverse_centers_n"]["12"])
+            e_open2 = float(meta["opening_centers_e"].get("2", -8.0))
+            target_n = corr12_n
+            target_e = e_open2
+            corridor_axis = "E"
+            brake_at_target = True
+            speed_limit = 3.9
+
+        elif stage == "PASS_B2":
+            b2_front = float(meta["barrier_fronts"]["2"])
+            e_open2 = float(meta["opening_centers_e"]["2"])
+            corr23_n = float(meta["transverse_centers_n"].get("23", b2_front + 8.5))
+            target_n = corr23_n
+            target_e = e_open2
+            corridor_axis = "N"
+            brake_at_target = True
+            speed_limit = 3.9
+
+        elif stage == "TRANSVERSE_23":
+            corr23_n = float(meta["transverse_centers_n"]["23"])
+            e_open3 = float(meta["opening_centers_e"].get("3", 8.0))
+            target_n = corr23_n
+            target_e = e_open3
+            corridor_axis = "E"
+            brake_at_target = True
+            speed_limit = 3.9
+
+        elif stage == "PASS_B3":
+            b3_front = float(meta["barrier_fronts"]["3"])
+            e_open3 = float(meta["opening_centers_e"]["3"])
+            b3_north = float(meta["barrier_norths"].get("3", b3_front + 5.0))
+            target_n = min(GOAL_N - 2.0, b3_north + 3.2)
+            target_e = e_open3
+            corridor_axis = "N"
+            brake_at_target = True
+            speed_limit = 3.8
+
+        elif stage in ("APPROACH_GOAL", "FINAL_HOVER"):
+            target_n = GOAL_N
+            target_e = GOAL_E
+            dist_g = math.hypot(GOAL_N - fn, GOAL_E - fe)
+            target_h = 1.25 if dist_g < 3.0 else 1.85
+            brake_at_target = True
+            speed_limit = 3.4 if dist_g > 3.0 else 1.8
+
+        else:
+            raise RuntimeError(f"Unknown stage: {stage}")
+
+        fwd, right, up, yr, diag = ctrl.compute_velocity_command(
+            target_n=target_n,
+            target_e=target_e,
+            target_h=target_h,
+            tel=tel,
+            target_heading_deg=0.0,
+            speed_limit=speed_limit,
+            corridor_axis=corridor_axis,
+            brake_at_target=brake_at_target,
+        )
+        send_stick("A1", fwd, right, up, yr, cmd_seconds=1.2, step_seconds=dt_step)
+        meta["step_count"] += 1
+
+        append_log({
+            "sim_time": round(sim_time, 3),
+            "stage": stage,
+            "raw_pos": [tel["north"], tel["east"], tel["height"]],
+            "raw_vel": [tel["velocity_north"], tel["velocity_east"], tel["velocity_up"]],
+            "attitude": [tel["roll_deg"], tel["pitch_deg"], tel["heading_deg"]],
+            "slam_pos": [round(x, 3) for x in slam_pos],
+            "filt_pos": [round(fn, 3), round(fe, 3), round(fh, 3)],
+            "bias": [round(mapper.bias_n, 3), round(mapper.bias_e, 3), round(mapper.bias_h, 3)],
+            "contacts": tel.get("contacts", []),
+            "diag": diag,
+        })
+        save_persistent_state(mapper, ctrl, meta, drone_pos=(fn, fe))
+
+        if step_idx % 4 == 0:
+            print(
+                f"[t={sim_time:.2f}s | {stage}] pos=({fn:.2f}, {fe:.2f}, {fh:.2f}) "
+                f"vel=({ctrl.filt_vn:.2f}, {ctrl.filt_ve:.2f}) -> tgt=({target_n:.1f}, {target_e:.1f}) "
+                f"min_wall={diag['min_wall_dist']:.2f}m"
+            )
+
+
+def run_land() -> None:
+    """Execute gentle closed-loop centering descent and final touchdown at [53.5, 0.0]."""
+    mapper, ctrl, meta = load_persistent_state()
+    for _ in range(25):
+        world, tel = get_aircraft_state("A1")
+        sim_time = float(world["sim_time"])
+        if tel.get("arrived") or tel.get("state") == "landed" or world.get("verdict") is not None:
+            print(
+                f"[t={sim_time:.2f}s] LANDED / VERDICT: state={tel.get('state')}, "
+                f"arrived={tel.get('arrived')}, verdict={world.get('verdict')}"
+            )
+            append_log({
+                "sim_time": round(sim_time, 3),
+                "stage": "VERDICT",
+                "raw_pos": [tel["north"], tel["east"], tel["height"]],
+                "arrived": tel.get("arrived"),
+                "state": tel.get("state"),
+                "verdict": world.get("verdict"),
+            })
+            return
+
+        scans = perform_stereo_scan("A1", [-90.0, 0.0, 90.0], pitch_deg=0.0)
+        slam_pos, _ = mapper.integrate_scan(scans, tel, update_slam=True)
+        fn, fe, fh = ctrl.update_state(sim_time, slam_pos, tel)
+
+        if fh > 0.75:
+            # Controlled active centering descent down to 0.75m AGL so wind cannot blow A1 off pad during descent
+            fwd, right, up, yr, diag = ctrl.compute_velocity_command(
+                target_n=GOAL_N,
+                target_e=GOAL_E,
+                target_h=0.55,
+                tel=tel,
+                target_heading_deg=0.0,
+                speed_limit=1.2,
+                brake_at_target=True,
+            )
+            up = max(-0.55, min(-0.25, up))
+            send_stick("A1", fwd, right, up, yr, cmd_seconds=1.0, step_seconds=0.45)
+            cmd_desc = f"active_descent(up={up:.2f})"
+        else:
+            send_land("A1", step_seconds=0.60)
+            cmd_desc = "land(0.60s)"
+
+        meta["stage"] = "LANDING"
+        meta["step_count"] += 1
+        append_log({
+            "sim_time": round(sim_time, 3),
+            "stage": "LANDING",
+            "raw_pos": [tel["north"], tel["east"], tel["height"]],
+            "raw_vel": [tel["velocity_north"], tel["velocity_east"], tel["velocity_up"]],
+            "slam_pos": [round(x, 3) for x in slam_pos],
+            "filt_pos": [round(fn, 3), round(fe, 3), round(fh, 3)],
+            "cmd": cmd_desc,
+        })
+        save_persistent_state(mapper, ctrl, meta, drone_pos=(fn, fe))
+        print(f"[t={sim_time:.2f}s | LANDING] pos=({fn:.2f}, {fe:.2f}, {fh:.2f}) cmd={cmd_desc}")
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser()
+    parser.add_argument("action", choices=["calibrate", "navigate", "land"])
+    parser.add_argument("--stop-stage", default="FINAL_HOVER")
+    parser.add_argument("--max-steps", type=int, default=130)
+    parser.add_argument("--dt", type=float, default=0.45)
+    args = parser.parse_args()
+
+    if args.action == "calibrate":
+        run_calibrate_takeoff()
+    elif args.action == "navigate":
+        run_navigate(stop_stage=args.stop_stage, max_steps=args.max_steps, dt_step=args.dt)
+    elif args.action == "land":
+        run_land()

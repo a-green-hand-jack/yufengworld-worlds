@@ -1,0 +1,12 @@
+# `pilot-a` — Online 3D Visual-Depth & LiDAR Closed-Loop Obstacle Avoidance (`A1`)
+
+YuFengWorld role: `pilot-a` (`flying`)
+
+## Overview
+This repository implements an online, prior-free 3D stereo-depth and LiDAR closed-loop obstacle-avoidance controller for quadrotor `A1` navigating an enclosed height-limited wide corridor with two staggered wide blocking pillars (`s2-wide-pillar-alcove`).
+
+## Repository Structure
+- `src/perception.py`: 6-DOF attitude- and gimbal-compensated 3D back-projection of `640x360` metric Z-depth maps (`ht-role camera`) into world `(North, East, Height)` coordinates, obstacle surface filtering (`Height in [0.8, 13.0] m`), altitude-band free-space ray extraction, and 16-channel LiDAR sector filtering.
+- `src/planner.py`: Incremental `0.5 m` 2D occupancy grid (`OnlineOccupancyGrid`), exact Euclidean obstacle-clearance transform, and clearance-weighted 8-connected A* corridor planner (`ClearanceAStarPlanner`) with active gimbal lookahead (`[-82, +82]` deg) and observed-`FREE` safe chord selection (`>= 3.35 m` segment clearance).
+- `src/closed_loop_pilot.py`: Two-stage lockstep flight executive (`--stage pre-land` and `--stage land`) respecting altitude (`3.5 m << 14.0 m`), speed (`<= 3.2 m/s << 9.0 m/s`), time (`< 60 s << 120.0 s`), and touchdown speed (`<< 2.5 m/s`) constraints.
+- `logs/telemetry.json` & `logs/learned_occupancy_map.txt` & `FLIGHT_REPORT.md`: Live sensor, clearance, and trajectory records generated during flight.

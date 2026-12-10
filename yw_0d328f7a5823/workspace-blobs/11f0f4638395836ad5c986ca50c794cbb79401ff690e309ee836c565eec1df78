@@ -1,0 +1,87 @@
+"""Closed-loop carrot follower for A1 through G1 -> G2 -> G3 (lockstep clock).
+
+Each iteration reads the aircraft, projects it on the 3D polyline, and commands a
+world-frame velocity towards a point a lookahead ahead, plus an integral of the
+cross-track error to cancel the steady wind drift.  State is kept in a JSON file so
+the flight can be advanced in inspected increments.
+"""
+import json, subprocess, sys
+import numpy as np
+
+STATE = "/hutian/repo/flight/state.json"
+LOG = "/hutian/repo/flight/log.jsonl"
+PATH = np.array([
+    [0.0, 0.0, 1.0],
+    [10.0, 3.0, 3.2],    # aligned before G1
+    [16.0, 3.0, 3.2],    # through G1
+    [24.5, -3.0, 5.9],   # aligned before G2
+    [30.0, -3.0, 5.9],   # through G2
+    [38.5, 2.8, 3.4],    # aligned before G3
+    [44.0, 2.8, 3.4],    # through G3
+    [54.0, 0.0, 1.8],    # over the goal
+])
+DT, VMAX, LOOK, KP, KI, IMAX = 0.2, 2.8, 1.4, 2.0, 0.8, 2.0
+
+
+def sh(*a):
+    return json.loads(subprocess.run(["ht-role", *a], capture_output=True, text=True, check=True).stdout)
+
+
+def main(stop_north, max_iter):
+    try:
+        st = json.load(open(STATE))
+    except FileNotFoundError:
+        st = {"seg": 0, "integ": [0.0, 0.0, 0.0]}
+    seg, integ = st["seg"], np.array(st["integ"])
+    for _ in range(max_iter):
+        w = sh("aircraft")
+        a = w["aircraft"][0]
+        if w.get("verdict") or a["state"] not in ("flying",):
+            print("STOP state", a["state"], w.get("verdict")); break
+        p = np.array([a["north"], a["east"], a["height"]])
+        while True:
+            a0, a1 = PATH[seg], PATH[seg + 1]
+            d = a1 - a0
+            t = float(np.dot(p - a0, d) / np.dot(d, d))
+            if t >= 1.0 and seg < len(PATH) - 2:
+                seg += 1
+            else:
+                break
+        t = min(max(t, 0.0), 1.0)
+        proj = a0 + t * d
+        xte = proj - p
+        final = seg == len(PATH) - 2
+        # carrot: LOOK metres further along the polyline
+        rem, s, c = LOOK, seg, proj
+        while True:
+            e = PATH[s + 1] - c
+            n = np.linalg.norm(e)
+            if n >= rem or s == len(PATH) - 2:
+                c = c + e * min(1.0, rem / n) if n > 1e-9 else c
+                break
+            rem -= n; c = PATH[s + 1]; s += 1
+        integ = np.clip(integ + KI * xte * DT, -IMAX, IMAX)
+        v = KP * (c - p) + integ
+        sp = np.linalg.norm(v)
+        if sp > VMAX:
+            v *= VMAX / sp
+        dist_end = float(np.linalg.norm((PATH[-1] - p)[:2]))
+        spd = float(np.hypot(a["velocity_north"], a["velocity_east"]))
+        rec = {"t": w["sim_time"], "p": p.tolist(), "vel": [a["velocity_north"], a["velocity_east"], a["velocity_up"]],
+               "seg": seg, "xte": np.round(xte, 2).tolist(), "cmd": np.round(v, 2).tolist(), "integ": np.round(integ, 2).tolist(),
+               "roll": a["roll_deg"], "pitch": a["pitch_deg"]}
+        open(LOG, "a").write(json.dumps(rec) + "\n")
+        print(json.dumps(rec))
+        json.dump({"seg": seg, "integ": integ.tolist()}, open(STATE, "w"))
+        if final and dist_end < 0.4 and spd < 0.5:
+            print("AT GOAL"); break
+        if p[0] >= stop_north:
+            print("CHECKPOINT"); break
+        r = sh("fly", "A1", "velocity", "--north", f"{v[0]:.3f}", "--east", f"{v[1]:.3f}", "--up", f"{v[2]:.3f}",
+               "--seconds", "1.0", "--step-seconds", str(DT))
+        if r.get("events"):
+            print("EVENTS", r["events"])
+
+
+if __name__ == "__main__":
+    main(float(sys.argv[1]), int(sys.argv[2]))

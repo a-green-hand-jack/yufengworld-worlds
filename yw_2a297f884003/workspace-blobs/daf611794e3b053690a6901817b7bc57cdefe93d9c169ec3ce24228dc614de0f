@@ -1,0 +1,27 @@
+import json, subprocess, math, pathlib
+LOG=pathlib.Path('flight/telemetry.jsonl')
+def cli(*args):
+    p=subprocess.run(['ht-role',*map(str,args)],capture_output=True,text=True,check=True)
+    return json.loads(p.stdout)
+def observe():
+    d=cli('aircraft')
+    with LOG.open('a') as f:f.write(json.dumps({'type':'observation',**d})+'\n')
+    return d
+def command(v,dt=.2):
+    result=cli('fly','A1','velocity','--north',round(v[0],4),'--east',round(v[1],4),'--up',round(v[2],4),'--seconds',1,'--step-seconds',dt)
+    with LOG.open('a') as f:f.write(json.dumps({'type':'command','velocity':v,'result':result})+'\n')
+    return result
+if __name__=='__main__':
+    d=observe();prev=None
+    while d['sim_time']<8 and d['phase']=='flying':
+        a=d['aircraft'][0];t=d['sim_time'];g=a['goal']
+        vg=[.5,0] if prev is None else [(g[i]-prev[1][i])/(t-prev[0]) for i in range(2)]
+        v=[vg[i]+.9*(g[i]-a[['north','east'][i]]) for i in range(2)]
+        mag=math.hypot(*v)
+        if mag>6:v=[x*6/mag for x in v]
+        v.append(max(-.6,min(.6,1.2*(2-a['height']))))
+        prev=(t,g)
+        result=command(v)
+        d=observe()
+        if round(d['sim_time']*5)%5==0:print(json.dumps({'t':d['sim_time'],'a':d['aircraft'][0],'vg':vg}),flush=True)
+    pathlib.Path('flight/latest.json').write_text(json.dumps(d,indent=2))

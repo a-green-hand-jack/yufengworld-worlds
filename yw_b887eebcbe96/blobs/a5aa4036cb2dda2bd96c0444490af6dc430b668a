@@ -1,0 +1,47 @@
+import json, subprocess, time, numpy as np
+def sh(*a):
+    return subprocess.run(["ht-role", *map(str, a)], capture_output=True, text=True).stdout
+def state():
+    d = json.loads(sh("aircraft")); return d, d["aircraft"][0]
+def goto(n, e, h, v):
+    sh("fly", "A1", "goto", "--north", round(n, 2), "--east", round(e, 2), "--height", round(h, 2), "--speed", v)
+def measure(a):
+    sh("camera", "A1", "--pitch", 0, "--yaw", 0, "--depth", "/hutian/d.npy")
+    d = np.load("/hutian/d.npy"); c = d[90:270, 160:480]; cv = c[c > 0.3]
+    if cv.size < 1000: return None
+    hist, edges = np.histogram(cv, bins=np.arange(1.0, 50.5, 0.5))
+    idx = np.where(hist + np.roll(hist, -1) > 0.25 * c.size)[0]
+    if len(idx) == 0: return None
+    lo = edges[idx[0]]; zw = float(np.median(cv[(cv >= lo) & (cv < lo + 1.0)]))
+    m = d > zw + 1.5
+    if m.sum() < 150: return None
+    vs, us = np.nonzero(m)
+    u = (np.percentile(us, 5) + np.percentile(us, 95)) / 2; v = (np.percentile(vs, 5) + np.percentile(vs, 95)) / 2
+    return a["north"] + 0.25 + zw, a["east"] + (u - 320) / 320 * zw, a["height"] + (180 - v) / 320 * zw, zw, int(m.sum())
+passed = 0; g = None; PRE = 3.0
+while True:
+    d, a = state()
+    print(d["sim_time"], a["state"], a["north"], a["east"], a["height"], d["verdict"], flush=True)
+    if d["verdict"]: break
+    if a["height"] < 0.8 and passed == 0: time.sleep(0.2); continue
+    if passed >= 3:
+        if a["distance_to_goal"] < 0.7 or a["state"] == "landed":
+            sh("fly", "A1", "land"); time.sleep(1.0); continue
+        goto(51.0, 0.0, 1.5, 4); time.sleep(0.3); continue
+    r = measure(a)
+    print("  meas", r, "gate", g, "passed", passed, flush=True)
+    if r:
+        if g is None or abs(r[0] - g[0]) > 2.5: g = list(r[:3])
+        else:
+            w = 0.6 if r[3] < 6 else 0.3
+            g = [g[i] + w * (r[i] - g[i]) for i in range(3)]
+    if g is None: time.sleep(0.2); continue
+    spd = (a["velocity_north"] ** 2 + a["velocity_east"] ** 2 + a["velocity_up"] ** 2) ** 0.5
+    if abs(a["north"] - (g[0] - PRE)) < 0.6 and abs(a["east"] - g[1]) < 0.25 and abs(a["height"] - g[2]) < 0.25 and spd < 0.7 and r and r[3] < 5:
+        print("  TRAVERSE", g, flush=True)
+        goto(g[0] + 1.8, g[1], g[2], 2.5)
+        while True:
+            d, a = state(); print("   t", d["sim_time"], a["north"], a["east"], a["height"], d["verdict"], flush=True)
+            if d["verdict"] or a["north"] > g[0] + 1.3: break
+        passed += 1; g = None; continue
+    goto(g[0] - PRE, g[1], max(0.8, min(8.0, g[2])), 3.5)

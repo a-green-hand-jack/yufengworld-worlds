@@ -1,0 +1,170 @@
+import sys, json, math, os, argparse
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from api import *
+import det
+ap = argparse.ArgumentParser()
+ap.add_argument('--tmax', type=float, default=1e9)
+ap.add_argument('--until-gate', type=int, default=99)
+ap.add_argument('--state', default='/hutian/repo/fly/state.json')
+ap.add_argument('--log', default='/hutian/repo/fly/log.jsonl')
+ap.add_argument('--attcomp', type=int, default=1)
+args = ap.parse_args()
+DT = 0.1; D_PRE = 2.5; LOOK = 2.0; V_CRUISE = 3.5; V_FINAL = 2.0; GOAL = np.array([86.0, 0.0])
+NG = 5
+if os.path.exists(args.state):
+    S = json.load(open(args.state))
+else:
+    S = dict(gi=0, g=None, cnt=0, yaw=0.0, pf=None, vf=None, I=[0, 0, 0], phase='gates', last_n=-99, it=0,
+             rej=0, blind=0, passed=[], vdir=[1.0, 0.0])
+logf = open(args.log, 'a')
+GIM = S.get('gim', None)
+def selfcheck():
+    # static check (no sim time passes) that the gimbal transform reproduces the known gate estimate
+    a = ac(); pf = np.array(S['pf']); res = []
+    for cp, cy in ((0.0, 0.0), (8.0, -12.0)):
+        gimbal(pitch=cp, yaw=cy); a = ac()
+        raw, _ = ask('/member/camera/A1.jpg'); d, tc = depth()
+        r = det.detect(det.load_rgb(raw), d)
+        w = det.cam_to_world(r['pts'], a['heading_deg'], a['pitch_deg'], a['roll_deg'], a['camera_pitch_deg'], a['camera_yaw_deg'])
+        c, yaw, wd, ht = det.gate_from_world(w)
+        res.append((pf + c, a['camera_pitch_deg'], a['camera_yaw_deg'], r['border'], wd, ht))
+    print('SELFCHECK', [(x[0].round(2).tolist(),) + x[1:] for x in res], 'g', S['g'], flush=True)
+    return bool(np.linalg.norm(res[0][0] - res[1][0]) < 0.8 and abs(res[1][1] - 8.0) < 0.5)
+if GIM is None:
+    GIM = selfcheck() if S.get('g') else False
+    S['gim'] = GIM
+    if not GIM: gimbal(pitch=0.0, yaw=0.0)
+    print('GIMBAL tracking', GIM, flush=True)
+def vec(x): return np.array(x, float)
+while True:
+    a = ac()
+    t = a['sim_time']
+    if a['verdict'] is not None or a['phase'] != 'flying':
+        print('END', t, a['verdict'], a['phase'], a['state']); break
+    pm = vec([a['north'], a['east'], a['height']]); vm = vec([a['velocity_north'], a['velocity_east'], a['velocity_up']])
+    if S['pf'] is None:
+        pf = pm.copy(); vf = vm.copy()
+    else:
+        vf = 0.5 * vec(S['vf']) + 0.5 * vm
+        pf = vec(S['pf']) + vf * DT
+        pf += 0.2 * (pm - pf)
+    S['pf'] = pf.tolist(); S['vf'] = vf.tolist()
+    L = dict(t=t, pm=pm.round(2).tolist(), pf=pf.round(2).tolist(), vm=vm.round(2).tolist(), hd=a['heading_deg'],
+             pit=a['pitch_deg'], rol=a['roll_deg'], gi=S['gi'], ph=S['phase'], st=a['state'])
+    if S['phase'] == 'gates' and (t >= args.tmax or S['gi'] >= args.until_gate):
+        print('STOP stage', t, 'gi', S['gi']); break
+    if S['phase'] != 'gates' and t >= args.tmax:
+        print('STOP stage', t, S['phase']); break
+    # ---------- perception
+    if S['phase'] == 'gates' and S['it'] % 2 == 0:
+        raw, _ = ask('/member/camera/A1.jpg'); d, tc = depth()
+        rgb = det.load_rgb(raw)
+        r = det.detect(rgb, d)
+        gp = det.ground_pitch(d)
+        L['gp'] = None if gp is None else [round(gp[0], 2), round(gp[1], 2)]; L['tc'] = tc
+        if r is not None:
+            pit, rol = (a['pitch_deg'], a['roll_deg']) if args.attcomp else (0.0, 0.0)
+            w = det.cam_to_world(r['pts'], a['heading_deg'], pit, rol, a['camera_pitch_deg'] if GIM else 0.0, a['camera_yaw_deg'] if GIM else 0.0)
+            c, yaw, wd, ht = det.gate_from_world(w)
+            gm = pf + c
+            dist = float(np.hypot(c[0], c[1]))
+            L['det'] = dict(n=r['n'], b=r['border'], gm=gm.round(2).tolist(), yaw=round(math.degrees(yaw), 1), wd=round(wd, 2), ht=round(ht, 2), box=r['ubox'])
+            ok = (not r['border']) and gm[0] > S['last_n'] + 4.0 and 1.9 < wd < 3.4 and 2.3 < ht < 3.3
+            if ok and S['cnt'] >= 3 and np.linalg.norm(gm - vec(S['g'])) > 2.5:
+                ok = False; S['rej'] += 1
+                if S['rej'] >= 8 and S['blind'] > 15:   # estimate looks stale: restart it
+                    S['cnt'] = 0; S['g'] = None; S['rej'] = 0
+            if ok:
+                S['rej'] = 0; S['blind'] = 0
+                if S['cnt'] == 0:
+                    S['g'] = gm.tolist(); S['yaw'] = 0.0
+                else:
+                    al = max(1.0 / (S['cnt'] + 1), 0.4 if dist < 8 else 0.2)
+                    S['g'] = (vec(S['g']) + al * (gm - vec(S['g']))).tolist()
+                S['cnt'] += 1
+                if dist < 9.0 and r['n'] > 150:
+                    y = max(-0.61, min(0.61, yaw))
+                    S['yaw'] += 0.3 * (y - S['yaw'])
+            else:
+                S['blind'] += 1
+        else:
+            S['blind'] += 1
+    # ---------- guidance
+    vc = np.zeros(3)
+    if S['phase'] == 'gates':
+        if S['g'] is None:
+            vd = vec(S['vdir'])
+            vc[:2] = 1.2 * vd
+            vc[2] = 0.0
+            L['mode'] = 'search'
+        else:
+            g = vec(S['g']); g[2] = min(g[2], 8.3)
+            nh = vec([math.cos(S['yaw']), math.sin(S['yaw'])])
+            rel = pf[:2] - g[:2]
+            s = float(rel @ nh)
+            cross = rel - s * nh            # horizontal offset from gate axis
+            ez = g[2] - pf[2]
+            elat = float(np.linalg.norm(cross))
+            if s + LOOK < -D_PRE:
+                T = g[:2] - nh * D_PRE
+                dv = T - pf[:2]; dn = float(np.linalg.norm(dv))
+                sp = min(V_CRUISE, 1.2 * dn + V_FINAL)
+                vc[:2] = dv / max(dn, 1e-6) * sp + vec(S['I'][:2])
+                L['mode'] = 'cruise'
+            else:
+                err = max(elat, abs(ez))
+                va = V_FINAL
+                if s < 0.3 and err > 0.45:
+                    va = V_FINAL * max(0.15, 1.0 - (err - 0.45) / 0.6)
+                I = vec(S['I'][:2]) - 0.6 * cross * DT
+                In = float(np.linalg.norm(I))
+                if In > 1.5: I *= 1.5 / In
+                S['I'][0], S['I'][1] = float(I[0]), float(I[1])
+                corr = -1.3 * cross
+                cn = float(np.linalg.norm(corr))
+                if cn > 2.5: corr *= 2.5 / cn
+                vc[:2] = nh * va + corr + I
+                L['mode'] = 'final'
+            if abs(ez) < 1.0:
+                S['I'][2] = float(max(-1.0, min(1.0, S['I'][2] + 0.5 * ez * DT)))
+            vc[2] = max(-2.0, min(2.5, 1.5 * ez)) + S['I'][2]
+            L.update(g=g.round(2).tolist(), yaw=round(math.degrees(S['yaw']), 1), s=round(s, 2), elat=round(elat, 2), ez=round(ez, 2), cnt=S['cnt'])
+            if s > 1.5:
+                S['passed'].append(dict(t=t, g=g.round(2).tolist(), elat=round(elat, 2), ez=round(ez, 2)))
+                print('PASSED gate', S['gi'] + 1, 't', t, 'g', g.round(2).tolist(), 'elat', round(elat, 2), 'ez', round(ez, 2), flush=True)
+                S['gi'] += 1; S['last_n'] = float(g[0]); S['g'] = None; S['cnt'] = 0; S['rej'] = 0; S['blind'] = 0
+                S['vdir'] = nh.tolist(); S['yaw'] = 0.0
+                if S['gi'] >= NG:
+                    S['phase'] = 'goal'
+    elif S['phase'] == 'goal':
+        dv = GOAL - pf[:2]; dn = float(np.linalg.norm(dv))
+        sp = min(V_CRUISE, 1.0 * dn)
+        vc[:2] = dv / max(dn, 1e-6) * sp + (vec(S['I'][:2]) if dn > 1.0 else 0)
+        vc[2] = max(-1.5, min(1.5, 1.0 * (1.5 - pf[2])))
+        L.update(mode='goal', dn=round(dn, 2))
+        if dn < 0.35 and np.linalg.norm(vf[:2]) < 0.6:
+            S['phase'] = 'land'
+            r = cmd('land'); L['land'] = r.get('accepted')
+            print('LAND commanded', t, pf.round(2).tolist(), flush=True)
+    if GIM and S['phase'] == 'gates' and S['it'] % 2 == 1:
+        if S['g'] is None:
+            gimbal(pitch=5.0, yaw=0.0)
+        else:
+            gg = vec(S['g']); dh = float(np.hypot(gg[0] - pf[0], gg[1] - pf[1]))
+            if dh > 2.5:
+                br = (math.degrees(math.atan2(gg[1] - pf[1], gg[0] - pf[0])) - a['heading_deg'] + 180) % 360 - 180
+                el = math.degrees(math.atan2(gg[2] - pf[2], dh))
+                gimbal(pitch=max(-30.0, min(20.0, el + 8.0)), yaw=max(-50.0, min(50.0, br)))
+    if S['phase'] in ('gates', 'goal'):
+        sp3 = float(np.linalg.norm(vc))
+        if sp3 > 5.0: vc *= 5.0 / sp3
+        r = cmd('velocity', north=float(vc[0]), east=float(vc[1]), up=float(vc[2]), seconds=0.6)
+        L['vc'] = vc.round(2).tolist()
+        if not r.get('accepted', True): L['rejcmd'] = r
+    S['it'] += 1
+    logf.write(json.dumps(L) + '\n'); logf.flush()
+    json.dump(S, open(args.state, 'w'))
+    r = step(DT)
+    ev = [e for e in r.get('events', []) if e.get('kind') != 'command']
+    if ev: print('EVENTS', json.dumps(ev)[:600], flush=True)
+json.dump(S, open(args.state, 'w'))

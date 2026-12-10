@@ -1,0 +1,49 @@
+"""Fetch A2 depth image, project to world points, accumulate a top-down wall map."""
+import json, os, subprocess, sys, urllib.request
+import numpy as np
+
+U = subprocess.check_output(["ht-resource", "url", "airspace"], text=True).strip()
+TOK = os.environ["HT_RESOURCE_TOKEN"]
+MAP = "/tmp/w/map.npy"
+
+def get(path):
+    r = urllib.request.urlopen(urllib.request.Request(U + path, headers={"Authorization": "Bearer " + TOK}), timeout=20)
+    return r.read(), r.headers
+
+def scan(name="A2"):
+    a = json.loads(subprocess.check_output(["ht-role", "aircraft"], text=True))
+    x = [q for q in a["aircraft"] if q["aircraft"] == name][0]
+    raw, h = get(f"/member/camera/{name}.depth")
+    w, hh = int(h["X-Depth-Width"]), int(h["X-Depth-Height"])
+    d = np.frombuffer(raw, "<f4").reshape(hh, w)
+    v, u = np.mgrid[0:hh:2, 0:w:2]
+    z = d[::2, ::2]
+    ok = (z > 0.3) & (z < 45)
+    u, v, z = u[ok], v[ok], z[ok]
+    cx, cy, f = w / 2, hh / 2, w / 2  # 90 deg fov
+    xr = (u - cx) / f * z
+    yd = (v - cy) / f * z
+    p = np.radians(x["camera_pitch_deg"])
+    hd = np.radians(x["heading_deg"] + x.get("camera_yaw_deg", 0))
+    fh = z * np.cos(p) + yd * np.sin(p) + 0.25
+    up = z * np.sin(p) - yd * np.cos(p) - 0.05
+    N = x["north"] + fh * np.cos(hd) - xr * np.sin(hd)
+    E = x["east"] + fh * np.sin(hd) + xr * np.cos(hd)
+    H = x["height"] + up
+    m = np.load(MAP) if os.path.exists(MAP) else np.zeros((77, 49), int)
+    k = (H > 1.0) & (H < 13) & (N > -38.5) & (N < 38.5) & (E > -24.5) & (E < 24.5)
+    np.add.at(m, (np.round(N[k] + 38).astype(int), np.round(E[k] + 24).astype(int)), 1)
+    np.save(MAP, m)
+    print("pose N%.1f E%.1f H%.1f hdg%.0f pts %d" % (x["north"], x["east"], x["height"], x["heading_deg"], k.sum()))
+    return x
+
+def show():
+    m = np.load(MAP)
+    print("     E: -24" + " " * 20 + "0" + " " * 20 + "+24")
+    for i in range(76, -1, -1):
+        print("N%+4d " % (i - 38) + "".join("#" if c > 3 else ("." if c > 0 else " ") for c in m[i]))
+
+if __name__ == "__main__":
+    if "show" not in sys.argv:
+        scan()
+    show()

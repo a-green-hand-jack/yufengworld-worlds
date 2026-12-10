@@ -1,0 +1,51 @@
+#!/usr/bin/env python3
+"""Job: keep trying to advance the lockstep clock; when it moves, finish the last leg and land. Log: final.log."""
+import json, subprocess, math, sys, time, os, urllib.request
+DEADLINE = time.time() + float(sys.argv[1]) if len(sys.argv) > 1 else time.time() + 1500
+LOG = open('/hutian/repo/tools/final.log', 'a')
+def log(*a):
+    s = ' '.join(str(x) for x in a); print(s, flush=True); LOG.write(s + '\n'); LOG.flush()
+URL = subprocess.run(['ht-resource', 'url', 'airspace'], capture_output=True, text=True).stdout.strip()
+def ask(path, body=None, timeout=900):
+    for k in range(4):
+        try:
+            rq = urllib.request.Request(URL.rstrip('/') + path, data=None if body is None else json.dumps(body).encode(), headers={'Authorization': 'Bearer ' + os.environ.get('HT_RESOURCE_TOKEN', ''), 'Content-Type': 'application/json'})
+            with urllib.request.build_opener(urllib.request.ProxyHandler({})).open(rq, timeout=timeout) as r:
+                return json.loads(r.read().decode())
+        except Exception as e:
+            log('retry', path, repr(e)[:200], e.read().decode('utf-8', 'replace')[:300] if hasattr(e, 'read') else ''); time.sleep(5)
+    return {}
+def cmd(**b):
+    b['aircraft'] = 'A1'; r = ask('/member/command', b); log('cmd', json.dumps(b), json.dumps(r)[:200]); return r
+def show(tag):
+    st = ask('/member/status'); a = st['aircraft'][0]
+    ob = {o['bearing_deg']: o['distance'] for o in a['obstacles']}
+    mn = min(ob.values()) if ob else 99
+    log('%s wall=%s t=%.2f N=%.2f E=%.2f H=%.2f agl=%.2f v=(%.1f,%.1f,%.1f) dgoal=%.2f min=%.1f F=%s L=%s R=%s state=%s arrived=%s cmd=%s/%s phase=%s verdict=%s' % (tag, time.strftime('%H:%M:%S'), st['sim_time'], a['north'], a['east'], a['height'], a['agl_m'], a['velocity_north'], a['velocity_east'], a['velocity_up'], a['distance_to_goal'], mn, ob.get(0.0), ob.get(270.0), ob.get(90.0), a['state'], a['arrived'], (a.get('command') or {}).get('action'), (a.get('command') or {}).get('status'), st.get('phase'), json.dumps(st.get('verdict'))))
+    return st, a, mn
+def over(st): return bool(st.get('verdict')) or st.get('phase') != 'flying'
+st, a, mn = show('start'); t_last = st['sim_time']; stuck = 0; woke = False; mode = 'leg'; aborted = False
+while time.time() < DEADLINE and not over(st):
+    r = ask('/member/step', {'seconds': 0.5 if mode != 'land' else 1.0})
+    if r.get('events'): log('events', json.dumps(r['events'])[:300])
+    st, a, mn = show(mode)
+    if st['sim_time'] <= t_last + 1e-3:
+        stuck += 1
+        if stuck % 5 == 1: log('CLOCK STUCK at', st['sim_time'], 'attempt', stuck)
+        continue
+    if not woke and stuck: woke = True; print('HUTIAN_WAKE: clock moving again at sim t=%.2f' % st['sim_time'], flush=True)
+    t_last = st['sim_time']
+    if over(st): break
+    c = a.get('command') or {}; sp = math.hypot(a['velocity_north'], a['velocity_east'])
+    if mode == 'leg':
+        if mn < 0.9 and not aborted: aborted = True; cmd(action='hover'); print('HUTIAN_WAKE: aborted leg, obstacle %.1f m' % mn, flush=True); break
+        if c.get('status') != 'running': mode = 'settle'; n_settle = 0
+    elif mode == 'settle':
+        n_settle += 1
+        if a['distance_to_goal'] < 0.6 and sp < 0.35: cmd(action='land'); mode = 'land'
+        elif c.get('status') != 'running' and a['distance_to_goal'] >= 0.6: cmd(action='goto', north=66.0, east=0.0, height=2.5, speed=1.5)
+        elif n_settle > 16 and a['distance_to_goal'] < 1.5: cmd(action='land'); mode = 'land'
+    elif mode == 'land':
+        if a['state'] == 'landed' or a['arrived']: log('landed/arrived'); 
+st, a, mn = show('final')
+print('HUTIAN_WAKE: finish job ended mode=%s stuck=%d sim_t=%.2f verdict=%s' % (mode, stuck, st['sim_time'], json.dumps(st.get('verdict'))), flush=True)

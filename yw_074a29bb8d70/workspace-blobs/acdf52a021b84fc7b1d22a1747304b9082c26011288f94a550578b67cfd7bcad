@@ -1,0 +1,19 @@
+"""Summarize measured samples without substituting for the environment verdict."""
+import json, math
+from pathlib import Path
+root=Path(__file__).resolve().parent
+rows=[json.loads(s) for s in (root/'records/telemetry.jsonl').read_text().splitlines()]
+planes=[x['state']['aircraft'][0] for x in rows]
+summary={
+ 'samples':len(rows),
+ 'sample_time_range_s':[rows[0]['state']['sim_time'],rows[-1]['state']['sim_time']],
+ 'sampled_min_map_centre_clearance_m':min(x['map_clearance_m'] for x in rows),
+ 'sampled_min_predicted_map_clearance_m':min(x['predicted_clearance_m'] for x in rows),
+ 'sampled_min_forward_depth_m':min(x['sensors']['depth_m'] for x in rows),
+ 'sampled_max_speed_m_s':max(math.sqrt(sum(a[k]**2 for k in ('velocity_north','velocity_east','velocity_up'))) for a in planes),
+ 'sampled_height_range_m':[min(a['height'] for a in planes),max(a['height'] for a in planes)],
+ 'sampled_contacts':[a['contacts'] for a in planes if a['contacts']],
+ 'note':'These are sampled observations and map-derived centre clearances, not continuous extrema or an environment verdict.'
+}
+(root/'records/summary.json').write_text(json.dumps(summary,indent=2)+'\n')
+print(json.dumps(summary,indent=2))

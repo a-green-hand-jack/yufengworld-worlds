@@ -1,0 +1,6 @@
+import controller as c,numpy as np,json
+for f in sorted(c.OUT.glob('depth-*.npz')):
+ z=np.load(f);a=json.loads(str(z['pose']));d=z['depth'];ds=d[c.v,c.u];rays=np.stack([ds,c.cu*ds,c.cv*ds],axis=-1);p=(rays+np.array([.25,0,.05]))@c.rotation(a).T;n=p[:,:,0]+a['north'];e=p[:,:,1]+a['east'];h=a['height']-p[:,:,2];m=(ds>.4)&(ds<49)&(h>1.25)&(h<10.5);ni=((n[m]-c.N0)/c.RES).astype(int);ei=((e[m]-c.E0)/c.RES).astype(int);g=(ni>=0)&(ni<c.SH[0])&(ei>=0)&(ei<c.SH[1]);cnt=np.zeros(c.SH,int);np.add.at(cnt,(ni[g],ei[g]),1);c.occ*=.985;c.occ[cnt>=2]=1
+np.save(c.OUT/'occ.npy',c.occ)
+for i in range(0,145,2):print(f'{c.N0+i*c.RES:5.1f}', ''.join('#' if (c.occ[i:i+2,j:j+2]>.62).any() else '.' for j in range(0,52,2)))
+print(c.plan(a)[0])

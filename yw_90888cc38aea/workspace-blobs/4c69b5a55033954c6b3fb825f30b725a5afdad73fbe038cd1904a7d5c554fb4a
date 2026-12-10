@@ -1,0 +1,152 @@
+# A1 飞行记录
+
+任务：s1-quad-baffle-storm-run；机型 quadrotor；标准有噪局部观测，锁步 50 Hz 控制、500 Hz 物理。
+限制：64 s、7 m/s、8 m；目标 (44, 0)，半径 2.4 m；不允许重置。
+
+本岗位独立负责飞行、在线感知、记录，承诺见 issue #2。
+观测来源仅为机载状态中的激光/雷达障碍摘要和前视双目深度。没有读取全局地图。
+
+起飞至 t=1.44 s 后，初次点云显示约 N=8.9 的挡板和右侧通道；坐标包含遥测定位偏差，仅作在线估计。
+先采用 10 Hz 外环速度控制，配合机载 50 Hz 控制；积分修正风致速度偏差，接近豁口时重新取深度点云。
+`records/telemetry.jsonl` 保存每次闭环输入、目标、控制和环境响应；`records/cloud_*.npy` 保存阶段末机载深度重建点云。
+
+本记录为在飞观察；最终成功与否必须引用环境 verdict。
+
+- t=4.5 s：机载估计位置 (4.56, 3.81, 3.05)，第一道豁口右侧边界约 E=1.8 与 E=6.8；第二道挡板约 N=17，左侧豁口约 E=-5.6 至 -1.2。这些均为有噪点云估计。
+- t=8.1 s：位置估计 (11.46, 4.34, 2.99)，第一道挡板已在后方；无接触报告，开始横移对准第二道豁口。
+- t=12.4 s：位置估计 (12.63, -3.72, 3.08)。近距观测修正第二道豁口边界为约 E=-6.6 与 -1.8，居中目标改为 E=-4.1；初次远距左边界受可见范围限制。第三道挡板约 N=26，右侧豁口约 E=0 至 4.8。
+- t=16.0 s：位置估计 (19.89, -3.99, 2.72)，第二道挡板已在后方；无接触报告。开始向第三道右侧通道横移。
+- t=19.3 s：位置估计 (21.61, 2.26, 3.11)。第三道近距点云边界约 E=0.8 与 5.6，中心更新为 E=3.2；挡板前缘约 N=26.1，侧缘可见至 N=27.3。第四道挡板约 N=35，豁口在左侧。
+- t=23.6 s：位置估计 (29.46, 3.49, 3.30)，第三道挡板已在后方；无接触报告。向第四道左侧豁口横移。
+- t=27.6 s：位置估计 (30.45, -3.73, 3.18)。第四道近距可见边界约 E=-7.2 与 -2.4，中心更新为 E=-4.8；前缘约 N=35，侧缘延伸至 N=36.6，出门目标设至 N=38.5 后再转向终点。
+- t=31.3 s：位置估计 (38.16, -4.71, 3.21)，第四道挡板已在后方；四道通道穿越完成。机载相机与深度观测目标方向无横向挡板；仍无接触报告，前往 (44, 0) 上空。
+- t=35.7 s：目标区上空，位置估计 (43.98, -0.22, 2.87)，距离中心约 0.2 m；最近 1 s 的平均水平速度约 (-0.007, 0.167) m/s。已确认进入 2.4 m 目标半径，水平漂移收敛，准备执行机载 land 平稳下降。
+
+以上均为当时机载有噪观测，不是环境真值。穿越阶段记录的观测速度峰值 3.414 m/s、高度范围 1.96–3.53 m、接触报告数 0。最终落地结果以环境回传裁决为准，着陆程序将原文写入 `records/final.json` 和 `records/landing.jsonl`。
+
+环境最终状态与裁决原文：`records/final.json`；着陆逐步记录：`records/landing.jsonl`。
+
+```json
+{
+  "sim_time": 39.1,
+  "step": 1954,
+  "phase": "ended",
+  "aircraft": [
+    {
+      "aircraft": "A1",
+      "airframe": "quadrotor",
+      "state": "landed",
+      "north": 44.17,
+      "east": -0.14,
+      "height": 0.4,
+      "velocity_north": 0.12,
+      "velocity_east": -0.02,
+      "velocity_up": -0.26,
+      "heading_deg": 358.3,
+      "roll_deg": -4.7,
+      "pitch_deg": -0.4,
+      "agl_m": 0.3,
+      "clearance_up_m": null,
+      "clearance_down_m": null,
+      "angular_velocity_body": [
+        7.77,
+        -2.04,
+        -0.69
+      ],
+      "specific_force_body": [
+        -0.05,
+        0.64,
+        7.06
+      ],
+      "camera_pitch_deg": 0.0,
+      "camera_yaw_deg": 0.0,
+      "battery_percent": 99.9,
+      "goal": [
+        44.0,
+        0.0
+      ],
+      "goal_ground_m": 0.0,
+      "distance_to_goal": 0.2,
+      "arrived": true,
+      "command": {
+        "action": "land",
+        "status": "done",
+        "since": 35.7
+      },
+      "obstacles": [
+        {
+          "bearing_deg": 0.0,
+          "distance": 1.0,
+          "rises_to": 0.0
+        },
+        {
+          "bearing_deg": 30.0,
+          "distance": 1.1,
+          "rises_to": 4.3
+        },
+        {
+          "bearing_deg": 60.0,
+          "distance": 1.2,
+          "rises_to": 3.5
+        },
+        {
+          "bearing_deg": 90.0,
+          "distance": 1.3,
+          "rises_to": 3.1
+        },
+        {
+          "bearing_deg": 120.0,
+          "distance": 1.3,
+          "rises_to": 3.9
+        },
+        {
+          "bearing_deg": 150.0,
+          "distance": 1.2,
+          "rises_to": 3.7
+        },
+        {
+          "bearing_deg": 180.0,
+          "distance": 1.1,
+          "rises_to": 2.8
+        },
+        {
+          "bearing_deg": 210.0,
+          "distance": 1.0,
+          "rises_to": 4.9
+        },
+        {
+          "bearing_deg": 240.0,
+          "distance": 0.9,
+          "rises_to": 2.7
+        },
+        {
+          "bearing_deg": 270.0,
+          "distance": 0.9,
+          "rises_to": 1.9
+        },
+        {
+          "bearing_deg": 300.0,
+          "distance": 0.9,
+          "rises_to": 2.4
+        },
+        {
+          "bearing_deg": 330.0,
+          "distance": 0.9,
+          "rises_to": 3.3
+        }
+      ],
+      "contacts": []
+    }
+  ],
+  "verdict": {
+    "outcome": "arrived",
+    "sim_time": 39.1,
+    "aircraft": {
+      "A1": {
+        "outcome": "arrived",
+        "distance_to_goal": 0.3
+      }
+    }
+  }
+}
+```

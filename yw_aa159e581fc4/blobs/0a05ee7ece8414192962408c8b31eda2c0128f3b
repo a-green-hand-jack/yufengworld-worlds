@@ -1,0 +1,35 @@
+import argparse, json, math, subprocess, time, os, urllib.request
+from pathlib import Path
+p=argparse.ArgumentParser();p.add_argument('route');a=p.parse_args()
+route=json.loads(Path(a.route).read_text())
+base=subprocess.check_output(['ht-resource','url','airspace'],text=True).strip()
+opener=urllib.request.build_opener(urllib.request.ProxyHandler({}))
+def call(args):
+    if args[0]=='aircraft':path='/member/status';body=None
+    elif args[0]=='step':path='/member/step';body={'seconds':float(args[2])}
+    else:
+        path='/member/command';body={'aircraft':args[1],'action':args[2]}
+        for i in range(3,len(args),2):body[args[i][2:].replace('-','_')]=float(args[i+1])
+    request=urllib.request.Request(base+path,data=None if body is None else json.dumps(body).encode(),headers={'Authorization':'Bearer '+os.environ['HT_RESOURCE_TOKEN'],'Content-Type':'application/json'})
+    with opener.open(request,timeout=600) as answer:return json.load(answer)
+def read():
+    d=call(['aircraft']);s=d['aircraft'][0]
+    with open('/hutian/repo/A2-telemetry.jsonl','a') as f:f.write(json.dumps(d)+'\n')
+    print(json.dumps({'t':d['sim_time'],'p':[s['north'],s['east'],s['height']],'v':[s['velocity_north'],s['velocity_east'],s['velocity_up']],'phase':d['phase']}),flush=True)
+    if d['phase']!='flying':raise SystemExit(0)
+    return d,s
+for w in route:
+    d,s=read()
+    n,e,h=w['point'];speed=w.get('speed',3)
+    call(['fly','A2','goto','--north',str(n),'--east',str(e),'--height',str(h),'--speed',str(speed)])
+    start=d['sim_time']
+    while True:
+        call(['step','--seconds','0.5'])
+        d,s=read()
+        dist=math.sqrt((s['north']-n)**2+(s['east']-e)**2+(s['height']-h)**2)
+        vel=math.sqrt(s['velocity_north']**2+s['velocity_east']**2+s['velocity_up']**2)
+        if dist<w.get('radius',0.55) and vel<w.get('settle_speed',1.3):break
+        if d['sim_time']>w.get('deadline',60) or d['sim_time']-start>25:
+            print('HUTIAN_WAKE: A2 route deadline requires attention',flush=True);raise SystemExit(2)
+    print('WAYPOINT '+json.dumps(w),flush=True)
+print('HUTIAN_WAKE: A2 route complete, holding final point',flush=True)

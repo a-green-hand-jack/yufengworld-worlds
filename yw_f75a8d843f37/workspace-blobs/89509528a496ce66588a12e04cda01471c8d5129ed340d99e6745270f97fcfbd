@@ -1,0 +1,160 @@
+import urllib.request
+import json
+import os
+import sys
+import time
+import math
+
+url_base = 'http://172.17.0.1:39959/r/airspace/member'
+token = os.environ.get('HT_RESOURCE_TOKEN', '')
+headers = {'Authorization': f'Bearer {token}', 'Content-Type': 'application/json'}
+
+def ask(endpoint, data=None):
+    req = urllib.request.Request(
+        f'{url_base}{endpoint}',
+        data=json.dumps(data).encode() if data is not None else None,
+        headers=headers
+    )
+    with urllib.request.urlopen(req) as resp:
+        return json.loads(resp.read().decode())
+
+def get_status():
+    return ask('/status')
+
+def send_goto(north, east, height, speed=2.2):
+    cmd = {
+        'aircraft': 'A1',
+        'action': 'goto',
+        'north': float(north),
+        'east': float(east),
+        'height': float(height),
+        'speed': float(speed)
+    }
+    return ask('/command', cmd)
+
+def send_land():
+    return ask('/command', {'aircraft': 'A1', 'action': 'land'})
+
+def step(seconds=0.1):
+    return ask('/step', {'seconds': seconds})
+
+def main():
+    print("Starting automated corridor and gate traversal...")
+    status = get_status()
+    a = status['aircraft'][0]
+    print(f"Initial state: t={status['sim_time']:.2f}, N={a['north']:.3f}, E={a['east']:.3f}, H={a['height']:.3f}")
+
+    # Waypoints designed with straight perpendicular approach/exit for all gates
+    # Slight eastward wind bias compensation (-0.05m)
+    waypoints = [
+        # 1. Clear Opening 1 (Wall at N in [10.3, 11.7], Opening E in [1.7, 7.3], center E=4.5)
+        {"name": "Opening 1 Mid",     "pt": [11.0,  4.45, 3.1], "speed": 2.2, "tol": 0.6},
+        {"name": "Opening 1 Clear",   "pt": [13.5,  4.45, 3.1], "speed": 2.2, "tol": 0.6},
+
+        # 2. Traverse corridor to align with Gate G1
+        {"name": "Traverse to G1",    "pt": [16.0,  0.5,  3.1], "speed": 2.2, "tol": 0.6},
+        {"name": "G1 Align Lead-in",  "pt": [18.5, -3.55, 3.1], "speed": 2.2, "tol": 0.5},
+
+        # 3. Straight through Gate G1 (N in [21.3, 22.7], E in [-4.75, -2.25], H in [1.9, 4.3])
+        {"name": "G1 Approach",       "pt": [21.0, -3.55, 3.1], "speed": 2.0, "tol": 0.5},
+        {"name": "G1 Center",         "pt": [22.5, -3.55, 3.1], "speed": 2.0, "tol": 0.5},
+        {"name": "G1 Exit",           "pt": [24.5, -3.55, 3.1], "speed": 2.0, "tol": 0.5},
+
+        # 4. Traverse and climb to align with Gate G2
+        {"name": "Traverse to G2 1",  "pt": [26.5, -1.0,  4.0], "speed": 2.2, "tol": 0.6},
+        {"name": "Traverse to G2 2",  "pt": [28.5,  1.5,  5.0], "speed": 2.2, "tol": 0.6},
+        {"name": "G2 Align Lead-in",  "pt": [30.0,  3.45, 5.5], "speed": 2.2, "tol": 0.5},
+
+        # 5. Straight through Gate G2 (N in [32.3, 33.7], E in [2.25, 4.75], H in [4.3, 6.7])
+        {"name": "G2 Approach",       "pt": [32.0,  3.45, 5.5], "speed": 2.0, "tol": 0.5},
+        {"name": "G2 Center",         "pt": [33.5,  3.45, 5.5], "speed": 2.0, "tol": 0.5},
+        {"name": "G2 Exit",           "pt": [35.5,  3.45, 5.5], "speed": 2.0, "tol": 0.5},
+
+        # 6. Traverse and descend to align with Opening 2 (Wall at N in [42.3, 43.7], Opening E in [-7.3, -1.7])
+        {"name": "Traverse to Op2",   "pt": [38.0,  0.0,  4.0], "speed": 2.2, "tol": 0.6},
+        {"name": "Op2 Align Lead-in", "pt": [40.5, -4.55, 2.5], "speed": 2.2, "tol": 0.5},
+
+        # 7. Straight through Opening 2
+        {"name": "Op2 Center",        "pt": [43.0, -4.55, 2.5], "speed": 2.0, "tol": 0.5},
+        {"name": "Op2 Exit",          "pt": [45.5, -4.55, 2.0], "speed": 2.2, "tol": 0.6},
+
+        # 8. Traverse to Goal (N=50.0, E=0.0)
+        {"name": "Traverse to Goal",  "pt": [48.0, -2.0,  1.5], "speed": 2.0, "tol": 0.5},
+        {"name": "Goal Above Center", "pt": [50.0, -0.05, 1.0], "speed": 1.5, "tol": 0.3},
+    ]
+
+    for wp_idx, wp in enumerate(waypoints):
+        name = wp["name"]
+        target = wp["pt"]
+        speed = wp["speed"]
+        tol = wp["tol"]
+        
+        print(f"\n--- Waypoint {wp_idx+1}/{len(waypoints)}: {name} target={target} speed={speed} ---")
+        send_goto(target[0], target[1], target[2], speed=speed)
+
+        wp_steps = 0
+        while True:
+            step(0.1)
+            wp_steps += 1
+            status = get_status()
+            a = status['aircraft'][0]
+            cur_pos = [a['north'], a['east'], a['height']]
+            sim_t = status['sim_time']
+            contacts = a.get('contacts', [])
+            
+            if contacts:
+                print(f"CRITICAL WARNING: Contacts detected: {contacts}")
+                sys.exit(1)
+
+            dist = math.sqrt(sum((c - t)**2 for c, t in zip(cur_pos, target)))
+            cmd_status = a['command']['status'] if a['command'] else None
+
+            if wp_steps % 5 == 0 or dist < tol or cmd_status == 'done':
+                print(f"t={sim_t:.2f}s | pos=[{cur_pos[0]:.2f}, {cur_pos[1]:.2f}, {cur_pos[2]:.2f}] | vel=[{a['velocity_north']:.2f}, {a['velocity_east']:.2f}, {a['velocity_up']:.2f}] | dist={dist:.2f}m | cmd={cmd_status}")
+
+            if dist < tol or cmd_status == 'done':
+                print(f"Reached {name} at t={sim_t:.2f}s (dist={dist:.2f}m)")
+                break
+
+            if sim_t > 52.0:
+                print("Approaching time limit! Breaking.")
+                break
+
+    # Final Landing
+    print("\n--- Final Stage: Precision Descent & Landing ---")
+    status = get_status()
+    a = status['aircraft'][0]
+    dist_goal = math.sqrt((a['north'] - 50.0)**2 + (a['east'] - 0.0)**2)
+    print(f"Position before land: N={a['north']:.3f}, E={a['east']:.3f}, H={a['height']:.3f}, dist_to_goal={dist_goal:.3f}m")
+
+    send_land()
+    land_steps = 0
+    while True:
+        step(0.1)
+        land_steps += 1
+        status = get_status()
+        a = status['aircraft'][0]
+        sim_t = status['sim_time']
+        state = a['state']
+        arrived = a['arrived']
+        v_z = a['velocity_up']
+        h = a['height']
+        contacts = a.get('contacts', [])
+
+        if land_steps % 5 == 0 or state == 'landed' or arrived:
+            print(f"t={sim_t:.2f}s | state={state} | arrived={arrived} | H={h:.3f}m | v_z={v_z:.2f}m/s | contacts={contacts}")
+
+        if state == 'landed' or arrived or status.get('phase') == 'ended':
+            print("Landing complete!")
+            break
+
+        if sim_t > 53.5:
+            print("Time limit reached during landing.")
+            break
+
+    final_status = get_status()
+    print("\n=== FINAL FLIGHT SUMMARY ===")
+    print(json.dumps(final_status, indent=2))
+
+if __name__ == '__main__':
+    main()

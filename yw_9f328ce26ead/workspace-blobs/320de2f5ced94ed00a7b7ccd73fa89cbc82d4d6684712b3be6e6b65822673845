@@ -1,0 +1,27 @@
+# A1 flight and avoidance review — s2-asymmetric-blind-labyrinth
+
+Run mode: privileged lockstep; the map (`obstacles`) was published in `ht-role flight`, sensors noise-free.
+Wind [-1.1, -2.7, 0] m/s; limits 9.5 m height, 7 m/s speed, 90 s, goal radius 2.5 m.
+
+## Gaps derived from the published map (corridor E -11..11)
+| Wall (N)   | Open span (E) | Centre flown |
+|------------|---------------|--------------|
+| 10–12      | 5.8 .. 11     | 8.4          |
+| 22–24      | -6.7 .. -1.6  | -4.15        |
+| 32.5–34.5  | 1.8 .. 6.9    | 4.35         |
+| 45–47      | -11 .. -5.8   | -8.4         |
+
+## Plan
+Takeoff to 3 m, then one `path` at 3 m/s, 3 m height: each gap crossed on its centre line along north,
+with lateral moves only in the open bays between walls (stage points ~2–3.5 m clear of each wall face):
+(6,8.4) (15,8.4) (18.5,-4.15) (27.5,-4.15) (29.5,4.35) (38,4.35) (41.5,-8.4) (50.5,-8.4) (56,-1.5).
+Flown in lockstep 1 s steps, state logged each step (position, velocity, contacts).
+
+## What I saw at the time (own log)
+- t=1.4 s takeoff done. Height held 3.0 m throughout; max speed ~3.0 m/s; no contacts at any step.
+- Gap crossings, east at the wall: wall 1 at E 8.3–8.4 (t≈7.4), wall 2 at E -4.1/-4.2 (t≈14.4–15.4),
+  wall 3 at E 4.3–4.4 (t≈20.4–21.4), wall 4 at E -8.4 (t≈28.4). Lateral error ≤0.2 m against a ±2.5 m half-width.
+- t=33.8 s path finished at N 56.1, E -1.4 (0.1 m from goal), then `land`.
+
+## Verdict
+(appended below once the environment reports it)

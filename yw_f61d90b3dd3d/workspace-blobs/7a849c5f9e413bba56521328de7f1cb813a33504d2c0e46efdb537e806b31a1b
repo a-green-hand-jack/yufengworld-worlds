@@ -1,0 +1,111 @@
+import urllib.request
+import json
+import os
+import math
+import time
+
+TOKEN = os.environ.get('HT_RESOURCE_TOKEN', '')
+BASE_URL = 'http://172.17.0.1:38937/r/airspace'
+HEADERS = {
+    'Authorization': f'Bearer {TOKEN}',
+    'Content-Type': 'application/json'
+}
+
+def get_status():
+    req = urllib.request.Request(f'{BASE_URL}/member/status', headers=HEADERS)
+    with urllib.request.urlopen(req) as resp:
+        return json.loads(resp.read())
+
+def send_command(body):
+    req = urllib.request.Request(f'{BASE_URL}/member/command', data=json.dumps(body).encode(), headers=HEADERS)
+    with urllib.request.urlopen(req) as resp:
+        return json.loads(resp.read())
+
+def step_sim(dt):
+    req = urllib.request.Request(f'{BASE_URL}/member/step', data=json.dumps({'seconds': dt}).encode(), headers=HEADERS)
+    with urllib.request.urlopen(req) as resp:
+        return json.loads(resp.read())
+
+def main():
+    st = get_status()
+    ac = st['aircraft'][0]
+    prev_goal = ac['goal']
+    prev_time = st['sim_time']
+    
+    dt = 0.04
+    int_err_n = 0.0
+    int_err_e = 0.0
+    
+    print(f"Starting touchdown sequence at sim_time={prev_time:.2f}, h={ac['height']:.2f}, dist={ac['distance_to_goal']:.2f}")
+    
+    land_sent = False
+    
+    for step in range(150): # up to 6.0 seconds
+        st = get_status()
+        ac = st['aircraft'][0]
+        curr_time = st['sim_time']
+        curr_goal = ac['goal']
+        
+        err_n = curr_goal[0] - ac['north']
+        err_e = curr_goal[1] - ac['east']
+        dist = math.hypot(err_n, err_e)
+        
+        print(f"step={step:2d} t={curr_time:5.2f} pos=({ac['north']:5.2f}, {ac['east']:5.2f}, {ac['height']:4.2f}) "
+              f"dist={dist:4.2f} state={ac['state']} contacts={len(ac.get('contacts', []))} "
+              f"arrived={ac.get('arrived')} verdict={st.get('verdict')}")
+              
+        if ac.get('arrived') or st.get('verdict') is not None:
+            print("SUCCESS! Flight ended with arrived=True or verdict.")
+            break
+            
+        if ac['state'] == 'landed' and dist <= 1.9:
+            print(f"Aircraft has landed within goal radius ({dist:.2f} <= 1.9m)!")
+            # Step a bit more to let environment register verdict
+            for _ in range(5):
+                step_sim(0.1)
+                st = get_status()
+                ac = st['aircraft'][0]
+                if ac.get('arrived') or st.get('verdict'):
+                    print(f"Verdict recorded: {st.get('verdict')}, arrived={ac.get('arrived')}")
+                    return
+            return
+
+        dt_actual = curr_time - prev_time if curr_time > prev_time else dt
+        vg_n = (curr_goal[0] - prev_goal[0]) / dt_actual if dt_actual > 0 else 0.0
+        vg_e = (curr_goal[1] - prev_goal[1]) / dt_actual if dt_actual > 0 else 0.0
+        prev_goal = curr_goal
+        prev_time = curr_time
+        
+        int_err_n = max(-1.0, min(1.0, int_err_n + err_n * dt))
+        int_err_e = max(-1.0, min(1.0, int_err_e + err_e * dt))
+        
+        kp = 2.2
+        ki = 0.25
+        cmd_vn = vg_n + kp * err_n + ki * int_err_n
+        cmd_ve = vg_e + kp * err_e + ki * int_err_e
+        
+        # When height is very low (near touchdown) or contacts occur
+        if ac['height'] <= 0.35 or len(ac.get('contacts', [])) > 0:
+            if not land_sent:
+                print(f"Deck surface reached (h={ac['height']:.2f}, contacts={len(ac.get('contacts', []))}), sending 'land' command...")
+                send_command({'aircraft': 'A1', 'action': 'land'})
+                land_sent = True
+            step_sim(0.1)
+            continue
+            
+        # Gentle controlled vertical descent rate (-0.25 m/s)
+        cmd_vz = -0.25
+        
+        body = {
+            'aircraft': 'A1',
+            'action': 'velocity',
+            'north': float(cmd_vn),
+            'east': float(cmd_ve),
+            'up': float(cmd_vz),
+            'seconds': 1.0
+        }
+        send_command(body)
+        step_sim(dt)
+
+if __name__ == '__main__':
+    main()

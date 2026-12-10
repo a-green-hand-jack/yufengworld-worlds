@@ -1,0 +1,94 @@
+"""Fast HTTP client for the airspace resource in lockstep mode."""
+
+import json
+import os
+import subprocess
+import urllib.request
+from typing import Any, Dict, Optional, Tuple
+
+import numpy as np
+
+
+class AirspaceClient:
+    def __init__(self, aircraft: str = "A1", timeout: float = 10.0):
+        self.aircraft = aircraft
+        self.timeout = timeout
+        self.base_url = subprocess.check_output(
+            ["ht-resource", "url", "airspace"], text=True
+        ).strip()
+        self._token = os.environ["HT_RESOURCE_TOKEN"]
+
+    def _request(
+        self,
+        path: str,
+        payload: Optional[Dict[str, Any]] = None,
+    ) -> Tuple[bytes, Dict[str, str]]:
+        headers = {"Authorization": f"Bearer {self._token}"}
+        data = None
+        if payload is not None:
+            data = json.dumps(payload).encode("utf-8")
+            headers["Content-Type"] = "application/json"
+        req = urllib.request.Request(
+            self.base_url + path, data=data, headers=headers
+        )
+        with urllib.request.urlopen(req, timeout=self.timeout) as resp:
+            hdrs = {k.lower(): v for k, v in resp.headers.items()}
+            return resp.read(), hdrs
+
+    def brief(self) -> Dict[str, Any]:
+        raw, _ = self._request("/member/brief")
+        return json.loads(raw)
+
+    def status(self) -> Dict[str, Any]:
+        raw, _ = self._request("/member/status")
+        return json.loads(raw)
+
+    def my_aircraft(self) -> Tuple[Dict[str, Any], Dict[str, Any]]:
+        st = self.status()
+        for row in st.get("aircraft", []):
+            if row.get("aircraft") == self.aircraft:
+                return row, st
+        raise RuntimeError(f"Aircraft {self.aircraft} not found in status")
+
+    def command(self, action: str, **kwargs: Any) -> Dict[str, Any]:
+        body: Dict[str, Any] = {"aircraft": self.aircraft, "action": action}
+        body.update({k: v for k, v in kwargs.items() if v is not None})
+        raw, _ = self._request("/member/command", body)
+        return json.loads(raw)
+
+    def step(self, seconds: float) -> Dict[str, Any]:
+        raw, _ = self._request("/member/step", {"seconds": float(seconds)})
+        return json.loads(raw)
+
+    def gimbal(self, pitch_deg: float = 0.0, yaw_deg: float = 0.0) -> Dict[str, Any]:
+        raw, _ = self._request(
+            "/member/gimbal",
+            {
+                "aircraft": self.aircraft,
+                "pitch_deg": float(pitch_deg),
+                "yaw_deg": float(yaw_deg),
+            },
+        )
+        return json.loads(raw)
+
+    def depth(self, pitch_deg: Optional[float] = None, yaw_deg: Optional[float] = None) -> Tuple[np.ndarray, float]:
+        if pitch_deg is not None or yaw_deg is not None:
+            self.gimbal(
+                pitch_deg=0.0 if pitch_deg is None else pitch_deg,
+                yaw_deg=0.0 if yaw_deg is None else yaw_deg,
+            )
+        raw, hdrs = self._request(f"/member/camera/{self.aircraft}.depth")
+        w = int(hdrs.get("x-depth-width", "640"))
+        h = int(hdrs.get("x-depth-height", "360"))
+        sim_t = float(hdrs.get("x-sim-time", "0.0"))
+        arr = np.frombuffer(raw, dtype="<f4").reshape((h, w))
+        return arr, sim_t
+
+    def rgb(self, pitch_deg: Optional[float] = None, yaw_deg: Optional[float] = None) -> bytes:
+        if pitch_deg is not None or yaw_deg is not None:
+            self.gimbal(
+                pitch_deg=0.0 if pitch_deg is None else pitch_deg,
+                yaw_deg=0.0 if yaw_deg is None else yaw_deg,
+            )
+        raw, _ = self._request(f"/member/camera/{self.aircraft}.jpg")
+        return raw

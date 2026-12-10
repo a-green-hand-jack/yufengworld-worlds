@@ -1,0 +1,117 @@
+import sys
+import os
+import json
+import time
+import math
+import urllib.request
+import urllib.error
+
+TOKEN = os.environ.get("HT_RESOURCE_TOKEN", "eWvnJxmpdbkgcn-ZZZ78xaeLZExmjZLSt2cAiDU-_oM")
+HEADERS = {"Authorization": "Bearer " + TOKEN, "Content-Type": "application/json"}
+BASE = "http://172.17.0.1:38347/r/airspace"
+
+def get_status():
+    req = urllib.request.Request(BASE + "/member/status", headers=HEADERS)
+    try:
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            data = json.loads(resp.read())
+            if data and "aircraft" in data and len(data["aircraft"]) > 0:
+                return data["aircraft"][0], data.get("sim_time", 0.0), data.get("phase", "flying")
+    except Exception as e:
+        print(f"Status error: {e}", flush=True)
+    return None, 0.0, "unknown"
+
+def send_command(action, **kwargs):
+    body = {"aircraft": "A2", "action": action}
+    body.update(kwargs)
+    req = urllib.request.Request(BASE + "/member/command", data=json.dumps(body).encode(), headers=HEADERS)
+    try:
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            return json.loads(resp.read())
+    except Exception as e:
+        print(f"Command error: {e}", flush=True)
+        return None
+
+def step_sim(seconds=1.0):
+    req = urllib.request.Request(BASE + "/member/step", data=json.dumps({"seconds": seconds}).encode(), headers=HEADERS)
+    try:
+        with urllib.request.urlopen(req, timeout=65) as resp:
+            return json.loads(resp.read())
+    except Exception as e:
+        print(f"Step error: {e}", flush=True)
+        return None
+
+waypoints = [
+    (26.0, 0.0, 10.0),    # Climb to 10m
+    (22.0, 6.0, 10.0),    # Approach entrance
+    (16.0, 13.5, 10.0),   # Enter East opening
+    (10.0, 10.0, 10.0),   # Transit corridor
+    (0.0, 0.0, 10.0),     # Midpoint
+    (-10.0, -10.0, 10.0), # Transit corridor
+    (-16.0, -13.5, 10.0), # Exit West opening
+    (-22.0, -6.0, 10.0),  # Approach South pad
+    (-26.0, 0.0, 10.0),   # Over South pad
+    (-26.0, 0.0, 2.0),    # Descend to approach altitude
+]
+
+wp_idx = 0
+speed = 2.8
+
+print("Autopilot A2 starting HTTP loop...", flush=True)
+
+while True:
+    ac, sim_time, phase = get_status()
+    if not ac:
+        time.sleep(1)
+        continue
+
+    n = ac["north"]
+    e = ac["east"]
+    h = ac["height"]
+    dist_goal = ac["distance_to_goal"]
+    arrived = ac.get("arrived", False)
+    state = ac.get("state", "flying")
+
+    print(f"[t={sim_time:.1f}s] N={n:.2f}, E={e:.2f}, H={h:.2f} | state={state} | dist_goal={dist_goal:.2f}m | wp_idx={wp_idx}/{len(waypoints)}", flush=True)
+
+    if arrived or (dist_goal < 2.0 and h < 0.5 and state == "landed"):
+        print(f"HUTIAN_WAKE: A2 ARRIVED AND LANDED SUCCESSFULLY! sim_time={sim_time}", flush=True)
+        break
+
+    if sim_time > 52.0:
+        print("HUTIAN_WAKE: TIME LIMIT REACHED, FORCING LAND", flush=True)
+        send_command("land")
+        step_sim(1.0)
+        continue
+
+    target_n, target_e, target_h = waypoints[wp_idx]
+    dist_wp = math.hypot(n - target_n, e - target_e)
+
+    if wp_idx == 0:
+        if h >= 9.0:
+            wp_idx += 1
+            target_n, target_e, target_h = waypoints[wp_idx]
+    elif wp_idx < len(waypoints) - 1:
+        if dist_wp < 2.2:
+            wp_idx += 1
+            target_n, target_e, target_h = waypoints[wp_idx]
+    else:
+        # At final waypoint over South pad
+        if dist_goal < 2.0:
+            if h <= 2.8:
+                print(f"[t={sim_time:.1f}s] Stable hover over pad, commanding LAND...", flush=True)
+                send_command("hover")
+                step_sim(1.0)
+                send_command("land")
+                step_sim(1.0)
+                continue
+
+    # Send goto command
+    send_command("goto", north=target_n, east=target_e, height=target_h, speed=speed)
+
+    # Step simulation horizon
+    res = step_sim(1.0)
+    if not res:
+        time.sleep(0.5)
+
+print("Autopilot A2 finished.", flush=True)

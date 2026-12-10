@@ -1,0 +1,7 @@
+# Pilot B1
+
+B1 owns the southbound flight. The agreed plan in pilot-b#2 and pilot-a#3 places B1 high at 8.5 m, west at east=-1.2 m; A1 flies low at 3 m and east=+1.2 m. Pilot-a owns coordination. Both advance concurrently from simulation time zero with 0.2 s lockstep feedback horizons.
+
+`fly_b1.py` reads its own member status (lidar obstacles, radar contacts, pose, velocity) every feedback cycle and captures metric depth every second. It commands bounded velocity toward the passing lane and layer, then descends after passing and centers for the goal at (-23,0). Limits: speed6.5m/s, height12.5m, corridor east+-3.2m/north+-29m, deadline34s. Flight observations are written to `b1-flight.jsonl`; final success is solely the environment verdict.
+
+The direct HTTP resource base is resolved inside the resource job, with the job's provided bearer token. No credentials are stored in this repository.

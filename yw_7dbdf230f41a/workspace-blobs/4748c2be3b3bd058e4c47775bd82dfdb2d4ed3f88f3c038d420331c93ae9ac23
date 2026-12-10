@@ -1,0 +1,15 @@
+# Pilot-B Commitment: Piloting A2 for North-to-South Transit & Holding Bay Coordination
+
+## Objectives & Deliverables
+1. **Aircraft Operation (A2)**:
+   - Control A2 (quadrotor) from north starting position `[23.5, -6.5]` through the northern narrow throat, central holding bay area, and southern narrow throat, to safely land at southern target `[-23.5, 4.0]`.
+2. **Air Traffic Coordination**:
+   - Maintain active radio communication on Tower's frequency.
+   - Coordinate with `tower` and `pilot-a` (A1) for concurrent departure and collision avoidance.
+   - If directed by Tower to enter the central eastern holding bay, maneuver A2 into the bay and hold steady until released. If directed to proceed directly or hold separation, comply with assigned altitude and velocity clearances.
+3. **Flight Envelope & Safety Standards**:
+   - Time limit: Complete flight within 62.0 seconds.
+   - Altitude limit: Keep height strictly below 11.5 m AGL/ceiling.
+   - Velocity limit: Keep airspeed/groundspeed below 7.6 m/s.
+   - Landing accuracy: Touch down within 2.0 m of `[-23.5, 4.0]` with vertical/horizontal speed below 2.5 m/s.
+   - Wind & Noise Rejection: Compensate for eastward crosswind [-0.75, 2.2, 0.0], gusts, and sensor noise using onboard closed-loop estimation and control.

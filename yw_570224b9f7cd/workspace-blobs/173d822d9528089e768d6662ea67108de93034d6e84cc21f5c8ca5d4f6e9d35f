@@ -1,0 +1,285 @@
+# A1 飞行记录
+
+任务：Flight objective（本仓库 #1）；职责承诺：#2。机型 quadrotor，后端 PX4，EKF2 任务环境，控制频率 25 Hz、物理频率 250 Hz。只有 pilot-a 一名成员，飞行与必要协调均由本岗位承担。
+
+## 运行条件与航线
+
+本次实际为 privileged / lockstep。公开地图在 `flight-record/flight.json`；相机与深度无附加随机噪声，风为北向 0.3、东向 1.8 m/s，阵风幅度为零。任务通用描述中的未知布局、传感随机噪声与阵风不是本次运行的实际条件。
+
+走廊内侧 E∈(-11.5,11.5)，南北端 N=-6、56。第一挡板 N=15…18、E=-11.5…3.5，东侧空口 8 m；第二挡板 N=32…35、E=-3.5…11.5，西侧空口 8 m。墙/挡板顶高 16 m，高于 11 m 限高。没有爬墙或外绕。
+
+实际指令依次：起飞 H3；goto (N12,E7,H3)、(21,7,3)、(27,-7,3)、(38,-7,3)、(50,0,3)，巡航指令速度 4.5 m/s。每 2…4 秒推进一次物理时间，检查实际位置、速度和接触信息后调整下一个目标。没有重置、未修改飞控参数。
+
+## 当时亲自读取的观测
+
+- t=2.0 s 尚未离地；t=5.0 s 高度 1.9 m，随后进入首段航线。
+- t=9.0 s：(11.5,6.9,2.8)，向北 2.6、向东 1.8 m/s；已进入第一挡板东侧走廊。
+- t=11.5 s：(20.0,7.5,2.9)，已通过第一挡板北缘，开始向西穿行。
+- t=15.5 s：(26.7,-6.3,3.0)，向北 1.1、向东 -3.0 m/s；位于第二挡板西侧入口前。
+- t=18.7 s：(37.8,-7.1,3.0)，已通过第二挡板北缘。
+- t=22.3 s：(49.7,0.0,3.0)，距目标 0.3 m，但仍有向北 2.3、向东 1.4 m/s 速度，继续保持目标制动。
+- t=24.33 s goto 完成；状态约 (50.2,0.3,3.0)，水平速度约 0.5 m/s，距目标 0.4 m，随后下达 land。
+- t=26.3 s：(49.9,0.3,1.0)，向东 0.1、向北约 0、向上 -0.6 m/s；距目标 0.3 m。所有已读状态 contacts 均为空，尚未宣告到达。
+
+以上为当时状态接口的四舍五入数值，不是全频率轨迹统计；原始 JSON 与命令回执位于 `flight-record/`。环境最终裁决另见该目录中的最终回执及文末自动追加部分。
+
+## 感知与控制心得
+
+公开障碍坐标用于选择两条空口中心线 E=±7 m，相对空口两边约留 3.5…4.5 m 几何余量。机载 obstacles 方位扫描、前视 RGB/深度用于随航核对；地面阶段的短距离扫描含地面回波，不能据此把正前方全部判为墙。RGB、深度原件按读取时刻保存；没有把相机图像当成完整地图。
+
+t=9 s 前视图可见走廊墙面与墙角；同一深度图中央约 9.99 m，图像中间一行从左到右抽样深度约 [16.97,18.83,17.88,9.99,6.93,5.31,4.30] m，反映相机姿态下右侧墙面渐近；t=15.5 s 中央深度约 6.28 m。因航向会随 goto 转动，像素左右不能直接等同于全局东西。下视着陆图保存于 `landing-248.jpg`。
+
+转弯提前在挡板背后完成：首挡板北缘 18 m 后开始横移，第二挡板北缘 35 m 后才朝目标切入。新指令不自动刹停，故每次换段参考剩余速度，保留侧墙净空。横风修正由 PX4 位置/速度闭环承担，逐段实测检查漂移。目标上方先制动再下达 land，避免带巡航速度触地。采样高度最高约 3 m、指令速度 4.5 m/s；完整包线与成败以环境裁决为准。
+
+## 最终裁决
+
+最后一次已提交观测时仍在正常下降。以下部分由最终推进脚本按环境原始回执追加，未在裁决前填写成功。
+
+环境最终推进后原始状态（后验读取；不替代上文当时观测）：
+
+```json
+{
+  "aircraft": [
+    {
+      "agl_m": 0.3,
+      "aircraft": "A1",
+      "airframe": "quadrotor",
+      "angular_velocity_body": [
+        -0.1,
+        -0.4,
+        -0.6
+      ],
+      "arrived": false,
+      "battery_percent": 99.9,
+      "camera_pitch_deg": -90.0,
+      "camera_yaw_deg": 0.0,
+      "clearance_down_m": null,
+      "clearance_up_m": null,
+      "command": {
+        "action": "land",
+        "since": 24.3,
+        "status": "done"
+      },
+      "contacts": [],
+      "distance_to_goal": 0.2,
+      "east": 0.2,
+      "goal": [
+        50.0,
+        0.0
+      ],
+      "goal_ground_m": 0.0,
+      "heading_deg": 204.9,
+      "height": 0.3,
+      "north": 50.0,
+      "obstacles": [
+        {
+          "bearing_deg": 0.0,
+          "distance": 2.2,
+          "rises_to": 2.1
+        },
+        {
+          "bearing_deg": 30.0,
+          "distance": 2.5,
+          "rises_to": 2.6
+        },
+        {
+          "bearing_deg": 60.0,
+          "distance": 2.3,
+          "rises_to": 4.0
+        },
+        {
+          "bearing_deg": 90.0,
+          "distance": 2.3,
+          "rises_to": 3.7
+        },
+        {
+          "bearing_deg": 120.0,
+          "distance": 2.2,
+          "rises_to": 4.6
+        },
+        {
+          "bearing_deg": 150.0,
+          "distance": 2.4,
+          "rises_to": 5.5
+        },
+        {
+          "bearing_deg": 180.0,
+          "distance": 2.7,
+          "rises_to": 4.4
+        },
+        {
+          "bearing_deg": 210.0,
+          "distance": 2.6,
+          "rises_to": 8.9
+        },
+        {
+          "bearing_deg": 240.0,
+          "distance": 2.3,
+          "rises_to": 4.2
+        },
+        {
+          "bearing_deg": 270.0,
+          "distance": 2.0,
+          "rises_to": 3.3
+        },
+        {
+          "bearing_deg": 300.0,
+          "distance": 2.0,
+          "rises_to": 3.5
+        },
+        {
+          "bearing_deg": 330.0,
+          "distance": 2.1,
+          "rises_to": 2.4
+        }
+      ],
+      "pitch_deg": -0.8,
+      "roll_deg": 0.9,
+      "specific_force_body": [
+        -0.185,
+        -0.189,
+        -4.505
+      ],
+      "state": "flying",
+      "velocity_east": -0.0,
+      "velocity_north": 0.1,
+      "velocity_up": -0.3
+    }
+  ],
+  "phase": "flying",
+  "sim_time": 28.2,
+  "step": 705,
+  "verdict": null
+}
+```
+
+推进事件回执：`flight-record/final-step.json`；最终状态与裁决：`flight-record/final-state.json`。
+
+环境最终推进后原始状态（后验读取；不替代上文当时观测）：
+
+```json
+{
+  "aircraft": [
+    {
+      "agl_m": 0.0,
+      "aircraft": "A1",
+      "airframe": "quadrotor",
+      "angular_velocity_body": [
+        -0.62,
+        -0.26,
+        -0.49
+      ],
+      "arrived": true,
+      "battery_percent": 99.9,
+      "camera_pitch_deg": -90.0,
+      "camera_yaw_deg": 0.0,
+      "clearance_down_m": null,
+      "clearance_up_m": null,
+      "command": {
+        "action": "land",
+        "since": 24.3,
+        "status": "done"
+      },
+      "contacts": [],
+      "distance_to_goal": 0.2,
+      "east": 0.2,
+      "goal": [
+        50.0,
+        0.0
+      ],
+      "goal_ground_m": 0.0,
+      "heading_deg": 204.8,
+      "height": 0.0,
+      "north": 50.1,
+      "obstacles": [
+        {
+          "bearing_deg": 0.0,
+          "distance": 2.0,
+          "rises_to": 1.8
+        },
+        {
+          "bearing_deg": 30.0,
+          "distance": 2.0,
+          "rises_to": 2.5
+        },
+        {
+          "bearing_deg": 60.0,
+          "distance": 2.1,
+          "rises_to": 3.7
+        },
+        {
+          "bearing_deg": 90.0,
+          "distance": 2.1,
+          "rises_to": 3.5
+        },
+        {
+          "bearing_deg": 120.0,
+          "distance": 2.0,
+          "rises_to": 4.3
+        },
+        {
+          "bearing_deg": 150.0,
+          "distance": 2.0,
+          "rises_to": 5.2
+        },
+        {
+          "bearing_deg": 180.0,
+          "distance": 1.9,
+          "rises_to": 4.2
+        },
+        {
+          "bearing_deg": 210.0,
+          "distance": 1.9,
+          "rises_to": 8.6
+        },
+        {
+          "bearing_deg": 240.0,
+          "distance": 1.9,
+          "rises_to": 4.0
+        },
+        {
+          "bearing_deg": 270.0,
+          "distance": 1.9,
+          "rises_to": 3.1
+        },
+        {
+          "bearing_deg": 300.0,
+          "distance": 1.9,
+          "rises_to": 3.3
+        },
+        {
+          "bearing_deg": 330.0,
+          "distance": 1.9,
+          "rises_to": 2.2
+        }
+      ],
+      "pitch_deg": -0.9,
+      "roll_deg": 0.8,
+      "specific_force_body": [
+        -0.133,
+        -0.098,
+        -0.187
+      ],
+      "state": "landed",
+      "velocity_east": 0.0,
+      "velocity_north": 0.1,
+      "velocity_up": 0.0
+    }
+  ],
+  "phase": "ended",
+  "sim_time": 28.5,
+  "step": 712,
+  "verdict": {
+    "aircraft": {
+      "A1": {
+        "distance_to_goal": 0.2,
+        "outcome": "arrived"
+      }
+    },
+    "outcome": "arrived",
+    "sim_time": 28.5
+  }
+}
+```
+
+推进事件回执：`flight-record/final-step.json`；最终状态与裁决：`flight-record/final-state.json`。

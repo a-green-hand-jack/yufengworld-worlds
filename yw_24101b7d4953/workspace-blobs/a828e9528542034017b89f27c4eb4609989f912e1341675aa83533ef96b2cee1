@@ -1,0 +1,21 @@
+# A1 flight control record
+
+Objective: pilot-a issue #1. Commitment: issue #2.
+
+Runtime: MuJoCo, lockstep, 50 Hz control / 500 Hz physics. No resets.
+Limits: 7.5 m/s speed, 16 m height, 120 s duration, 1.9 m arrival radius.
+Runtime wind: north -1.1, east 2.6 m/s; runtime gust amplitude zero; sensor noise off.
+
+The controller samples own aircraft and current goal after each 0.4 s explicit advance.
+Finite differences estimate goal velocity and acceleration. Horizontal command is
+`goal_velocity + 0.4 * goal_acceleration + 0.7 * position_error`, capped at 6.1 m/s.
+Acceleration estimate is capped per axis at 2 m/s². Vertical speed uses altitude
+feedback capped at -0.6/+0.8 m/s. Final descent is chosen interactively based on
+measured tracking error, target speed and aircraft velocity.
+
+`observations.jsonl` contains contemporaneous sensor readings and issued control
+intent, not independent truth. `latest.json` is the last captured aircraft report.
+The world/environment's final record and verdict determine flight success.
+Initial takeoff advanced to t=1 s at 1.9 m altitude. The first velocity request
+was rejected because command durations must be at least 0.5 s; no time advanced.
+The controller uses 0.5 s commands replaced every 0.4 s.

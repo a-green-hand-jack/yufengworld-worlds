@@ -1,0 +1,19 @@
+import os, json, urllib.request, subprocess, time, math
+url=subprocess.check_output(['ht-resource','url','airspace'],text=True).strip()
+opener=urllib.request.build_opener(urllib.request.ProxyHandler({}))
+def ask(p,b=None):
+ r=urllib.request.Request(url+p,data=None if b is None else json.dumps(b).encode(),headers={'Authorization':'Bearer '+os.environ.get('HT_RESOURCE_TOKEN',''),'Content-Type':'application/json'})
+ with opener.open(r,timeout=4) as f:return json.load(f)
+def cmd(action,**kw):return ask('/member/command',dict(aircraft='A1',action=action,**kw))
+log=open('/hutian/repo/flight-control.jsonl','w',buffering=1)
+stage=0
+cmd('goto',north=35,east=3.6,height=3.8,speed=4)
+while True:
+ s=ask('/member/status');log.write(json.dumps(s)+'\n');a=s['aircraft'][0]
+ if s.get('verdict') or s.get('phase') not in ('flying',None):print(json.dumps(s),flush=True);break
+ n,e,h=a['north'],a['east'],a['height']
+ if stage==0 and n>34.5:
+  cmd('goto',north=48,east=0,height=2,speed=4.5);stage=1;print('Second gate plane cleared; goal approach',flush=True)
+ elif stage==1 and math.hypot(n-48,e)<0.7 and math.hypot(a['velocity_north'],a['velocity_east'])<0.7:
+  cmd('land');stage=2;print('Landing from converged goal approach',flush=True)
+ time.sleep(.12)

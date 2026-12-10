@@ -1,0 +1,6 @@
+Runtime: Python 3.11.2, NumPy 2.4.6. No additional packages installed.
+
+Launch on the world-managed resource with `./run_controller.sh --until SIM_SECONDS`.
+The resource job passes explicit flight domain and role context to `ht-role`.
+A lockstep horizon of 0.2s is advanced only after each control update.
+The controller stops at a segment boundary or goal approach for review and landing.

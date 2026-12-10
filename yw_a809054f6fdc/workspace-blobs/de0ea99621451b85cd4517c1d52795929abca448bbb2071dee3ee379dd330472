@@ -1,0 +1,32 @@
+# A1 flight record
+
+Task: pilot-a issue #1. Commitment: pilot-a issue #2.
+
+This directory records the single, no-reset lockstep episode in scene
+`s1-pinch-gate-crosswind`. `flight.json` is the environment's published flight
+configuration; `initial.json` is the initial observation. `telemetry.jsonl`
+contains commands and unmodified JSON responses, including simulation time,
+measured position, velocity, contacts and eventual environment verdict.
+`control.py` logs commands and observations; it does not simulate the aircraft.
+
+The route uses the four openings in northward order:
+
+| Opening | North extent (m) | East center (m) | Crossing height (m) |
+| --- | --- | --- | --- |
+| First pinch | 10.3–11.7 | 4.5 | 3.1 |
+| G1 | 21.3–22.7 | -3.5 | 3.1 |
+| G2 | 32.3–33.7 | 3.5 | 5.5 |
+| Last pinch | 42.3–43.7 | -4.5 | 2.8 |
+
+These centers were derived from the published obstacle boxes; the `gates` list
+in this episode is empty. RGB/depth snapshots were taken at both frame-gate
+approaches. Their central rays reached the subsequent wall, approximately
+13.6 m before G1 and 12.7 m before G2, while the near gate walls were about
+2.6–2.7 m away. This was observed during the flight, not inferred from a later
+verdict. The downward depth capture near landing returned entirely invalid
+zero pixels, so ground clearance and stabilization use the aircraft state.
+
+At t=24.38 s, after all four passages, the environment reported no contacts,
+position approximately (50.1, 0.0, 1.5) m, and horizontal velocity components
+(-0.1, -0.1) m/s. The verdict remained null at that time; this is an interim
+record before the final landing command, not a claim of success.

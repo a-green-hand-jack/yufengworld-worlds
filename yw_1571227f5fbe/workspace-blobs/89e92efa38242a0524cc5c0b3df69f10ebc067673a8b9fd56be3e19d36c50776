@@ -1,0 +1,102 @@
+import json
+import subprocess
+import time
+import sys
+
+def get_aircraft():
+    res = subprocess.run(["ht-role", "aircraft"], capture_output=True, text=True)
+    if res.returncode != 0:
+        print(f"Error getting aircraft: {res.stderr}", flush=True)
+        return None
+    try:
+        return json.loads(res.stdout)
+    except Exception as e:
+        print(f"JSON decode error: {e}", flush=True)
+        return None
+
+def fly(cmd_args):
+    res = subprocess.run(["ht-role", "fly", "A1"] + cmd_args, capture_output=True, text=True)
+    print(f"fly A1 {' '.join(cmd_args)}: {res.stdout.strip()}", flush=True)
+    return res.returncode == 0
+
+def step(seconds=0.5):
+    res = subprocess.run(["ht-role", "step", "--seconds", str(seconds)], capture_output=True, text=True)
+    if res.returncode != 0:
+        print(f"Step error: {res.stderr.strip()}", flush=True)
+    else:
+        print(f"Step {seconds}s: {res.stdout.strip()}", flush=True)
+    return res.stdout
+
+def main():
+    print("Starting A1 flight supervisor loop...", flush=True)
+    landed_command_sent = False
+    
+    # Verify initial path
+    fly(["path",
+         "--point", "-14.0", "-3.0", "2.5",
+         "--point", "-9.0", "1.0", "2.5",
+         "--point", "-5.0", "4.5", "2.5",
+         "--point", "-3.0", "5.3", "2.5",
+         "--point", "-1.0", "5.3", "2.5",
+         "--point", "1.0", "5.3", "2.5",
+         "--point", "3.0", "5.3", "2.5",
+         "--point", "5.0", "5.3", "2.5",
+         "--point", "7.5", "3.0", "2.5",
+         "--point", "10.5", "0.0", "2.5",
+         "--point", "14.0", "-4.0", "2.5",
+         "--point", "17.0", "-6.5", "2.0",
+         "--point", "18.0", "-7.0", "1.2",
+         "--speed", "3.5"])
+    
+    step_count = 0
+    while True:
+        status = get_aircraft()
+        if not status:
+            time.sleep(1)
+            continue
+            
+        phase = status.get("phase")
+        sim_time = status.get("sim_time", 0.0)
+        verdict = status.get("verdict")
+        
+        a1_list = status.get("aircraft", [])
+        if not a1_list:
+            print("No A1 in status", flush=True)
+            time.sleep(1)
+            continue
+            
+        a1 = a1_list[0]
+        north = a1.get("north", 0.0)
+        east = a1.get("east", 0.0)
+        height = a1.get("height", 0.0)
+        dist = a1.get("distance_to_goal", 999.0)
+        arrived = a1.get("arrived", False)
+        state = a1.get("state")
+        
+        print(f"[sim_time {sim_time:5.1f}s] pos: [{north:+5.2f}, {east:+5.2f}, {height:4.2f}] dist: {dist:5.2f}m state: {state} arrived: {arrived}", flush=True)
+        
+        if verdict is not None:
+            print(f"HUTIAN_WAKE: Flight completed with verdict: {verdict}", flush=True)
+            break
+            
+        if phase != "flying" and state == "landed" and arrived:
+            print(f"HUTIAN_WAKE: A1 arrived and landed successfully! sim_time: {sim_time}", flush=True)
+            break
+            
+        # Check if near goal and initiate landing
+        if dist < 1.8 and not landed_command_sent:
+            print(f"Near goal (dist {dist:.2f}m), sending LAND command!", flush=True)
+            fly(["land"])
+            landed_command_sent = True
+            
+        # Step simulation
+        step_res = step(0.5)
+        step_count += 1
+        
+        if step_count % 10 == 0:
+            print(f"HUTIAN_WAKE: A1 progress: sim_time {sim_time:.1f}s, pos: [{north:.1f}, {east:.1f}], dist: {dist:.1f}m", flush=True)
+            
+    print("Flight supervisor finished.", flush=True)
+
+if __name__ == "__main__":
+    main()

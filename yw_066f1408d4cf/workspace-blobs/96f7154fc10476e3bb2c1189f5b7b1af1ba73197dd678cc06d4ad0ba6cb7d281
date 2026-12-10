@@ -1,0 +1,29 @@
+"""Record only observed telemetry and the environment's verbatim verdict."""
+import json,math
+from pathlib import Path
+p=Path('flight');r=[json.loads(x) for x in (p/'telemetry.jsonl').read_text().splitlines()]
+f=p/'final_state.json'
+if not f.exists():f=p/'landing_descent.json'
+s=json.loads(f.read_text());ac=s['aircraft'][0]
+near=[o['distance'] for x in r for o in x['s']['obstacles'] if o.get('rises_to',0)>x['s']['height']-.8]
+metrics={'observed_control_samples':len(r),'logged_time_range_s':[r[0]['t'],r[-1]['t']],'logged_height_range_m':[min(x['s']['height'] for x in r),max(x['s']['height'] for x in r)],'max_observed_horizontal_speed_m_s':max(math.hypot(x['s']['velocity_north'],x['s']['velocity_east']) for x in r),'observed_east_range_m':[min(x['s']['east'] for x in r),max(x['s']['east'] for x in r)],'minimum_reported_near_obstacle_range_m':min(near),'samples_with_contact':sum(bool(x['s']['contacts']) for x in r),'environment_sim_time_s':s['sim_time'],'environment_phase':s['phase'],'environment_verdict':s['verdict'],'environment_arrived':ac['arrived']}
+(p/'metrics.json').write_text(json.dumps(metrics,indent=2)+'\n')
+t=Path('FLIGHT_SUMMARY.md').read_text().split('## 环境记录与判定')[0]
+t+='''## 机载记录与本人当时观察
+
+- 三道交错挡墙附近的机载观测：仿真10.0秒 north=11.09/east=5.52；19.0秒 north=23.13/east=-5.11；29.4秒 north=34.89/east=5.08，均无接触。
+- 本人查看前向 RGB，在最后一个右侧豁口后看到绿色着陆标记。41.6秒进入悬停，观测目标距离0.6米、水平速度约0.04米/秒；随后发出 land，43.1秒观测 AGL=0.9米、下降速度0.59米/秒、水平速度约0.03米/秒。
+- 向下相机此次返回蓝色图像和零深度，未用于宣称精确对准；着陆依据前向标记核查、目标位置及近地高度反馈。
+- Pillow 可选图像解码依赖两次安装均因网络 DNS 失败，未安装；RGB 由本人直接查看，控制程序无需该依赖。
+
+## 环境记录与判定
+
+'''
+t+=f"环境原始状态：`{f}`；最终推进应答：`flight/final_step.json`（如已生成）。\n\n"
+t+=f"截至环境仿真 **{s['sim_time']} 秒**，phase=`{s['phase']}`，arrived=`{ac['arrived']}`，verdict=`{json.dumps(s['verdict'],ensure_ascii=False)}`。\n\n"
+if s['verdict'] is None:t+='当前尚未收到最终判定；上述路径与安全性描述仅为当时局部传感器观察。\n\n'
+else:t+='以上最终判定来自环境，和前述本人当时看到的局部观测分列。\n\n'
+t+=f"巡航控制日志共{len(r)}个样本，高度观测 {metrics['logged_height_range_m'][0]:.2f}–{metrics['logged_height_range_m'][1]:.2f}米，最大水平速度观测 {metrics['max_observed_horizontal_speed_m_s']:.2f}米/秒，近障碍报告最小距离 {metrics['minimum_reported_near_obstacle_range_m']:.2f}米，记录中接触样本{metrics['samples_with_contact']}个。这些均不是环境真值极值。\n\n"
+t+='记录索引：`flight/telemetry.jsonl`（机载观测与每次速度指令）、`flight/cloud_*.npz`（在线深度投影）、`flight/view_*.jpg`（前向和侧向RGB）、`flight/checkpoint_12.json`、`flight/landing_*.json`、`flight/metrics.json`。原污染网格保留为 `flight/occupancy_rejected_floor_contamination.npy`，没有继续使用。\n'
+Path('FLIGHT_SUMMARY.md').write_text(t)
+print(json.dumps(metrics,ensure_ascii=False))

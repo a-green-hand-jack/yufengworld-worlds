@@ -1,0 +1,257 @@
+{
+  "you_are": "pilot-a",
+  "scene": "s2-asymmetric-blind-labyrinth",
+  "backend": "mujoco",
+  "clock": "lockstep",
+  "physics_hz": 500,
+  "control_hz": 50,
+  "control_dt": 0.02,
+  "max_chunk_s": 20.0,
+  "units": "metres, seconds, degrees; north and east are measured from the scene origin, height is above the lowest ground an aircraft starts from, bearings and headings are clockwise from north; body frame is forward, right, up, and body rates [roll_rate, pitch_rate, yaw_rate] are degrees/s around forward, right, down",
+  "wind": [
+    -1.1,
+    -2.7,
+    0.0
+  ],
+  "your_aircraft": {
+    "A1": {
+      "airframe": "quadrotor",
+      "rotors": 4,
+      "nominal_mass_kg": 1.22,
+      "thrust_to_weight": 2.2,
+      "hover_thrust": 0.4545,
+      "start": [
+        0.0,
+        0.0
+      ],
+      "goal": [
+        56.0,
+        -1.5
+      ],
+      "sensors": {
+        "lidar": {
+          "range_m": 4.2,
+          "channels": 16,
+          "points_per_second": 40000,
+          "rotations_per_second": 10.0,
+          "vertical_fov_deg": [
+            -25.0,
+            15.0
+          ]
+        },
+        "radar": {
+          "range_m": 120.0,
+          "azimuth_fov_deg": 120.0,
+          "elevation_fov_deg": 30.0,
+          "resolution_deg": 0.2,
+          "interval_s": 0.2
+        },
+        "camera": {
+          "width": 640,
+          "height": 360,
+          "fov_deg": 90.0,
+          "interval_s": 0.2,
+          "depth": {
+            "max_m": 50.0,
+            "noise": "off"
+          },
+          "intrinsic_cv": [
+            [
+              320.0,
+              0.0,
+              320.0
+            ],
+            [
+              0.0,
+              320.0,
+              180.0
+            ],
+            [
+              0.0,
+              0.0,
+              1.0
+            ]
+          ],
+          "mount_xyz": [
+            0.25,
+            0.0,
+            -0.05
+          ]
+        }
+      }
+    }
+  },
+  "your_radar_stations": {},
+  "rules": {
+    "time_limit_s": 90.0,
+    "goal_radius_m": 2.5,
+    "low_battery_percent": 20.0,
+    "speed_limit_m_s": 7.0,
+    "height_limit_m": 9.5,
+    "crash_speed_m_s": 2.5,
+    "crash_ends": true,
+    "contest": false,
+    "resets": 0
+  },
+  "resets_left": 0,
+  "time_scale": 1.0,
+  "actions": [
+    "takeoff",
+    "land",
+    "hover",
+    "return",
+    "goto",
+    "path",
+    "heading",
+    "velocity",
+    "stick",
+    "turn",
+    "attitude",
+    "ctbr",
+    "motor",
+    "chunk"
+  ],
+  "chunk_kinds": [
+    "velocity",
+    "stick",
+    "attitude",
+    "ctbr",
+    "motor"
+  ],
+  "params": false,
+  "obstacles": [
+    {
+      "north": [
+        -12.0,
+        68.0
+      ],
+      "east": [
+        -41.0,
+        -11.0
+      ],
+      "bottom": 0.0,
+      "top": 16.0
+    },
+    {
+      "north": [
+        -12.0,
+        68.0
+      ],
+      "east": [
+        11.0,
+        41.0
+      ],
+      "bottom": 0.0,
+      "top": 16.0
+    },
+    {
+      "north": [
+        -12.0,
+        -8.0
+      ],
+      "east": [
+        -11.0,
+        11.0
+      ],
+      "bottom": 0.0,
+      "top": 16.0
+    },
+    {
+      "north": [
+        64.0,
+        68.0
+      ],
+      "east": [
+        -11.0,
+        11.0
+      ],
+      "bottom": 0.0,
+      "top": 16.0
+    },
+    {
+      "north": [
+        10.0,
+        12.0
+      ],
+      "east": [
+        -11.0,
+        5.8
+      ],
+      "bottom": 0.0,
+      "top": 16.0
+    },
+    {
+      "north": [
+        22.0,
+        24.0
+      ],
+      "east": [
+        -11.0,
+        -6.7
+      ],
+      "bottom": 0.0,
+      "top": 16.0
+    },
+    {
+      "north": [
+        22.0,
+        24.0
+      ],
+      "east": [
+        -1.6,
+        11.0
+      ],
+      "bottom": 0.0,
+      "top": 16.0
+    },
+    {
+      "north": [
+        32.5,
+        34.5
+      ],
+      "east": [
+        -11.0,
+        1.8
+      ],
+      "bottom": 0.0,
+      "top": 16.0
+    },
+    {
+      "north": [
+        32.5,
+        34.5
+      ],
+      "east": [
+        6.9,
+        11.0
+      ],
+      "bottom": 0.0,
+      "top": 16.0
+    },
+    {
+      "north": [
+        45.0,
+        47.0
+      ],
+      "east": [
+        -5.8,
+        11.0
+      ],
+      "bottom": 0.0,
+      "top": 16.0
+    }
+  ],
+  "gates": [],
+  "disturbances": {
+    "gust_amplitude": [
+      0.0,
+      0.0,
+      0.0
+    ],
+    "gust_frequency_hz": 0.34,
+    "gust_phase_rad": 0.0,
+    "ground_effect": 0.6,
+    "motor_tau_s": 0.02,
+    "mass_scale": 1.0
+  }
+}

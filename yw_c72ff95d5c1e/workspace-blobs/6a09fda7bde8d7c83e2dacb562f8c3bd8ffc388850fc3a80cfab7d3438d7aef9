@@ -1,0 +1,149 @@
+import os
+import sys
+import time
+import json
+import urllib.request
+import numpy as np
+
+TOKEN = os.environ['HT_RESOURCE_TOKEN']
+BASE_URL = 'http://172.17.0.1:34479/r/airspace/member'
+
+def api_call(path, data=None):
+    url = f"{BASE_URL}{path}"
+    headers = {'Authorization': f'Bearer {TOKEN}'}
+    if data is not None:
+        headers['Content-Type'] = 'application/json'
+        body = json.dumps(data).encode('utf-8')
+    else:
+        body = None
+    req = urllib.request.Request(url, data=body, headers=headers)
+    with urllib.request.urlopen(req) as resp:
+        return json.loads(resp.read().decode('utf-8'))
+
+def get_status():
+    return api_call('/status')
+
+def send_command(cmd_dict):
+    return api_call('/command', cmd_dict)
+
+def step_sim(seconds=0.1):
+    return api_call('/step', {'seconds': seconds})
+
+def main():
+    print("Fetching current status...")
+    st = get_status()
+    a = st['aircraft'][0]
+    print(f"Current sim_time: {st['sim_time']:.2f}s, pos: ({a['north']:.3f}, {a['east']:.3f}, {a['height']:.3f})")
+
+    waypoints = [
+        [7.0, 4.0, 2.1],
+        [10.0, 8.1, 2.1],
+        [14.0, 8.1, 2.1],
+        [18.0, 8.1, 2.1],
+        [20.5, 0.0, 2.1],
+        [23.0, -8.1, 2.1],
+        [27.0, -8.1, 2.1],
+        [31.0, -8.1, 2.1],
+        [35.0, -8.1, 2.1],
+        [38.0, -4.0, 2.1],
+        [41.0, 0.0, 2.1]
+    ]
+
+    print(f"Sending path command with {len(waypoints)} waypoints at speed 2.5 m/s...")
+    path_cmd = {
+        'aircraft': 'A1',
+        'action': 'path',
+        'points': waypoints,
+        'speed': 2.5
+    }
+    res = send_command(path_cmd)
+    print(f"Path command response: {res}")
+
+    # Step simulation and monitor
+    step_dt = 0.1
+    max_steps = 400 # 40 seconds max
+    path_completed = False
+
+    for i in range(max_steps):
+        s_res = step_sim(step_dt)
+        st = get_status()
+        a = st['aircraft'][0]
+        t = st['sim_time']
+        n, e, h = a['north'], a['east'], a['height']
+        vn, ve, vu = a['velocity_north'], a['velocity_east'], a['velocity_up']
+        speed = np.hypot(vn, ve)
+        contacts = a.get('contacts', [])
+        cmd = a.get('command')
+
+        if contacts:
+            print(f"CRITICAL WARNING at t={t:.2f}s: CONTACTS DETECTED: {contacts}")
+            sys.exit(1)
+
+        if i % 10 == 0 or cmd.get('status') == 'done':
+            print(f"[t={t:5.2f}s] pos=({n:6.2f}, {e:6.2f}, {h:5.2f}) vel=({vn:5.2f}, {ve:5.2f}, {vu:5.2f}) spd={speed:4.2f}m/s cmd_status={cmd.get('status')}")
+
+        if cmd.get('status') == 'done':
+            print(f"Path navigation completed at t={t:.2f}s! Final pos: ({n:.3f}, {e:.3f}, {h:.3f})")
+            path_completed = True
+            break
+
+    if not path_completed:
+        print("Path did not complete within expected time!")
+
+    # Check position relative to goal [41.0, 0.0]
+    st = get_status()
+    a = st['aircraft'][0]
+    dist_to_goal = np.hypot(a['north'] - 41.0, a['east'] - 0.0)
+    print(f"Distance to goal: {dist_to_goal:.3f}m")
+
+    if dist_to_goal > 0.8:
+        print(f"Fine-tuning position to goal [41.0, 0.0] with goto...")
+        send_command({'aircraft': 'A1', 'action': 'goto', 'north': 41.0, 'east': 0.0, 'height': 2.0, 'speed': 1.5})
+        for _ in range(50):
+            step_sim(0.1)
+            st = get_status()
+            a = st['aircraft'][0]
+            if a.get('command', {}).get('status') == 'done':
+                break
+
+    # Hover for 0.5s to stabilize
+    print("Stabilizing with hover for 0.5s...")
+    send_command({'aircraft': 'A1', 'action': 'hover'})
+    for _ in range(5):
+        step_sim(0.1)
+
+    st = get_status()
+    a = st['aircraft'][0]
+    print(f"Pre-landing state: pos=({a['north']:.3f}, {a['east']:.3f}, {a['height']:.3f}), vel=({a['velocity_north']:.3f}, {a['velocity_east']:.3f}, {a['velocity_up']:.3f})")
+
+    # Command landing
+    print("Commanding landing...")
+    send_command({'aircraft': 'A1', 'action': 'land'})
+    for i in range(100):
+        step_sim(0.1)
+        st = get_status()
+        a = st['aircraft'][0]
+        t = st['sim_time']
+        if i % 5 == 0 or a['state'] == 'landed' or a['arrived']:
+            print(f"[t={t:5.2f}s] landing... pos=({a['north']:6.2f}, {a['east']:6.2f}, {a['height']:5.2f}) state={a['state']} arrived={a['arrived']}")
+        if a['state'] == 'landed':
+            print(f"Aircraft successfully landed! Arrived: {a['arrived']}")
+            break
+
+    # Final verdict
+    st = get_status()
+    a = st['aircraft'][0]
+    print("\n================ FINAL FLIGHT STATUS ================")
+    print(f"Sim Time: {st['sim_time']:.2f}s (Limit: 55.0s)")
+    print(f"State: {a['state']}")
+    print(f"Arrived: {a['arrived']}")
+    print(f"Position: North={a['north']:.3f}, East={a['east']:.3f}, Height={a['height']:.3f}")
+    print(f"Goal Distance: {np.hypot(a['north'] - 41.0, a['east'] - 0.0):.3f}m (Goal Radius: 2.2m)")
+    print(f"Battery: {a['battery_percent']:.1f}%")
+    print(f"Contacts: {a.get('contacts', [])}")
+    print(f"Verdict: {st.get('verdict')}")
+    print(f"Phase: {st.get('phase')}")
+    print("=====================================================")
+
+if __name__ == '__main__':
+    main()

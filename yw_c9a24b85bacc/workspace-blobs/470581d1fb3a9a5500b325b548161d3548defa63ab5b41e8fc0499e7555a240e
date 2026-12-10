@@ -1,0 +1,288 @@
+"""Online closed-loop explorer for A1: stereo-depth gimbal scans find each baffle wall and its opening,
+a filtered-position PI path follower (wind bias integral) flies pre-gate -> post-gate, lidar sectors repel."""
+import json, math, os, sys, numpy as np
+import ac
+
+GOAL = (56.0, -1.5); DT = 0.2; FX = 320.0
+STATE = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'state.json')
+LOG = open(os.path.join(os.path.dirname(os.path.abspath(__file__)), 'flight.log'), 'a')
+
+
+def log(*a):
+    s = ' '.join(str(x) for x in a)
+    print(s, flush=True); LOG.write(s + '\n'); LOG.flush()
+
+
+class Pilot:
+    def __init__(self):
+        self.S = dict(est=None, bias=[0.0, 0.0], gates=0, last_wn=-99.0, htgt=2.2, gate=None, vh={})
+        if os.path.exists(STATE):
+            self.S.update(json.load(open(STATE)))
+        self.st = ac.status()
+        if self.S['est'] is None:
+            self.S['est'] = [self.st['north'], self.st['east'], self.st['height']]
+        self.vcmd = np.zeros(2)
+
+    def save(self):
+        json.dump(self.S, open(STATE, 'w'))
+
+    # ---- state estimate: complementary filter of noisy position with noisy velocity
+    def update(self):
+        st = self.st = ac.status()
+        e = self.S['est']
+        k = 0.25
+        meas = (st['north'], st['east'], st['height']); vel = (st['velocity_north'], st['velocity_east'], st['velocity_up'])
+        for i in range(3):
+            pred = e[i] + (0.5 * vel[i] + 0.5 * (self.vcmd[i] if i < 2 else vel[i])) * DT
+            e[i] = pred + k * (meas[i] - pred)
+        return st
+
+    @property
+    def pos(self):
+        return np.array(self.S['est'][:2])
+
+    # ---- perception
+    def scan(self, yaws=(-60, 0, 60), maxr=40.0):
+        pts = []
+        N, E, H = self.S['est']
+        hd = math.radians(self.st['heading_deg'])
+        for gy in yaws:
+            ac.gimbal(pitch=0, yaw=gy)
+            d, _ = ac.depth()
+            d = d.astype(float); d[d <= 0.05] = np.nan
+            vh = self.horizon(d, H, gy)
+            band = d[max(0, vh - 15):vh + 12]
+            z = np.nanpercentile(band, 20, axis=0)
+            zp = np.pad(z, 3, mode='edge')
+            z = np.nanmedian(np.stack([zp[i:i + z.size] for i in range(7)]), axis=0)
+            u = np.arange(z.size)
+            ok = np.isfinite(z) & (z < maxr)
+            f = z[ok]; r = (u[ok] - 320.0) / FX * f
+            th = hd + math.radians(gy)
+            f = f + 0.25 * math.cos(math.radians(gy))
+            pts.append(np.stack([N + f * np.cos(th) - r * np.sin(th), E + f * np.sin(th) + r * np.cos(th)], 1))
+        ac.gimbal(pitch=0, yaw=0)
+        return np.concatenate(pts)
+
+    def horizon(self, d, H, gy):
+        """Horizon row of the body-fixed camera from telemetry attitude (camera is not stabilised)."""
+        g = math.radians(float(gy))
+        elev = self.st['pitch_deg'] * math.cos(g) - self.st['roll_deg'] * math.sin(g)
+        return int(round(180 + FX * math.tan(math.radians(max(-25.0, min(25.0, elev))))))
+
+    def find_gate(self, pts):
+        N, E = self.pos
+        east = pts[:, 1]
+        hw, be = np.histogram(east[east < -6], bins=np.arange(-16, -5.9, 0.25))
+        he, bee = np.histogram(east[east > 6], bins=np.arange(6, 16.1, 0.25))
+        eW = be[np.argmax(hw)] + 0.25 if hw.max() > 20 else -11.0
+        eE = bee[np.argmax(he)] if he.max() > 20 else 11.0
+        nmin = max(N + 0.8, self.S['last_wn'] + 3.0)
+        m = (pts[:, 0] > nmin) & (east > eW + 0.7) & (east < eE - 0.7)
+        p = pts[m]
+        if len(p) < 30:
+            return None
+        wn = None
+        for n0 in np.arange(nmin, nmin + 30, 0.25):
+            w = p[(p[:, 0] >= n0) & (p[:, 0] < n0 + 0.9)]
+            if len(w) < 30:
+                continue
+            cover = len(np.unique(np.floor(w[:, 1] / 0.25))) * 0.25
+            if cover >= 4.0:
+                wn = float(np.median(w[:, 0])); break
+        if wn is None:
+            return None
+        wall = pts[(np.abs(pts[:, 0] - wn) < 0.9) & (east > eW + 0.3) & (east < eE - 0.3)]
+        wn = float(np.median(wall[:, 0]))
+        cells = np.arange(eW, eE, 0.2); nc = len(cells)
+        occ = np.zeros(nc, bool); opn = np.zeros(nc, bool)
+        idx = ((wall[:, 1] - eW) / 0.2).astype(int); occ[idx[(idx >= 0) & (idx < nc)]] = True
+        far = pts[pts[:, 0] > wn + 1.5]
+        ex = E + (far[:, 1] - E) * (wn + 0.3 - N) / (far[:, 0] - N)
+        idx = ((ex - eW) / 0.2).astype(int); opn[idx[(idx >= 0) & (idx < nc)]] = True
+        free = opn & ~occ
+        gaps = []; i = 0
+        while i < nc:
+            if free[i]:
+                j = i
+                while j + 1 < nc and (free[j + 1] or (j + 2 < nc and free[j + 2] and not occ[j + 1])):
+                    j += 1
+                a = i
+                while a > 0 and not occ[a - 1]:
+                    a -= 1
+                b = j
+                while b < nc - 1 and not occ[b + 1]:
+                    b += 1
+                lo = cells[a]; hi = cells[b] + 0.2
+                if (j - i + 1) * 0.2 >= 0.6:
+                    gaps.append((lo, hi, (j - i + 1) * 0.2))
+                i = b + 1
+            else:
+                i += 1
+        if not gaps:
+            return dict(wn=wn, gap=None, eW=float(eW), eE=float(eE))
+        lo, hi, seen = max(gaps, key=lambda g: g[2])
+        return dict(wn=wn, gap=[float(lo), float(hi)], gc=float((lo + hi) / 2), eW=float(eW), eE=float(eE),
+                    ngaps=len(gaps), seen=float(seen))
+
+    def vertical(self, g):
+        """Vertical extent of the opening at the gap centre, from a depth image aimed at it."""
+        N, E, H = self.S['est']
+        dn = g['wn'] - N; de = g['gc'] - E
+        if dn < 1.0:
+            return None
+        brg = math.degrees(math.atan2(de, dn)) - self.st['heading_deg']
+        brg = (brg + 180) % 360 - 180
+        gy = max(-80.0, min(80.0, brg))
+        ac.gimbal(pitch=0, yaw=gy)
+        d, _ = ac.depth(); d = d.astype(float); d[d <= 0.05] = np.nan
+        ac.gimbal(pitch=0, yaw=0)
+        zw = dn * math.cos(math.radians(gy)) + de * math.sin(math.radians(gy))   # camera-Z of gap centre
+        u = int(320 + FX * math.tan(math.radians(brg - gy)))
+        if not 12 <= u < 628 or zw < 1.0:
+            return None
+        col = np.nanmedian(d[:, u - 6:u + 7], axis=1)
+        vh = self.horizon(d, H, gy)
+        opn = col > zw + 1.2
+        v = min(max(vh, 0), 359)
+        if not opn[v]:
+            return dict(top=H, bot=H, vh=vh)
+        t = v
+        while t > 0 and opn[t - 1]:
+            t -= 1
+        b = v
+        while b < 359 and opn[b + 1]:
+            b += 1
+        return dict(top=H + (vh - t) * zw / FX, bot=H - (b - vh) * zw / FX, vh=vh, rows=(t, b), zw=zw)
+
+    # ---- control
+    def command(self, v, vmax):
+        st = self.st
+        sp = np.linalg.norm(v)
+        if sp > vmax:
+            v = v * vmax / sp
+        v = v + np.array(self.S['bias'])
+        H = self.S['est'][2]
+        for o in st.get('obstacles') or []:          # lidar near-field repulsion
+            d = o['distance']
+            if d < 1.4 and o.get('rises_to', 99) > H - 0.6:
+                b = math.radians(o['bearing_deg'])
+                v = v - np.array([math.cos(b), math.sin(b)]) * (1.4 - d) * 2.0
+        sp = np.linalg.norm(v)
+        if sp > 5.5:
+            v = v * 5.5 / sp
+        up = max(-1.0, min(1.0, 1.2 * (self.S['htgt'] - H)))
+        self.vcmd = v - np.array(self.S['bias'])
+        ac.cmd('velocity', north=float(v[0]), east=float(v[1]), up=float(up), seconds=1.0)
+        r = ac.step(DT)
+        if r.get('events'):
+            log('EVENTS', r['events'])
+        return r
+
+    def leg(self, A, B, vcruise, vend, on_step=None, tol=0.8):
+        """Follow the segment A->B; returns when within tol along-track of B. on_step may return a new B."""
+        A = np.array(A, float); B = np.array(B, float)
+        k = 0
+        while True:
+            st = self.update()
+            if st.get('verdict') or st['phase'] != 'flying':
+                log('ENDED', st.get('verdict'), st['phase']); self.save(); sys.exit(0)
+            if on_step:
+                nb = on_step(k)
+                if nb is not None:
+                    B = np.array(nb, float)
+            P = self.pos
+            L = np.linalg.norm(B - A)
+            u = (B - A) / max(L, 1e-6); perp = np.array([-u[1], u[0]])
+            along = (P - A) @ u; ct = (P - A) @ perp
+            rem = L - along
+            if rem < tol:
+                return
+            vdes = min(vcruise, math.sqrt(vend ** 2 + 2 * 1.2 * max(rem - tol, 0)))
+            corr = -perp * max(-1.5, min(1.5, 1.3 * ct))
+            bias = np.array(self.S['bias']) + 0.25 * (-perp * ct) * DT
+            bn = np.linalg.norm(bias)
+            self.S['bias'] = list(bias * min(1.0, 1.5 / max(bn, 1e-6)))
+            self.command(u * vdes + corr, vcruise + 1.0)
+            if k % 3 == 0:
+                log(f"t={st['sim_time']:.1f} est=({P[0]:.2f},{P[1]:.2f},{self.S['est'][2]:.2f}) raw=({st['north']:.2f},{st['east']:.2f}) "
+                    f"v=({st['velocity_north']:.1f},{st['velocity_east']:.1f}) B=({B[0]:.2f},{B[1]:.2f}) ct={ct:.2f} "
+                    f"bias=({self.S['bias'][0]:.2f},{self.S['bias'][1]:.2f}) obs={[(o['bearing_deg'], o['distance']) for o in (st.get('obstacles') or []) if o['distance'] < 2.5]}")
+            k += 1
+
+    def gate_pass(self):
+        g = None
+        for _ in range(3):
+            g = self.find_gate(self.scan())
+            if g and g.get('gap'):
+                break
+        log('GATE', self.S['gates'] + 1, g)
+        if not g or not g.get('gap'):
+            return False
+        self.S['gate'] = g
+        PRE = 2.3; POST = 2.3
+
+        def refine(k, phase='pre'):
+            g0 = self.S['gate']
+            if k % 3 == 2 and self.pos[0] < g0['wn'] - 1.2:
+                saved = self.S['last_wn']
+                self.S['last_wn'] = g0['wn'] - 4.5      # only re-detect this same wall
+                g1 = self.find_gate(self.scan())
+                self.S['last_wn'] = saved
+                if g1 and g1.get('gap') and abs(g1['wn'] - g0['wn']) < 1.5 and abs(g1['gc'] - g0['gc']) < 1.5:
+                    a = 0.5
+                    g0['wn'] = (1 - a) * g0['wn'] + a * g1['wn']; g0['gc'] = (1 - a) * g0['gc'] + a * g1['gc']
+                    g0['gap'] = g1['gap']
+                    dist = g0['wn'] - self.pos[0]
+                    if 2.5 < dist < 7 and not g0.get('vchk'):
+                        v = self.vertical(g0); g0['vchk'] = True
+                        log('VERT', v)
+                        if v and v.get('rows'):
+                            H = self.S['htgt']
+                            if v['top'] - H < 0.8:
+                                self.S['htgt'] = float(max(1.1, v['top'] - 1.0))
+                                log('HTGT ->', self.S['htgt'])
+                    log('  refine', {k2: (round(v, 2) if isinstance(v, float) else v) for k2, v in g0.items()})
+                else:
+                    log('  refine rejected', g1)
+            return (g0['wn'] - PRE, g0['gc']) if phase == 'pre' else (g0['wn'] + POST, g0['gc'])
+
+        A = self.pos.copy()
+        self.leg(A, (g['wn'] - PRE, g['gc']), 3.6, 1.6, on_step=lambda k: refine(k, 'pre'), tol=0.7)
+        g = self.S['gate']
+        vg = 2.5 if g['gap'][1] - g['gap'][0] > 3.0 else 1.6
+        self.leg((g['wn'] - PRE, g['gc']), (g['wn'] + POST, g['gc']), vg, vg, on_step=lambda k: refine(k, 'post'), tol=0.5)
+        self.S['gates'] += 1; self.S['last_wn'] = self.S['gate']['wn']
+        log('PASSED gate', self.S['gates'], 'wn', self.S['last_wn'], 't', self.st['sim_time'])
+        self.save()
+        return True
+
+    def to_goal(self):
+        self.leg(self.pos.copy(), GOAL, 3.6, 0.3, tol=0.4)
+        for i in range(8):                                # settle over the goal
+            self.update()
+            err = np.array(GOAL) - self.pos
+            self.command(1.0 * err, 1.0)
+            v = math.hypot(self.st['velocity_north'], self.st['velocity_east'])
+            if np.linalg.norm(err) < 0.6 and v < 0.6:
+                break
+        log('LAND at', self.pos, 'raw', self.st['north'], self.st['east'], 't', self.st['sim_time'])
+        log(ac.cmd('land'))
+        for i in range(100):
+            r = ac.step(0.4)
+            st = ac.status()
+            log(f"t={st['sim_time']:.1f} state={st['state']} h={st['height']:.2f} arrived={st['arrived']} d={st['distance_to_goal']} verdict={st.get('verdict')} ev={r.get('events')}")
+            if st.get('verdict') or st['phase'] != 'flying' or st['arrived']:
+                break
+
+
+if __name__ == '__main__':
+    stop_after = int(sys.argv[1]) if len(sys.argv) > 1 else 4
+    p = Pilot()
+    log('--- run, gates done', p.S['gates'], 'stop after', stop_after, 't', p.st['sim_time'])
+    while p.S['gates'] < min(stop_after, 4):
+        if not p.gate_pass():
+            log('NO GATE FOUND'); p.save(); sys.exit(2)
+    if p.S['gates'] >= 4 and stop_after >= 5:
+        p.to_goal()
+    p.save()

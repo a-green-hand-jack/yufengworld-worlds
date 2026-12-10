@@ -1,0 +1,79 @@
+import json
+import os
+import subprocess
+import urllib.error
+import urllib.request
+
+
+class AirspaceClient:
+    def __init__(self):
+        self.base_url = subprocess.check_output(
+            ["ht-resource", "url", "airspace"], text=True
+        ).strip().rstrip("/")
+        self.token = os.environ.get("HT_RESOURCE_TOKEN", "")
+        self.opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+    def _req(self, path, body=None, timeout=30.0):
+        data = None if body is None else json.dumps(body).encode("utf-8")
+        req = urllib.request.Request(
+            self.base_url + path,
+            data=data,
+            headers={
+                "Authorization": "Bearer " + self.token,
+                "Content-Type": "application/json",
+            },
+        )
+        try:
+            with self.opener.open(req, timeout=timeout) as resp:
+                raw = resp.read()
+                return raw, {k.lower(): v for k, v in resp.headers.items()}
+        except urllib.error.HTTPError as err:
+            msg = err.read().decode("utf-8", "replace")
+            raise RuntimeError(f"HTTP {err.code} on {path}: {msg}") from None
+
+    def brief(self):
+        raw, _ = self._req("/member/brief")
+        return json.loads(raw)
+
+    def status(self):
+        raw, _ = self._req("/member/status")
+        return json.loads(raw)
+
+    def command(self, body):
+        raw, _ = self._req("/member/command", body)
+        return json.loads(raw)
+
+    def step(self, seconds):
+        raw, _ = self._req("/member/step", {"seconds": float(seconds)})
+        return json.loads(raw)
+
+    def gimbal(self, aircraft, pitch_deg=None, yaw_deg=None):
+        body = {"aircraft": aircraft}
+        if pitch_deg is not None:
+            body["pitch_deg"] = float(pitch_deg)
+        if yaw_deg is not None:
+            body["yaw_deg"] = float(yaw_deg)
+        raw, _ = self._req("/member/gimbal", body)
+        return json.loads(raw)
+
+    def camera_jpg(self, aircraft, path):
+        raw, _ = self._req(f"/member/camera/{aircraft}.jpg")
+        with open(path, "wb") as f:
+            f.write(raw)
+        return len(raw)
+
+    def camera_depth(self, aircraft, npy_path):
+        import numpy as np
+        raw, hdrs = self._req(f"/member/camera/{aircraft}.depth")
+        w = int(hdrs["x-depth-width"])
+        h = int(hdrs["x-depth-height"])
+        arr = np.frombuffer(raw, dtype="<f4").reshape((h, w)).copy()
+        np.save(npy_path, arr)
+        return arr
+
+
+def get_a1(st):
+    for a in st.get("aircraft", []):
+        if a.get("aircraft") == "A1":
+            return a
+    raise RuntimeError(f"A1 not found in status: {st}")

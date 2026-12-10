@@ -1,0 +1,159 @@
+#!/usr/bin/env python3
+"""Phase 2: Close approach, overhead lock-on, and pre-landing staging over the barge."""
+import json
+import math
+import os
+import subprocess
+import sys
+import urllib.request
+
+AIRSPACE_URL = "http://172.17.0.1:45053/r/airspace"
+TOKEN = os.environ["HT_RESOURCE_TOKEN"]
+LOG_PATH = "/hutian/repo/flight_log.jsonl"
+
+# Exact fitted barge parameters from t=0..10s (RMS < 0.0003m)
+OMEGA = 2.0 * math.pi / 18.0
+GN_C0, GN_VD, GN_AMP, GN_PHI = 44.0, 0.55, 1.2, 0.0
+GE_C0, GE_VD, GE_AMP, GE_PHI = -0.10, 0.22, 2.6, math.pi / 2.0
+
+
+def barge_state(t):
+    gn = GN_C0 + GN_VD * t + GN_AMP * math.sin(OMEGA * t + GN_PHI)
+    ge = GE_C0 + GE_VD * t + GE_AMP * math.cos(OMEGA * t)
+    vn = GN_VD + GN_AMP * OMEGA * math.cos(OMEGA * t + GN_PHI)
+    ve = GE_VD - GE_AMP * OMEGA * math.sin(OMEGA * t)
+    return gn, ge, vn, ve
+
+
+def get_status():
+    req = urllib.request.Request(
+        AIRSPACE_URL + "/member/status",
+        headers={"Authorization": "Bearer " + TOKEN},
+    )
+    with urllib.request.urlopen(req, timeout=15) as resp:
+        return json.loads(resp.read().decode())
+
+
+def fly_velocity(vn, ve, vu, seconds=2.0, step_seconds=0.2):
+    cmd = [
+        "ht-role", "fly", "A1", "velocity",
+        "--north", f"{vn:.3f}",
+        "--east", f"{ve:.3f}",
+        "--up", f"{vu:.3f}",
+        "--seconds", f"{seconds:.2f}",
+        "--step-seconds", f"{step_seconds:.2f}",
+    ]
+    out = subprocess.check_output(cmd, text=True)
+    return json.loads(out)
+
+
+def main():
+    st = get_status()
+    a = st["aircraft"][0]
+    fn, fe, fh = a["north"], a["east"], a["height"]
+    fvn, fve, fvu = a["velocity_north"], a["velocity_east"], a["velocity_up"]
+    fagl = a["agl_m"]
+
+    int_n, int_e = 0.0, 0.0
+    dt = 0.2
+    t_stop = 23.8
+
+    print(f"Start Phase 2: t={st['sim_time']:.2f} pos=({fn:.2f},{fe:.2f},{fh:.2f}) agl={fagl:.2f} goal={a['goal']}")
+
+    while True:
+        t = st["sim_time"]
+        a = st["aircraft"][0]
+        if st.get("phase") != "flying" or st.get("verdict") is not None:
+            print("STOP: phase/verdict:", st.get("phase"), st.get("verdict"))
+            break
+        if a.get("contacts"):
+            print("STOP: contacts:", a["contacts"])
+            break
+        if t >= t_stop - 1e-6:
+            print(f"Phase 2 complete at t={t:.2f}s: pos=({a['north']:.2f},{a['east']:.2f},{a['height']:.2f}) agl={a['agl_m']:.2f} goal={a['goal']}")
+            break
+
+        gn_live, ge_live = a["goal"]
+        gn_mod, ge_mod, bvn_mid, bve_mid = barge_state(t + 0.5 * dt)
+        gn_now, ge_now, bvn_now, bve_now = barge_state(t)
+        mod_err = math.hypot(gn_live - gn_now, ge_live - ge_now)
+        if mod_err > 0.15:
+            print(f"WARNING: barge model drift {mod_err:.3f}m at t={t:.2f}! Using live goal.")
+
+        # Position error to live barge position
+        err_n = gn_live - fn
+        err_e = ge_live - fe
+        dist = math.hypot(err_n, err_e)
+
+        # Target AGL: stay at 4.2m while closing, descend smoothly to 1.8m AGL once within 4.5m
+        if dist > 4.5:
+            agl_target = 4.2
+        elif dist > 2.0:
+            agl_target = 2.6
+        else:
+            agl_target = 1.8
+
+        # Use filtered AGL for height control so we stay safely above deck even if deck is raised
+        agl_err = agl_target - fagl
+        vu_cmd = max(-1.0, min(1.0, 0.75 * agl_err))
+
+        # Outer loop horizontal velocity command: exact feedforward + P + I
+        if dist < 3.0:
+            int_n = max(-1.2, min(1.2, int_n + 0.25 * err_n * dt))
+            int_e = max(-1.2, min(1.2, int_e + 0.25 * err_e * dt))
+
+        kp = 0.85 if dist < 4.0 else 0.95
+        vn_cmd = bvn_mid + kp * err_n + int_n
+        ve_cmd = bve_mid + kp * err_e + int_e
+
+        # Keep 3D commanded speed safely under 4.30 m/s (speed limit 5.0 m/s)
+        v_meas_3d = math.sqrt(fvn**2 + fve**2 + fvu**2)
+        cap = 4.30 if v_meas_3d < 4.5 else max(3.5, 4.30 - 0.5 * (v_meas_3d - 4.5))
+        cmd_norm = math.sqrt(vn_cmd**2 + ve_cmd**2 + vu_cmd**2)
+        if cmd_norm > cap:
+            scale = cap / cmd_norm
+            vn_cmd *= scale
+            ve_cmd *= scale
+            vu_cmd *= scale
+
+        res = fly_velocity(vn_cmd, ve_cmd, vu_cmd, seconds=2.0, step_seconds=dt)
+        st = get_status()
+        a = st["aircraft"][0]
+        t_new = st["sim_time"]
+
+        # Alpha-beta style filter
+        alpha_p, alpha_v = 0.45, 0.55
+        fn = alpha_p * a["north"] + (1 - alpha_p) * (fn + fvn * dt)
+        fe = alpha_p * a["east"] + (1 - alpha_p) * (fe + fve * dt)
+        fh = alpha_p * a["height"] + (1 - alpha_p) * (fh + fvu * dt)
+        fagl = alpha_p * a["agl_m"] + (1 - alpha_p) * (fagl + fvu * dt)
+        fvn = alpha_v * a["velocity_north"] + (1 - alpha_v) * fvn
+        fve = alpha_v * a["velocity_east"] + (1 - alpha_v) * fve
+        fvu = alpha_v * a["velocity_up"] + (1 - alpha_v) * fvu
+
+        with open(LOG_PATH, "a") as f:
+            f.write(json.dumps({
+                "phase_tag": "p2",
+                "cmd": [round(vn_cmd, 3), round(ve_cmd, 3), round(vu_cmd, 3)],
+                "int": [round(int_n, 3), round(int_e, 3)],
+                "mod_err": round(mod_err, 4),
+                "fly_res": res,
+                "status": st,
+            }) + "\n")
+
+        if int(round(t_new * 10)) % 10 == 0 or res.get("events"):
+            raw_dist = math.hypot(a["goal"][0] - a["north"], a["goal"][1] - a["east"])
+            deck_est = a["height"] - a["agl_m"]
+            print(
+                f"t={t_new:5.2f} pos=({a['north']:6.2f},{a['east']:5.2f},{a['height']:4.2f}) agl={a['agl_m']:4.2f} deck~{deck_est:+.2f} "
+                f"err=({a['goal'][0]-a['north']:+.2f},{a['goal'][1]-a['east']:+.2f}) d={raw_dist:4.2f} "
+                f"vel=({a['velocity_north']:+.2f},{a['velocity_east']:+.2f},{a['velocity_up']:+.2f}) "
+                f"int=({int_n:+.2f},{int_e:+.2f}) m_err={mod_err:.4f} ev={res.get('events')}"
+            )
+        if res.get("events"):
+            print("STOP: event:", res["events"])
+            break
+
+
+if __name__ == "__main__":
+    main()

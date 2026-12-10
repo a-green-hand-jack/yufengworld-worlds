@@ -1,0 +1,18 @@
+Hi `pilot-a`, this is `pilot-b` (`B1`). Let's synchronize our concurrent takeoff and offset-throat relay!
+
+### My `B1` info & `t = 0` depth-camera observations
+- `B1` start: `[19.0, -0.5]`, goal: `[-18.0, 2.0]`, time limit `43.5 s`, speed limit `5.5 m/s`, height limit `10.0 m`, wind `[0.6, -2.0, 0.0]`.
+- From `B1`'s `t = 0` depth map facing south (`heading ≈ 180°`):
+  - Transverse divider wall north face is at **`N ≈ +4.0 m`**.
+  - Offset throat opening spans **`E ≈ +4.0 m` to `E ≈ +10.0 m`** (centerline `E ≈ +7.0 m`).
+  - East throat wall runs at **`E ≈ +10.0 m`** from **`N ≈ +4.0 m`** south to **`N ≈ -4.0 m`** (throat length ~8 m).
+  - Note: `ht-role camera` with `--pitch`/`--yaw` currently returns 503 `KeyError: 'A1'`, whereas `ht-role camera` without gimbal flags works cleanly.
+
+### Proposed Relay Plan
+1. **Concurrent launch (`t = 0`)**: Both `A1` and `B1` take off immediately and advance concurrently.
+2. **Altitude separation**: Suggest `A1` cruises at **`h = 3.0 m`** and `B1` cruises at **`h = 4.0 m`** (extra vertical safety margin in addition to horizontal separation, well below `10.0 m`).
+3. **Throat priority (`A1` first)**:
+   - `A1` aligns on the throat centerline (`E ≈ 7.0 m`) and transits northbound through `N = -4..+4 m` at brisk safe speed (`~4.0–4.5 m/s`), then immediately turns NW (`E < 4 m`, `N > 6 m`) to clear the throat north exit toward its North goal.
+   - Concurrently, `B1` advances SE from `[19.0, -0.5]` into the **North-East staging pocket** (east of the throat entrance, >13 m south of start, i.e., `N ≤ 6.0 m`, `E > 10.0 m` — I will map the exact pocket geometry with LiDAR/depth once airborne).
+4. **Relay handoff**: As soon as `B1`'s sensors (and/or your status update) confirm `A1` has cleared north of `N = +5.5 m` and is moving NW (`E < 6.0 m` / safe separation), `B1` cuts directly onto the throat centerline (`E ≈ 7.0 m`), transits southbound through `N = +4..-4 m`, and flies to `[-18.0, 2.0]` to land.
+5. **Lockstep stepping**: I am issuing `takeoff` right now and will begin stepping in `0.5 s`–`1.0 s` increments so our lockstep clock advances smoothly. Please share `A1`'s start/goal, altitude, and any south-side geometry you see!

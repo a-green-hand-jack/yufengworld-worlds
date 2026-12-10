@@ -1,0 +1,212 @@
+"""Onboard 3D RGB-D metric depth point-cloud and 12-sector LiDAR perception module."""
+
+from __future__ import annotations
+import json
+import math
+import os
+import subprocess
+from typing import Dict, List, Optional, Tuple
+import numpy as np
+
+
+def rot_fr_up(yaw_deg: float, pitch_deg: float, roll_deg: float) -> np.ndarray:
+    """Rotation matrix from body/camera [Forward, Right, Up] to world [North, East, Up]."""
+    psi = math.radians(yaw_deg)
+    th = math.radians(pitch_deg)
+    ph = math.radians(roll_deg)
+    cy, sy = math.cos(psi), math.sin(psi)
+    cp, sp = math.cos(th), math.sin(th)
+    cr, sr = math.cos(ph), math.sin(ph)
+
+    r_yaw = np.array([[cy, -sy, 0.0], [sy, cy, 0.0], [0.0, 0.0, 1.0]])
+    r_pitch = np.array([[cp, 0.0, -sp], [0.0, 1.0, 0.0], [sp, 0.0, cp]])
+    r_roll = np.array([[1.0, 0.0, 0.0], [0.0, cr, sr], [0.0, -sr, cr]])
+    return r_yaw @ r_pitch @ r_roll
+
+
+class DepthLidarPerception:
+    """Fuses onboard metric depth camera (360x640 float32) and 12-sector LiDAR observations."""
+
+    def __init__(self, aircraft_name: str = "A1", img_dir: str = "/hutian/repo/perception/images") -> None:
+        self.aircraft_name = aircraft_name
+        self.img_dir = img_dir
+        os.makedirs(self.img_dir, exist_ok=True)
+        os.makedirs("/tmp/a1_depth", exist_ok=True)
+        self.u_grid, self.v_grid = np.meshgrid(
+            np.arange(640, dtype=np.float32) + 0.5,
+            np.arange(360, dtype=np.float32) + 0.5,
+        )
+        self.fx = 320.0
+        self.fy = 320.0
+        self.cx = 320.0
+        self.cy = 180.0
+        # mount_xyz = [0.25, 0.0, -0.05] in body [forward, right, down] -> +0.05 in Up
+        self.mount_fru = np.array([[0.25], [0.0], [0.05]], dtype=np.float64)
+        self.records: List[Dict] = []
+
+    def aim_and_capture_cloud(
+        self, ac_state: Dict, look_at_neh: Tuple[float, float, float], tag: str
+    ) -> Tuple[np.ndarray, np.ndarray, Dict]:
+        """Aim gimbal toward look_at_neh (compensating live body attitude), capture RGB+Depth, and back-project to 3D world [N, E, H]."""
+        p_ac = np.array([ac_state["north"], ac_state["east"], ac_state["height"]], dtype=np.float64)
+        r_body = rot_fr_up(ac_state["heading_deg"], ac_state["pitch_deg"], ac_state["roll_deg"])
+        d_world = np.array(look_at_neh, dtype=np.float64) - p_ac
+        d_body = r_body.T @ d_world
+
+        yaw_cmd = math.degrees(math.atan2(float(d_body[1]), max(float(d_body[0]), 1e-3)))
+        horiz_b = math.hypot(float(d_body[0]), float(d_body[1]))
+        pitch_cmd = math.degrees(math.atan2(float(d_body[2]), max(horiz_b, 1e-3)))
+
+        yaw_cmd = max(-85.0, min(85.0, round(yaw_cmd, 2)))
+        pitch_cmd = max(-85.0, min(20.0, round(pitch_cmd, 2)))
+
+        jpg_path = os.path.join(self.img_dir, f"{tag}.jpg")
+        npy_path = f"/tmp/a1_depth/{tag}.npy"
+        cmd = [
+            "ht-role",
+            "camera",
+            self.aircraft_name,
+            "--pitch",
+            str(pitch_cmd),
+            "--yaw",
+            str(yaw_cmd),
+            "--output",
+            jpg_path,
+            "--depth",
+            npy_path,
+        ]
+        cam_meta = json.loads(subprocess.check_output(cmd, text=True))
+        depth = np.load(npy_path)
+
+        valid = (depth > 0.25) & (depth < 49.5)
+        z = depth[valid].astype(np.float64)
+        xc = (self.u_grid[valid].astype(np.float64) - self.cx) / self.fx * z
+        yc = (self.v_grid[valid].astype(np.float64) - self.cy) / self.fy * z
+        p_cam = np.stack([z, xc, -yc], axis=0)
+
+        r_cam = rot_fr_up(cam_meta["camera_yaw_deg"], cam_meta["camera_pitch_deg"], 0.0)
+        p_body = (r_cam @ p_cam) + self.mount_fru
+        p_world = (r_body @ p_body) + p_ac.reshape(3, 1)
+        return depth, p_world, cam_meta
+
+    @staticmethod
+    def summarize_lidar(ac_state: Dict) -> Dict:
+        obs = ac_state.get("obstacles", [])
+        if not obs:
+            return {"min_distance_m": None, "nearest_bearing_deg": None}
+        nearest = min(obs, key=lambda o: float(o["distance"]))
+        return {
+            "min_distance_m": round(float(nearest["distance"]), 2),
+            "nearest_bearing_deg": float(nearest["bearing_deg"]),
+            "sectors": len(obs),
+        }
+
+    def run_checkpoint(self, stage: str, ac_state: Dict, sim_time: float) -> Dict:
+        """Execute structured 3D RGB-D + LiDAR perception checkpoint and extract obstacle/portal geometry."""
+        record: Dict = {
+            "stage": stage,
+            "sim_time_s": round(sim_time, 2),
+            "aircraft_pose_neh": [
+                round(float(ac_state["north"]), 3),
+                round(float(ac_state["east"]), 3),
+                round(float(ac_state["height"]), 3),
+            ],
+            "aircraft_attitude_rpy_deg": [
+                round(float(ac_state["roll_deg"]), 2),
+                round(float(ac_state["pitch_deg"]), 2),
+                round(float(ac_state["heading_deg"]), 2),
+            ],
+            "lidar_summary": self.summarize_lidar(ac_state),
+        }
+
+        if stage == "stage1_baffle1_scan":
+            depth, pts, meta = self.aim_and_capture_cloud(ac_state, (12.0, 4.0, 3.8), stage)
+            n, e, h = pts[0], pts[1], pts[2]
+            baffle_mask = (n >= 11.5) & (n <= 14.3) & (h >= 1.0) & (h <= 6.5) & (e <= 5.5)
+            east_wall_mask = (e >= 8.6) & (n >= 11.5) & (n <= 22.0) & (h >= 1.0)
+            baffle_east_edge = float(np.percentile(e[baffle_mask], 98)) if np.any(baffle_mask) else 3.0
+            corridor_east_edge = float(np.median(e[east_wall_mask])) if np.any(east_wall_mask) else 9.0
+            gap_center = 0.5 * (baffle_east_edge + corridor_east_edge)
+            record.update({
+                "camera": {"pitch_deg": meta["camera_pitch_deg"], "yaw_deg": meta["camera_yaw_deg"], "image": f"perception/images/{stage}.jpg"},
+                "detected_baffle1_north_m": round(float(np.median(n[baffle_mask])), 2) if np.any(baffle_mask) else 12.0,
+                "detected_baffle1_east_edge_m": round(baffle_east_edge, 2),
+                "detected_corridor_east_wall_m": round(corridor_east_edge, 2),
+                "detected_gap_window_east_m": [round(baffle_east_edge, 2), round(corridor_east_edge, 2)],
+                "recommended_gap_center_east_m": round(gap_center, 2),
+            })
+
+        elif stage == "stage2_portal_beam_detect":
+            depth, pts, meta = self.aim_and_capture_cloud(ac_state, (25.1, -3.5, 2.5), stage)
+            n, e, h = pts[0], pts[1], pts[2]
+            wall_slice = (n >= 24.7) & (n <= 27.2)
+            # Lower elevation slice (0.5m..3.4m) reveals left & right pillars around the opening
+            low_slice = wall_slice & (h >= 0.6) & (h <= 3.4)
+            west_pillar = low_slice & (e <= -3.5)
+            east_pillar = low_slice & (e >= -3.5)
+            west_edge = float(np.percentile(e[west_pillar], 98)) if np.any(west_pillar) else -6.0
+            east_edge = float(np.percentile(e[east_pillar], 2)) if np.any(east_pillar) else -1.0
+            # Overhead beam slice inside horizontal portal span [west_edge+0.3, east_edge-0.3]
+            beam_slice = wall_slice & (e >= west_edge + 0.3) & (e <= east_edge - 0.3) & (h >= 3.0)
+            beam_bottom = float(np.percentile(h[beam_slice], 2)) if np.any(beam_slice) else 3.8
+            portal_center_e = 0.5 * (west_edge + east_edge)
+            target_under_h = round(min(1.8, 0.48 * beam_bottom), 2)
+            record.update({
+                "camera": {"pitch_deg": meta["camera_pitch_deg"], "yaw_deg": meta["camera_yaw_deg"], "image": f"perception/images/{stage}.jpg"},
+                "detected_partition_north_m": round(float(np.median(n[wall_slice])), 2) if np.any(wall_slice) else 25.1,
+                "detected_portal_west_pillar_east_m": round(west_edge, 2),
+                "detected_portal_east_pillar_east_m": round(east_edge, 2),
+                "detected_overhead_beam_bottom_m": round(beam_bottom, 2),
+                "detected_portal_center_east_m": round(portal_center_e, 2),
+                "vertical_profile_decision": (
+                    f"Current cruise height {ac_state['height']:.2f}m exceeds/approaches beam bottom {beam_bottom:.2f}m; "
+                    f"actively descending to {target_under_h:.2f}m and aligning East={portal_center_e:.2f}m"
+                ),
+            })
+
+        elif stage == "stage3_portal_aligned_verify":
+            depth, pts, meta = self.aim_and_capture_cloud(ac_state, (26.0, -3.5, 2.3), stage)
+            n, e, h = pts[0], pts[1], pts[2]
+            wall_slice = (n >= 24.7) & (n <= 27.2)
+            beam_slice = wall_slice & (e >= -5.6) & (e <= -1.4) & (h >= 3.0)
+            beam_bottom = float(np.percentile(h[beam_slice], 2)) if np.any(beam_slice) else 3.8
+            # Through-portal rays: pixels near optical center looking below beam
+            through_pts = (n > 28.0) & (e >= -5.8) & (e <= -1.2)
+            max_through_north = float(np.percentile(n[through_pts], 95)) if np.any(through_pts) else 38.0
+            record.update({
+                "camera": {"pitch_deg": meta["camera_pitch_deg"], "yaw_deg": meta["camera_yaw_deg"], "image": f"perception/images/{stage}.jpg"},
+                "verified_beam_bottom_m": round(beam_bottom, 2),
+                "live_vertical_margin_to_beam_m": round(beam_bottom - float(ac_state["height"]), 2),
+                "live_ground_clearance_m": round(float(ac_state["height"]), 2),
+                "through_portal_visible_north_m": round(max_through_north, 2),
+            })
+
+        elif stage == "stage4_baffle2_scan":
+            depth, pts, meta = self.aim_and_capture_cloud(ac_state, (38.0, 4.5, 3.3), stage)
+            n, e, h = pts[0], pts[1], pts[2]
+            baffle2_mask = (n >= 37.5) & (n <= 40.4) & (h >= 1.0) & (h <= 6.5) & (e <= 5.5)
+            baffle2_edge = float(np.percentile(e[baffle2_mask], 98)) if np.any(baffle2_mask) else 3.0
+            through_gap = (n > 42.0) & (e >= 3.2) & (e <= 8.8)
+            far_wall_n = float(np.percentile(n[through_gap], 95)) if np.any(through_gap) else 60.0
+            record.update({
+                "camera": {"pitch_deg": meta["camera_pitch_deg"], "yaw_deg": meta["camera_yaw_deg"], "image": f"perception/images/{stage}.jpg"},
+                "detected_baffle2_east_edge_m": round(baffle2_edge, 2),
+                "detected_open_gap_east_m": [round(baffle2_edge, 2), 9.0],
+                "through_gap_far_north_m": round(far_wall_n, 2),
+            })
+
+        elif stage == "stage5_landing_zone_verify":
+            depth, pts, meta = self.aim_and_capture_cloud(ac_state, (52.0, 0.0, 0.0), stage)
+            n, e, h = pts[0], pts[1], pts[2]
+            pad_mask = (np.hypot(n - 52.0, e - 0.0) <= 2.2) & (h <= 1.2)
+            ground_h = float(np.median(h[pad_mask])) if np.any(pad_mask) else 0.0
+            obs_above_pad = (np.hypot(n - 52.0, e - 0.0) <= 2.2) & (h > 0.35)
+            record.update({
+                "camera": {"pitch_deg": meta["camera_pitch_deg"], "yaw_deg": meta["camera_yaw_deg"], "image": f"perception/images/{stage}.jpg"},
+                "landing_pad_ground_height_m": round(ground_h, 3),
+                "obstacles_in_goal_radius_count": int(np.sum(obs_above_pad)),
+                "pad_clear_for_landing": bool(int(np.sum(obs_above_pad)) < 25),
+            })
+
+        self.records.append(record)
+        return record

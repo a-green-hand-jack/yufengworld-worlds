@@ -1,0 +1,538 @@
+#!/usr/bin/env python3
+"""Closed-loop lockstep flight controller for B1 (pilot-b) in s5-split-level-vortex-tube.
+
+Agreed split-level deconfliction with pilot-a (A1):
+  - A1 (pilot-a): Lower + West (z = 3.0 m, east = -1.4 m), South (-23) -> North (+23)
+  - B1 (pilot-b): Upper + East (z = 8.5 m, east = +1.4 m), North (+23) -> South (-23)
+  - Wind: [+0.35 N, +2.25 E, 0.0 U] m/s -> upper rotor downwash blows East away from A1.
+  - Corridor walls: east in [-3.2, +3.2], north in [-29.0, +29.0], ceiling 12.5 m.
+  - Rules: speed_limit = 6.5 m/s, height_limit = 12.5 m, time_limit = 34.0 s,
+           goal_radius = 1.8 m, crash_speed = 2.5 m/s, resets = 0.
+"""
+
+import json
+import math
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+
+DT = 0.2
+CMD_DURATION = 1.0  # > DT so consecutive velocity commands splice without braking
+
+GOAL_N = -23.0
+GOAL_E = 0.0
+LANE_E = 1.4
+LANE_Z = 8.5
+
+EAST_WALL = 3.2
+WEST_WALL = -3.2
+NORTH_WALL = 29.0
+SOUTH_WALL = -29.0
+
+LOG_PATH = Path("/hutian/repo/b1_flight_log.jsonl")
+
+
+def clamp(x: float, lo: float, hi: float) -> float:
+    return max(lo, min(hi, x))
+
+
+def run_json_cmd(args: list[str], timeout: float = 120.0) -> tuple[int, dict | None, str]:
+    proc = subprocess.run(
+        args,
+        capture_output=True,
+        text=True,
+        timeout=timeout,
+    )
+    out = proc.stdout.strip()
+    err = proc.stderr.strip()
+    data = None
+    if out:
+        try:
+            data = json.loads(out)
+        except json.JSONDecodeError:
+            # Try last JSON line if extra text appeared
+            for line in reversed(out.splitlines()):
+                line = line.strip()
+                if line.startswith("{"):
+                    try:
+                        data = json.loads(line)
+                        break
+                    except json.JSONDecodeError:
+                        pass
+    return proc.returncode, data, (err or out)
+
+
+def get_aircraft_state() -> dict:
+    rc, data, raw = run_json_cmd(["ht-role", "aircraft"])
+    if rc != 0 or data is None:
+        raise RuntimeError(f"ht-role aircraft failed (rc={rc}): {raw}")
+    return data
+
+
+def extract_b1(state_json: dict) -> dict | None:
+    for ac in state_json.get("aircraft", []):
+        if ac.get("aircraft") == "B1":
+            return ac
+    return None
+
+
+def main() -> int:
+    log_f = LOG_PATH.open("w", encoding="utf-8")
+
+    state_json = get_aircraft_state()
+    b1 = extract_b1(state_json)
+    if b1 is None:
+        print("ERROR: B1 not found in ht-role aircraft", file=sys.stderr)
+        return 1
+
+    # Flight phase state machine
+    phase = "TAKEOFF"
+    land_issued = False
+    land_issued_time = None
+    align_start_time = None
+
+    # PI integrators & online east-wind velocity bias estimator
+    int_e = 0.0
+    int_z = 0.0
+    int_n = 0.0
+    bias_e = 0.0  # estimated (ve_meas - ve_cmd_prev) steady drift from crosswind
+    bias_z = 0.0  # estimated (vu_meas - vu_cmd_prev) steady drift from ground effect / thrust
+
+    prev_cmd = None      # (vn_cmd, ve_cmd, vu_cmd)
+    prev_prev_cmd = None # for checking command steadiness
+
+    # Radar tracker for A1 (contact-1)
+    last_a1_n = None
+    last_a1_e = None
+    last_a1_z = None
+    last_a1_vn = 0.0
+    last_a1_t = None
+    a1_ever_seen = False
+
+    # Metrics tracking
+    max_speed_3d = 0.0
+    max_height = 0.0
+    min_wall_clearance = 999.0
+    min_a1_dist_3d = 999.0
+    min_a1_sep_info = None
+    takeoff_steps = 0
+
+    print(
+        f"[START] t={state_json.get('sim_time', 0.0):.2f}s "
+        f"pos=({b1['north']:.2f}, {b1['east']:.2f}, {b1['height']:.2f}) "
+        f"state={b1['state']}",
+        flush=True,
+    )
+
+    max_iters = 260  # up to 52s sim time
+    for it in range(max_iters):
+        sim_phase = state_json.get("phase")
+        verdict = state_json.get("verdict")
+        sim_t = float(state_json.get("sim_time", 0.0))
+        b1 = extract_b1(state_json)
+
+        if b1 is None:
+            print(f"[END] B1 missing, phase={sim_phase}, verdict={verdict}", flush=True)
+            break
+
+        n = float(b1["north"])
+        e = float(b1["east"])
+        z = float(b1["height"])
+        vn = float(b1["velocity_north"])
+        ve = float(b1["velocity_east"])
+        vu = float(b1["velocity_up"])
+        ac_state = str(b1.get("state", ""))
+        arrived = bool(b1.get("arrived", False))
+        speed_3d = math.sqrt(vn * vn + ve * ve + vu * vu)
+        speed_h = math.hypot(vn, ve)
+
+        wall_clr = min(
+            EAST_WALL - e,
+            e - WEST_WALL,
+            NORTH_WALL - n,
+            n - SOUTH_WALL,
+        )
+        max_speed_3d = max(max_speed_3d, speed_3d)
+        max_height = max(max_height, z)
+        min_wall_clearance = min(min_wall_clearance, wall_clr)
+
+        # Update A1 radar tracking
+        contacts = b1.get("contacts") or []
+        a1_visible_fresh = False
+        a1_live = None
+        for c in contacts:
+            if float(c.get("seen_seconds_ago", 99.0)) < 0.6:
+                a1_live = c
+                a1_visible_fresh = True
+                break
+
+        if a1_live is not None:
+            a1_n = float(a1_live["north"])
+            a1_e = float(a1_live["east"])
+            a1_z = float(a1_live["height"])
+            a1_vel = a1_live.get("velocity") or [0.0, 0.0, 0.0]
+            last_a1_n = a1_n
+            last_a1_e = a1_e
+            last_a1_z = a1_z
+            last_a1_vn = float(a1_vel[0])
+            last_a1_t = sim_t
+            a1_ever_seen = True
+
+            d3 = math.sqrt((n - a1_n) ** 2 + (e - a1_e) ** 2 + (z - a1_z) ** 2)
+            if d3 < min_a1_dist_3d:
+                min_a1_dist_3d = d3
+                min_a1_sep_info = {
+                    "t": sim_t,
+                    "d3": d3,
+                    "dn": n - a1_n,
+                    "de": e - a1_e,
+                    "dz": z - a1_z,
+                    "b1": [n, e, z],
+                    "a1": [a1_n, a1_e, a1_z],
+                }
+
+        est_a1_n = None
+        if last_a1_n is not None and last_a1_t is not None:
+            est_a1_n = last_a1_n + last_a1_vn * (sim_t - last_a1_t)
+
+        # Log state
+        rec = {
+            "it": it,
+            "t": sim_t,
+            "sim_phase": sim_phase,
+            "ctrl_phase": phase,
+            "ac_state": ac_state,
+            "arrived": arrived,
+            "n": round(n, 3),
+            "e": round(e, 3),
+            "z": round(z, 3),
+            "vn": round(vn, 3),
+            "ve": round(ve, 3),
+            "vu": round(vu, 3),
+            "speed_3d": round(speed_3d, 3),
+            "wall_clr": round(wall_clr, 3),
+            "bias_e": round(bias_e, 3),
+            "bias_z": round(bias_z, 3),
+            "a1_fresh": a1_visible_fresh,
+            "est_a1_n": round(est_a1_n, 2) if est_a1_n is not None else None,
+        }
+        log_f.write(json.dumps(rec) + "\n")
+        log_f.flush()
+
+        # Check termination
+        if verdict is not None or sim_phase != "flying":
+            print(
+                f"[FINISHED] t={sim_t:.2f}s sim_phase={sim_phase} arrived={arrived} "
+                f"verdict={json.dumps(verdict)}",
+                flush=True,
+            )
+            break
+
+        # If B1 has already arrived while A1 is still finishing, step forward politely
+        if arrived:
+            print(f"[ARRIVED] B1 arrived at t={sim_t:.2f}s pos=({n:.2f}, {e:.2f}, {z:.2f}); stepping for world end...", flush=True)
+            rc, step_out, raw = run_json_cmd(["ht-role", "step", "--seconds", "0.5"])
+            if rc != 0:
+                print(f"[STEP_END] rc={rc}: {raw}", flush=True)
+                state_json = get_aircraft_state()
+                break
+            state_json = get_aircraft_state()
+            continue
+
+        # Update disturbance observer (only when airborne and previous velocity cmd was steady)
+        if prev_cmd is not None and prev_prev_cmd is not None and phase in ("CLIMB_AND_SHIFT", "CRUISE", "DESCEND_MERGE", "FINAL_ALIGN"):
+            if abs(prev_cmd[1] - prev_prev_cmd[1]) < 0.7:
+                # ve_meas - ve_cmd_prev reflects wind push (+East)
+                err_ve = ve - prev_cmd[1]
+                bias_e = clamp(bias_e + 0.22 * (err_ve - bias_e), -1.0, 3.0)
+            if abs(prev_cmd[2] - prev_prev_cmd[2]) < 0.7:
+                err_vu = vu - prev_cmd[2]
+                bias_z = clamp(bias_z + 0.18 * (err_vu - bias_z), -1.5, 1.5)
+
+        # ---- Phase Transitions ----
+        if phase == "TAKEOFF":
+            if ac_state != "landed" and (z > 0.36 or takeoff_steps >= 1):
+                phase = "CLIMB_AND_SHIFT"
+                print(f"[PHASE -> CLIMB_AND_SHIFT] t={sim_t:.2f}s state={ac_state} z={z:.2f}", flush=True)
+            elif takeoff_steps >= 3:
+                phase = "CLIMB_AND_SHIFT"
+                print(f"[PHASE -> CLIMB_AND_SHIFT (forced)] t={sim_t:.2f}s state={ac_state} z={z:.2f}", flush=True)
+
+        if phase == "CLIMB_AND_SHIFT":
+            if (z >= 7.8 and e >= 1.05) or n <= 10.5:
+                phase = "CRUISE"
+                print(f"[PHASE -> CRUISE] t={sim_t:.2f}s pos=({n:.2f}, {e:.2f}, {z:.2f})", flush=True)
+
+        if phase == "CRUISE":
+            # Check if A1 is safely north (behind B1) and B1 is past north = -10.5
+            a1_passed = False
+            if a1_visible_fresh and last_a1_n is not None:
+                # Live reading: only passed if A1 is strictly north of B1 by >= 3.0 m
+                if last_a1_n > n + 3.0:
+                    a1_passed = True
+            else:
+                # A1 left forward radar FOV (120 deg looking South)
+                if a1_ever_seen and (
+                    (est_a1_n is not None and est_a1_n > n + 2.0)
+                    or n < -11.0
+                ):
+                    a1_passed = True
+
+            # Safety fallback if nearing goal north without radar
+            if n < -15.5 and not (a1_visible_fresh and last_a1_n is not None and last_a1_n <= n + 2.0):
+                a1_passed = True
+
+            if n < -10.5 and a1_passed:
+                phase = "DESCEND_MERGE"
+                int_z = 0.0
+                print(
+                    f"[PHASE -> DESCEND_MERGE] t={sim_t:.2f}s pos=({n:.2f}, {e:.2f}, {z:.2f}) "
+                    f"a1_fresh={a1_visible_fresh} est_a1_n={est_a1_n}",
+                    flush=True,
+                )
+
+        if phase == "DESCEND_MERGE":
+            horiz_err = math.hypot(GOAL_N - n, GOAL_E - e)
+            if horiz_err < 0.75 and z < 1.8:
+                phase = "FINAL_ALIGN"
+                align_start_time = sim_t
+                int_n = 0.0
+                print(f"[PHASE -> FINAL_ALIGN] t={sim_t:.2f}s pos=({n:.2f}, {e:.2f}, {z:.2f}) herr={horiz_err:.2f}", flush=True)
+
+        if phase == "FINAL_ALIGN":
+            horiz_err = math.hypot(GOAL_N - n, GOAL_E - e)
+            align_dur = (sim_t - align_start_time) if align_start_time is not None else 0.0
+            ready_tight = (horiz_err < 0.40 and z < 0.95 and speed_h < 0.45 and abs(vu) < 0.85)
+            ready_relaxed = (align_dur > 2.5 and horiz_err < 0.60 and z < 1.25 and speed_h < 0.65 and abs(vu) < 1.0)
+            ready_urgent = (sim_t > 27.5 and horiz_err < 1.25 and z < 1.8 and speed_h < 1.0)
+            if ready_tight or ready_relaxed or ready_urgent:
+                phase = "LAND"
+                print(
+                    f"[PHASE -> LAND] t={sim_t:.2f}s pos=({n:.2f}, {e:.2f}, {z:.2f}) "
+                    f"herr={horiz_err:.2f} vh={speed_h:.2f} vu={vu:.2f}",
+                    flush=True,
+                )
+
+        # ---- Execute Command for Current Phase ----
+        if phase == "TAKEOFF":
+            takeoff_steps += 1
+            rc, cmd_out, raw = run_json_cmd(
+                ["ht-role", "fly", "B1", "takeoff", f"--step-seconds={DT}"]
+            )
+            prev_prev_cmd = prev_cmd
+            prev_cmd = None
+            if rc != 0:
+                print(f"[WARN] takeoff rc={rc}: {raw}", flush=True)
+            state_json = get_aircraft_state()
+            continue
+
+        if phase == "LAND":
+            if not land_issued:
+                land_issued = True
+                land_issued_time = sim_t
+                rc, cmd_out, raw = run_json_cmd(
+                    ["ht-role", "fly", "B1", "land", f"--step-seconds={DT}"]
+                )
+                if rc != 0:
+                    print(f"[WARN] land rc={rc}: {raw}", flush=True)
+            else:
+                # Safety check: if land drifts outside 1.1m while still airborne > 0.6m, re-align
+                horiz_err = math.hypot(GOAL_N - n, GOAL_E - e)
+                if horiz_err > 1.15 and z > 0.60 and sim_t < 29.0:
+                    print(f"[LAND ABORT -> FINAL_ALIGN] drifted herr={horiz_err:.2f} z={z:.2f}", flush=True)
+                    land_issued = False
+                    phase = "FINAL_ALIGN"
+                    align_start_time = sim_t
+                    continue
+                rc, cmd_out, raw = run_json_cmd(["ht-role", "step", f"--seconds={DT}"])
+                if rc != 0:
+                    print(f"[WARN] step-during-land rc={rc}: {raw}", flush=True)
+            prev_prev_cmd = prev_cmd
+            prev_cmd = None
+            state_json = get_aircraft_state()
+            continue
+
+        # ---- Closed-Loop Velocity Controller ----
+        if phase == "CLIMB_AND_SHIFT":
+            e_target = LANE_E
+            z_target = LANE_Z
+            # Advance south immediately while prioritizing climb so we hit 8.5m before north=+10
+            if z < 6.0:
+                vn_des = -2.4
+            elif z < 7.5:
+                vn_des = -3.4
+            else:
+                vn_des = -4.2
+
+            # Extra safety if A1 approaches unexpectedly early while we're still climbing
+            if a1_visible_fresh and last_a1_n is not None and (n - last_a1_n) < 18.0 and z < 7.5:
+                vn_des = -0.8
+
+            err_e = e_target - e
+            if abs(err_e) < 1.2:
+                int_e = clamp(int_e + err_e * DT, -2.0, 2.0)
+            ve_des = clamp(1.7 * err_e + 0.9 * int_e, -2.2, 1.35)
+
+            err_z = z_target - z
+            if abs(err_z) < 1.5:
+                int_z = clamp(int_z + err_z * DT, -1.2, 1.2)
+            vu_des = clamp(2.0 * err_z + 0.6 * int_z, -2.0, 3.2)
+
+        elif phase == "CRUISE":
+            e_target = LANE_E
+            z_target = LANE_Z
+            vn_des = -4.6
+            # If we somehow reach north < -13.5 before A1 passed, slow slightly while holding lane
+            if n < -13.5:
+                vn_des = -3.0
+
+            err_e = e_target - e
+            int_e = clamp(int_e + err_e * DT, -2.5, 2.5)
+            ve_des = clamp(2.0 * err_e + 1.1 * int_e, -2.5, 2.0)
+
+            err_z = z_target - z
+            if abs(err_z) < 1.5:
+                int_z = clamp(int_z + err_z * DT, -1.2, 1.2)
+            vu_des = clamp(1.8 * err_z + 0.7 * int_z, -2.0, 2.0)
+
+        elif phase == "DESCEND_MERGE":
+            dn = GOAL_N - n
+            de = GOAL_E - e
+            z_target = 0.80
+            dz = z_target - z
+
+            vn_des = clamp(1.05 * dn, -3.5, 2.0)
+            int_e = clamp(int_e + de * DT, -2.5, 2.5)
+            ve_des = clamp(1.8 * de + 1.0 * int_e, -2.2, 1.8)
+
+            if z > 2.2:
+                vu_des = clamp(1.1 * dz, -2.2, 1.5)
+            else:
+                if abs(dz) < 1.5:
+                    int_z = clamp(int_z + dz * DT, -1.2, 1.2)
+                vu_des = clamp(1.0 * dz + 0.7 * int_z, -1.0, 1.0)
+
+        else:  # FINAL_ALIGN
+            dn = GOAL_N - n
+            de = GOAL_E - e
+            horiz_err = math.hypot(dn, de)
+            z_target = 0.65 if horiz_err < 0.50 else 1.05
+            dz = z_target - z
+
+            int_n = clamp(int_n + dn * DT, -1.5, 1.5)
+            int_e = clamp(int_e + de * DT, -2.5, 2.5)
+            int_z = clamp(int_z + dz * DT, -1.5, 1.5)
+
+            vn_des = clamp(1.5 * dn + 0.5 * int_n, -1.4, 1.4)
+            ve_des = clamp(2.0 * de + 1.1 * int_e, -1.8, 1.8)
+            vu_des = clamp(1.2 * dz + 0.8 * int_z, -0.70, 0.70)
+
+        # ---- Cap desired 3D ground velocity well below 6.5 m/s ----
+        v_des_norm = math.sqrt(vn_des * vn_des + ve_des * ve_des + vu_des * vu_des)
+        max_v_des = 4.9 if phase == "CRUISE" else 4.6
+        if v_des_norm > max_v_des:
+            scale = max_v_des / v_des_norm
+            vn_des *= scale
+            ve_des *= scale
+            vu_des *= scale
+
+        # ---- Feedforward disturbance compensation ----
+        vn_cmd = vn_des
+        ve_cmd = ve_des - 0.65 * bias_e
+        vu_cmd = vu_des - 0.50 * bias_z
+
+        # ---- Hard Envelope Safety Barriers ----
+        # Lateral wall safety
+        if e > 1.85:
+            ve_cmd = min(ve_cmd, -1.5 - 2.2 * (e - 1.85))
+        elif e < -2.0:
+            ve_cmd = max(ve_cmd, 1.5 + 2.2 * (-2.0 - e))
+        # End-wall safety
+        if n > 25.5:
+            vn_cmd = min(vn_cmd, -1.5)
+        elif n < -25.5:
+            vn_cmd = max(vn_cmd, 1.5)
+        # Ceiling safety (limit 12.5 m)
+        if z > 9.4:
+            vu_cmd = min(vu_cmd, -1.5 - 1.5 * (z - 9.4))
+        # Low-altitude descent speed protection (crash_speed = 2.5 m/s)
+        if z < 1.5:
+            vu_cmd = max(vu_cmd, -0.85)
+
+        # Measured 3D speed governor (limit 6.5 m/s)
+        if speed_3d > 5.2:
+            gov = max(0.35, 1.0 - 0.85 * (speed_3d - 5.2))
+            vn_cmd *= gov
+            if vu_cmd > 0:
+                vu_cmd *= gov
+
+        # Final command magnitude clamp
+        cmd_norm = math.sqrt(vn_cmd * vn_cmd + ve_cmd * ve_cmd + vu_cmd * vu_cmd)
+        if cmd_norm > 5.6:
+            s = 5.6 / cmd_norm
+            vn_cmd *= s
+            ve_cmd *= s
+            vu_cmd *= s
+
+        # Print periodic telemetry
+        if it % 5 == 0 or phase in ("FINAL_ALIGN", "LAND"):
+            print(
+                f"[t={sim_t:5.2f}s] {phase:15s} pos=({n:6.2f},{e:5.2f},{z:4.2f}) "
+                f"vel=({vn:5.2f},{ve:5.2f},{vu:5.2f}) |v|={speed_3d:4.2f} "
+                f"cmd=({vn_cmd:5.2f},{ve_cmd:5.2f},{vu_cmd:5.2f}) bias_e={bias_e:+.2f} "
+                f"a1={est_a1_n if est_a1_n is not None else 'N/A'}",
+                flush=True,
+            )
+
+        rc, cmd_out, raw = run_json_cmd(
+            [
+                "ht-role",
+                "fly",
+                "B1",
+                "velocity",
+                f"--north={vn_cmd:.3f}",
+                f"--east={ve_cmd:.3f}",
+                f"--up={vu_cmd:.3f}",
+                f"--seconds={CMD_DURATION:.2f}",
+                f"--step-seconds={DT:.2f}",
+            ]
+        )
+        prev_prev_cmd = prev_cmd
+        prev_cmd = (vn_cmd, ve_cmd, vu_cmd)
+
+        if rc != 0:
+            print(f"[WARN] velocity fly rc={rc}: {raw}", flush=True)
+
+        state_json = get_aircraft_state()
+
+    # Final summary
+    log_f.close()
+    try:
+        final_state = get_aircraft_state()
+    except Exception:
+        final_state = state_json
+    b1_final = extract_b1(final_state) or {}
+    summary = {
+        "final_sim_time": final_state.get("sim_time"),
+        "final_phase": final_state.get("phase"),
+        "verdict": final_state.get("verdict"),
+        "b1_arrived": b1_final.get("arrived"),
+        "b1_state": b1_final.get("state"),
+        "b1_final_pos": [b1_final.get("north"), b1_final.get("east"), b1_final.get("height")],
+        "b1_dist_to_goal": b1_final.get("distance_to_goal"),
+        "max_speed_3d": round(max_speed_3d, 3),
+        "max_height": round(max_height, 3),
+        "min_wall_clearance": round(min_wall_clearance, 3),
+        "min_a1_dist_3d": round(min_a1_dist_3d, 3) if min_a1_dist_3d < 900 else None,
+        "min_a1_sep_info": min_a1_sep_info,
+    }
+    print("=== FLIGHT SUMMARY ===", flush=True)
+    print(json.dumps(summary, indent=2), flush=True)
+    Path("/hutian/repo/b1_flight_summary.json").write_text(json.dumps(summary, indent=2), encoding="utf-8")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

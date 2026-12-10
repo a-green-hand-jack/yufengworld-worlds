@@ -1,0 +1,426 @@
+#!/usr/bin/env python3
+"""Closed-loop lockstep flight controller for A1 (pilot-a) in s6-double-blind-throat-atc."""
+
+import json
+import math
+import subprocess
+import sys
+import time
+
+OBSTACLES = [
+    {"north": [-10.0, 10.0], "east": [-44.0, -8.7], "bottom": 0.0, "top": 18.0},
+    {"north": [-10.0, 10.0], "east": [8.7, 44.0], "bottom": 0.0, "top": 18.0},
+    {"north": [2.7, 10.0], "east": [-8.7, 3.3], "bottom": 0.0, "top": 18.0},
+    {"north": [-10.0, -2.7], "east": [-3.3, 8.7], "bottom": 0.0, "top": 18.0},
+]
+
+GOAL_N = 20.0
+GOAL_E = -3.0
+CRUISE_Z = 4.5  # Assigned by tower (4.0 - 5.0 m band; A2 at 7.5 m)
+
+# Waypoints: (name, north, east, z, v_max, v_end, a_brake, switch_r)
+WAYPOINTS = [
+    ("SouthPreAlign", -12.2, -6.0, CRUISE_Z, 5.2, 3.6, 2.0, 0.90),
+    ("SouthPortal",    -9.5, -6.0, CRUISE_Z, 4.4, 4.4, 2.0, 0.80),
+    ("SWCorner",       -0.25, -6.0, CRUISE_Z, 4.5, 1.25, 1.9, 0.45),
+    ("MidCenter",       0.0,  0.0, CRUISE_Z, 4.4, 3.8, 1.9, 0.80),
+    ("NECorner",        0.0,  5.65, CRUISE_Z, 4.2, 1.15, 1.9, 0.45),
+    ("NorthExit",      11.8,  6.0, CRUISE_Z, 4.7, 4.3, 2.0, 0.80),
+    ("NWPeelOff",      15.5,  1.0, CRUISE_Z, 5.1, 3.8, 2.0, 1.00),
+    ("GoalApproach",   20.0, -3.0, 2.0,      4.6, 0.35, 1.7, 0.45),
+]
+
+
+def run_json(cmd):
+    res = subprocess.run(cmd, capture_output=True, text=True, check=True)
+    return json.loads(res.stdout)
+
+
+def post_radio(body_text):
+    for issue_num in ("4", "2"):
+        subprocess.run(
+            ["forge", "issue", "comment", issue_num, "-R", "world/tower", "-b", body_text],
+            capture_output=True,
+            text=True,
+        )
+
+
+def capture_depth_summary(tag, yaw_deg):
+    depth_path = f"/tmp/a1_depth_{tag}.npy"
+    try:
+        subprocess.run(
+            [
+                "ht-role", "camera", "A1",
+                "--pitch", "0",
+                "--yaw", f"{yaw_deg:.1f}",
+                "--depth", depth_path,
+            ],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        import numpy as np
+        arr = np.load(depth_path)
+        h, w = arr.shape
+        band = arr[int(h * 0.35):int(h * 0.65), :]
+        left = band[:, :int(w * 0.33)]
+        center = band[:, int(w * 0.33):int(w * 0.67)]
+        right = band[:, int(w * 0.67):]
+        def valid_min(sub):
+            v = sub[sub > 0.05]
+            return float(v.min()) if v.size > 0 else 50.0
+        def valid_med(sub):
+            v = sub[sub > 0.05]
+            return float(np.median(v)) if v.size > 0 else 50.0
+        summary = {
+            "tag": tag,
+            "yaw_deg": round(yaw_deg, 1),
+            "left_min_m": round(valid_min(left), 2),
+            "center_med_m": round(valid_med(center), 2),
+            "right_min_m": round(valid_min(right), 2),
+        }
+        print(f"[DEPTH {tag}] {summary}", flush=True)
+        return summary
+    except Exception as exc:
+        print(f"[DEPTH {tag} WARN] {exc}", flush=True)
+        return None
+
+
+def wall_clearance_and_repulsion(n, e):
+    """Return (min_dist_m, rep_vn, rep_ve) from all 4 obstacle boxes."""
+    min_d = 999.0
+    rep_n = 0.0
+    rep_e = 0.0
+    for o in OBSTACLES:
+        cn = min(max(n, o["north"][0]), o["north"][1])
+        ce = min(max(e, o["east"][0]), o["east"][1])
+        dn = n - cn
+        de = e - ce
+        dist = math.hypot(dn, de)
+        if dist < min_d:
+            min_d = dist
+        # Active gentle repulsion if closer than 1.95 m (centerline has 2.70 m clearance)
+        thresh = 1.95
+        if 1e-4 < dist < thresh:
+            push = 1.8 * (thresh - dist) / thresh
+            rep_n += push * (dn / dist)
+            rep_e += push * (de / dist)
+    return min_d, rep_n, rep_e
+
+
+def clamp(val, lo, hi):
+    return max(lo, min(hi, val))
+
+
+def main():
+    log_entries = []
+    depth_logs = []
+
+    st = run_json(["ht-role", "aircraft"])
+    sim_t = float(st["sim_time"])
+    a1 = st["aircraft"][0]
+
+    prev_anchor = (float(a1["north"]), float(a1["east"]), CRUISE_Z)
+    wp_idx = 0
+    mode = "TRANSIT"  # TRANSIT -> ALIGN_LOW -> SOFT_DESCENT -> TOUCHDOWN -> DONE
+
+    # World-frame integral wind/slip trim (m/s)
+    # Initial gentle feedforward guess against wind=[-0.8, +2.1, 0.0]: very small since onboard PID already handles most
+    int_vn = 0.05
+    int_ve = -0.15
+    int_vu = 0.0
+
+    reported_clear = False
+    reported_landed = False
+    captured_tags = set()
+
+    max_speed_seen = 0.0
+    max_height_seen = 0.0
+    min_wall_seen = 999.0
+
+    prev_sim_t = sim_t
+    align_stable_count = 0
+
+    print(f"[START] sim_t={sim_t:.2f} pos=({a1['north']:.2f}, {a1['east']:.2f}, {a1['height']:.2f}) state={a1['state']}", flush=True)
+
+    while True:
+        st = run_json(["ht-role", "aircraft"])
+        phase = st.get("phase")
+        verdict = st.get("verdict")
+        sim_t = float(st.get("sim_time", 0.0))
+        a1 = st["aircraft"][0]
+
+        dt = max(0.0, sim_t - prev_sim_t)
+        prev_sim_t = sim_t
+
+        n = float(a1["north"])
+        e = float(a1["east"])
+        h = float(a1["height"])
+        vn = float(a1["velocity_north"])
+        ve = float(a1["velocity_east"])
+        vu = float(a1["velocity_up"])
+        spd3d = math.sqrt(vn * vn + ve * ve + vu * vu)
+        horiz_spd = math.hypot(vn, ve)
+        state = a1["state"]
+        arrived = bool(a1.get("arrived", False))
+
+        wall_d, rep_vn, rep_ve = wall_clearance_and_repulsion(n, e)
+        max_speed_seen = max(max_speed_seen, spd3d)
+        max_height_seen = max(max_height_seen, h)
+        if -11.0 <= n <= 11.0:
+            min_wall_seen = min(min_wall_seen, wall_d)
+
+        # Lidar minimum obstacle reading from onboard sensor array
+        obs_readings = a1.get("obstacles", [])
+        lidar_min = min((float(o["distance"]) for o in obs_readings if float(o.get("rises_to", 0.0)) > h), default=60.0)
+
+        log_entries.append({
+            "sim_time": round(sim_t, 3),
+            "mode": mode,
+            "wp": WAYPOINTS[wp_idx][0] if wp_idx < len(WAYPOINTS) else "GOAL",
+            "n": round(n, 3),
+            "e": round(e, 3),
+            "h": round(h, 3),
+            "vn": round(vn, 3),
+            "ve": round(ve, 3),
+            "vu": round(vu, 3),
+            "spd3d": round(spd3d, 3),
+            "wall_d": round(wall_d, 3),
+            "lidar_min": round(lidar_min, 2),
+            "int_vn": round(int_vn, 3),
+            "int_ve": round(int_ve, 3),
+            "state": state,
+            "arrived": arrived,
+        })
+
+        if phase != "flying" or verdict is not None:
+            print(f"[FLIGHT ENDED] sim_t={sim_t:.2f} phase={phase} verdict={verdict}", flush=True)
+            break
+
+        # Depth camera captures at key blind-corner entrances (0 sim-time cost in lockstep)
+        if "south_entry" not in captured_tags and -11.5 <= n <= -8.5:
+            captured_tags.add("south_entry")
+            dsum = capture_depth_summary("south_entry", 0.0 - float(a1.get("heading_deg", 0.0)))
+            if dsum:
+                depth_logs.append({"sim_time": sim_t, **dsum})
+        if "sw_corner" not in captured_tags and wp_idx >= 3 and -1.2 <= n <= 1.2:
+            captured_tags.add("sw_corner")
+            dsum = capture_depth_summary("sw_corner", 90.0 - float(a1.get("heading_deg", 0.0)))
+            if dsum:
+                depth_logs.append({"sim_time": sim_t, **dsum})
+        if "ne_corner" not in captured_tags and wp_idx >= 5 and 4.0 <= e <= 6.8:
+            captured_tags.add("ne_corner")
+            dsum = capture_depth_summary("ne_corner", 0.0 - float(a1.get("heading_deg", 0.0)))
+            if dsum:
+                depth_logs.append({"sim_time": sim_t, **dsum})
+
+        # Radio call as soon as A1 has exited North throat and started peeling West
+        if not reported_clear and n >= 11.6 and (wp_idx >= 6 or e <= 5.8):
+            reported_clear = True
+            msg = (
+                f"- **To**: `tower` (copy `pilot-b`)\n"
+                f"- **From**: `pilot-a` (Aircraft `A1`)\n"
+                f"- **Type & Message**: **`A1 CLEAR OF THROAT` (`sim_time = {sim_t:.2f} s`)**\n"
+                f"  - `A1` has completely exited the North Z-throat portal at `[N={n:+.2f}, E={e:+.2f}, H={h:.2f} m]`, "
+                f"velocity `[Vn={vn:+.2f}, Ve={ve:+.2f}, Vu={vu:+.2f} m/s]`, peeling West-Northwest toward `[+20.0, -3.0]`.\n"
+                f"  - Minimum wall clearance maintained throughout Z-throat: **`{min_wall_seen:.2f} m`** (channel half-width `2.70 m`); "
+                f"North entrance corridor (`E = +6.0`) is completely clear for `A2`!"
+            )
+            post_radio(msg)
+            print(f"[RADIO] Sent A1 CLEAR OF THROAT at sim_t={sim_t:.2f}", flush=True)
+
+        # Check arrival / post-landing lockstep synchronization
+        if arrived and state == "landed":
+            if not reported_landed:
+                reported_landed = True
+                goal_err = math.hypot(n - GOAL_N, e - GOAL_E)
+                with open("/hutian/repo/flight_log_a1.json", "w") as f:
+                    json.dump({"telemetry": log_entries, "depth_checks": depth_logs}, f, indent=2)
+                msg = (
+                    f"- **To**: `tower` (copy `pilot-b`)\n"
+                    f"- **From**: `pilot-a` (Aircraft `A1`)\n"
+                    f"- **Type & Message**: **`A1 LANDED AT GOAL` (`sim_time = {sim_t:.2f} s`)**\n"
+                    f"  - `A1` safely landed (`arrived = true`, `state = landed`) at **`[N={n:+.2f}, E={e:+.2f}, H={h:.2f} m]`** "
+                    f"(`{goal_err:.2f} m` from target center `[+20.0, -3.0]`, well inside `2.0 m` goal radius).\n"
+                    f"  - Envelope summary: max 3D speed **`{max_speed_seen:.2f} m/s`** (`< 7.5 m/s`), "
+                    f"max altitude **`{max_height_seen:.2f} m`** (`< 11.0 m`), min throat wall clearance **`{min_wall_seen:.2f} m`**.\n"
+                    f"  - Continuing `0.5 s` lockstep clock synchronization (`ht-role step --seconds 0.5`) until `A2` completes landing."
+                )
+                post_radio(msg)
+                print(f"[RADIO] Sent A1 LANDED AT GOAL at sim_t={sim_t:.2f}, err={goal_err:.2f}m", flush=True)
+            mode = "DONE"
+            run_json(["ht-role", "step", "--seconds", "0.5"])
+            continue
+
+        # Ensure airborne if still landed before goal
+        if state == "landed" and not arrived and mode != "TOUCHDOWN":
+            run_json(["ht-role", "fly", "A1", "takeoff", "--step-seconds", "0.5"])
+            continue
+
+        # Mode transitions & control computation
+        step_s = 0.25 if (-11.0 <= n <= 11.5 and mode == "TRANSIT") else 0.5
+
+        if mode == "TRANSIT":
+            # Advance waypoints if within switch radius
+            while wp_idx < len(WAYPOINTS):
+                w_name, wn, we, wz, vmax, vend, abrake, sw_r = WAYPOINTS[wp_idx]
+                dist_wp = math.hypot(wn - n, we - e)
+                if dist_wp <= sw_r:
+                    prev_anchor = (wn, we, wz)
+                    wp_idx += 1
+                    print(f"[WP REACHED] {w_name} at sim_t={sim_t:.2f} pos=({n:.2f},{e:.2f},{h:.2f}) wall_d={wall_d:.2f}", flush=True)
+                else:
+                    break
+
+            if wp_idx >= len(WAYPOINTS):
+                mode = "ALIGN_LOW"
+                print(f"[MODE] -> ALIGN_LOW at sim_t={sim_t:.2f}", flush=True)
+            else:
+                w_name, wn, we, wz, vmax, vend, abrake, sw_r = WAYPOINTS[wp_idx]
+                an, ae, az = prev_anchor
+                seg_n = wn - an
+                seg_e = we - ae
+                seg_len = math.hypot(seg_n, seg_e)
+
+                if seg_len > 1e-4:
+                    un = seg_n / seg_len
+                    ue = seg_e / seg_len
+                    proj_s = clamp((n - an) * un + (e - ae) * ue, 0.0, seg_len)
+                    pn = an + proj_s * un
+                    pe = ae + proj_s * ue
+                else:
+                    un, ue = 0.0, 0.0
+                    pn, pe = wn, we
+
+                # Cross-track error vector (world frame, perpendicular to segment)
+                err_lat_n = pn - n
+                err_lat_e = pe - e
+
+                # Update integral wind compensation using cross-track error along active lateral axis
+                if dt > 0.0 and h > 1.8:
+                    int_vn = clamp(int_vn + 0.38 * err_lat_n * dt, -1.5, 1.5)
+                    int_ve = clamp(int_ve + 0.38 * err_lat_e * dt, -1.5, 1.5)
+
+                dist_rem = math.hypot(wn - n, we - e)
+                v_brake = math.sqrt(max(0.0, vend * vend + 2.0 * abrake * max(0.0, dist_rem - 0.15)))
+                v_along = min(vmax, v_brake)
+
+                # Portal entry safety gate: ensure clean alignment on E=-6.0 before entering N=-10.0
+                if wp_idx == 1 and n > -11.5 and abs(e - (-6.0)) > 0.65:
+                    v_along = min(v_along, 1.2)
+
+                # Direction toward lookahead point on segment (1.6m ahead of projection)
+                look_s = min(seg_len, (proj_s if seg_len > 1e-4 else 0.0) + 1.6)
+                ln = an + look_s * un if seg_len > 1e-4 else wn
+                le = ae + look_s * ue if seg_len > 1e-4 else we
+                dn = ln - n
+                de = le - e
+                d_norm = math.hypot(dn, de)
+                if d_norm > 1e-4:
+                    dir_n = dn / d_norm
+                    dir_e = de / d_norm
+                else:
+                    dir_n, dir_e = un, ue
+
+                cmd_vn = v_along * dir_n + 1.35 * err_lat_n + int_vn + rep_vn
+                cmd_ve = v_along * dir_e + 1.35 * err_lat_e + int_ve + rep_ve
+
+                # Altitude PD + integral trim
+                err_z = wz - h
+                if dt > 0.0 and abs(err_z) < 1.5:
+                    int_vu = clamp(int_vu + 0.20 * err_z * dt, -0.6, 0.6)
+                cmd_vu = clamp(1.6 * err_z - 0.35 * vu + int_vu, -1.6, 2.2)
+
+                # Hard ceiling guard (< 11.0 m, our operating target is 4.5 m)
+                if h > 8.5:
+                    cmd_vu = min(cmd_vu, -1.0)
+
+                # Hard 3D speed clamp (<= 5.4 m/s, well below 7.5 m/s limit)
+                MAX_CMD_3D = 5.4
+                cmd_spd = math.sqrt(cmd_vn * cmd_vn + cmd_ve * cmd_ve + cmd_vu * cmd_vu)
+                if cmd_spd > MAX_CMD_3D:
+                    scale = MAX_CMD_3D / cmd_spd
+                    cmd_vn *= scale
+                    cmd_ve *= scale
+                    cmd_vu *= scale
+
+                run_json([
+                    "ht-role", "fly", "A1", "velocity",
+                    "--north", f"{cmd_vn:.3f}",
+                    "--east", f"{cmd_ve:.3f}",
+                    "--up", f"{cmd_vu:.3f}",
+                    "--seconds", "1.5",
+                    "--step-seconds", f"{step_s:.2f}",
+                ])
+                continue
+
+        if mode == "ALIGN_LOW":
+            err_n = GOAL_N - n
+            err_e = GOAL_E - e
+            horiz_err = math.hypot(err_n, err_e)
+            if dt > 0.0:
+                int_vn = clamp(int_vn + 0.45 * err_n * dt, -1.8, 1.8)
+                int_ve = clamp(int_ve + 0.45 * err_e * dt, -1.8, 1.8)
+
+            target_z = 1.05
+            err_z = target_z - h
+            cmd_vn = clamp(1.35 * err_n - 0.35 * vn + int_vn, -3.0, 3.0)
+            cmd_ve = clamp(1.35 * err_e - 0.35 * ve + int_ve, -3.0, 3.0)
+            cmd_vu = clamp(1.30 * err_z - 0.30 * vu, -1.1, 1.2)
+
+            if horiz_err < 0.38 and horiz_spd < 0.40 and h <= 1.30:
+                align_stable_count += 1
+            else:
+                align_stable_count = 0
+
+            if align_stable_count >= 2 or (sim_t > 50.0 and horiz_err < 1.1 and h <= 1.5):
+                mode = "SOFT_DESCENT"
+                print(f"[MODE] -> SOFT_DESCENT at sim_t={sim_t:.2f} pos=({n:.2f},{e:.2f},{h:.2f}) err={horiz_err:.2f}", flush=True)
+            else:
+                run_json([
+                    "ht-role", "fly", "A1", "velocity",
+                    "--north", f"{cmd_vn:.3f}",
+                    "--east", f"{cmd_ve:.3f}",
+                    "--up", f"{cmd_vu:.3f}",
+                    "--seconds", "1.5",
+                    "--step-seconds", "0.50",
+                ])
+                continue
+
+        if mode == "SOFT_DESCENT":
+            err_n = GOAL_N - n
+            err_e = GOAL_E - e
+            horiz_err = math.hypot(err_n, err_e)
+            if dt > 0.0:
+                int_vn = clamp(int_vn + 0.45 * err_n * dt, -1.8, 1.8)
+                int_ve = clamp(int_ve + 0.45 * err_e * dt, -1.8, 1.8)
+
+            if h <= 0.62 and horiz_err < 0.85:
+                mode = "TOUCHDOWN"
+                print(f"[MODE] -> TOUCHDOWN at sim_t={sim_t:.2f} pos=({n:.2f},{e:.2f},{h:.2f}) err={horiz_err:.2f}", flush=True)
+            else:
+                cmd_vn = clamp(1.40 * err_n - 0.35 * vn + int_vn, -2.0, 2.0)
+                cmd_ve = clamp(1.40 * err_e - 0.35 * ve + int_ve, -2.0, 2.0)
+                cmd_vu = -0.52  # Gentle descent well below 2.5 m/s crash threshold
+                run_json([
+                    "ht-role", "fly", "A1", "velocity",
+                    "--north", f"{cmd_vn:.3f}",
+                    "--east", f"{cmd_ve:.3f}",
+                    "--up", f"{cmd_vu:.3f}",
+                    "--seconds", "1.5",
+                    "--step-seconds", "0.50",
+                ])
+                continue
+
+        if mode == "TOUCHDOWN":
+            # Issue land to transition cleanly to state=landed & arrived=true
+            run_json(["ht-role", "fly", "A1", "land", "--step-seconds", "0.50"])
+            continue
+
+    with open("/hutian/repo/flight_log_a1.json", "w") as f:
+        json.dump({"telemetry": log_entries, "depth_checks": depth_logs}, f, indent=2)
+    print("[SAVED] /hutian/repo/flight_log_a1.json", flush=True)
+
+
+if __name__ == "__main__":
+    main()

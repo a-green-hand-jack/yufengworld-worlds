@@ -1,0 +1,174 @@
+#!/usr/bin/env python3
+"""Online 3D visual-lidar perception and closed-loop slalom/portal controller for A1."""
+
+import math
+from typing import Optional, Tuple
+
+import numpy as np
+
+from flight_lib import (
+    AirspaceClient,
+    CORRIDOR_EAST,
+    CORRIDOR_WEST,
+    depth_to_world_rel,
+    estimate_east_from_lidar,
+    estimate_true_height,
+    lidar_map,
+)
+
+
+def scan_corridor_points(
+    cli: AirspaceClient,
+    ac: dict,
+    n_est: float,
+    e_est: float,
+    h_est: float,
+    yaws_deg: Tuple[float, ...] = (-30.0, 0.0, 30.0),
+    pitch_deg: float = 0.0,
+    stride: int = 2,
+) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Capture multi-yaw stereo depth frames and project them to world (N, E, H)."""
+    pts_n, pts_e, pts_h = [], [], []
+    for cyaw in yaws_deg:
+        d = cli.get_depth(pitch_deg=pitch_deg, yaw_deg=cyaw)
+        nr, er, ur = depth_to_world_rel(
+            d,
+            ac["roll_deg"],
+            ac["pitch_deg"],
+            ac["heading_deg"],
+            pitch_deg,
+            cyaw,
+            stride=stride,
+        )
+        if len(nr):
+            pts_n.append(n_est + nr)
+            pts_e.append(e_est + er)
+            pts_h.append(h_est + ur)
+    if not pts_n:
+        empty = np.empty(0)
+        return empty, empty, empty
+    return np.concatenate(pts_n), np.concatenate(pts_e), np.concatenate(pts_h)
+
+
+def detect_next_wall_and_opening(
+    N_pts: np.ndarray,
+    E_pts: np.ndarray,
+    H_pts: np.ndarray,
+    n_start: float,
+    n_end: float,
+) -> Optional[dict]:
+    """Detect the closest transverse obstacle wall in [n_start, n_end] and its 3D opening."""
+    in_corridor = (
+        (N_pts >= n_start)
+        & (N_pts <= n_end)
+        & (E_pts > CORRIDOR_WEST + 0.8)
+        & (E_pts < CORRIDOR_EAST - 0.8)
+        & (H_pts > 0.6)
+        & (H_pts < 6.0)
+    )
+    if np.sum(in_corridor) < 200:
+        return None
+
+    # Find closest dense N band (0.5 m bins)
+    bins = np.arange(n_start, n_end + 0.5, 0.5)
+    counts, _ = np.histogram(N_pts[in_corridor], bins=bins)
+    wall_idx = int(np.argmax(counts > 120))
+    if counts[wall_idx] <= 120:
+        return None
+    n_wall = float(bins[wall_idx] + 0.25)
+
+    # Slice wall band and find open E columns at low altitude (0.8..2.6 m)
+    wall_mask = (
+        (np.abs(N_pts - n_wall) < 1.5)
+        & (E_pts >= CORRIDOR_WEST + 0.3)
+        & (E_pts <= CORRIDOR_EAST - 0.3)
+    )
+    ew = E_pts[wall_mask]
+    hw = H_pts[wall_mask]
+
+    e_grid = np.arange(CORRIDOR_WEST + 0.5, CORRIDOR_EAST - 0.5, 0.5)
+    low_open = []
+    for e0 in e_grid:
+        cnt = int(np.sum((ew >= e0) & (ew < e0 + 0.5) & (hw >= 0.8) & (hw <= 2.6)))
+        low_open.append(cnt < 15)
+
+    # Longest contiguous open E interval
+    best_start, best_len = 0, 0
+    cur_start, cur_len = 0, 0
+    for i, ok in enumerate(low_open):
+        if ok:
+            if cur_len == 0:
+                cur_start = i
+            cur_len += 1
+            if cur_len > best_len:
+                best_start, best_len = cur_start, cur_len
+        else:
+            cur_len = 0
+
+    if best_len == 0:
+        return None
+
+    e_min = float(e_grid[best_start])
+    e_max = float(e_grid[best_start + best_len - 1] + 0.5)
+    e_center = 0.5 * (e_min + e_max)
+
+    # Check whether an overhead beam exists above the opening
+    beam_pts = hw[(ew >= e_min + 0.4) & (ew <= e_max - 0.4) & (hw >= 2.0)]
+    beam_bottom = float(np.percentile(beam_pts, 5)) if len(beam_pts) > 50 else None
+
+    return {
+        "n_wall": n_wall,
+        "e_min": e_min,
+        "e_max": e_max,
+        "e_center": e_center,
+        "width": e_max - e_min,
+        "beam_bottom": beam_bottom,
+    }
+
+
+def pd_velocity_step(
+    cli: AirspaceClient,
+    ac: dict,
+    n_est: float,
+    e_est: float,
+    h_est: float,
+    target_n: float,
+    target_e: float,
+    target_h: float,
+    vmax: float = 4.2,
+    dt: float = 0.5,
+) -> dict:
+    """One closed-loop damped PD velocity control step in lockstep mode."""
+    dn = target_n - n_est
+    de = target_e - e_est
+    dh = target_h - h_est
+
+    vn = float(np.clip(1.3 * dn - 0.40 * ac["velocity_north"], -vmax, vmax))
+    ve = float(np.clip(1.4 * de - 0.40 * ac["velocity_east"], -vmax, vmax))
+    vu = float(np.clip(1.4 * dh - 0.30 * ac["velocity_up"], -1.3, 1.3))
+
+    spd = math.hypot(vn, ve)
+    if spd > vmax:
+        vn *= vmax / spd
+        ve *= vmax / spd
+
+    # Corridor side-wall repulsive guard using lidar
+    lm = lidar_map(ac)
+    if lm.get(90, (99.0, 0.0))[0] < 2.0 and ve > 0.0:
+        ve = min(ve, -0.5)
+    if lm.get(270, (99.0, 0.0))[0] < 2.0 and ve < 0.0:
+        ve = max(ve, 0.5)
+
+    return cli.fly_velocity(vn, ve, vu, seconds=dt + 1.0, step_seconds=dt)
+
+
+if __name__ == "__main__":
+    client = AirspaceClient("A1")
+    state = client.get_state()
+    e_val = estimate_east_from_lidar(state) or state["east"]
+    h_val = estimate_true_height(state)
+    print(
+        f"A1 @ t={state['_sim_time']:.1f}s: "
+        f"N={state['north']:.2f}, E_est={e_val:+.2f}, H={h_val:.2f}, "
+        f"phase={state['_phase']}, arrived={state['arrived']}"
+    )

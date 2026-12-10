@@ -1,0 +1,14 @@
+import json, subprocess, sys
+n = int(sys.argv[1]); dt = sys.argv[2] if len(sys.argv) > 2 else "2"
+for i in range(n):
+    r = subprocess.run(["ht-role", "step", "--seconds", dt], capture_output=True, text=True)
+    ev = json.loads(r.stdout).get("events", []) if r.stdout.strip().startswith("{") else r.stdout + r.stderr
+    d = json.loads(subprocess.run(["ht-role", "aircraft"], capture_output=True, text=True).stdout)
+    a = d["aircraft"][0]
+    print("t=%.1f N=%.2f E=%.2f H=%.2f vN=%.2f vE=%.2f st=%s cmd=%s dgoal=%.1f" % (d["sim_time"], a["north"], a["east"], a["height"],
+          a["velocity_north"], a["velocity_east"], a["state"], (a["command"] or {}).get("status"), a["distance_to_goal"]), flush=True)
+    if ev: print("  events:", json.dumps(ev)[:400])
+    if a["contacts"]: print("  contacts:", json.dumps(a["contacts"])[:300])
+    close = [c for c in a["contacts"] if c.get("distance", 99) < 8]
+    if d["verdict"] or d["phase"] != "flying" or close or (a["command"] or {}).get("status") == "done":
+        print("STOP", d["verdict"], d["phase"]); break

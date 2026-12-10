@@ -1,0 +1,8 @@
+import fly, time, json
+log=[]
+fly.command(action="velocity", north=0.0, east=0.0, up=0.0, seconds=3.0)
+for i in range(30):
+    fly.step(0.1)
+    a=fly.st()
+    log.append((round(a["sim_time"],2), round(a["north"],3), round(a["east"],3), round(a["height"],3), round(a["velocity_north"],2), round(a["velocity_east"],2)))
+for r in log: print(r)

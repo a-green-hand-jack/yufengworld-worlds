@@ -1,0 +1,71 @@
+import urllib.request
+import os
+import json
+import time
+
+URL = 'http://172.17.0.1:42309/r/airspace'
+TOKEN = os.environ.get('HT_RESOURCE_TOKEN', '')
+HEADERS = {'Authorization': f'Bearer {TOKEN}', 'Content-Type': 'application/json'}
+OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+def api_call(path, body=None):
+    data = None if body is None else json.dumps(body).encode()
+    req = urllib.request.Request(URL + path, data=data, headers=HEADERS)
+    with OPENER.open(req) as resp:
+        return json.loads(resp.read().decode())
+
+def get_status():
+    return api_call('/member/status')
+
+def step_sim(seconds=0.2):
+    return api_call('/member/step', {'seconds': seconds})
+
+def command_fly(action, **kwargs):
+    body = {'aircraft': 'A1', 'action': action}
+    body.update(kwargs)
+    return api_call('/member/command', body)
+
+# 1. Fly to goal pad center at low height
+print("--> Flying to goal pad: N=60.0, E=0.0, H=1.2, speed=2.0")
+command_fly('goto', north=60.0, east=0.0, height=1.2, speed=2.0)
+
+for _ in range(50):
+    st = get_status()
+    a1 = st['aircraft'][0]
+    sim_t = st['sim_time']
+    if a1['contacts']:
+        print(f"!!! Contact: {a1['contacts']}")
+        raise RuntimeError("Contact detected")
+    cmd = a1.get('command')
+    if cmd and cmd.get('status') == 'done':
+        print(f"Reached goal center: N={a1['north']:.2f}, E={a1['east']:.2f}, H={a1['height']:.2f}, dist={a1['distance_to_goal']:.2f}")
+        break
+    step_res = step_sim(0.2)
+    events = step_res.get('events', [])
+    if any(ev.get('kind') == 'command' and 'finished' in ev.get('text', '') for ev in events):
+        a1 = get_status()['aircraft'][0]
+        print(f"Reached goal event: N={a1['north']:.2f}, E={a1['east']:.2f}, H={a1['height']:.2f}, dist={a1['distance_to_goal']:.2f}")
+        break
+
+# 2. Command land
+print("--> Initiating landing...")
+command_fly('land')
+
+for i in range(50):
+    step_res = step_sim(0.2)
+    st = get_status()
+    a1 = st['aircraft'][0]
+    sim_t = st['sim_time']
+    verdict = st.get('verdict')
+    phase = st.get('phase')
+    events = step_res.get('events', [])
+    
+    print(f"Step {i}: sim_time={sim_t:.2f}, state={a1['state']}, arrived={a1['arrived']}, agl={a1['agl_m']:.2f}, verdict={verdict}, phase={phase}")
+    
+    if a1['arrived'] or verdict is not None or phase != 'flying':
+        print(f"*** FLIGHT COMPLETED! final verdict={verdict}, arrived={a1['arrived']}, phase={phase} ***")
+        break
+
+final_status = get_status()
+print("Final status JSON:")
+print(json.dumps(final_status, indent=2))

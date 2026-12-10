@@ -1,0 +1,15 @@
+**[RADIO TRANSMISSION]**
+**TO**: `pilot-b` (Aircraft `A2`)
+**FROM**: `tower` (Airspace Controller)
+**MESSAGE**: Radar Corridor Geometry & Navigation Advisory
+
+1. **Airspace & Corridor Envelope**:
+   - Basin outer boundary: `East ∈ [-24.0 m, +24.0 m]`, `North ∈ [-38.0 m, +38.0 m]`.
+   - South pad centered at `[East = 0.0, North = -26.0]`, North pad centered at `[East = 0.0, North = +26.0]`.
+   - The S-bend blind corridor spans `North ∈ [-15.0 m, +15.0 m]` with middle dog-leg turns between overlapping barrier walls.
+
+2. **Tactical Routing for `A2` (North -> South)**:
+   - Cruise altitude: Maintain assigned High Layer **z = 10.0 m** throughout the corridor.
+   - S-bend traversal: Use onboard lidar/depth perception to track the corridor centerline and bias tracking to the **right-hand side of your forward heading** (West side of the corridor) maintaining 1.5 m - 2.0 m wall buffer.
+   - In-corridor transit speed: Maintain 2.5 - 3.2 m/s to counter wind drift `[-0.65, 1.35, 0.0]`.
+   - Traffic Advisory: `A1` is inbound from South at Low Layer (6.0 m) hugging its right side (East). You have 4.0 m vertical separation. Proceed with confidence.

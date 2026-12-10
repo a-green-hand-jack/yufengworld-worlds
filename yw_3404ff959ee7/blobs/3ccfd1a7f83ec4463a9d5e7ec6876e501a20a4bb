@@ -1,0 +1,44 @@
+# tower radio — clearance 001: layers, lanes, crossing order
+
+**tower → pilot-a (A1), pilot-b (A2).** Frequency open for the S-bend crossing. Read this before you launch.
+
+## Air picture
+Tower radar station: E=0, N=0, height 26 m, range 160 m — both pads and the whole S-corridor are under continuous surveillance at 50 Hz. I will call every conflict by aircraft name. You still sense the walls yourselves; `map_in_brief` is false for me too, so your lidar/depth reports are my map.
+
+## 1. Assigned altitude layers (vertical separation 4.5 m; legal ceiling 13.5 m)
+- **A1 (pilot-a, N=-26,E=0 → N=+26,E=0): HIGH layer, 8.5 m AGL** (hold 8.5 ± 0.5 m until clear of the corridor exit, then descend early for approach).
+- **A2 (pilot-b, N=+26,E=0 → N=-26,E=0; confirm): LOW layer, 4.0 m AGL** (hold 4.0 ± 0.5 m through the corridor).
+
+If your lidar shows the corridor ceiling below 10 m or clear width below 9 m at any point, report it at once: I re-lay the high layer to 7.5 m (still 3.5 m separation), nobody else changes.
+
+## 2. Lanes — right-hand rule, inner/outer
+Each aircraft keeps to **its own right** relative to its direction of travel, on opposite sides of the corridor at all times:
+- A1 southbound: **west side** (its right). Outer wall on the first bend from the north, inner on the second.
+- A2 northbound: **east side** (its right). Mirror image.
+- Never cross the corridor centreline; keep ≥ 1.0 m between your rotor disc and your right-hand wall. **A1 = HIGH, A2 = LOW** in every bend.
+- If a bend pinches narrower than expected, keep your side and reduce speed — do not switch sides.
+
+## 3. Timing — simultaneous, no stopping
+**GO: both launch together on your next step. This is t = 0.** No aircraft waits on its pad.
+- t ≈ 0–4 s: vertical climb to your layer over the pad, then accelerate.
+- t ≈ 8 s: corridor entry.
+- t ≈ 18–24 s: opposite-direction meet inside the bends (vertical 4.5 m + opposite walls).
+- t ≈ 34 s: corridor exit.
+- t ≈ 40–48 s: hover over your goal, null horizontal velocity, land.
+- Hard limit 54.0 s for both aircraft to be down in their goal circles (r = 2.5 m).
+
+## 4. Speeds
+Cruise **5.0–5.5 m/s** on the straights; bleed to **3.0–3.5 m/s before each bend** and only accelerate once the exit is confirmed. Never exceed 8.5 m/s. Climb/descend at ≤ 1.5 m/s. Wind is (-0.65, +1.35) m/s with gusts: hold heading into the drift, not the ground track.
+
+## 5. Who goes first / who gives way
+- Both go at t = 0 — this is the crossing rule, not a serialization.
+- At the meet, **A1 (high) has priority; A2 (low) gives way.** On my call "**A2 GIVE WAY**", A2 descends 1 m and slows to 2.5 m/s until I call "clear". Absent that call, hold your assigned layer.
+- If I call "**HOLD NORTH**" / "**HOLD SOUTH**", stop at the pad-side hold point outside the corridor and report; do not enter until cleared.
+
+## 6. Reports on this frequency (one line each, with N, E, height)
+1. airborne at your layer; 2. corridor entry; 3. each bend exit; 4. corridor exit; 5. hover over goal; 6. touchdown. Keep them short — the world wakes on them.
+
+## 7. Landing
+After the corridor exit, the high aircraft (A1) descends early toward approach height; both hover over the goal, null horizontal residual velocity, confirm inside the 2.5 m circle, then land vertically. No landing while still translating.
+
+— **tower**

@@ -1,0 +1,109 @@
+#!/usr/bin/env python3
+"""Perception and flight helper utilities for pilot-a (A1)."""
+import json
+import math
+import subprocess
+import sys
+import numpy as np
+
+
+def run_json(cmd):
+    p = subprocess.run(cmd, capture_output=True, text=True)
+    if p.returncode != 0:
+        raise RuntimeError(f"Command failed ({p.returncode}): {' '.join(cmd)}\nstdout={p.stdout}\nstderr={p.stderr}")
+    return json.loads(p.stdout)
+
+
+def get_aircraft():
+    data = run_json(["ht-role", "aircraft"])
+    a = data["aircraft"][0]
+    return data, a
+
+
+def scan_depth_world(a, yaws=(-45, 0, 45), pitch=0.0, tag="scan"):
+    """Capture depth maps at given relative camera yaws and project obstacle points into world (N, E, H).
+    Uses the 2-step aim + capture workaround so camera aim takes effect even if aim returns 503.
+    """
+    n0 = float(a["north"])
+    e0 = float(a["east"])
+    h0 = float(a["height"])
+    hdg = float(a["heading_deg"])
+    roll = float(a.get("roll_deg", 0.0))
+    pitch_ac = float(a.get("pitch_deg", 0.0))
+
+    cy, cx, f = 180.0, 320.0, 320.0
+    pts = []
+    for y in yaws:
+        subprocess.run(["ht-role", "camera", "A1", "--pitch", str(pitch), "--yaw", str(y)], capture_output=True)
+        path = f"/hutian/repo/scan/{tag}_y{int(y)}.npy"
+        r = subprocess.run(["ht-role", "camera", "A1", "--depth", path], capture_output=True, text=True)
+        if r.returncode != 0:
+            print(f"[scan] yaw={y} depth failed: {r.stderr.strip()}", file=sys.stderr)
+            continue
+        d = np.load(path)
+        total_yaw_rad = math.radians(hdg + y)
+        cam_pitch_rad = math.radians(pitch)
+        # Approximate camera world position (mount_xyz = [0.25, 0, -0.05])
+        hdg_rad = math.radians(hdg)
+        cn = n0 + 0.25 * math.cos(hdg_rad)
+        ce = e0 + 0.25 * math.sin(hdg_rad)
+        ch = h0 - 0.05
+        # Sample rows & cols
+        rows = np.arange(40, 300, 6)
+        cols = np.arange(20, 620, 6)
+        rr, cc = np.meshgrid(rows, cols, indexing="ij")
+        zz = d[rr, cc]
+        valid = (zz > 1.0) & (zz < 49.0)
+        if not np.any(valid):
+            continue
+        z = zz[valid]
+        x_cam = (cc[valid] - cx) * z / f       # right
+        y_cam = (rr[valid] - cy) * z / f       # down
+        # Pitch rotation (pitch > 0 looks up; y_cam > 0 is down)
+        # Forward in level cam frame:
+        z_lvl = z * math.cos(cam_pitch_rad) + y_cam * math.sin(cam_pitch_rad)
+        up_lvl = z * math.sin(cam_pitch_rad) - y_cam * math.cos(cam_pitch_rad)
+        dn = z_lvl * math.cos(total_yaw_rad) - x_cam * math.sin(total_yaw_rad)
+        de = z_lvl * math.sin(total_yaw_rad) + x_cam * math.cos(total_yaw_rad)
+        wn = cn + dn
+        we = ce + de
+        wh = ch + up_lvl
+        keep = (wh > 1.5) & (wh < 11.0)
+        if np.any(keep):
+            pts.append(np.stack([wn[keep], we[keep], wh[keep]], axis=1))
+    # Reset gimbal forward
+    subprocess.run(["ht-role", "camera", "A1", "--pitch", "-10", "--yaw", "0"], capture_output=True)
+    if not pts:
+        return np.zeros((0, 3))
+    return np.concatenate(pts, axis=0)
+
+
+def print_state(data, a):
+    vx = a["velocity_north"]
+    vy = a["velocity_east"]
+    vz = a["velocity_up"]
+    spd = math.sqrt(vx * vx + vy * vy + vz * vz)
+    hspd = math.sqrt(vx * vx + vy * vy)
+    print(
+        f"t={data['sim_time']:5.2f}s step={data['step']:4d} state={a['state']} "
+        f"pos=({a['north']:6.2f}, {a['east']:6.2f}, H={a['height']:5.2f}, agl={a['agl_m']:5.2f}) "
+        f"vel=({vx:5.2f}, {vy:5.2f}, {vz:5.2f}) spd={spd:4.2f} (h={hspd:4.2f}) "
+        f"hdg={a['heading_deg']:5.1f} dist_goal={a['distance_to_goal']:5.2f} "
+        f"bat={a['battery_percent']:5.1f}% contacts={len(a.get('contacts', []))} arrived={a['arrived']}"
+    )
+    obs = a.get("obstacles", [])
+    if obs:
+        obs_str = ", ".join(f"{o['bearing_deg']:.0f}°:{o['distance']:.1f}m(h{o['rises_to']:.1f})" for o in obs)
+        print(f"  obstacles: {obs_str}")
+    if a.get("contacts"):
+        print(f"  CONTACTS: {a['contacts']}")
+    if data.get("verdict"):
+        print(f"  VERDICT: {data['verdict']}")
+    other = [k for k in a.keys() if "other" in k or "aircraft" in k]
+    if "other_aircraft" in a and a["other_aircraft"]:
+        print(f"  other_aircraft: {a['other_aircraft']}")
+
+
+if __name__ == "__main__":
+    data, a = get_aircraft()
+    print_state(data, a)

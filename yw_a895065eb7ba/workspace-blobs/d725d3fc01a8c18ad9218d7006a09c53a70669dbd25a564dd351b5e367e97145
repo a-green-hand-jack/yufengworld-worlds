@@ -1,0 +1,194 @@
+#!/usr/bin/env python3
+"""Closed-loop flight of A1 through G1 -> G2 -> G3 to the goal (lockstep clock).
+
+Each cycle reads telemetry (`ht-role aircraft`), computes a world-frame velocity
+command from a carrot on the gate-aligned path plus a wind-bias integrator, and
+advances the flight by DT with `ht-role fly A1 velocity ... --step-seconds DT`.
+The controller state is kept in a JSON file so the run can be stopped and
+resumed while the simulation clock stands still.
+
+usage: fly_a1.py UNTIL_SIM_TIME [UNTIL_S]
+"""
+import json
+import math
+import os
+import subprocess
+import sys
+
+DT = 0.2
+LOOKAHEAD = 2.0
+CRUISE = 3.5
+GATE_SPEED = 2.5
+KI = 0.4
+I_MAX = 2.5
+KZ = 1.5
+PRE = 5.0    # metres before each gate centre, on its normal
+POST = 3.0   # metres after
+HERE = os.path.dirname(os.path.abspath(__file__))
+STATE = os.path.join(HERE, "flight_state.json")
+LOG = os.path.join(HERE, "flight_log.csv")
+
+GATES = [  # north, east, centre height, heading (from `ht-role flight`)
+    (16.0, 4.2, 3.2, 24.0),
+    (34.0, -4.2, 4.8, -26.0),
+    (52.0, 4.2, 3.0, 22.0),
+]
+GOAL = (64.0, 0.0)
+FINAL_H = 1.5
+
+# polyline vertices: (north, east, height, speed on the segment that starts here)
+PTS = [(0.0, 0.0, 3.2, CRUISE)]
+for gn, ge, gh, hd in GATES:
+    c, s = math.cos(math.radians(hd)), math.sin(math.radians(hd))
+    PTS.append((gn - PRE * c, ge - PRE * s, gh, GATE_SPEED))
+    PTS.append((gn + POST * c, ge + POST * s, gh, CRUISE))
+PTS.append((GOAL[0], GOAL[1], FINAL_H, 0.0))
+SEG = []  # cumulative arclength at each vertex
+acc = 0.0
+for i, p in enumerate(PTS):
+    if i:
+        acc += math.hypot(p[0] - PTS[i - 1][0], p[1] - PTS[i - 1][1])
+    SEG.append(acc)
+TOTAL = SEG[-1]
+
+
+def at(s):
+    """Point, height and segment speed at arclength s."""
+    s = min(max(s, 0.0), TOTAL)
+    for i in range(len(PTS) - 1):
+        if s <= SEG[i + 1] or i == len(PTS) - 2:
+            a, b = PTS[i], PTS[i + 1]
+            t = (s - SEG[i]) / (SEG[i + 1] - SEG[i])
+            return (a[0] + t * (b[0] - a[0]), a[1] + t * (b[1] - a[1]),
+                    a[2] + t * (b[2] - a[2]), a[3], i)
+
+
+def project(n, e, s_prev):
+    """Closest point on the path, searched forward of the last progress."""
+    best = None
+    for i in range(len(PTS) - 1):
+        if SEG[i + 1] < s_prev - 0.2 or SEG[i] > s_prev + 3.0:
+            continue
+        a, b = PTS[i], PTS[i + 1]
+        dn, de = b[0] - a[0], b[1] - a[1]
+        L2 = dn * dn + de * de
+        t = min(max(((n - a[0]) * dn + (e - a[1]) * de) / L2, 0.0), 1.0)
+        s = SEG[i] + t * math.sqrt(L2)
+        s = min(max(s, s_prev - 0.2), s_prev + 3.0)
+        pn, pe = at(s)[:2]
+        d = math.hypot(pn - n, pe - e)
+        if best is None or d < best[0]:
+            best = (d, s)
+    return best[1]
+
+
+def sh(*args):
+    out = subprocess.run(["ht-role", *args], capture_output=True, text=True)
+    if out.returncode != 0:
+        raise SystemExit(f"ht-role {' '.join(args)} failed: {out.stdout} {out.stderr}")
+    return json.loads(out.stdout)
+
+
+def telemetry():
+    d = sh("aircraft")
+    return d, d["aircraft"][0]
+
+
+def main():
+    until_t = float(sys.argv[1])
+    until_s = float(sys.argv[2]) if len(sys.argv) > 2 else 1e9
+    st = {"s": 0.0, "in": 0.0, "ie": 0.0, "mode": "fly"}
+    if os.path.exists(STATE):
+        st = json.load(open(STATE))
+    new = not os.path.exists(LOG)
+    log = open(LOG, "a")
+    if new:
+        log.write("sim_time,mode,north,east,height,vn,ve,vu,s,xtrack,herr,cmd_n,cmd_e,cmd_u,roll,pitch\n")
+    while True:
+        d, a = telemetry()
+        t = d["sim_time"]
+        if d.get("verdict") or d.get("phase") != "flying":
+            print("ENDED", json.dumps({k: d.get(k) for k in ("phase", "verdict", "sim_time")}))
+            break
+        if t >= until_t or st["s"] >= until_s:
+            break
+        n, e, h = a["north"], a["east"], a["height"]
+        vn, ve, vu = a["velocity_north"], a["velocity_east"], a["velocity_up"]
+        if st["mode"] == "landing":
+            ev = sh("step", "--seconds", str(DT))
+            log.write(f"{t},landing,{n},{e},{h},{vn},{ve},{vu},,,,,,,{a['roll_deg']},{a['pitch_deg']}\n")
+            if ev.get("events"):
+                print(t, "events", ev["events"])
+            continue
+        st["s"] = s = project(n, e, st["s"])
+        pn, pe, ph, vseg, iseg = at(s)
+        en, ee = pn - n, pe - e
+        xt = math.hypot(en, ee)
+        cn, ce, _, _, cseg = at(s + LOOKAHEAD)
+        dist_goal = math.hypot(GOAL[0] - n, GOAL[1] - e)
+        # height target a little ahead of the aircraft
+        ht = at(s + 0.5 * max(vseg, 1.0))[2]
+        herr = ht - h
+        v = vseg if vseg > 0 else CRUISE
+        # slow down before a gate segment starts, and when off the line near a gate
+        nxt = at(s + 2.5)[3]
+        if 0 < nxt < v:
+            v = nxt
+        if v == GATE_SPEED or nxt == GATE_SPEED:
+            off = max(xt, abs(herr))
+            v *= min(1.0, max(0.3, 1.0 - (off - 0.3) / 0.8))
+        if s < 1.0 and h < 2.0:  # leave the ground before moving off
+            v = min(v, 0.5 + h)
+        final = s > TOTAL - 0.05 or dist_goal < 2.5
+        if final:
+            # position hold on the goal while descending
+            kp = 0.9
+            un, ue = kp * (GOAL[0] - n), kp * (GOAL[1] - e)
+            m = math.hypot(un, ue)
+            lim = 2.0
+            if m > lim:
+                un, ue = un * lim / m, ue * lim / m
+            hspd = math.hypot(vn, ve)
+            if dist_goal < 0.6 and hspd < 0.6:
+                up = -1.0 if h > 0.8 else -0.5
+            else:
+                up = max(-1.0, min(1.0, KZ * (FINAL_H - h)))
+            if dist_goal < 1.0:
+                st["in"] += 0.3 * (GOAL[0] - n) * DT
+                st["ie"] += 0.3 * (GOAL[1] - e) * DT
+        else:
+            v = min(v, max(1.0, 0.9 * (TOTAL - s)))
+            dn, de = cn - n, ce - e
+            m = math.hypot(dn, de) or 1.0
+            un, ue = v * dn / m, v * de / m
+            if cseg == iseg and h > 1.5:  # wind bias, learned on straight legs only
+                st["in"] += KI * en * DT
+                st["ie"] += KI * ee * DT
+            up = max(-1.5, min(2.0, KZ * herr))
+        im = math.hypot(st["in"], st["ie"])
+        if im > I_MAX:
+            st["in"], st["ie"] = st["in"] * I_MAX / im, st["ie"] * I_MAX / im
+        un += st["in"]
+        ue += st["ie"]
+        if final and dist_goal < 0.6 and math.hypot(vn, ve) < 0.6 and h < 0.45:
+            ev = sh("fly", "A1", "land", "--step-seconds", str(DT))
+            st["mode"] = "landing"
+            print(t, "LAND commanded at", n, e, h)
+        else:
+            ev = sh("fly", "A1", "velocity", "--north", f"{un:.3f}", "--east", f"{ue:.3f}",
+                    "--up", f"{up:.3f}", "--seconds", "1.0", "--step-seconds", str(DT))
+        log.write(f"{t},{'final' if final else 'path'},{n},{e},{h},{vn},{ve},{vu},{s:.2f},{xt:.2f},{herr:.2f},"
+                  f"{un:.2f},{ue:.2f},{up:.2f},{a['roll_deg']},{a['pitch_deg']}\n")
+        log.flush()
+        print(f"t={t:5.1f} pos=({n:5.1f},{e:5.1f},{h:4.1f}) v=({vn:4.1f},{ve:4.1f},{vu:4.1f}) s={s:5.1f} xt={xt:.2f} "
+              f"herr={herr:+.2f} cmd=({un:.2f},{ue:.2f},{up:.2f}) I=({st['in']:.2f},{st['ie']:.2f})")
+        if ev.get("events"):
+            print(t, "events", ev["events"])
+        json.dump(st, open(STATE, "w"))
+    json.dump(st, open(STATE, "w"))
+    log.close()
+
+
+if __name__ == "__main__":
+    print("path", [(round(p[0], 2), round(p[1], 2), p[2]) for p in PTS], "total", round(TOTAL, 1))
+    main()

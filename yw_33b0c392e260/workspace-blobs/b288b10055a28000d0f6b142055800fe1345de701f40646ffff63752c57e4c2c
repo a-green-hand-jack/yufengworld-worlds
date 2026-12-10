@@ -1,0 +1,102 @@
+import urllib.request
+import urllib.error
+import json
+import os
+import sys
+import time
+
+URL = "http://172.17.0.1:34065/r/airspace"
+TOKEN = os.environ.get("HT_RESOURCE_TOKEN", "")
+HEADERS = {
+    "Authorization": f"Bearer {TOKEN}",
+    "Content-Type": "application/json"
+}
+
+def request(path, body=None):
+    req = urllib.request.Request(
+        URL + path,
+        data=None if body is None else json.dumps(body).encode('utf-8'),
+        headers=HEADERS
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=60) as resp:
+            raw = resp.read().decode('utf-8')
+            return json.loads(raw)
+    except urllib.error.HTTPError as e:
+        err = e.read().decode('utf-8')
+        print(f"HTTPError {e.code}: {err}", file=sys.stderr)
+        raise
+
+flight_log = []
+land_commanded = False
+midpoint_captured = False
+
+print("Starting flight monitoring and stepping loop...", flush=True)
+
+while True:
+    try:
+        status = request("/member/status")
+    except Exception as e:
+        print(f"Status check failed: {e}", flush=True)
+        break
+
+    sim_time = status.get('sim_time', 0.0)
+    phase = status.get('phase', 'unknown')
+    verdict = status.get('verdict')
+    ac = status['aircraft'][0]
+    
+    entry = {
+        'sim_time': sim_time,
+        'phase': phase,
+        'north': ac['north'],
+        'east': ac['east'],
+        'height': ac['height'],
+        'vel': [ac['velocity_north'], ac['velocity_east'], ac['velocity_up']],
+        'state': ac['state'],
+        'arrived': ac['arrived'],
+        'distance_to_goal': ac['distance_to_goal'],
+        'contacts': ac['contacts'],
+        'command': ac.get('command')
+    }
+    flight_log.append(entry)
+    
+    print(f"T={sim_time:4.1f}s | N={ac['north']:5.1f} E={ac['east']:5.1f} H={ac['height']:4.1f} | "
+          f"Dist={ac['distance_to_goal']:4.1f}m | State={ac['state']:7s} | Arrived={ac['arrived']} | "
+          f"Contacts={len(ac['contacts'])} | Phase={phase}", flush=True)
+
+    if verdict is not None:
+        print(f"Verdict reached: {verdict}", flush=True)
+        break
+
+    if phase != 'flying':
+        print(f"Flight phase ended with phase: {phase}", flush=True)
+        break
+
+    # Capture midpoint evidence when passing near the throat
+    if not midpoint_captured and ac['north'] >= -2.0:
+        midpoint_captured = True
+        print("Passing throat midpoint - triggering camera capture...", flush=True)
+        os.system("ht-role camera A1 --output /hutian/repo/evidence/midpoint_cam.jpg --depth /hutian/repo/evidence/midpoint_cam.npy > /dev/null 2>&1")
+
+    # If close to goal, trigger land command
+    if not land_commanded:
+        if ac['distance_to_goal'] <= 2.0 or (ac['north'] >= 21.5 and abs(ac['east']) <= 1.5):
+            print(f"Within landing approach window (Dist={ac['distance_to_goal']:.2f}m)! Commanding LAND...", flush=True)
+            res = request("/member/command", {"aircraft": "A1", "action": "land"})
+            print(f"Land command response: {res}", flush=True)
+            land_commanded = True
+
+    # Advance simulation by 1.0s
+    try:
+        step_res = request("/member/step", {"seconds": 1.0})
+        events = step_res.get('events', [])
+        if events:
+            print(f"  Events at T={step_res.get('sim_time')}: {events}", flush=True)
+    except Exception as e:
+        print(f"Step failed: {e}", flush=True)
+        break
+
+with open("/hutian/repo/evidence/flight_log.json", "w", encoding="utf-8") as f:
+    json.dump(flight_log, f, indent=2)
+
+print(f"Flight loop finished. Total log entries: {len(flight_log)}", flush=True)

@@ -1,0 +1,134 @@
+"""Online depth mapping and replanning using member-only sensor routes."""
+import os,sys,time,json,math,heapq,subprocess,urllib.request
+from pathlib import Path
+import numpy as np
+BASE=subprocess.check_output(['ht-resource','url','airspace'],text=True).strip()
+OP=urllib.request.build_opener(urllib.request.ProxyHandler({}))
+OUT=Path('/hutian/repo/flight');OUT.mkdir(exist_ok=True)
+LOG=open(OUT/'online.jsonl','a',buffering=1)
+def api(path,body=None):
+ req=urllib.request.Request(BASE+path,data=None if body is None else json.dumps(body).encode(),headers={'Authorization':'Bearer '+os.environ.get('HT_RESOURCE_TOKEN',''),'Content-Type':'application/json'})
+ with OP.open(req,timeout=3) as r:return r.read()
+def js(path,body=None):return json.loads(api(path,body))
+def cmd(action,**kw):return js('/member/command',dict(aircraft='A1',action=action,**kw))
+def log(kind,**kw):LOG.write(json.dumps(dict(kind=kind,**kw))+'\n')
+RES=.3;N0=-5;E0=-16; SH=(230,108)
+occ=np.zeros(SH,np.float32); seen=np.zeros(SH,bool)
+def cell(p):return (int(round((p[0]-N0)/RES)),int(round((p[1]-E0)/RES)))
+def world(c):return np.array([N0+c[0]*RES,E0+c[1]*RES])
+def valid(c):return 0<=c[0]<SH[0] and 0<=c[1]<SH[1]
+def map_depth(a,pos,yaw):
+ js('/member/gimbal',dict(aircraft='A1',pitch_deg=0,yaw_deg=yaw))
+ raw=api('/member/camera/A1.depth');d=np.frombuffer(raw,dtype='<f4').reshape(360,640)
+ ang=math.radians(a['heading_deg']+yaw);f=np.array([math.cos(ang),math.sin(ang)]);r=np.array([-math.sin(ang),math.cos(ang)])
+ orig=pos[:2]+.25*np.array([math.cos(math.radians(a['heading_deg'])),math.sin(math.radians(a['heading_deg']))])
+ z=np.nanmedian(np.where(d[100:160]>0,d[100:160],np.nan),axis=0)
+ ends=[]
+ for u in range(2,638,3):
+  zz=float(z[u])
+  if not math.isfinite(zz) or zz<.3 or zz>48:continue
+  end=orig+zz*f+zz*(u-320)/320*r
+  c=cell(end)
+  if valid(c):ends.append(c)
+  delta=end-orig;L=np.linalg.norm(delta)
+  for t in np.arange(0,max(0,L-.6),RES):
+   q=cell(orig+delta*t/L)
+   if valid(q):seen[q]=True
+ for c in ends:occ[c]=min(10,occ[c]+1)
+ return len(ends)
+def blocked_grid():
+ b=occ>=1
+ out=b.copy()
+ # A 0.9 m inflated clearance envelope includes the vehicle and position noise.
+ for i in range(-3,4):
+  for j in range(-3,4):
+   if i*i+j*j<=9:out |= np.roll(np.roll(b,i,0),j,1)
+ out[:3]=True;out[-3:]=True;out[:,:3]=True;out[:,-3:]=True
+ return out
+def plan(pos,goal,b):
+ st=cell(pos);en=cell(goal);b[st]=False
+ Q=[(0,0,st)];cost={st:0};prev={};moves=[(i,j,math.hypot(i,j)) for i in [-1,0,1] for j in [-1,0,1] if i or j]
+ while Q:
+  _,g,c=heapq.heappop(Q)
+  if g!=cost[c]:continue
+  if c==en:
+   p=[c]
+   while c in prev:c=prev[c];p.append(c)
+   return p[::-1]
+  for i,j,d in moves:
+   q=(c[0]+i,c[1]+j)
+   if not valid(q) or b[q]:continue
+   ng=g+d*(1 if seen[q] else 1.35)
+   if ng<cost.get(q,1e9):
+    cost[q]=ng;prev[q]=c;heapq.heappush(Q,(ng+math.hypot(q[0]-en[0],q[1]-en[1]),ng,q))
+ return []
+def clear_line(p,q,b):
+ for t in np.linspace(0,1,max(2,int(np.linalg.norm(q-p)/.12))):
+  c=cell(p*(1-t)+q*t)
+  if not valid(c) or b[c]:return False
+ return True
+
+def main():
+ st=js('/member/status');log('initial',status=st)
+ a=st['aircraft'][0];pos=np.array([a['north'],a['east'],a['height']],float);goal=np.array(a['goal'])
+ # Preflight scene observations are legitimate sensor data; full forward fan covers both side walls.
+ for yaw in [-60,0,60]:map_depth(a,pos,yaw)
+ js('/member/gimbal',dict(aircraft='A1',pitch_deg=0,yaw_deg=0))
+ log('takeoff',response=cmd('takeoff',height=4.2));start=st['sim_time'];prev_t=start
+ integ=np.zeros(2);last_scan=-99;step=0;landing=False;prev_v=np.zeros(3)
+ while True:
+  wall=time.monotonic();s=js('/member/status');a=s['aircraft'][0];t=s['sim_time'];dt=max(.02,min(.6,t-prev_t));prev_t=t
+  if s.get('verdict') or s['phase'] not in ['flying','ready']:
+   log('verdict',status=s);(OUT/'verdict.json').write_text(json.dumps(s,ensure_ascii=False,indent=2));print('HUTIAN_WAKE: flight environment verdict '+json.dumps(s),flush=True);return
+  measured=np.array([a['north'],a['east'],a['height']]);v=np.array([a['velocity_north'],a['velocity_east'],a['velocity_up']])
+  pos=.65*(pos+v*dt)+.35*measured;vf=.6*prev_v+.4*v;prev_v=vf
+  log('telemetry',status=s,filtered_position=pos.tolist())
+  if t-start<2.4:
+   time.sleep(.15);continue
+  if np.linalg.norm(pos[:2]-goal)<1.1 and np.linalg.norm(vf[:2])<1.4:
+   if not landing:log('land',response=cmd('land'));landing=True
+  if landing:
+   time.sleep(.15);continue
+  if t-last_scan>.45:
+   for yaw in [-60,0,60]:map_depth(a,pos,yaw)
+   last_scan=t
+  b=blocked_grid();path=plan(pos[:2],goal,b)
+  if not path:
+   # No guessed passage: slow for another observation; remove isolated depth speckles.
+   log('no_path',time=t);cmd('velocity',north=0,east=0,up=float(np.clip(4.2-pos[2],-1,1)),seconds=.8)
+   occ*=.9;time.sleep(.1);continue
+  target=pos[:2].copy()
+  for c in path[1:]:
+   q=world(c)
+   if np.linalg.norm(q-pos[:2])>4.0:break
+   if not clear_line(pos[:2],q,b):break
+   target=q
+  delta=target-pos[:2];dist=np.linalg.norm(delta)
+  speed=min(3.8,1.5*dist)
+  # Approach narrow turns more slowly and brake according to the distance to mapped obstacles.
+  desired=delta/max(dist,.001)*speed
+  err=desired-vf[:2];integ=np.clip(integ+err*dt*.15,-.65,.65)
+  vel=desired+.25*err+integ
+  norm=np.linalg.norm(vel)
+  if norm>4.6:vel*=4.6/norm
+  for ob in a.get('obstacles',[]):
+   if ob.get('rises_to',0)<pos[2]-.7:continue
+   dd=ob['distance'];ang=math.radians(ob['bearing_deg']);unit=np.array([math.cos(ang),math.sin(ang)])
+   toward=float(vel@unit)
+   safe=max(0,(dd-.9)*1.3)
+   if toward>safe:vel-=(toward-safe)*unit
+  up=float(np.clip(1.2*(4.2-pos[2])-.2*vf[2],-1.5,1.5))
+  response=cmd('velocity',north=float(vel[0]),east=float(vel[1]),up=up,seconds=1)
+  log('control',time=t,target=target.tolist(),velocity=vel.tolist(),path=[list(c) for c in path],response=response)
+  if step%8==0:
+   np.savez(OUT/'map.npz',occupied=occ,seen=seen)
+   (OUT/f'camera_{step:04d}.jpg').write_bytes(api('/member/camera/A1.jpg'))
+   print(json.dumps(dict(time=t,position=pos.tolist(),target=target.tolist(),velocity=vel.tolist())),flush=True)
+  step+=1;time.sleep(max(0,.16-(time.monotonic()-wall)))
+if __name__=='__main__':
+ try:main()
+ except Exception as e:
+  log('error',error=str(e));print('HUTIAN_WAKE: controller error '+repr(e),flush=True)
+  try:cmd('hover')
+  except Exception:pass
+  raise

@@ -1,0 +1,31 @@
+"""Online closed-loop stereo-depth + 360-LiDAR chicane perception and PX4 crosswind controller for A1."""
+import json
+import math
+import subprocess
+import numpy as np
+
+
+def ht(*args):
+    return json.loads(subprocess.check_output(["ht-role", *map(str, args)], text=True))
+
+
+def wall_localize_goal_chamber(obstacles, half_width_m=7.20, north_wall_m=49.00):
+    """Estimate bias-free (North, East) in the goal chamber from orthogonal outer wall LiDAR sectors."""
+    by_brg = {int(round(o["bearing_deg"])) % 360: o["distance"] for o in obstacles}
+    d_east = by_brg.get(90)
+    d_west = by_brg.get(270)
+    d_north = by_brg.get(0)
+    e_est = (d_west - d_east) / 2.0 if (d_east is not None and d_west is not None) else None
+    n_est = (north_wall_m - d_north) if (d_north is not None) else None
+    return n_est, e_est
+
+
+def detect_gap_from_depth(depth_npy, wall_yaw_rad=0.0, cam_north_m=0.0, cam_east_m=0.0, jump_thresh_m=3.0):
+    """Extract transverse baffle distance and open gap [E_min, E_max] from stereo metric depth horizon band."""
+    band = np.median(depth_npy[145:175, :], axis=0)
+    cols = np.arange(depth_npy.shape[1])
+    xc = (cols - 320.0) / 320.0 * band
+    n_pts = cam_north_m + band * math.cos(wall_yaw_rad) - xc * math.sin(wall_yaw_rad)
+    e_pts = cam_east_m + band * math.sin(wall_yaw_rad) + xc * math.cos(wall_yaw_rad)
+    valid = band > 0.5
+    return n_pts[valid], e_pts[valid]

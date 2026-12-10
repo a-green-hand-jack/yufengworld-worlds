@@ -1,0 +1,76 @@
+#!/usr/bin/env python3
+"""Reactive sector-lidar bug controller for A1: closed corridor, two staggered pillars."""
+import json, math, subprocess, sys, time
+
+G = (52.0, 0.0); H = 3.0; V = 4.0
+LOG = open('/hutian/repo/ctl/flight.log', 'a')
+
+def sh(*a):
+    return subprocess.run(['ht-role', *a], capture_output=True, text=True, timeout=10).stdout
+
+def state():
+    d = json.loads(sh('aircraft'))
+    return d, d['aircraft'][0]
+
+def vel(n, e, u):
+    sh('fly', 'A1', 'velocity', '--north', f'{n:.2f}', '--east', f'{e:.2f}', '--up', f'{u:.2f}', '--seconds', '1.5')
+
+def clamp(x, a, b): return max(a, min(b, x))
+
+mode = 'CRUISE'; s = 1; prev_s = None; n_face = None; e_clear = None; switched = False
+while True:
+    try:
+        d, a = state()
+    except Exception as ex:
+        print('read fail', ex, file=LOG, flush=True); continue
+    if d.get('verdict') or a['state'] != 'flying' and mode == 'LAND':
+        print('END', d['sim_time'], a['state'], a.get('arrived'), d.get('verdict'), file=LOG, flush=True)
+        if d.get('verdict') or a['state'] == 'landed': break
+        time.sleep(0.3); continue
+    n, e, h = a['north'], a['east'], a['height']
+    ob = {int(round(o['bearing_deg'])) % 360: o['distance'] for o in a['obstacles']}
+    D = lambda b: ob.get(b % 360, 60.0)
+    dn, de = G[0] - n, G[1] - e; dist = math.hypot(dn, de)
+    gb = int(round(math.degrees(math.atan2(de, dn)) / 30.0)) * 30
+    if mode == 'LAND':
+        time.sleep(0.3); continue
+    if dist < 1.2:
+        sh('fly', 'A1', 'land'); mode = 'LAND'
+        print('LAND cmd', d['sim_time'], n, e, file=LOG, flush=True); continue
+    front = min(D(0), D(gb))
+    if mode == 'CRUISE':
+        if front < 9.0 and dist > front + 3.0:
+            se = D(30) + 0.5 * D(60); sw = D(330) + 0.5 * D(300)
+            if abs(se - sw) > 1.0: s = 1 if se > sw else -1
+            elif prev_s is not None: s = -prev_s
+            else: s = 1
+            mode = 'AVOID'; n_face = n + D(0); switched = False
+    if mode == 'AVOID':
+        n_face = min(n_face, n + D(0)) if D(0) < 12 else n_face
+        side = D(90) if s == 1 else D(270)
+        if side < 3.5 and D(0) < 12.0 and not switched:
+            s = -s; switched = True
+        if D(0) > 13.0:
+            mode = 'PASS'; e_clear = e
+    if mode == 'PASS':
+        ps = [D(270), D(240)] if s == 1 else [D(90), D(120)]
+        if n > n_face + 1.0 and min(ps) > 7.0:
+            mode = 'CRUISE'; prev_s = s
+        elif D(0) < 7.0:
+            mode = 'AVOID'
+    if mode == 'CRUISE':
+        sp = min(V, max(0.8, 0.8 * dist))
+        vn, ve = sp * dn / dist, sp * de / dist
+    elif mode == 'AVOID':
+        vn = clamp(0.6 * (D(0) - 7.0), -2.0, 1.5); ve = V * s
+    else:
+        vn = V; ve = 1.5 * s if abs(e - e_clear) < 2.0 else 0.0
+    for b, r in ob.items():
+        if r < 3.5:
+            k = 1.5 * (3.5 - r)
+            vn -= k * math.cos(math.radians(b)); ve -= k * math.sin(math.radians(b))
+    sp = math.hypot(vn, ve)
+    if sp > 5.0: vn, ve = vn * 5 / sp, ve * 5 / sp
+    vu = clamp(0.8 * (H - h), -1.0, 1.0)
+    vel(vn, ve, vu)
+    print(f"{d['sim_time']:.1f} {mode} s={s} n={n:.1f} e={e:.1f} h={h:.1f} v=({vn:.1f},{ve:.1f}) ob={[ob.get(b) for b in range(0,360,30)]}", file=LOG, flush=True)

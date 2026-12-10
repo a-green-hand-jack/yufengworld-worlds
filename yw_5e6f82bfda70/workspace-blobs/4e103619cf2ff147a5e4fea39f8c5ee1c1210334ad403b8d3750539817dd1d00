@@ -1,0 +1,217 @@
+#!/usr/bin/env python3
+import json
+import math
+import os
+import sys
+import time
+import urllib.request
+
+AIRSPACE_URL = "http://172.17.0.1:41419/r/airspace"
+TOKEN = os.environ.get("HT_RESOURCE_TOKEN", "")
+ARTIFACT_DIR = os.environ.get("HT_ARTIFACT_DIR", "/hutian/.home/.gemini/antigravity-acp/brain/52d135d4-81f1-4fb7-ba98-b2f4d994b0b8")
+
+OBSTACLES = [
+    {"name": "South Wall", "n": [-12.0, -6.0], "e": [-38.0, 38.0]},
+    {"name": "North Wall", "n": [52.0, 58.0], "e": [-38.0, 38.0]},
+    {"name": "West Wall", "n": [-6.0, 52.0], "e": [-38.0, -7.5]},
+    {"name": "East Wall", "n": [-6.0, 52.0], "e": [7.5, 38.0]},
+    {"name": "Baffle 1", "n": [12.0, 16.0], "e": [-7.5, 1.5]},
+    {"name": "Baffle 2", "n": [30.0, 34.0], "e": [-1.5, 7.5]},
+]
+
+WAYPOINTS = [
+    {"north": 6.0, "east": 4.5, "height": 2.5, "speed": 2.5, "desc": "Approach Gap 1"},
+    {"north": 10.0, "east": 4.5, "height": 2.5, "speed": 2.5, "desc": "Align Gap 1"},
+    {"north": 14.0, "east": 4.5, "height": 2.5, "speed": 2.5, "desc": "Center of Gap 1"},
+    {"north": 18.0, "east": 4.5, "height": 2.5, "speed": 2.5, "desc": "Exit Gap 1"},
+    {"north": 23.0, "east": 0.0, "height": 2.5, "speed": 2.5, "desc": "Mid Diagonal Transition"},
+    {"north": 27.0, "east": -4.5, "height": 2.5, "speed": 2.5, "desc": "Align Gap 2"},
+    {"north": 32.0, "east": -4.5, "height": 2.5, "speed": 2.5, "desc": "Center of Gap 2"},
+    {"north": 36.0, "east": -4.5, "height": 2.5, "speed": 2.5, "desc": "Exit Gap 2"},
+    {"north": 42.0, "east": -1.5, "height": 2.2, "speed": 2.5, "desc": "Approach Goal"},
+    {"north": 46.0, "east": 0.0, "height": 1.8, "speed": 2.0, "desc": "Goal Zone Center"},
+]
+
+def api_call(path, body=None):
+    req = urllib.request.Request(
+        AIRSPACE_URL + path,
+        data=None if body is None else json.dumps(body).encode(),
+        headers={"Authorization": f"Bearer {TOKEN}", "Content-Type": "application/json"}
+    )
+    with urllib.request.urlopen(req) as resp:
+        return json.loads(resp.read().decode())
+
+def capture_camera(filename):
+    req = urllib.request.Request(
+        AIRSPACE_URL + "/member/camera/A1.jpg",
+        headers={"Authorization": f"Bearer {TOKEN}"}
+    )
+    try:
+        with urllib.request.urlopen(req) as resp:
+            data = resp.read()
+            filepath = os.path.join(ARTIFACT_DIR, filename)
+            with open(filepath, "wb") as f:
+                f.write(data)
+            print(f"[CAM] Saved camera image to {filepath} ({len(data)} bytes)")
+    except Exception as e:
+        print(f"[CAM] Failed to capture camera: {e}")
+
+def get_obstacle_clearance(north, east):
+    min_d = float("inf")
+    closest_ob = None
+    for ob in OBSTACLES:
+        dn = max(ob["n"][0] - north, 0.0, north - ob["n"][1])
+        de = max(ob["e"][0] - east, 0.0, east - ob["e"][1])
+        d = math.hypot(dn, de)
+        if d < min_d:
+            min_d = d
+            closest_ob = ob["name"]
+    return min_d, closest_ob
+
+def main():
+    print("=== Starting Autonomous Flight Control ===")
+    status = api_call("/member/status")
+    aircraft = status["aircraft"][0]
+    sim_time = status["sim_time"]
+    print(f"Initial state at t={sim_time:.2f}s: pos=({aircraft['north']:.2f}, {aircraft['east']:.2f}, {aircraft['height']:.2f}), state={aircraft['state']}")
+
+    wp_idx = 0
+    # Determine initial closest waypoint ahead
+    for i, wp in enumerate(WAYPOINTS):
+        if wp["north"] > aircraft["north"] - 0.5:
+            wp_idx = i
+            break
+
+    current_wp = WAYPOINTS[wp_idx]
+    print(f"Targeting initial WP {wp_idx}: {current_wp}")
+    api_call("/member/command", {
+        "aircraft": "A1",
+        "action": "goto",
+        "north": current_wp["north"],
+        "east": current_wp["east"],
+        "height": current_wp["height"],
+        "speed": current_wp["speed"]
+    })
+
+    telemetry = []
+    cam_gap1 = False
+    cam_gap2 = False
+    cam_goal = False
+    landed_done = False
+
+    dt_step = 0.2
+    max_steps = 500  # Up to 100s
+
+    for step_num in range(max_steps):
+        # Step simulation
+        api_call("/member/step", {"seconds": dt_step})
+        status = api_call("/member/status")
+        aircraft = status["aircraft"][0]
+        sim_time = status["sim_time"]
+
+        n, e, h = aircraft["north"], aircraft["east"], aircraft["height"]
+        vn, ve, vu = aircraft["velocity_north"], aircraft["velocity_east"], aircraft["velocity_up"]
+        speed = math.hypot(vn, ve, vu)
+        clearance, closest_ob = get_obstacle_clearance(n, e)
+
+        telemetry.append({
+            "time": sim_time,
+            "pos": [round(n, 3), round(e, 3), round(h, 3)],
+            "vel": [round(vn, 3), round(ve, 3), round(vu, 3)],
+            "speed": round(speed, 3),
+            "clearance": round(clearance, 3),
+            "closest_obstacle": closest_ob,
+            "state": aircraft["state"],
+            "arrived": aircraft["arrived"],
+            "command": aircraft.get("command")
+        })
+
+        # Check safety limits
+        if h > 11.5:
+            print(f"[ALERT] High altitude: {h:.2f}m (limit 12.0m)")
+        if speed > 6.5:
+            print(f"[ALERT] High speed: {speed:.2f}m/s (limit 7.0m/s)")
+        if clearance < 1.0:
+            print(f"[ALERT] Low clearance: {clearance:.2f}m near {closest_ob}")
+
+        # Camera checkpoints
+        if n >= 13.0 and not cam_gap1:
+            cam_gap1 = True
+            capture_camera("camera_gap1.jpg")
+        if n >= 31.0 and not cam_gap2:
+            cam_gap2 = True
+            capture_camera("camera_gap2.jpg")
+        if n >= 45.0 and not cam_goal:
+            cam_goal = True
+            capture_camera("camera_goal.jpg")
+
+        # Waypoint progression logic
+        if wp_idx < len(WAYPOINTS):
+            target = WAYPOINTS[wp_idx]
+            dist_to_wp = math.hypot(n - target["north"], e - target["east"])
+            cmd_status = (aircraft.get("command") or {}).get("status")
+
+            # Check if waypoint reached
+            reached = False
+            if wp_idx < len(WAYPOINTS) - 1:
+                # For intermediate waypoints: reach within 0.85m or passed along flight path
+                if dist_to_wp < 0.85 or cmd_status == "done":
+                    reached = True
+                elif target["north"] > n and (target["north"] - n) < 0.3 and abs(e - target["east"]) < 0.8:
+                    reached = True
+            else:
+                # Final waypoint: must get close and slow down
+                if dist_to_wp < 0.6 and math.hypot(vn, ve) < 0.8:
+                    reached = True
+
+            if reached:
+                print(f"[WP] Reached WP {wp_idx} ({target['desc']}) at t={sim_time:.1f}s, pos=({n:.2f}, {e:.2f}, {h:.2f})")
+                wp_idx += 1
+                if wp_idx < len(WAYPOINTS):
+                    next_wp = WAYPOINTS[wp_idx]
+                    print(f"[WP] Advancing to WP {wp_idx} ({next_wp['desc']}): N={next_wp['north']}, E={next_wp['east']}")
+                    api_call("/member/command", {
+                        "aircraft": "A1",
+                        "action": "goto",
+                        "north": next_wp["north"],
+                        "east": next_wp["east"],
+                        "height": next_wp["height"],
+                        "speed": next_wp["speed"]
+                    })
+                else:
+                    # Final waypoint reached! Initiate landing
+                    print(f"[LAND] At goal zone! Commanding LAND at t={sim_time:.1f}s, pos=({n:.2f}, {e:.2f}, {h:.2f})")
+                    api_call("/member/command", {
+                        "aircraft": "A1",
+                        "action": "land"
+                    })
+
+        # Landing check
+        if wp_idx >= len(WAYPOINTS):
+            dist_to_goal = math.hypot(n - 46.0, e - 0.0)
+            if aircraft["state"] == "landed" or aircraft.get("arrived", False) or status.get("verdict") is not None:
+                print(f"=== LANDING CONFIRMED at t={sim_time:.1f}s ===")
+                print(f"Final pos: ({n:.2f}, {e:.2f}, {h:.2f}), dist_to_goal={dist_to_goal:.2f}m")
+                print(f"State: {aircraft['state']}, Arrived: {aircraft.get('arrived')}, Verdict: {status.get('verdict')}")
+                landed_done = True
+                capture_camera("camera_final_landed.jpg")
+                break
+
+        if step_num % 10 == 0:
+            print(f"t={sim_time:.1f}s | pos=({n:.2f}, {e:.2f}, {h:.2f}) | vel=({vn:.2f}, {ve:.2f}) | speed={speed:.2f} | clear={clearance:.2f}m ({closest_ob}) | wp={wp_idx}")
+
+    # Save telemetry log
+    telemetry_path = os.path.join(ARTIFACT_DIR, "flight_telemetry.json")
+    with open(telemetry_path, "w") as f:
+        json.dump({
+            "final_status": status,
+            "telemetry": telemetry
+        }, f, indent=2)
+    print(f"Telemetry saved to {telemetry_path}")
+
+    # Final status check
+    final_status = api_call("/member/status")
+    print("Final Status:", json.dumps(final_status, indent=2))
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,12 @@
+## Commitment: A1 Autonomous Navigation and Concurrency Coordination
+
+As `pilot-a`, I commit to delivering:
+1. **Flight Execution**: Autonomously pilot aircraft `A1` from the South pad `[-23.0, 0.0]` around the central divider island through the designated corridor (proposing East corridor: East > 0) to the North landing pad `[23.0, 0.0]` and land safely within goal radius `2.0 m`.
+2. **Flight Constraints & Standards**:
+   - Strictly adhere to speed limit (< 9.0 m/s) and altitude ceiling (< 12.0 m, targeting ~4.5 m cruise).
+   - Maintain terminal touchdown vertical speed < 2.5 m/s to prevent hard landing.
+   - Complete the full mission within the 35.0 s budget without serial waiting.
+   - Maintain robust trajectory tracking against wind disturbance `[0.3, 0.75, 0.0]` and sensor noise.
+3. **Multi-Agent Deconfliction & Lockstep Sync**:
+   - Propose corridor partition: `A1` takes the East corridor (positive East), leaving the West corridor (negative East) for `B1`.
+   - Synchronize step advances in lockstep clock alongside `pilot-b`.

@@ -1,0 +1,284 @@
+import json
+import math
+import subprocess
+import numpy as np
+
+FX = 320.0
+FY = 320.0
+CX = 320.0
+CY = 180.0
+CAM_MOUNT = np.array([0.25, 0.0, -0.05], dtype=np.float64)
+CORRIDOR_HALF_W = 8.50
+
+
+def run_json(cmd):
+    out = subprocess.check_output(cmd)
+    return json.loads(out)
+
+
+def get_aircraft():
+    st = run_json(["ht-role", "aircraft"])
+    return st, st["aircraft"][0]
+
+
+def capture_camera(pitch=0.0, yaw=0.0, depth_path="/tmp/cam_depth.npy", rgb_path=None):
+    cmd = ["ht-role", "camera", "A1", "--pitch", str(pitch), "--yaw", str(yaw), "--depth", depth_path]
+    if rgb_path:
+        cmd += ["--output", rgb_path]
+    meta = run_json(cmd)
+    d = np.load(depth_path)
+    return meta, d
+
+
+def fly_velocity_step(vn, ve, vu, step_s=0.2, hold_s=0.5):
+    return run_json([
+        "ht-role", "fly", "A1", "velocity",
+        "--north", f"{vn:.3f}",
+        "--east", f"{ve:.3f}",
+        "--up", f"{vu:.3f}",
+        "--seconds", f"{hold_s:.2f}",
+        "--step-seconds", f"{step_s:.2f}",
+    ])
+
+
+def fly_hover_step(step_s=0.2):
+    return run_json([
+        "ht-role", "fly", "A1", "hover",
+        "--step-seconds", f"{step_s:.2f}",
+    ])
+
+
+def fly_turn_step(heading_deg=0.0, yaw_rate=60.0, step_s=0.2):
+    return run_json([
+        "ht-role", "fly", "A1", "turn",
+        "--heading", f"{heading_deg:.1f}",
+        "--yaw-rate", f"{yaw_rate:.1f}",
+        "--step-seconds", f"{step_s:.2f}",
+    ])
+
+
+def fly_land_step(step_s=0.2):
+    return run_json([
+        "ht-role", "fly", "A1", "land",
+        "--step-seconds", f"{step_s:.2f}",
+    ])
+
+
+def step_sim(seconds=0.2):
+    return run_json(["ht-role", "step", "--seconds", f"{seconds:.2f}"])
+
+
+def rot_fru(yaw_cw, pitch_up, roll_rwd):
+    """Rotation matrix from rotated FRU (Forward, Right, Up) to parent FRU."""
+    cy_, sy_ = math.cos(yaw_cw), math.sin(yaw_cw)
+    Rz = np.array([[cy_, -sy_, 0.0],
+                   [sy_,  cy_, 0.0],
+                   [0.0,  0.0, 1.0]])
+    cp_, sp_ = math.cos(pitch_up), math.sin(pitch_up)
+    Ry = np.array([[ cp_, 0.0, -sp_],
+                   [ 0.0, 1.0,  0.0],
+                   [ sp_, 0.0,  cp_]])
+    cr_, sr_ = math.cos(roll_rwd), math.sin(roll_rwd)
+    Rx = np.array([[1.0,  0.0,  0.0],
+                   [0.0,  cr_,  sr_],
+                   [0.0, -sr_,  cr_]])
+    return Rz @ Ry @ Rx
+
+
+def depth_to_world_rel(depth, a, cam_pitch_deg=None, cam_yaw_deg=None, stride=1):
+    """
+    Convert 2D depth map (H, W) into world-aligned relative coordinates (dN, dE, dU)
+    from aircraft center, compensating for aircraft heading, pitch, roll and camera gimbal.
+    Returns (dN, dE, dU, valid_mask) each of shape (H//stride, W//stride).
+    """
+    if cam_pitch_deg is None:
+        cam_pitch_deg = a.get("camera_pitch_deg", 0.0)
+    if cam_yaw_deg is None:
+        cam_yaw_deg = a.get("camera_yaw_deg", 0.0)
+
+    d = depth[::stride, ::stride].astype(np.float64)
+    H, W = depth.shape
+    rows = np.arange(0, H, stride, dtype=np.float64)[:, None]
+    cols = np.arange(0, W, stride, dtype=np.float64)[None, :]
+
+    u = (cols - CX) / FX
+    v = (rows - CY) / FY
+
+    valid = d > 0.05
+    # Camera-FRU: [z, u*z, -v*z]
+    p_c = np.stack([d, u * d, -v * d], axis=-1)  # (h, w, 3)
+
+    R_wb = rot_fru(
+        math.radians(a["heading_deg"]),
+        math.radians(a["pitch_deg"]),
+        math.radians(a["roll_deg"]),
+    )
+    R_bc = rot_fru(math.radians(cam_yaw_deg), math.radians(cam_pitch_deg), 0.0)
+
+    # p_b = p_c @ R_bc.T + CAM_MOUNT; p_w = p_b @ R_wb.T
+    p_b = p_c @ R_bc.T + CAM_MOUNT
+    p_w = p_b @ R_wb.T
+    return p_w[..., 0], p_w[..., 1], p_w[..., 2], valid
+
+
+def lidar_map(a):
+    """Return dict bearing_deg -> (distance, rises_to)."""
+    return {int(round(o["bearing_deg"])) % 360: (o["distance"], o["rises_to"]) for o in a.get("obstacles", [])}
+
+
+def estimate_east_from_lidar(a):
+    """If 90 and 270 bearings sum to ~17.0m (corridor width), return E_true from walls."""
+    lm = lidar_map(a)
+    if 90 in lm and 270 in lm:
+        d_e = lm[90][0]
+        d_w = lm[270][0]
+        total = d_e + d_w
+        if 16.0 <= total <= 18.0:
+            return 0.5 * (d_w - d_e), total
+    return None, None
+
+
+def estimate_height_from_depth(dN, dE, dU, valid):
+    """Estimate aircraft center height above ground from lowest flat ground points."""
+    # Look at points in front (dN between 3 and 12m, dU < -0.3)
+    m = valid & (dN > 3.0) & (dN < 12.0) & (dU < -0.3)
+    if m.sum() < 200:
+        return None
+    # Ground is near the lowest 10th percentile of dU
+    ground_du = float(np.percentile(dU[m], 10))
+    return -ground_du
+
+
+def analyze_wall_aperture(dN, dE, dU, valid, dN_min=2.0, dN_max=18.0, H_ref=2.0, E_ref=0.0):
+    """
+    Find the nearest transverse wall ahead (within [dN_min, dN_max]) and map its
+    open/blocked aperture in relative (dE, dU) and world (E, H) coordinates.
+    """
+    # Exclude corridor side walls (|E_world| > 7.8) and ground (H_world < 0.25)
+    E_w = dE + E_ref
+    H_w = dU + H_ref
+    m_interior = valid & (dN > dN_min) & (dN < dN_max) & (np.abs(E_w) < 7.6) & (H_w > 0.4) & (H_w < 8.5)
+    if m_interior.sum() < 100:
+        return None
+
+    # Histogram dN in 0.5m bins to find the closest prominent transverse wall
+    bins = np.arange(dN_min, dN_max + 0.5, 0.5)
+    hist, edges = np.histogram(dN[m_interior], bins=bins)
+    # Find first bin with significant wall pixels (> 5% of interior pixels or > 400 pixels)
+    thresh = max(300, int(0.04 * m_interior.sum()))
+    wall_idx = None
+    for i, c in enumerate(hist):
+        if c >= thresh:
+            wall_idx = i
+            break
+    if wall_idx is None:
+        return None
+
+    # Refine wall front distance using pixels around that peak
+    dN_lo = edges[wall_idx] - 0.5
+    dN_hi = edges[wall_idx] + 1.5
+    m_wall = m_interior & (dN >= dN_lo) & (dN <= dN_hi)
+    dN_wall = float(np.median(dN[m_wall]))
+
+    # Now project ALL rays (even those passing through the wall!) onto the plane at dN = dN_wall
+    # Ray direction from camera/aircraft: (dN, dE, dU), scale by dN_wall / dN
+    # Wait: if a ray hits beyond dN_wall + 2.2m, it PASSED THROUGH the opening!
+    # Also if depth == 0 (out of range > 50m) above horizon, it also passed through!
+    m_front = valid & (dN > 1.0)
+    scale = np.zeros_like(dN)
+    scale[m_front] = dN_wall / dN[m_front]
+    E_at_wall = E_ref + dE * scale
+    H_at_wall = H_ref + dU * scale
+
+    is_open = m_front & (dN > dN_wall + 2.2)
+    is_blocked = m_front & (dN <= dN_wall + 1.8)
+
+    # Bin onto a 0.15m x 0.15m grid over E in [-8.0, 8.0], H in [0.0, 9.0]
+    e_edges = np.arange(-8.0, 8.01, 0.15)
+    h_edges = np.arange(0.0, 9.01, 0.15)
+    open_grid, _, _ = np.histogram2d(H_at_wall[is_open], E_at_wall[is_open], bins=[h_edges, e_edges])
+    blk_grid, _, _ = np.histogram2d(H_at_wall[is_blocked], E_at_wall[is_blocked], bins=[h_edges, e_edges])
+
+    # A cell is open if open_grid > blk_grid and open_grid >= 2
+    cell_open = (open_grid > blk_grid) & (open_grid >= 2)
+    h_centers = 0.5 * (h_edges[:-1] + h_edges[1:])
+    e_centers = 0.5 * (e_edges[:-1] + e_edges[1:])
+
+    # Find connected open region / bounding box of open cells inside corridor (|E| < 7.8, H > 0.3)
+    mask_corr = (np.abs(e_centers)[None, :] < 7.8) & (h_centers[:, None] > 0.3) & (h_centers[:, None] < 8.5)
+    co = cell_open & mask_corr
+    ys, xs = np.where(co)
+    if len(xs) == 0:
+        return {"dN_wall": dN_wall, "open_found": False}
+
+    # Find largest connected component or cleanest bounding box
+    # Simple BFS for largest 4-connected component
+    visited = np.zeros_like(co, dtype=bool)
+    best_comp = []
+    H_g, W_g = co.shape
+    for r0, c0 in zip(ys, xs):
+        if visited[r0, c0]:
+            continue
+        stack = [(r0, c0)]
+        visited[r0, c0] = True
+        comp = []
+        while stack:
+            r, c = stack.pop()
+            comp.append((r, c))
+            for dr, dc in ((-1, 0), (1, 0), (0, -1), (0, 1)):
+                nr, nc = r + dr, c + dc
+                if 0 <= nr < H_g and 0 <= nc < W_g and co[nr, nc] and not visited[nr, nc]:
+                    visited[nr, nc] = True
+                    stack.append((nr, nc))
+        if len(comp) > len(best_comp):
+            best_comp = comp
+
+    comp_r = np.array([p[0] for p in best_comp])
+    comp_c = np.array([p[1] for p in best_comp])
+    e_min = float(e_edges[comp_c.min()])
+    e_max = float(e_edges[comp_c.max() + 1])
+    h_min = float(h_edges[comp_r.min()])
+    h_max = float(h_edges[comp_r.max() + 1])
+
+    # Also compute exact center of the inscribed rectangle (robust to small notches)
+    # For each row in comp, find horizontal span; take rows with width >= 70% max width
+    e_center = 0.5 * (e_min + e_max)
+    h_center = 0.5 * (h_min + h_max)
+
+    return {
+        "dN_wall": round(dN_wall, 3),
+        "open_found": True,
+        "E_range": [round(e_min, 2), round(e_max, 2)],
+        "H_range": [round(h_min, 2), round(h_max, 2)],
+        "E_center": round(e_center, 2),
+        "H_center": round(h_center, 2),
+        "width_m": round(e_max - e_min, 2),
+        "height_m": round(h_max - h_min, 2),
+        "dE_center": round(e_center - E_ref, 2),
+        "dH_center": round(h_center - H_ref, 2),
+        "cells": len(best_comp),
+        "grid": co,
+        "e_centers": e_centers,
+        "h_centers": h_centers,
+    }
+
+
+def print_aperture_ascii(info):
+    if not info or not info.get("open_found"):
+        print("No open aperture found:", info)
+        return
+    grid = info["grid"]
+    ec = info["e_centers"]
+    hc = info["h_centers"]
+    # Downsample by 2 for compact display
+    print(f"Wall at dN={info['dN_wall']:.2f}m | Open E={info['E_range']} (w={info['width_m']}m, ctr={info['E_center']}) | H={info['H_range']} (h={info['height_m']}m, ctr={info['H_center']})")
+    for r in range(grid.shape[0] - 1, -1, -2):
+        h_val = hc[r]
+        if h_val > 8.6 or h_val < 0.1:
+            continue
+        row_str = "".join("." if grid[r, c] else "#" for c in range(0, grid.shape[1], 2))
+        print(f"H={h_val:4.1f} |{row_str}|")
+    # Print E scale
+    e_vals = [ec[c] for c in range(0, grid.shape[1], 2)]
+    scale = "".join(f"{int(round(e_vals[i])):+2d}"[0] if i % 4 == 0 else " " for i in range(len(e_vals)))
+    print("       " + scale)

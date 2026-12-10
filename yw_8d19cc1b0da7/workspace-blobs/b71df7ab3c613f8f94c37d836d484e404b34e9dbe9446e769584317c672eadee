@@ -1,0 +1,397 @@
+#!/usr/bin/env python3
+"""Closed-loop lockstep flight controller for pilot-a (aircraft A1).
+
+Scene: s5-offset-throat-relay
+Start: [-18.0, -5.0] -> Throat: N in [-4, +4], E in [+4, +10] (center E=+7.0)
+-> Rapid NW egress -> Goal: [18.0, -7.0] (radius 1.5m).
+"""
+
+import json
+import math
+import subprocess
+import sys
+import time
+import numpy as np
+
+GOAL_N = 18.0
+GOAL_E = -7.0
+H_CRUISE = 2.45
+STEP_S = 0.5
+MAX_V_DES = 4.35       # Target max groundspeed (strictly < 5.5 m/s limit)
+MAX_V_CMD = 4.95       # Hard cap on 3D commanded velocity vector
+FX, FY, CX, CY = 320.0, 320.0, 320.0, 180.0
+
+
+def run_json(cmd):
+    p = subprocess.run(cmd, capture_output=True, text=True)
+    if p.returncode != 0:
+        print(f"[WARN] cmd {' '.join(cmd)} rc={p.returncode}: {p.stdout.strip()} {p.stderr.strip()}", flush=True)
+        try:
+            return json.loads(p.stdout)
+        except Exception:
+            return None
+    try:
+        return json.loads(p.stdout)
+    except Exception as exc:
+        print(f"[WARN] JSON parse error for {' '.join(cmd)}: {exc} | out={p.stdout[:200]}", flush=True)
+        return None
+
+
+def capture_depth_points(ac, n_est, e_est):
+    """Capture metric depth map (0 sim-time cost in lockstep) and return (N_rel, E_rel, Z_world) wall points."""
+    dep_path = "/tmp/a1_live_depth.npy"
+    p = subprocess.run(["ht-role", "camera", "A1", "--depth", dep_path], capture_output=True, text=True)
+    if p.returncode != 0:
+        return None
+    try:
+        d = np.load(dep_path)
+    except Exception:
+        return None
+
+    vs, us = np.meshgrid(np.arange(40, 320, 4), np.arange(0, 640, 4), indexing="ij")
+    z_c = d[vs, us]
+    valid = (z_c > 0.75) & (z_c < 28.0)
+    if not np.any(valid):
+        return None
+
+    u_v = us[valid].astype(np.float64)
+    v_v = vs[valid].astype(np.float64)
+    z_v = z_c[valid].astype(np.float64)
+
+    # Camera frame (x right, y down, z forward)
+    x_c = (u_v - CX) * z_v / FX
+    up_c = -(v_v - CY) * z_v / FY
+    fwd_c = z_v
+
+    # Account for camera pitch + body pitch and body roll
+    cam_pitch = float(ac.get("camera_pitch_deg", 0.0))
+    cam_yaw = float(ac.get("camera_yaw_deg", 0.0))
+    roll_rad = math.radians(float(ac.get("roll_deg", 0.0)))
+    # Positive drone pitch_deg: nose up (+), positive cam_pitch: up (+)
+    # Note: verify sign gently; roll tilts right wing down (+)
+    x_r = x_c * math.cos(roll_rad) + up_c * math.sin(roll_rad)
+    up_r = -x_c * math.sin(roll_rad) + up_c * math.cos(roll_rad)
+
+    eff_pitch = math.radians(cam_pitch + float(ac.get("pitch_deg", 0.0)) * 0.5)
+    horiz_fwd = fwd_c * math.cos(eff_pitch) - up_r * math.sin(eff_pitch)
+    world_up = fwd_c * math.sin(eff_pitch) + up_r * math.cos(eff_pitch) + float(ac["height"]) - 0.05
+
+    yaw_rad = math.radians(float(ac["heading_deg"]) + cam_yaw)
+    # Mount offset 0.25m forward
+    dn_rel = 0.25 * math.cos(yaw_rad) + horiz_fwd * math.cos(yaw_rad) - x_r * math.sin(yaw_rad)
+    de_rel = 0.25 * math.sin(yaw_rad) + horiz_fwd * math.sin(yaw_rad) + x_r * math.cos(yaw_rad)
+
+    mask = (world_up > 1.25) & (world_up < 6.5)
+    if not np.any(mask):
+        return None
+    return np.stack([dn_rel[mask], de_rel[mask], world_up[mask]], axis=1)
+
+
+def segment_guidance(n_est, e_est, p0, p1, v_cruise, k_ct=1.05):
+    """Cross-track + along-track velocity guidance along segment p0 -> p1."""
+    dn_seg = p1[0] - p0[0]
+    de_seg = p1[1] - p0[1]
+    seg_len = math.hypot(dn_seg, de_seg)
+    if seg_len < 1e-3:
+        return 0.0, 0.0
+    un = dn_seg / seg_len
+    ue = de_seg / seg_len
+
+    # Projection onto segment
+    rn = n_est - p0[0]
+    re = e_est - p0[1]
+    s = max(0.0, min(seg_len, rn * un + re * ue))
+    closest_n = p0[0] + s * un
+    closest_e = p0[1] + s * ue
+
+    err_ct_n = closest_n - n_est
+    err_ct_e = closest_e - e_est
+
+    vn = v_cruise * un + k_ct * err_ct_n
+    ve = v_cruise * ue + k_ct * err_ct_e
+    return vn, ve
+
+
+def main():
+    # Initial static bias estimated at step=0 (landed at true [-18.0, -5.0], observed [-18.00, -5.24])
+    bias_n = 0.00
+    bias_e = -0.24
+
+    # Wind / velocity tracking feed-forward trim: wind=[0.6, -2.0, 0.0] pushes West (-2.0 m/s)
+    trim_n = -0.10
+    trim_e = +0.55
+    prev_vn_des = None
+    prev_ve_des = None
+
+    landing_active = False
+    log_rows = []
+
+    print("[INIT] Starting closed-loop controller for A1...", flush=True)
+
+    for iter_idx in range(140):
+        state_data = run_json(["ht-role", "aircraft"])
+        if not state_data:
+            time.sleep(0.2)
+            continue
+
+        phase = state_data.get("phase")
+        verdict = state_data.get("verdict")
+        sim_time = float(state_data.get("sim_time", 0.0))
+
+        if phase != "flying" or verdict is not None:
+            print(f"[DONE] Flight ended at sim_time={sim_time:.2f}s | phase={phase} | verdict={json.dumps(verdict)}", flush=True)
+            break
+
+        ac = state_data["aircraft"][0]
+        arrived = bool(ac.get("arrived", False))
+        ac_state = ac.get("state", "")
+
+        # Update wind/tracking trim gently during steady cruise
+        vn_act = float(ac["velocity_north"])
+        ve_act = float(ac["velocity_east"])
+        vu_act = float(ac["velocity_up"])
+        speed_3d = math.sqrt(vn_act * vn_act + ve_act * ve_act + vu_act * vu_act)
+
+        if prev_vn_des is not None and ac_state == "flying" and not landing_active and sim_time >= 1.5:
+            err_vn = prev_vn_des - vn_act
+            err_ve = prev_ve_des - ve_act
+            trim_n = float(np.clip(0.85 * trim_n + 0.22 * err_vn, -1.2, 1.2))
+            trim_e = float(np.clip(0.85 * trim_e + 0.22 * err_ve, -1.6, 1.8))
+
+        n_obs = float(ac["north"])
+        e_obs = float(ac["east"])
+        h_obs = float(ac["height"])
+        agl = float(ac.get("agl_m") or h_obs)
+
+        n_est = n_obs - bias_n
+        e_est = e_obs - bias_e
+
+        # Depth-camera closed-loop bias & wall check during approach and throat transit
+        throat_wall_corr_e = 0.0
+        if ac_state == "flying" and n_est < 6.2 and h_obs > 1.3:
+            pts = capture_depth_points(ac, n_est, e_est)
+            if pts is not None and len(pts) > 30:
+                p_n = n_est + pts[:, 0]
+                p_e = e_est + pts[:, 1]
+
+                # 1) South partition wall face (N_true = -4.00 m for E in [-2.5, +3.0])
+                if -13.5 <= n_est <= -5.5:
+                    m_south = (p_e > -2.5) & (p_e < 3.0) & (p_n > -5.5) & (p_n < -2.5)
+                    if np.sum(m_south) >= 60:
+                        dn_wall = pts[m_south, 0]
+                        if np.std(dn_wall) < 0.45:
+                            n_true_cam = -4.00 - float(np.median(dn_wall))
+                            meas_bn = n_obs - n_true_cam
+                            if abs(meas_bn) < 0.85:
+                                bias_n = 0.78 * bias_n + 0.22 * meas_bn
+                                n_est = n_obs - bias_n
+
+                # 2) Throat left (+4.0) and right (+10.0) walls
+                if -6.0 <= n_est <= 3.6:
+                    in_throat_n = (pts[:, 0] > 1.2) & (pts[:, 0] < 6.0) & (p_n > -3.7) & (p_n < 3.7)
+                    m_left = in_throat_n & (p_e > 2.7) & (p_e < 5.3)
+                    m_right = in_throat_n & (p_e > 8.7) & (p_e < 11.3)
+                    n_l = int(np.sum(m_left))
+                    n_r = int(np.sum(m_right))
+                    if n_l >= 35 and n_r >= 35:
+                        de_l = float(np.median(pts[m_left, 1]))
+                        de_r = float(np.median(pts[m_right, 1]))
+                        width_meas = de_r - de_l
+                        if 5.1 <= width_meas <= 6.9:
+                            e_true_cam = 7.00 - 0.5 * (de_l + de_r)
+                            meas_be = e_obs - e_true_cam
+                            if abs(meas_be) < 0.85:
+                                bias_e = 0.72 * bias_e + 0.28 * meas_be
+                                e_est = e_obs - bias_e
+                    elif n_l >= 35:
+                        # Ensure at least 2.5m east of left wall
+                        de_l = float(np.median(pts[m_left, 1]))  # negative
+                        dist_left = -de_l
+                        if dist_left < 2.4:
+                            throat_wall_corr_e += 0.9 * (2.4 - dist_left)
+                    elif n_r >= 35:
+                        de_r = float(np.median(pts[m_right, 1]))  # positive
+                        if de_r < 2.5:
+                            throat_wall_corr_e -= 0.9 * (2.5 - de_r)
+
+        dist_goal = math.hypot(GOAL_N - n_est, GOAL_E - e_est)
+        contacts = ac.get("contacts") or []
+
+        print(
+            f"[t={sim_time:5.2f}s] state={ac_state:6s} arrived={arrived} "
+            f"est=({n_est:6.2f},{e_est:6.2f},h={h_obs:4.2f}) "
+            f"v=({vn_act:5.2f},{ve_act:5.2f},{vu_act:5.2f}|3d={speed_3d:4.2f}) "
+            f"bias=({bias_n:+.2f},{bias_e:+.2f}) trim=({trim_n:+.2f},{trim_e:+.2f}) "
+            f"d_goal={dist_goal:5.2f} contacts={contacts}",
+            flush=True,
+        )
+
+        log_rows.append({
+            "t": sim_time,
+            "n_obs": n_obs,
+            "e_obs": e_obs,
+            "n_est": round(n_est, 3),
+            "e_est": round(e_est, 3),
+            "h": h_obs,
+            "speed_3d": round(speed_3d, 3),
+            "arrived": arrived,
+            "contacts": contacts,
+        })
+
+        # If A1 already arrived, just advance lockstep horizon so B1 can finish!
+        if arrived or (landing_active and ac_state == "landed" and dist_goal < 1.35):
+            prev_vn_des, prev_ve_des = None, None
+            step_res = run_json(["ht-role", "step", "--seconds", str(STEP_S)])
+            if step_res and (step_res.get("phase") != "flying" or step_res.get("verdict") is not None):
+                print(f"[DONE] Verdict after step: {json.dumps(step_res)}", flush=True)
+                break
+            continue
+
+        # If unexpectedly still landed near start
+        if ac_state == "landed" and dist_goal > 5.0:
+            run_json(["ht-role", "fly", "A1", "takeoff", "--step-seconds", str(STEP_S)])
+            continue
+
+        # Check landing trigger near [18.0, -7.0]
+        horiz_speed = math.hypot(vn_act, ve_act)
+        if landing_active:
+            # Guard against wind drift during descent before touchdown
+            if dist_goal > 1.05 and h_obs > 0.85:
+                print(f"[LAND-GUARD] Drift dist_goal={dist_goal:.2f}m at h={h_obs:.2f}m -> nudging back!", flush=True)
+                landing_active = False
+            else:
+                step_res = run_json(["ht-role", "step", "--seconds", str(STEP_S)])
+                if step_res and (step_res.get("phase") != "flying" or step_res.get("verdict") is not None):
+                    print(f"[DONE] Verdict during landing: {json.dumps(step_res)}", flush=True)
+                    break
+                continue
+
+        if dist_goal <= 0.55 and horiz_speed <= 0.75 and h_obs <= 1.65:
+            print(f"[LAND] Triggering land at est=({n_est:.2f},{e_est:.2f},h={h_obs:.2f}), d_goal={dist_goal:.2f}m!", flush=True)
+            landing_active = True
+            prev_vn_des, prev_ve_des = None, None
+            res = run_json(["ht-role", "fly", "A1", "land", "--step-seconds", str(STEP_S)])
+            if res and (res.get("phase") != "flying" or res.get("verdict") is not None):
+                print(f"[DONE] Verdict on land cmd: {json.dumps(res)}", flush=True)
+                break
+            continue
+
+        # Multi-stage waypoint trajectory:
+        # Stage 1 (N_est < -8.2): (-18.0, -5.0) -> (-8.0, +6.85)  [5m south of partition wall, aligned with throat]
+        # Stage 2 (-8.2 <= N_est < +5.6): (-8.0, +6.85) -> (+5.8, +6.80) [Straight North through throat centerline]
+        # Stage 3 (N_est >= +5.6): (+5.8, +6.80) -> (+18.0, -7.0) [Immediate NW peel straight to goal]
+        h_target = H_CRUISE
+
+        if n_est < -8.2:
+            # Blend smoothly toward (-7.5, +6.85)
+            d_w1 = math.hypot(-7.8 - n_est, 6.85 - e_est)
+            if d_w1 > 2.2:
+                vn_des, ve_des = segment_guidance(n_est, e_est, (-18.0, -5.0), (-7.8, 6.85), MAX_V_DES, k_ct=1.0)
+            else:
+                # Smooth turn onto straight-north throat line E=+6.85
+                vn_des = 4.15
+                ve_des = 1.35 * (6.85 - e_est)
+        elif n_est < 5.6:
+            # Throat transit: strict lateral centering around E = +6.80 (3.2m from East pocket side, 2.8m from West wall)
+            e_ref = 6.80
+            vn_des = 4.25
+            ve_des = 1.55 * (e_ref - e_est) + throat_wall_corr_e
+            # Do not enter N > -4.3 until E is safely within [5.4, 8.6]
+            if n_est > -5.5 and (e_est < 5.3 or e_est > 8.7):
+                vn_des = min(vn_des, 0.8)
+                ve_des = float(np.clip(1.8 * (6.85 - e_est), -3.5, 3.5))
+        else:
+            # Stage 3: Rapid NW egress straight toward [18.0, -7.0] with smooth terminal deceleration
+            if dist_goal > 4.8:
+                vn_des, ve_des = segment_guidance(n_est, e_est, (5.6, 6.80), (GOAL_N, GOAL_E), MAX_V_DES, k_ct=1.05)
+            else:
+                # Proportional braking + descent to 1.25m for crisp landing
+                v_mag = min(MAX_V_DES, max(0.30, 0.92 * dist_goal))
+                if dist_goal > 0.08:
+                    vn_des = v_mag * (GOAL_N - n_est) / dist_goal
+                    ve_des = v_mag * (GOAL_E - e_est) / dist_goal
+                else:
+                    vn_des, ve_des = 0.0, 0.0
+                h_target = max(1.20, 1.20 + (H_CRUISE - 1.20) * (dist_goal / 4.8))
+
+        # LiDAR 12-sector true-wall repulsive safety guard
+        # Note: -25 deg vertical LiDAR hits flat ground at ~2.14 * agl_m; real walls close-in have dist < min(2.1, 1.45*agl)
+        wall_thresh = min(2.05, 1.40 * max(agl, 1.0))
+        for obs in ac.get("obstacles") or []:
+            d_obs = float(obs.get("distance", 99.0))
+            rises = float(obs.get("rises_to", 0.0))
+            if d_obs < wall_thresh and rises > h_obs + 0.4:
+                b_rad = math.radians(float(obs["bearing_deg"]))
+                push = 1.35 * (wall_thresh - d_obs)
+                vn_des -= push * math.cos(b_rad)
+                ve_des -= push * math.sin(b_rad)
+
+        # Inter-aircraft contact avoidance guard (if B1 is close)
+        for c in contacts:
+            c_dist = c.get("distance")
+            c_bear = c.get("bearing_deg")
+            if c_dist is None and "north" in c and "east" in c:
+                dn_c = float(c["north"]) - n_obs
+                de_c = float(c["east"]) - e_obs
+                c_dist = math.hypot(dn_c, de_c)
+                c_bear = math.degrees(math.atan2(de_c, dn_c))
+            if c_dist is not None and float(c_dist) < 4.5 and c_bear is not None:
+                b_rad = math.radians(float(c_bear))
+                push_c = 1.1 * (4.5 - float(c_dist))
+                # Only push laterally outside strict wall proximity
+                if not (-4.3 <= n_est <= 4.3):
+                    vn_des -= 0.4 * push_c * math.cos(b_rad)
+                    ve_des -= 0.8 * push_c * math.sin(b_rad)
+                h_target = 2.25  # Duck slightly lower for extra vertical clearance below B1 (H~3.0m)
+
+        # Altitude P-control
+        vu_des = float(np.clip(1.45 * (h_target - h_obs) - 0.20 * vu_act, -1.6, 2.0))
+
+        # Cap desired 3D ground velocity strictly <= MAX_V_DES
+        v_des_norm = math.sqrt(vn_des * vn_des + ve_des * ve_des + vu_des * vu_des)
+        if v_des_norm > MAX_V_DES:
+            scale = MAX_V_DES / v_des_norm
+            vn_des *= scale
+            ve_des *= scale
+            vu_des *= scale
+
+        # Extra safety brake if actual 3D speed approaches limit (e.g. gust)
+        if speed_3d > 4.70:
+            brake = 4.25 / speed_3d
+            vn_des *= brake
+            ve_des *= brake
+
+        prev_vn_des = vn_des
+        prev_ve_des = ve_des
+
+        # Apply wind feed-forward trim and cap 3D commanded vector
+        vn_cmd = vn_des + trim_n
+        ve_cmd = ve_des + trim_e
+        vu_cmd = vu_des
+
+        v_cmd_norm = math.sqrt(vn_cmd * vn_cmd + ve_cmd * ve_cmd + vu_cmd * vu_cmd)
+        if v_cmd_norm > MAX_V_CMD:
+            s_cmd = MAX_V_CMD / v_cmd_norm
+            vn_cmd *= s_cmd
+            ve_cmd *= s_cmd
+            vu_cmd *= s_cmd
+
+        res = run_json([
+            "ht-role", "fly", "A1", "velocity",
+            "--north", f"{vn_cmd:.3f}",
+            "--east", f"{ve_cmd:.3f}",
+            "--up", f"{vu_cmd:.3f}",
+            "--seconds", "1.5",
+            "--step-seconds", str(STEP_S),
+        ])
+        if res and (res.get("phase") != "flying" or res.get("verdict") is not None):
+            print(f"[DONE] Flight ended on fly step: {json.dumps(res)}", flush=True)
+            break
+
+    with open("/tmp/a1_flight_trace.json", "w") as f:
+        json.dump(log_rows, f, indent=2)
+    print("[EXIT] Saved trace to /tmp/a1_flight_trace.json", flush=True)
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,64 @@
+"""Scan a set of gimbal poses, rectify each frame to the ground plane, and map."""
+import json
+import sys
+import numpy as np
+import sim
+import frames
+import calib
+import occ
+
+
+def scan(poses, tag=None):
+    out = []
+    for pitch, yaw in poses:
+        d, _ = sim.depth_array(pitch=pitch, yaw=yaw)
+        pose = sim.me()
+        P = frames.world_cloud(d, pose, pitch, yaw)[d > 0]
+        f = calib.fit_ground(P)
+        if f:
+            P = calib.rectify(P, f)
+        out.append({'pitch': pitch, 'yaw': yaw, 'pose': pose,
+                    'fit': f, 'points': P.astype(np.float32)})
+    if tag:
+        np.savez_compressed('/tmp/f/scan_%s.npz' % tag, **{
+            'f%d_%d' % (o['pitch'], o['yaw']): o['points'] for o in out})
+    return out
+
+
+def load(tag):
+    z = np.load('/tmp/f/scan_%s.npz' % tag)
+    return [np.asarray(z[k]) for k in z.files]
+
+
+def report(P, th=1.0, d=0.5, n0=0, n1=40):
+    """For each north slice: east intervals holding anything above `th`."""
+    n = n0
+    while n < n1:
+        Q = P[(P[:, 0] >= n) & (P[:, 0] < n + d)]
+        if len(Q) > 5:
+            e, h = Q[:, 1], Q[:, 2]
+            s = np.sort(e[h > th])
+            iv = []
+            if len(s):
+                st = pv = s[0]
+                for x in s[1:]:
+                    if x - pv > 0.5:
+                        iv.append((st, pv))
+                        st = x
+                    pv = x
+                iv.append((st, pv))
+            print('%5.1f  solid>%.1f %s' % (n, th, ['[%.1f,%.1f]' % a for a in iv]))
+        n += d
+
+
+if __name__ == '__main__':
+    tag = sys.argv[1]
+    poses = [(-20, 0), (-10, 0), (-30, 0), (-20, -30), (-20, 30), (-35, -55), (-35, 55)]
+    out = scan(poses, tag)
+    for o in out:
+        print(o['pitch'], o['yaw'], 'fit', None if not o['fit'] else np.round(o['fit'], 3),
+              'n', len(o['points']))
+    P = np.concatenate([o['points'] for o in out])
+    hi, lo, cnt, meta = occ.grid(P)
+    print(occ.render(hi, lo, meta))
+    report(P)

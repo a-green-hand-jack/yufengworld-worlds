@@ -1,0 +1,178 @@
+import os,json,time,math,heapq,urllib.request,subprocess
+from pathlib import Path
+import numpy as np
+
+OUT=Path('/hutian/repo/flight_record'); OUT.mkdir(exist_ok=True)
+BASE=subprocess.check_output(['ht-resource','url','airspace'],text=True).strip()
+opener=urllib.request.build_opener(urllib.request.ProxyHandler({}))
+TOKEN=os.environ.get('HT_RESOURCE_TOKEN','')
+
+def req(path,body=None,raw=False):
+    r=urllib.request.Request(BASE+path,data=None if body is None else json.dumps(body).encode(),headers={'Authorization':'Bearer '+TOKEN,'Content-Type':'application/json'})
+    with opener.open(r,timeout=4) as f:
+        b=f.read(); h=dict(f.headers)
+    return (b,h) if raw else json.loads(b)
+
+def command(action,**kw):
+    return req('/member/command',dict(aircraft='A1',action=action,**kw))
+
+# No scene geometry is loaded. The grid covers the start-goal neighbourhood.
+RES=.5; N0=-20.; E0=-60.; SH=(190,240)
+logodds=np.zeros(SH,np.float32); seen=np.zeros(SH,bool)
+GOAL=np.array([52.,0.]); ALT=4.5
+
+def cell(p):
+    return np.rint((np.asarray(p)-[N0,E0])/RES).astype(int)
+def inside(c): return 0<=c[0]<SH[0] and 0<=c[1]<SH[1]
+def world(c): return np.array(c)*RES+[N0,E0]
+def line(a,b):
+    n=max(1,int(np.max(np.abs(np.array(b)-a))))
+    v=np.rint(np.linspace(a,b,n+1)).astype(int)
+    return v[(v[:,0]>=0)&(v[:,0]<SH[0])&(v[:,1]>=0)&(v[:,1]<SH[1])]
+def rotation(a):
+    y,p,r=np.radians([a['heading_deg'],a.get('pitch_deg',0),a.get('roll_deg',0)])
+    cy,sy,cp,sp,cr,sr=np.cos(y),np.sin(y),np.cos(p),np.sin(p),np.cos(r),np.sin(r)
+    return np.array([[cy*cp,-sy*cr+cy*sp*sr,-sy*sr-cy*sp*cr],[sy*cp,cy*cr+sy*sp*sr,cy*sr-sy*sp*cr],[sp,-cp*sr,cp*cr]])
+
+def observe(a,yaw,k):
+    req('/member/gimbal',{'aircraft':'A1','pitch_deg':0,'yaw_deg':yaw})
+    raw,h=req('/member/camera/A1.depth',raw=True)
+    d=np.frombuffer(raw,dtype='<f4').reshape(360,640)
+    if k%8==0:
+        rgb,_=req('/member/camera/A1.jpg',raw=True)
+        (OUT/f'rgb_{k:04d}.jpg').write_bytes(rgb)
+        np.save(OUT/f'depth_{k:04d}.npy',d)
+    R=rotation(a); gy=math.radians(yaw)
+    F=R@np.array([math.cos(gy),math.sin(gy),0.])
+    X=R@np.array([-math.sin(gy),math.cos(gy),0.]); Y=-(R@np.array([0.,0.,1.]))
+    origin=np.array([a['north'],a['east'],a['height']])+R@np.array([.25,0.,-.05])
+    endpoints=[]
+    for u in range(4,637,6):
+        x=(u-320)/320
+        yy=-(F[2]+X[2]*x)/Y[2]
+        v=int(round(180+320*yy))
+        if v<25 or v>334: continue
+        patch=d[v-18:v+19,max(0,u-2):u+3]
+        good=patch[(patch>.3)&(patch<49.5)]
+        if len(good)<25: continue
+        z=float(np.median(good)); p=origin+(F+X*x+Y*yy)*z
+        endpoints.append(p[:2])
+    start=cell(origin[:2]); hits=[]
+    for p in endpoints:
+        c=cell(p); ray=line(start,c)
+        if len(ray)>4:
+            free=ray[:-3]; logodds[free[:,0],free[:,1]]-=.7; seen[free[:,0],free[:,1]]=True
+        if inside(c): hits.append(c)
+    # Connect adjacent returns only when they describe one continuous surface.
+    for p,q in zip(endpoints,endpoints[1:]):
+        if np.linalg.norm(p-q)<2.0:
+            hits.extend(line(cell(p),cell(q)))
+    if len(hits):
+        hits=np.unique(np.array(hits),axis=0)
+        logodds[hits[:,0],hits[:,1]]+=3.5
+    np.clip(logodds,-5,12,out=logodds)
+    return endpoints
+
+def costs():
+    occ=logodds>1.2
+    blocked=np.zeros(SH,bool); penalty=np.zeros(SH,np.float32)
+    for di in range(-8,9):
+      for dj in range(-8,9):
+        dist=math.hypot(di,dj)*RES
+        if dist>4: continue
+        aa=(slice(max(0,di),min(SH[0],SH[0]+di)),slice(max(0,dj),min(SH[1],SH[1]+dj)))
+        bb=(slice(max(0,-di),min(SH[0],SH[0]-di)),slice(max(0,-dj),min(SH[1],SH[1]-dj)))
+        if dist<=1.75: blocked[aa]|=occ[bb]
+        penalty[aa]=np.maximum(penalty[aa],occ[bb]*max(0,(3.5-dist)*1.5))
+    return blocked,penalty
+
+def plan(pos,blocked,penalty):
+    s=tuple(cell(pos)); g=tuple(cell(GOAL)); blocked[s]=False
+    heap=[(0.,0.,s)]; score={s:0.}; parent={}; found=None
+    moves=[(i,j,math.hypot(i,j)) for i in [-1,0,1] for j in [-1,0,1] if i or j]
+    while heap:
+        _,cost,c=heapq.heappop(heap)
+        if cost>score.get(c,1e12)+1e-6: continue
+        if c==g: found=c;break
+        for di,dj,ds in moves:
+            v=(c[0]+di,c[1]+dj)
+            if not inside(v) or blocked[v]: continue
+            if di and dj and (blocked[c[0]+di,c[1]] or blocked[c[0],c[1]+dj]):continue
+            nc=cost+ds*(1+float(penalty[v])+.1*(not seen[v]))
+            if nc<score.get(v,1e12):
+                score[v]=nc;parent[v]=c
+                heapq.heappush(heap,(nc+math.hypot(v[0]-g[0],v[1]-g[1]),nc,v))
+    if found is None:return []
+    path=[found]
+    while path[-1]!=s:path.append(parent[path[-1]])
+    return path[::-1]
+
+log=(OUT/'telemetry.jsonl').open('a',buffering=1)
+try:
+    brief=req('/member/brief'); (OUT/'brief.json').write_text(json.dumps(brief,indent=2))
+    state=req('/member/status'); (OUT/'initial.json').write_text(json.dumps(state,indent=2))
+    a=state['aircraft'][0]; GOAL=np.array(a['goal'],float)
+    print('START',state['sim_time'],flush=True)
+    command('takeoff') if a['state']=='landed' else None
+    k=0; last_print=-100.; landing=False; last_v=np.zeros(2); last_t=time.monotonic()
+    while True:
+        tick=time.monotonic(); state=req('/member/status'); a=state['aircraft'][0]
+        if state.get('verdict') or state.get('phase') not in ('flying','ready'):
+            (OUT/'verdict.json').write_text(json.dumps(state,indent=2));print('HUTIAN_WAKE: FINAL '+json.dumps(state),flush=True);break
+        pos=np.array([a['north'],a['east']]); h=a['height']; dist=np.linalg.norm(pos-GOAL)
+        log.write(json.dumps(state)+'\n')
+        if a.get('arrived'):
+            (OUT/'verdict.json').write_text(json.dumps(state,indent=2));print('HUTIAN_WAKE: ARRIVED '+json.dumps(state),flush=True);break
+        if h<1.4 and k==0:
+            time.sleep(.15);continue
+        if dist<1.1 and math.hypot(a['velocity_north'],a['velocity_east'])<.5:
+            if not landing: command('land');landing=True; print('LAND',state['sim_time'],pos.tolist(),flush=True)
+            time.sleep(.15);continue
+        # Forward view alternates with side views so gaps remain visible during translation.
+        yaw=[0,-65,0,65][k%4]
+        endpoints=observe(a,yaw,k)
+        blocked,penalty=costs(); path=plan(pos,blocked,penalty)
+        target=pos.copy()
+        if path:
+            for c in path[1:]:
+                p=world(c)
+                if np.linalg.norm(p-pos)>5.0:break
+                cells=line(cell(pos),c)
+                if np.any(blocked[cells[:,0],cells[:,1]]):break
+                target=p
+        delta=target-pos; length=np.linalg.norm(delta)
+        speed=min(5.0,length*1.8,dist*1.3)
+        v=delta/max(length,1e-6)*speed
+        # Brake when the immediate swept corridor contains a sensed obstacle.
+        if len(endpoints) and np.linalg.norm(v)>.05:
+            rel=np.array(endpoints)-pos; unit=v/np.linalg.norm(v)
+            along=rel@unit; across=np.abs(rel[:,0]*unit[1]-rel[:,1]*unit[0])
+            danger=along[(along>0)&(across<1.5)]
+            if len(danger):v*=min(1.,max(0.,(float(np.min(danger))-2.)/3.))
+        # Lidar provides a second independent short-range clearance guard.
+        for o in a.get('obstacles',[]):
+            d=o.get('distance',99)
+            if .2<d<2.2:
+                ang=math.radians(o['bearing_deg']); normal=np.array([math.cos(ang),math.sin(ang)])
+                towards=float(v@normal)
+                if towards>0:v-=normal*towards
+        dt=max(.05,min(.7,tick-last_t)); max_change=3.5*dt
+        dv=v-last_v
+        if np.linalg.norm(dv)>max_change:v=last_v+dv/np.linalg.norm(dv)*max_change
+        last_v=v;last_t=tick
+        heading=math.radians(a['heading_deg']); c,s=math.cos(heading),math.sin(heading)
+        err=(a['heading_deg']+180)%360-180
+        command('stick',forward=float(c*v[0]+s*v[1]),right=float(-s*v[0]+c*v[1]),up=float(np.clip((ALT-h)*1.2,-1.5,1.5)),yaw_rate=float(np.clip(-err*2,-35,35)),seconds=.8)
+        if state['sim_time']-last_print>1.8:
+            print(json.dumps({'t':state['sim_time'],'p':[round(float(x),2) for x in pos],'h':h,'goal':round(dist,2),'target':target.tolist(),'v':v.tolist(),'path':len(path),'yaw':yaw,'occ':int(np.sum(logodds>1.2))}),flush=True)
+            np.savez(OUT/'map_latest.npz',logodds=logodds,seen=seen,path=np.array(path))
+            last_print=state['sim_time']
+        k+=1
+        time.sleep(max(0,.15-(time.monotonic()-tick)))
+except Exception as e:
+    print('HUTIAN_WAKE: CONTROL ERROR '+repr(e),flush=True)
+    try:command('hover')
+    except Exception:pass
+    raise
+finally:
+    log.close()

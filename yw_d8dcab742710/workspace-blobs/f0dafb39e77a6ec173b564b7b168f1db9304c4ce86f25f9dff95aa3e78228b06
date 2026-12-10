@@ -1,0 +1,42 @@
+"""Execute the final landing and persist the environment's terminal response."""
+import json,math,os
+from control import ROOT,api,cli,state,log
+
+def recap(terminal=None):
+ rows=[json.loads(line) for line in (ROOT/'record.jsonl').read_text().splitlines()]
+ samples=[row['data'] for row in rows if row['kind']=='telemetry']
+ aircraft=[s['aircraft'][0] for s in samples]
+ last=samples[-1];a=last['aircraft'][0]
+ speed=max(math.sqrt(sum(x[k]**2 for k in ['velocity_north','velocity_east','velocity_up'])) for x in aircraft)
+ verdict=last.get('verdict')
+ if terminal is not None:
+  (ROOT/'terminal_response.json').write_text(json.dumps(terminal,ensure_ascii=False,indent=2)+'\n')
+  verdict=terminal.get('verdict',verdict)
+ text=f'''# A1 飞行复盘
+
+当前环境阶段：{last['phase']}；环境 verdict：`{json.dumps(verdict,ensure_ascii=False)}`。
+环境终态返回见 `terminal_response.json`（若已产生），逐步现场观测与控制返回见 `record.jsonl`。此处飞行结论以环境 verdict 为准；下列数值是有噪机载遥测统计，不是真值峰值。
+
+最新记录时间 {last['sim_time']} s，位置 N={a['north']}、E={a['east']}、高度 {a['height']} m；机载 arrived={a['arrived']}。已采样速度峰值 {speed:.2f} m/s，高度峰值 {max(x['height'] for x in aircraft):.2f} m，观测到接触的采样数 {sum(bool(x['contacts']) for x in aircraft)}。
+
+当时的多位置、三云台角度 RGB/双目深度扫描支持右—左—右穿越。第一段左侧后墙约 N14，右侧通道内墙约 N16 结束；第二段右侧后墙约 N29，左侧内墙约 N31 结束；第三段左侧后墙约 N43–44，右侧能看到终点方向远墙。全部坐标为按有噪姿态重建的近似值。原始图像和深度位于 `observations/`，当时的判断与动作在 `decisions.json`；没有事先内部地图。
+
+闭环程序每 0.2 s 推进锁步，预测并平滑定位，平滑速度，以世界坐标速度反馈避免机头漂移改变航迹，限幅积分补偿持续风扰动。初始调参曾造成约 2.2 m 纵向超调；随后增加速度阻尼、提高可用减速率，并加入近距激光墙面停止保护。此后横移及纵向通过的收敛明显改善。全程未使用重置。
+
+前两次计算作业分别因域入口配置和动作最短持续时间校验失败，均未推进飞机；随后使用文档公开的空域接口和合法持续时间。思考、图像处理和程序修订期间锁步时间不前进。
+'''
+ (ROOT/'debrief.md').write_text(text)
+ with (ROOT/'debrief.md').open('a') as f:f.flush();os.fsync(f.fileno())
+
+if __name__=='__main__':
+ s=state();a=s['aircraft'][0]
+ if a['distance_to_goal']>1.6:raise RuntimeError('Not centered over landing area')
+ log('landing_start',s);recap()
+ result=cli('fly','A1','land','--step-seconds',.2);log('landing_step',result)
+ for i in range(35):
+  s=state();recap(s)
+  if s.get('verdict') or s['phase']!='flying' or s['aircraft'][0]['arrived']:
+   print('HUTIAN_WAKE: FINAL '+json.dumps(s),flush=True);break
+  result=api('/member/step',{'seconds':.2});log('landing_step',result)
+  if result.get('verdict') or result.get('phase') not in [None,'flying']:recap(result)
+ else:raise RuntimeError('Landing did not complete within 7 seconds')

@@ -1,0 +1,613 @@
+#!/usr/bin/env python3
+"""Closed-loop lockstep trajectory planner, multi-sensor verifier, and flight controller for A1.
+
+Task: Five-gate corkscrew corridor traversal (G1 -> G2 -> G3 -> G4 -> G5) and precision landing
+under wind disturbance and strict speed/height/time constraints.
+"""
+
+import argparse
+import json
+import math
+import os
+import subprocess
+import sys
+import time
+from typing import Any, Dict, List, Tuple
+
+import numpy as np
+
+
+def run_ht_role(args: List[str]) -> Dict[str, Any]:
+    out = subprocess.check_output(["ht-role"] + args, text=True)
+    return json.loads(out)
+
+
+def quintic_hermite(
+    p0: np.ndarray,
+    v0: np.ndarray,
+    a0: np.ndarray,
+    p1: np.ndarray,
+    v1: np.ndarray,
+    a1: np.ndarray,
+    n_pts: int = 500,
+) -> np.ndarray:
+    u = np.linspace(0.0, 1.0, n_pts)[:, None]
+    h0 = 1.0 - 10.0 * u**3 + 15.0 * u**4 - 6.0 * u**5
+    h1 = u - 6.0 * u**3 + 8.0 * u**4 - 3.0 * u**5
+    h2 = 0.5 * (u**2 - 3.0 * u**3 + 3.0 * u**4 - u**5)
+    h3 = 10.0 * u**3 - 15.0 * u**4 + 6.0 * u**5
+    h4 = -4.0 * u**3 + 7.0 * u**4 - 3.0 * u**5
+    h5 = 0.5 * (u**3 - 2.0 * u**4 + u**5)
+    return h0 * p0 + h1 * v0 + h2 * a0 + h3 * p1 + h4 * v1 + h5 * a1
+
+
+def build_reference_trajectory(
+    p_init: np.ndarray,
+    v_init: np.ndarray,
+    gates: List[Dict[str, Any]],
+    goal_ne: List[float],
+    tangent_scale: float = 0.85,
+) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Builds C2 quintic spline through all 5 gates with zero curvature at gate centers,
+    then computes a smooth time-parameterized trajectory (t_arr, p_arr, v_arr, a_arr).
+    """
+    spd_init = float(np.linalg.norm(v_init))
+    if spd_init > 0.3:
+        t_init = v_init / spd_init
+    else:
+        g1_pos = np.array(gates[0]["position"], dtype=float)
+        diff = g1_pos - p_init
+        t_init = diff / np.linalg.norm(diff)
+
+    nodes: List[Tuple[np.ndarray, np.ndarray]] = [(p_init.copy(), t_init)]
+
+    # Smooth vertical slopes aligned with helical climb (G1->G2->G3) and descent (G3->G4->G5)
+    z_slopes = [0.10, 0.11, 0.00, -0.12, -0.09]
+    for g, dz in zip(gates, z_slopes):
+        g_pos = np.array(g["position"], dtype=float)
+        hdg_rad = math.radians(float(g["heading_deg"]))
+        t_vec = np.array([math.cos(hdg_rad), math.sin(hdg_rad), dz], dtype=float)
+        t_vec /= np.linalg.norm(t_vec)
+        nodes.append((g_pos, t_vec))
+
+    p_goal_approach = np.array([float(goal_ne[0]), float(goal_ne[1]), 1.10], dtype=float)
+    t_goal = np.array([1.0, 0.0, -0.03], dtype=float)
+    t_goal /= np.linalg.norm(t_goal)
+    nodes.append((p_goal_approach, t_goal))
+
+    segs = []
+    for i in range(len(nodes) - 1):
+        p0, t0 = nodes[i]
+        p1, t1 = nodes[i + 1]
+        dist = float(np.linalg.norm(p1 - p0))
+        s0 = 0.70 if i == 0 else tangent_scale
+        s1 = 0.70 if i == len(nodes) - 2 else tangent_scale
+        m0 = t0 * (dist * s0)
+        m1 = t1 * (dist * s1)
+        seg = quintic_hermite(p0, m0, np.zeros(3), p1, m1, np.zeros(3), n_pts=500)
+        if i > 0:
+            seg = seg[1:]
+        segs.append(seg)
+
+    raw_curve = np.vstack(segs)
+    ds = np.linalg.norm(np.diff(raw_curve, axis=0), axis=1)
+    s_raw = np.concatenate([[0.0], np.cumsum(ds)])
+    s_uni = np.arange(0.0, s_raw[-1], 0.01)
+    c_uni = np.column_stack([np.interp(s_uni, s_raw, raw_curve[:, j]) for j in range(3)])
+
+    # Locate arc-length s of each gate center
+    gate_s = np.array(
+        [
+            float(s_uni[np.argmin(np.linalg.norm(c_uni - np.array(g["position"]), axis=1))])
+            for g in gates
+        ]
+    )
+
+    # Smooth time-parameterization with gentle speed modulation near gates
+    total_len = float(s_uni[-1])
+    dt = 0.01
+    s_cur = 0.0
+    v_cur = max(1.0, spd_init)
+    v_cruise = 3.15
+    v_gate = 2.75
+    a_tan_max = 1.25
+
+    t_list, p_list, v_list, s_list = [], [], [], []
+    t_cur = 0.0
+    while s_cur < total_len - 1e-3:
+        # Gentle dip near gates for high centering accuracy
+        min_d_gate = float(np.min(np.abs(gate_s - s_cur)))
+        w_gate = math.exp(-0.5 * (min_d_gate / 2.2) ** 2)
+        v_des = v_cruise - (v_cruise - v_gate) * w_gate
+
+        # Smooth braking profile into goal hover point
+        v_brake = math.sqrt(max(0.18**2, 2.0 * 0.75 * (total_len - s_cur)))
+        v_target = min(v_des, v_brake)
+
+        if v_cur < v_target:
+            v_cur = min(v_target, v_cur + a_tan_max * dt)
+        else:
+            v_cur = max(v_target, v_cur - a_tan_max * dt)
+
+        p_now = np.array([np.interp(s_cur, s_uni, c_uni[:, j]) for j in range(3)])
+        s_nxt = min(total_len, s_cur + 0.02)
+        p_nxt = np.array([np.interp(s_nxt, s_uni, c_uni[:, j]) for j in range(3)])
+        diff = p_nxt - p_now
+        tang = diff / max(1e-6, float(np.linalg.norm(diff)))
+
+        t_list.append(t_cur)
+        s_list.append(s_cur)
+        p_list.append(p_now)
+        v_list.append(tang * v_cur)
+
+        s_cur += v_cur * dt
+        t_cur += dt
+
+    # Append final terminal point
+    t_list.append(t_cur)
+    s_list.append(total_len)
+    p_list.append(c_uni[-1].copy())
+    v_list.append(np.zeros(3))
+
+    t_arr = np.array(t_list)
+    s_arr = np.array(s_list)
+    p_arr = np.array(p_list)
+    v_arr = np.array(v_list)
+    a_arr = np.gradient(v_arr, dt, axis=0)
+    # Zero out terminal gradient spike on last 3 samples
+    a_arr[-3:] = 0.0
+    return s_uni, c_uni, t_arr, p_arr, v_arr, a_arr
+
+
+def verify_trajectory_safety(
+    c_uni: np.ndarray,
+    obstacles: List[Dict[str, Any]],
+    gates: List[Dict[str, Any]],
+    height_limit: float,
+) -> Dict[str, Any]:
+    min_obs_dist = 999.0
+    worst_obs_idx = -1
+    for idx, o in enumerate(obstacles):
+        dn = np.maximum(0.0, np.maximum(o["north"][0] - c_uni[:, 0], c_uni[:, 0] - o["north"][1]))
+        de = np.maximum(0.0, np.maximum(o["east"][0] - c_uni[:, 1], c_uni[:, 1] - o["east"][1]))
+        dz = np.maximum(0.0, np.maximum(o["bottom"] - c_uni[:, 2], c_uni[:, 2] - o["top"]))
+        d = float(np.sqrt(dn**2 + de**2 + dz**2).min())
+        if d < min_obs_dist:
+            min_obs_dist = d
+            worst_obs_idx = idx
+
+    gate_margins = {}
+    for g in gates:
+        gpos = np.array(g["position"], dtype=float)
+        hdg = math.radians(float(g["heading_deg"]))
+        fn = np.array([math.cos(hdg), math.sin(hdg), 0.0])
+        fr = np.array([-math.sin(hdg), math.cos(hdg), 0.0])
+        rel = c_uni - gpos
+        gn = rel @ fn
+        gr = rel @ fr
+        gu = rel[:, 2]
+        mask = np.abs(gn) <= 0.60
+        lat_m = float((g["width_m"] / 2.0 - np.abs(gr[mask])).min())
+        vert_m = float((g["height_m"] / 2.0 - np.abs(gu[mask])).min())
+        gate_margins[g["name"]] = {"lateral_margin_m": round(lat_m, 3), "vertical_margin_m": round(vert_m, 3)}
+
+    z_min = float(c_uni[:, 2].min())
+    z_max = float(c_uni[:, 2].max())
+
+    assert min_obs_dist >= 1.30, f"Unsafe obstacle clearance: {min_obs_dist:.3f}m (obs #{worst_obs_idx})"
+    assert z_max <= height_limit - 1.5, f"Height too close to limit: {z_max:.2f}m"
+    for gname, gm in gate_margins.items():
+        assert gm["lateral_margin_m"] >= 0.85, f"Low lateral margin at {gname}: {gm}"
+        assert gm["vertical_margin_m"] >= 0.85, f"Low vertical margin at {gname}: {gm}"
+
+    return {
+        "min_obstacle_clearance_m": round(min_obs_dist, 3),
+        "worst_obstacle_index": worst_obs_idx,
+        "z_range_m": [round(z_min, 3), round(z_max, 3)],
+        "gate_tunnel_margins": gate_margins,
+    }
+
+
+def perceive_gate_depth(
+    ac_state: Dict[str, Any],
+    gate: Dict[str, Any],
+    out_dir: str = "/tmp",
+) -> Dict[str, Any]:
+    """Aims gimbal camera at upcoming gate, captures metric depth, and verifies clear opening in 3D."""
+    p_ac = np.array([ac_state["north"], ac_state["east"], ac_state["height"]], dtype=float)
+    p_gate = np.array(gate["position"], dtype=float)
+    rel = p_gate - p_ac
+    horiz_dist = math.hypot(float(rel[0]), float(rel[1]))
+    bearing_world = math.degrees(math.atan2(float(rel[1]), float(rel[0])))
+    hdg_ac = float(ac_state["heading_deg"])
+
+    # Relative yaw in [-180, 180]
+    rel_yaw = (bearing_world - hdg_ac + 180.0) % 360.0 - 180.0
+    cam_yaw = max(-85.0, min(85.0, rel_yaw))
+    pitch_world = math.degrees(math.atan2(float(rel[2]), max(0.5, horiz_dist)))
+    cam_pitch = max(-85.0, min(19.0, pitch_world))
+
+    depth_path = os.path.join(out_dir, f"depth_{gate['name']}.npy")
+    jpg_path = os.path.join(out_dir, f"rgb_{gate['name']}.jpg")
+    subprocess.check_output(
+        [
+            "ht-role",
+            "camera",
+            "A1",
+            "--pitch",
+            f"{cam_pitch:.1f}",
+            "--yaw",
+            f"{cam_yaw:.1f}",
+            "--output",
+            jpg_path,
+            "--depth",
+            depth_path,
+        ],
+        text=True,
+    )
+    depth = np.load(depth_path)
+    # Central window check around optical axis (gate opening center)
+    center_patch = depth[150:210, 280:360]
+    valid_center = center_patch[center_patch > 0.1]
+    dist_3d = float(np.linalg.norm(rel))
+    if len(valid_center) > 0:
+        median_center_depth = float(np.median(valid_center))
+        #Pixels looking through the gate opening see far beyond dist_3d (or max range / 0)
+        through_ratio = float(np.mean((center_patch > dist_3d + 1.2) | (center_patch == 0.0)))
+    else:
+        median_center_depth = 0.0
+        through_ratio = 1.0
+
+    # Frame detection around ring
+    ring_mask = (depth > max(1.0, dist_3d - 1.2)) & (depth < dist_3d + 1.0)
+    frame_pixels = int(np.sum(ring_mask))
+
+    return {
+        "gate": gate["name"],
+        "sim_time": ac_state.get("sim_time"),
+        "dist_to_gate_m": round(dist_3d, 2),
+        "cam_pitch_deg": round(cam_pitch, 1),
+        "cam_yaw_deg": round(cam_yaw, 1),
+        "median_center_depth_m": round(median_center_depth, 2),
+        "opening_clear_ratio": round(through_ratio, 3),
+        "detected_frame_pixels": frame_pixels,
+    }
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--dry-run", action="store_true", help="Plan and verify trajectory without advancing sim")
+    parser.add_argument("--log-file", default="/hutian/repo/flight_telemetry_log.json")
+    args = parser.parse_args()
+
+    flight = run_ht_role(["flight"])
+    ac_resp = run_ht_role(["aircraft"])
+    ac = ac_resp["aircraft"][0]
+    sim_time = float(ac_resp["sim_time"])
+
+    gates = flight["gates"]
+    obstacles = flight["obstacles"]
+    rules = flight["rules"]
+    goal_ne = flight["your_aircraft"]["A1"]["goal"]
+
+    # Ensure takeoff if still landed
+    if ac["state"] == "landed" and not args.dry_run:
+        print(f"[t={sim_time:.2f}s] Aircraft landed; executing takeoff...")
+        run_ht_role(["fly", "A1", "takeoff", "--step-seconds", "2.0"])
+        ac_resp = run_ht_role(["aircraft"])
+        ac = ac_resp["aircraft"][0]
+        sim_time = float(ac_resp["sim_time"])
+
+    p_init = np.array([ac["north"], ac["east"], ac["height"]], dtype=float)
+    v_init = np.array([ac["velocity_north"], ac["velocity_east"], ac["velocity_up"]], dtype=float)
+
+    s_uni, c_uni, t_arr, p_arr, v_arr, a_arr = build_reference_trajectory(
+        p_init=p_init,
+        v_init=v_init,
+        gates=gates,
+        goal_ne=goal_ne,
+        tangent_scale=0.85,
+    )
+    safety_report = verify_trajectory_safety(
+        c_uni=c_uni,
+        obstacles=obstacles,
+        gates=gates,
+        height_limit=float(rules["height_limit_m"]),
+    )
+
+    t_plan_total = float(t_arr[-1])
+    print(
+        f"Planned C2 Quintic Corkscrew Trajectory from p={np.round(p_init,2)}, v={np.round(v_init,2)}: "
+        f"length={s_uni[-1]:.2f}m, duration={t_plan_total:.2f}s, "
+        f"expected_arrival_sim_time={sim_time + t_plan_total:.2f}s (limit={rules['time_limit_s']}s)"
+    )
+    print("Safety verification:", json.dumps(safety_report, ensure_ascii=False))
+
+    if args.dry_run:
+        return
+
+    # Closed-loop controller parameters
+    kp = np.array([1.35, 1.35, 1.45])
+    kd = np.array([0.25, 0.25, 0.25])
+    ki = np.array([0.45, 0.45, 0.40])
+    tau_lead = 0.40
+    max_cmd_speed = 5.6  # Strictly well below 8.0 m/s limit
+
+    i_err = np.zeros(3)
+    t_traj = 0.0
+    prev_sim_time = sim_time
+
+    telemetry_history: List[Dict[str, Any]] = []
+    all_events: List[Dict[str, Any]] = []
+    depth_checks: List[Dict[str, Any]] = []
+    perceived_gates = set()
+
+    gate_closest: Dict[str, Dict[str, Any]] = {
+        g["name"]: {"min_abs_gn": 999.0, "dist_3d": 999.0} for g in gates
+    }
+    next_gate_idx = 0
+
+    chunk_file = "/tmp/a1_vel_chunk.json"
+
+    def update_gate_metrics(p_now: np.ndarray, v_now: np.ndarray, t_now: float) -> None:
+        nonlocal next_gate_idx
+        for idx_g, g in enumerate(gates):
+            gpos = np.array(g["position"], dtype=float)
+            hdg = math.radians(float(g["heading_deg"]))
+            fn = np.array([math.cos(hdg), math.sin(hdg), 0.0])
+            fr = np.array([-math.sin(hdg), math.cos(hdg), 0.0])
+            rel = p_now - gpos
+            gn = float(rel @ fn)
+            gr = float(rel @ fr)
+            gu = float(rel[2])
+            d3 = float(np.linalg.norm(rel))
+            rec = gate_closest[g["name"]]
+            if abs(gn) < rec["min_abs_gn"] and d3 < 2.5:
+                rec.update(
+                    {
+                        "min_abs_gn": round(abs(gn), 3),
+                        "gn_m": round(gn, 3),
+                        "gr_m": round(gr, 3),
+                        "gu_m": round(gu, 3),
+                        "radial_err_m": round(math.hypot(gr, gu), 3),
+                        "dist_3d": round(d3, 3),
+                        "sim_time": round(t_now, 2),
+                        "pos": [round(float(x), 2) for x in p_now],
+                        "vel": [round(float(x), 2) for x in v_now],
+                    }
+                )
+            if idx_g == next_gate_idx and gn > 0.6 and d3 < 3.0:
+                print(
+                    f"  >>> Passed {g['name']} at t={t_now:.2f}s! Closest plane offset: "
+                    f"gr={rec.get('gr_m')}m, gu={rec.get('gu_m')}m (radial={rec.get('radial_err_m')}m)"
+                )
+                next_gate_idx += 1
+
+    def interp_ref(tq: float) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+        tq_c = max(0.0, min(t_plan_total, tq))
+        pr = np.array([np.interp(tq_c, t_arr, p_arr[:, j]) for j in range(3)])
+        vr = np.array([np.interp(tq_c, t_arr, v_arr[:, j]) for j in range(3)])
+        ar = np.array([np.interp(tq_c, t_arr, a_arr[:, j]) for j in range(3)])
+        return pr, vr, ar
+
+    print("=== Phase 1: Closed-Loop 5-Gate Corkscrew Traversal ===")
+    while t_traj < t_plan_total - 0.02:
+        if ac_resp.get("phase") != "flying" or ac_resp.get("verdict") is not None:
+            print(f"Flight ended during Phase 1: phase={ac_resp.get('phase')}, verdict={ac_resp.get('verdict')}")
+            break
+
+        p_now = np.array([ac["north"], ac["east"], ac["height"]], dtype=float)
+        v_now = np.array([ac["velocity_north"], ac["velocity_east"], ac["velocity_up"]], dtype=float)
+        spd_now = float(np.linalg.norm(v_now))
+        update_gate_metrics(p_now, v_now, sim_time)
+
+        # Online camera depth check when 3.8m..6.5m before upcoming gate
+        if next_gate_idx < len(gates):
+            g_up = gates[next_gate_idx]
+            d_up = float(np.linalg.norm(np.array(g_up["position"]) - p_now))
+            if g_up["name"] not in perceived_gates and 3.6 <= d_up <= 6.8:
+                ac_with_t = dict(ac, sim_time=sim_time)
+                d_info = perceive_gate_depth(ac_with_t, g_up)
+                depth_checks.append(d_info)
+                perceived_gates.add(g_up["name"])
+                print(
+                    f"  [Depth Check {g_up['name']} @ t={sim_time:.2f}s, d={d_up:.2f}m] "
+                    f"clear_ratio={d_info['opening_clear_ratio']}, frame_px={d_info['detected_frame_pixels']}"
+                )
+            dt_step = 0.15 if d_up < 4.0 else 0.25
+        else:
+            dt_step = 0.25
+
+        p_ref, v_ref, a_ref = interp_ref(t_traj)
+        err_p = p_ref - p_now
+        err_v = v_ref - v_now
+
+        dt_actual = max(0.0, sim_time - prev_sim_time)
+        if dt_actual > 0.0:
+            i_err = np.clip(i_err + err_p * dt_actual, -2.0, 2.0)
+
+        fb = kp * err_p + kd * err_v + ki * i_err
+
+        # Generate 0.40s linear-interpolated velocity chunk at dt=0.05s (9 rows)
+        rows = []
+        for k in range(9):
+            tk = t_traj + k * 0.05
+            _, vr_k, ar_k = interp_ref(tk)
+            vc = vr_k + tau_lead * ar_k + fb
+            # Height ceiling barrier (limit is 9.5m)
+            if p_now[2] > 8.2 and vc[2] > 0.0:
+                vc[2] = 0.0
+            c_spd = float(np.linalg.norm(vc))
+            if c_spd > max_cmd_speed:
+                vc = vc * (max_cmd_speed / c_spd)
+            rows.append([round(float(vc[0]), 4), round(float(vc[1]), 4), round(float(vc[2]), 4)])
+
+        with open(chunk_file, "w") as f:
+            json.dump({"kind": "velocity", "dt": 0.05, "interpolate": "linear", "rows": rows}, f)
+
+        min_lidar = min((o["distance"] for o in ac.get("obstacles", [])), default=99.0)
+        telemetry_history.append(
+            {
+                "sim_time": round(sim_time, 3),
+                "phase": "corkscrew",
+                "pos": [round(float(x), 2) for x in p_now],
+                "p_ref": [round(float(x), 2) for x in p_ref],
+                "vel": [round(float(x), 2) for x in v_now],
+                "speed_3d": round(spd_now, 2),
+                "cmd0": rows[0],
+                "i_err": [round(float(x), 3) for x in i_err],
+                "min_lidar_m": round(float(min_lidar), 2),
+                "contacts": ac.get("contacts", []),
+            }
+        )
+
+        if len(telemetry_history) % 8 == 1:
+            print(
+                f"[t={sim_time:5.2f}s | traj={t_traj:5.2f}/{t_plan_total:.1f}s] "
+                f"pos=({p_now[0]:5.1f},{p_now[1]:5.1f},{p_now[2]:4.1f}) "
+                f"err=({err_p[0]:+4.2f},{err_p[1]:+4.2f},{err_p[2]:+4.2f}) "
+                f"spd={spd_now:4.2f}m/s min_obs={min_lidar:4.1f}m"
+            )
+
+        prev_sim_time = sim_time
+        fly_resp = run_ht_role(
+            ["fly", "A1", "chunk", "--chunk-file", chunk_file, "--step-seconds", f"{dt_step:.2f}"]
+        )
+        for ev in fly_resp.get("events", []):
+            all_events.append(ev)
+            print(f"  [EVENT @ t={ev.get('sim_time')}s] {ev}")
+
+        ac_resp = run_ht_role(["aircraft"])
+        ac = ac_resp["aircraft"][0]
+        sim_time = float(ac_resp["sim_time"])
+        step_elapsed = max(0.0, sim_time - prev_sim_time)
+
+        # Advance trajectory clock synchronously with actual simulation time elapsed
+        if np.linalg.norm(p_ref - p_now) < 2.2:
+            t_traj += step_elapsed
+        else:
+            t_traj += 0.5 * step_elapsed
+
+    # Final gate metric update at end of spline
+    p_now = np.array([ac["north"], ac["east"], ac["height"]], dtype=float)
+    v_now = np.array([ac["velocity_north"], ac["velocity_east"], ac["velocity_up"]], dtype=float)
+    update_gate_metrics(p_now, v_now, sim_time)
+
+    print("=== Phase 2: Goal Alignment & Controlled Low-Altitude Descent ===")
+    p_goal_xy = np.array([float(goal_ne[0]), float(goal_ne[1])], dtype=float)
+    z_hold = max(0.40, float(p_now[2]))
+
+    while ac_resp.get("phase") == "flying" and ac_resp.get("verdict") is None:
+        p_now = np.array([ac["north"], ac["east"], ac["height"]], dtype=float)
+        v_now = np.array([ac["velocity_north"], ac["velocity_east"], ac["velocity_up"]], dtype=float)
+        xy_err = p_goal_xy - p_now[:2]
+        dist_xy = float(np.linalg.norm(xy_err))
+        spd_xy = float(np.linalg.norm(v_now[:2]))
+
+        # Once tightly centered at low height (or time safeguard), execute final touchdown
+        if (dist_xy <= 0.45 and p_now[2] <= 0.45 and spd_xy <= 0.35) or sim_time >= 64.0:
+            print(
+                f"[t={sim_time:.2f}s] Centered over goal (dist_xy={dist_xy:.2f}m, h={p_now[2]:.2f}m, "
+                f"spd_xy={spd_xy:.2f}m/s) -> issuing LAND!"
+            )
+            break
+
+        dt_step = 0.20
+        if dist_xy <= 0.65:
+            z_hold = max(0.38, z_hold - 0.32 * dt_step)
+
+        p_target = np.array([p_goal_xy[0], p_goal_xy[1], z_hold])
+        err_p = p_target - p_now
+        dt_actual = max(0.0, sim_time - prev_sim_time)
+        if dt_actual > 0.0:
+            i_err = np.clip(i_err + err_p * dt_actual, -2.0, 2.0)
+
+        vc = np.array([1.25, 1.25, 1.20]) * err_p - np.array([0.25, 0.25, 0.20]) * v_now + ki * i_err
+        # Clamp approach & descent speed gently
+        xy_cmd_spd = float(np.linalg.norm(vc[:2]))
+        if xy_cmd_spd > 2.2:
+            vc[:2] *= 2.2 / xy_cmd_spd
+        vc[2] = float(np.clip(vc[2], -0.45, 0.60))
+
+        rows = [[round(float(vc[0]), 4), round(float(vc[1]), 4), round(float(vc[2]), 4)]] * 6
+        with open(chunk_file, "w") as f:
+            json.dump({"kind": "velocity", "dt": 0.05, "interpolate": "linear", "rows": rows}, f)
+
+        telemetry_history.append(
+            {
+                "sim_time": round(sim_time, 3),
+                "phase": "approach_goal",
+                "pos": [round(float(x), 2) for x in p_now],
+                "vel": [round(float(x), 2) for x in v_now],
+                "dist_xy": round(dist_xy, 3),
+                "cmd0": rows[0],
+            }
+        )
+        print(
+            f"[t={sim_time:5.2f}s | GOAL ALIGN] pos=({p_now[0]:5.1f},{p_now[1]:5.1f},{p_now[2]:4.2f}) "
+            f"dist_xy={dist_xy:.2f}m spd_xy={spd_xy:.2f}m/s z_hold={z_hold:.2f}m"
+        )
+
+        prev_sim_time = sim_time
+        fly_resp = run_ht_role(
+            ["fly", "A1", "chunk", "--chunk-file", chunk_file, "--step-seconds", f"{dt_step:.2f}"]
+        )
+        for ev in fly_resp.get("events", []):
+            all_events.append(ev)
+            print(f"  [EVENT @ t={ev.get('sim_time')}s] {ev}")
+
+        ac_resp = run_ht_role(["aircraft"])
+        ac = ac_resp["aircraft"][0]
+        sim_time = float(ac_resp["sim_time"])
+
+    print("=== Phase 3: Touchdown ===")
+    if ac_resp.get("phase") == "flying" and ac_resp.get("verdict") is None:
+        land_resp = run_ht_role(["fly", "A1", "land", "--step-seconds", "0.5"])
+        for ev in land_resp.get("events", []):
+            all_events.append(ev)
+            print(f"  [EVENT @ t={ev.get('sim_time')}s] {ev}")
+        ac_resp = run_ht_role(["aircraft"])
+        ac = ac_resp["aircraft"][0]
+        sim_time = float(ac_resp["sim_time"])
+
+        while (
+            ac_resp.get("phase") == "flying"
+            and ac_resp.get("verdict") is None
+            and not ac.get("arrived", False)
+            and ac.get("state") != "landed"
+            and sim_time < float(rules["time_limit_s"])
+        ):
+            step_resp = run_ht_role(["step", "--seconds", "0.5"])
+            for ev in step_resp.get("events", []):
+                all_events.append(ev)
+                print(f"  [EVENT @ t={ev.get('sim_time')}s] {ev}")
+            ac_resp = run_ht_role(["aircraft"])
+            ac = ac_resp["aircraft"][0]
+            sim_time = float(ac_resp["sim_time"])
+            print(
+                f"[t={sim_time:5.2f}s | LANDING] pos=({ac['north']},{ac['east']},{ac['height']}) "
+                f"state={ac['state']} arrived={ac['arrived']} phase={ac_resp.get('phase')}"
+            )
+
+    summary = {
+        "final_sim_time": sim_time,
+        "final_phase": ac_resp.get("phase"),
+        "verdict": ac_resp.get("verdict"),
+        "final_aircraft_state": ac,
+        "safety_verification": safety_report,
+        "gate_closest_approaches": gate_closest,
+        "depth_perception_checks": depth_checks,
+        "events": all_events,
+        "max_recorded_3d_speed_m_s": max((x.get("speed_3d", 0.0) for x in telemetry_history), default=0.0),
+        "max_recorded_height_m": max((x["pos"][2] for x in telemetry_history), default=0.0),
+        "telemetry_samples": len(telemetry_history),
+        "telemetry": telemetry_history,
+    }
+    with open(args.log_file, "w") as f:
+        json.dump(summary, f, indent=2, ensure_ascii=False)
+    print(f"Saved complete flight record to {args.log_file}")
+    print("FINAL VERDICT:", json.dumps(ac_resp.get("verdict"), ensure_ascii=False))
+
+
+if __name__ == "__main__":
+    main()

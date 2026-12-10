@@ -1,0 +1,6 @@
+import sys, json
+d = json.load(sys.stdin)
+print({k: v for k, v in d.items() if k != 'aircraft'})
+for a in d.get('aircraft', []):
+    print({k: a.get(k) for k in ('north', 'east', 'height', 'heading_deg', 'state', 'command', 'velocity_north', 'velocity_east', 'velocity_up', 'distance_to_goal', 'arrived')})
+    print('obst', [(o['bearing_deg'], o['distance']) for o in a.get('obstacles', [])])

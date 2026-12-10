@@ -1,0 +1,16 @@
+# A1 flight observations
+
+Scene s5-twin-lane-pillar-swap; privileged lockstep; no resets. Flight objective: pilot-a#1. Commitment: pilot-a#3. Corridor agreement: pilot-a#2 and pilot-b#3.
+
+A1 owns west corridor E=-11.25,H=5; B1 owner confirmed east E=+11.25,H=7. Both takeoff commands submitted at t=0; own takeoff completion event t=1.4. Initial route (-19,-11.25,5), (17,-11.25,5), (23,0,3), landing. Max commanded cruise 5m/s, height limit12m, speed limit9m/s, deadline35s.
+
+Published map: island N=[-11,11],E=[-7,7],H=[0,16]. Outer wall inner faces E=+-15.5,N=+-32. Corridor center affords4.25m nominal lateral clearance. Lidar at N=-23,E=0,H=2.1 reported island north range12m, east/west walls15.5m, south wall9m, consistent with map. Camera/depth attempts t=0 and1.4 failed HTTP503 RuntimeError KeyError B1; pilot-b independently reported KeyError A1. No depth evidence obtained.
+
+| t(s) | N | E | H | observed state |
+|---|---|---|---|---|
+|0|-23|0|0.3|landed before takeoff|
+|1.4|-23|0|2.1|flying, takeoff done, up0.3m/s|
+|2.4|-22.2|-2.1|4.1|velocity(1.7,-4.5,2.2)m/s|
+|3.4|-20.5|-6.7|5.0|velocity(1.5,-4.6,0.1)m/s|
+
+These are live own telemetry observations. Environment verdict pending.

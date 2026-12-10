@@ -1,0 +1,109 @@
+import urllib.request
+import json
+import os
+import math
+import sys
+import time
+
+URL_BASE = 'http://172.17.0.1:39639/r/airspace/member'
+TOKEN = os.environ.get('HT_RESOURCE_TOKEN', '')
+
+def api_call(path, body=None):
+    data = json.dumps(body).encode() if body is not None else None
+    req = urllib.request.Request(
+        URL_BASE + path,
+        data=data,
+        headers={'Authorization': 'Bearer ' + TOKEN, 'Content-Type': 'application/json'}
+    )
+    with urllib.request.urlopen(req) as resp:
+        return json.loads(resp.read())
+
+def get_status():
+    return api_call('/status')
+
+def send_command(body):
+    return api_call('/command', body)
+
+def step_sim(dt):
+    return api_call('/step', {'seconds': dt})
+
+def run():
+    dt = 0.05
+    st = get_status()
+    ac = st['aircraft'][0]
+    prev_goal = ac['goal']
+    prev_time = st['sim_time']
+    landing_commanded = False
+    
+    print(f"Starting alignment and landing at sim_time={prev_time:.2f}")
+    
+    for step_idx in range(400):  # max 20 seconds
+        st = get_status()
+        ac = st['aircraft'][0]
+        sim_time = st['sim_time']
+        
+        pos = (ac['north'], ac['east'], ac['height'])
+        vel = (ac['velocity_north'], ac['velocity_east'], ac['velocity_up'])
+        speed = math.sqrt(vel[0]**2 + vel[1]**2 + vel[2]**2)
+        goal = ac['goal']
+        arrived = ac.get('arrived', False)
+        state = ac.get('state', '')
+        verdict = st.get('verdict')
+        phase = st.get('phase')
+        cmd = ac.get('command')
+        
+        horiz_dist = math.sqrt((pos[0] - goal[0])**2 + (pos[1] - goal[1])**2)
+        
+        # Estimate goal velocity
+        dt_goal = sim_time - prev_time
+        if dt_goal > 1e-4:
+            v_goal_n = (goal[0] - prev_goal[0]) / dt_goal
+            v_goal_e = (goal[1] - prev_goal[1]) / dt_goal
+        else:
+            v_goal_n = 0.5
+            v_goal_e = 0.0
+            
+        prev_goal = goal
+        prev_time = sim_time
+        
+        print(f"step {step_idx:03d} | t={sim_time:.2f}s | pos=({pos[0]:.2f}, {pos[1]:.2f}, {pos[2]:.2f}) | vel=({vel[0]:.2f}, {vel[1]:.2f}, {vel[2]:.2f}, spd={speed:.2f}) | goal=({goal[0]:.2f}, {goal[1]:.2f}) | dist={horiz_dist:.2f}m | state={state} | arrived={arrived} | cmd={cmd.get('action') if cmd else None}")
+        
+        if arrived or verdict is not None:
+            print(f"SUCCESS! arrived={arrived}, state={state}, verdict={verdict}, dist={horiz_dist:.2f}m")
+            break
+            
+        if not landing_commanded:
+            if (horiz_dist <= 0.5 and pos[2] <= 1.0) or (horiz_dist <= 0.8 and pos[2] <= 0.8):
+                print(f">>> TRIGGERING LAND at t={sim_time:.2f}s, dist={horiz_dist:.2f}m, height={pos[2]:.2f}m <<<")
+                res = send_command({'aircraft': 'A1', 'action': 'land'})
+                print("land response:", res)
+                landing_commanded = True
+            else:
+                # Approach & descend
+                lead_time = min(0.4, max(0.05, horiz_dist / 6.0))
+                # Add slight forward bias of 0.15m north
+                target_n = goal[0] + v_goal_n * lead_time + 0.15
+                target_e = goal[1] + v_goal_e * lead_time
+                
+                cmd_speed = min(2.5, max(0.8, horiz_dist * 0.7 + 0.5))
+                
+                if horiz_dist > 1.8:
+                    cmd_height = 1.5
+                elif horiz_dist > 0.8:
+                    cmd_height = 1.0
+                else:
+                    cmd_height = 0.7
+                    
+                send_command({
+                    'aircraft': 'A1',
+                    'action': 'goto',
+                    'north': target_n,
+                    'east': target_e,
+                    'height': cmd_height,
+                    'speed': cmd_speed
+                })
+        
+        step_sim(dt)
+
+if __name__ == '__main__':
+    run()

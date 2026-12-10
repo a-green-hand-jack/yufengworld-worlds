@@ -1,0 +1,41 @@
+"""Summarize observed samples; the environment alone supplies the verdict."""
+import json, math
+from pathlib import Path
+P=Path(__file__).resolve().parent
+
+def summarize():
+    rows=[json.loads(s)['observation'] for s in (P/'telemetry.jsonl').read_text().splitlines()]
+    config=json.loads((P/'config.json').read_text())
+    minimum=100.;speed=0.;height=0.;contacts=[]
+    for row in rows:
+        a=row['aircraft'][0]
+        speed=max(speed,math.sqrt(sum(a['velocity_'+k]**2 for k in ['north','east','up'])))
+        height=max(height,a['height'])
+        contacts.extend(a['contacts'])
+        for o in config['obstacles']:
+            dn=max(o['north'][0]-a['north'],0,a['north']-o['north'][1])
+            de=max(o['east'][0]-a['east'],0,a['east']-o['east'][1])
+            minimum=min(minimum,math.hypot(dn,de))
+    pairs=[]
+    for stage,blind,opened in [(1,'left','right'),(2,'right','left'),(3,'left','right')]:
+        b=P/f'{stage}_{blind}_blind.json';o=P/f'{stage}_{opened}_open.json'
+        if b.exists() and o.exists():
+            bd=json.loads(b.read_text())['center_depth_m'];od=json.loads(o.read_text())['center_depth_m']
+            pairs.append({'stage':stage,'blind_side':blind,'blind_depth_m':bd,'open_side':opened,'open_depth_m':od,'depth_supports_map':od>bd+5})
+    last=rows[-1];a=last['aircraft'][0]
+    stats={'samples':len(rows),'last_sim_time':last['sim_time'],'sampled_max_speed_m_s':speed,
+           'sampled_max_height_m':height,'sampled_min_center_wall_distance_m':minimum,
+           'sampled_contacts':contacts,'scans':pairs,'arrived':a['arrived'],'verdict':last.get('verdict')}
+    (P/'summary.json').write_text(json.dumps(stats,ensure_ascii=False,indent=2))
+    lines=['# A1 飞行复盘','',
+      '运行条件：privileged 锁步、公开精确地图、附加传感器噪声关闭；风向量为北 -0.8、东 -1.9 m/s。未验证未知地图、附加噪声或阵风条件。','',
+      '当时观测：机载位置、速度、姿态及深度图写入 telemetry.jsonl 和各扫描文件；据公开地图选择右—左—右通道，目标高 3 m。位置与速度反馈配合平滑滤波修正风漂。首个计算任务因 CLI 接口失败未推进，改用 member HTTP 接口后继续。随后在仿真 14.9 s 遇到一次网关超时；重新读取机载状态确认无接触后从第 4 航点继续，并将请求超时容限提高至 300 s 以容纳锁步环境等待。','',
+      '扫描后对比（中心深度；开放侧测到的是更远处结构）：']
+    for p in pairs:
+        lines.append(f"- 第 {p['stage']} 道：{p['blind_side']} 盲袋 {p['blind_depth_m']:.2f} m；{p['open_side']} 通道 {p['open_depth_m']:.2f} m；与地图判断一致：{p['depth_supports_map']}。")
+    lines += ['',f'事后采样统计：{len(rows)} 个状态样本；最高速度 {speed:.2f} m/s，最高高度 {height:.2f} m，机体中心至墙体最小距离 {minimum:.2f} m，接触记录 {len(contacts)} 条。采样统计不替代连续物理环境判定。', '',
+       f"环境记录：最后仿真时间 {last['sim_time']} s；arrived={a['arrived']}；verdict={json.dumps(last.get('verdict'),ensure_ascii=False)}。证据为 telemetry.jsonl、latest.json 及最终生成的 verdict.json。"]
+    if last.get('verdict') is None: lines += ['当前尚无最终判定，不能声称飞行成功；等待落地事件。']
+    (P/'REVIEW.md').write_text('\n'.join(lines)+'\n')
+    return stats
+if __name__=='__main__': print(json.dumps(summarize(),ensure_ascii=False,indent=2))

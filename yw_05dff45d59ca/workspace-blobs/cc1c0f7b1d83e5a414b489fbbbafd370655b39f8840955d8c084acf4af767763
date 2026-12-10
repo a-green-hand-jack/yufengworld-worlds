@@ -1,0 +1,151 @@
+#!/usr/bin/env python3
+"""
+Autonomous Canyon Navigation and Obstacle Avoidance Controller for A1 Quadrotor
+Controls quadrotor A1 through walled canyon slalom, clears three staggered wall gaps,
+and performs precision landing on target (66, 0).
+"""
+
+import json
+import math
+import os
+import sys
+import time
+import urllib.request
+
+AIRSPACE_URL = "http://172.17.0.1:39813/r/airspace"
+TOKEN = os.environ.get("HT_RESOURCE_TOKEN", "")
+
+def api_call(path, body=None):
+    url = f"{AIRSPACE_URL}{path}"
+    headers = {
+        "Authorization": f"Bearer {TOKEN}",
+        "Content-Type": "application/json"
+    }
+    data = json.dumps(body).encode() if body is not None else None
+    req = urllib.request.Request(url, data=data, headers=headers)
+    with urllib.request.urlopen(req) as resp:
+        return json.loads(resp.read().decode())
+
+def get_status():
+    data = api_call("/member/status")
+    return data["aircraft"][0], data.get("phase"), data.get("sim_time"), data.get("verdict")
+
+def send_command(action, **kwargs):
+    body = {"aircraft": "A1", "action": action}
+    body.update(kwargs)
+    return api_call("/member/command", body)
+
+def step_sim(seconds=0.2):
+    return api_call("/member/step", {"seconds": seconds})
+
+def main():
+    print("=== Starting Canyon Slalom Navigation Controller ===")
+    a1, phase, sim_time, verdict = get_status()
+    print(f"Initial State: sim_time={sim_time:.2f}s, pos=({a1['north']:.2f}, {a1['east']:.2f}, {a1['height']:.2f})m, state={a1['state']}")
+
+    # Slalom Waypoints designed for maximum clearance (>3m clearance to all obstacles)
+    # Gap 1 (East side: E in [5, 14], center 9.5, Wall 1: N in [14, 18])
+    # Gap 2 (West side: E in [-14, -5], center -9.5, Wall 2: N in [32, 36])
+    # Gap 3 (East side: E in [5, 14], center 9.5, Wall 3: N in [48, 52])
+    # Goal: N=66.0, E=0.0
+    waypoints = [
+        [9.0, 2.0, 2.5],
+        [11.0, 6.0, 2.5],
+        [13.0, 9.5, 2.5],   # Approaching Gap 1
+        [16.0, 9.5, 2.5],   # Passing Gap 1
+        [19.0, 9.5, 2.5],   # Exiting Gap 1
+        [21.0, 8.0, 2.5],
+        [24.0, 3.0, 2.5],
+        [27.0, -3.0, 2.5],
+        [29.0, -8.0, 2.5],
+        [31.0, -9.5, 2.5],  # Approaching Gap 2
+        [34.0, -9.5, 2.5],  # Passing Gap 2
+        [37.0, -9.5, 2.5],  # Exiting Gap 2
+        [39.0, -8.0, 2.5],
+        [41.0, -3.0, 2.5],
+        [43.0, 3.0, 2.5],
+        [45.0, 8.0, 2.5],
+        [47.0, 9.5, 2.5],   # Approaching Gap 3
+        [50.0, 9.5, 2.5],   # Passing Gap 3
+        [53.0, 9.5, 2.5],   # Exiting Gap 3
+        [56.0, 7.0, 2.5],
+        [59.0, 3.5, 2.5],
+        [62.0, 1.0, 2.5],
+        [66.0, 0.0, 2.0],   # Over Goal
+    ]
+
+    print(f"Sending 'path' command with {len(waypoints)} waypoints at speed 2.8 m/s...")
+    cmd_resp = send_command("path", points=waypoints, speed=2.8)
+    print("Command response:", cmd_resp)
+
+    telemetry_log = []
+    land_issued = False
+    step_count = 0
+
+    while True:
+        step_count += 1
+        step_resp = step_sim(0.2)
+        a1, phase, sim_time, verdict = get_status()
+
+        speed = math.hypot(a1['velocity_north'], a1['velocity_east'])
+        dist_to_goal = a1['distance_to_goal']
+        contacts = a1.get('contacts', [])
+        arrived = a1.get('arrived', False)
+
+        obs_dists = [o['distance'] for o in a1.get('obstacles', []) if 'distance' in o]
+        min_obs = min(obs_dists) if obs_dists else -1.0
+
+        telemetry_log.append({
+            "step": step_count,
+            "sim_time": round(sim_time, 2),
+            "north": round(a1['north'], 2),
+            "east": round(a1['east'], 2),
+            "height": round(a1['height'], 2),
+            "speed": round(speed, 2),
+            "dist_to_goal": round(dist_to_goal, 2),
+            "min_obs_dist": round(min_obs, 2),
+            "contacts": len(contacts),
+            "battery": round(a1.get('battery_percent', 100.0), 1),
+            "state": a1['state'],
+            "arrived": arrived
+        })
+
+        if step_count % 10 == 0 or arrived or contacts:
+            print(f"[{sim_time:5.2f}s] N={a1['north']:5.2f}, E={a1['east']:5.2f}, H={a1['height']:4.2f}m | Vel={speed:4.2f}m/s | DistGoal={dist_to_goal:4.2f}m | MinObs={min_obs:4.2f}m | Contacts={len(contacts)} | State={a1['state']}")
+
+        if contacts:
+            print("CRITICAL WARNING: Contact detected!", contacts)
+
+        # Check if near goal to initiate landing
+        if not land_issued:
+            # If within 1.5m of goal or path finished near goal
+            if dist_to_goal <= 1.5 or (a1['north'] >= 65.0 and abs(a1['east']) <= 1.5):
+                print(f"Reached goal region (Dist to goal: {dist_to_goal:.2f}m). Issuing 'land' command...")
+                send_command("land")
+                land_issued = True
+
+        if a1['state'] == 'landed' and land_issued:
+            print(f"Aircraft successfully landed! Final distance to goal: {dist_to_goal:.2f}m, Arrived: {arrived}")
+            break
+
+        if arrived:
+            print("Aircraft officially marked ARRIVED!")
+            break
+
+        if verdict is not None:
+            print(f"Flight ended with verdict: {verdict}")
+            break
+
+        if sim_time > 100.0:
+            print("Approaching time limit (105s), breaking loop!")
+            break
+
+    # Save telemetry log
+    with open("/hutian/repo/flight_telemetry.json", "w") as f:
+        json.dump(telemetry_log, f, indent=2)
+
+    print("=== Flight Controller Run Completed ===")
+    return telemetry_log
+
+if __name__ == "__main__":
+    main()

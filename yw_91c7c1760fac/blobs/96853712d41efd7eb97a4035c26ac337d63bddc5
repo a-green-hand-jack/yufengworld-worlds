@@ -1,0 +1,32 @@
+import json,math
+from flight_control import observe,command,record
+models=json.load(open('flight-records/motion-model.json'))
+def motion(t):
+    p=[];v=[];acc=[]
+    for m in models:
+        c=m['coeff'];w=m['w'];si=math.sin(w*t);co=math.cos(w*t)
+        p.append(c[0]+c[1]*t+c[2]*si+c[3]*co)
+        v.append(c[1]+w*(c[2]*co-c[3]*si))
+        acc.append(-w*w*(c[2]*si+c[3]*co))
+    return p,v,acc
+s=observe()
+for i in range(90):
+    a=s['aircraft'][0];t=s['sim_time'];g=a['goal'];p=[a['north'],a['east']];vactual=[a['velocity_north'],a['velocity_east']]
+    pred,vg,ag=motion(t)
+    residual=math.dist(pred,g)
+    if residual>.08:
+        print('MODEL_DEVIATION',t,residual,flush=True);break
+    err=[g[j]-p[j] for j in range(2)]
+    rel=math.dist(vactual,vg)
+    if t>=24.8 or s['phase']!='flying':break
+    v=[vg[j]+.25*ag[j]+.85*err[j] for j in range(2)];norm=math.hypot(*v)
+    if norm>4.3:v=[x*4.3/norm for x in v]
+    # Low approach after relative motion settles; stage final descent before slow window.
+    if math.hypot(*err)<1.5 and rel<1.0:
+        htarget=1.0 if t<22.5 else .65
+    else:htarget=2.3
+    up=max(-.45,min(.35,1.0*(htarget-a['height'])))
+    command(*v,up,.2);s=observe()
+    if i%5==0 or s['phase']!='flying':
+        b=s['aircraft'][0];print(json.dumps({'t':s['sim_time'],'p':[b['north'],b['east'],b['height']],'g':b['goal'],'v':[b['velocity_north'],b['velocity_east'],b['velocity_up']],'d':b['distance_to_goal'],'vg_est':vg,'relative_speed':round(rel,3),'model_residual':round(residual,4),'phase':s['phase'],'verdict':s['verdict']}),flush=True)
+    if s['phase']!='flying':break

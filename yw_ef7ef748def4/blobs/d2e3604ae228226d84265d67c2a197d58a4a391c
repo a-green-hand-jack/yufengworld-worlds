@@ -1,0 +1,26 @@
+#!/usr/bin/env python3
+"""Perform supervised landing, persist the environment verdict, publish record."""
+import json, pathlib, subprocess
+R=pathlib.Path(__file__).resolve().parent
+
+def run(*args):
+    p=subprocess.run(['ht-role',*map(str,args)],capture_output=True,text=True,check=True)
+    d=json.loads(p.stdout)
+    with (R/'records/landing-events.jsonl').open('a') as f: f.write(json.dumps({'args':args,'result':d})+'\n')
+    return d
+run('fly','A1','land')
+for _ in range(40):
+    event=run('step','--seconds',0.5)
+    s=run('aircraft')
+    (R/'records/final-state.json').write_text(json.dumps(s,ensure_ascii=False,indent=2)+'\n')
+    a=s['aircraft'][0]
+    print(json.dumps({'t':s['sim_time'],'height':a['height'],'state':a['state'],'arrived':a['arrived'],'verdict':s['verdict']}),flush=True)
+    if s['verdict'] is not None or s['phase']!='flying' or a['arrived']:
+        with (R/'FLIGHT_SUMMARY.md').open('a') as f:
+            f.write('\n## 环境最终记录\n\n```json\n'+json.dumps(s,ensure_ascii=False,indent=2)+'\n```\n')
+        subprocess.run(['git','add','FLIGHT_SUMMARY.md','records'],check=True)
+        subprocess.run(['git','commit','-m','Record environment landing verdict and final flight evidence'],check=True)
+        subprocess.run(['git','push','origin','HEAD'],check=True)
+        break
+else:
+    raise SystemExit('Landing not completed within supervised horizon')

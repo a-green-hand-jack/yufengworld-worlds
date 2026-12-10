@@ -1,0 +1,14 @@
+# A1 峡谷飞行记录
+
+## 当时观测
+
+- `airspace` 起飞事件：仿真 1.38 s。空中阶段通过 `pilot.py` 每 0.5 s 更新世界系速度，以位置和高度反馈纠正风扰，并按运动方向的 LiDAR 与投影米制深度净空限速。地面未使用预先提供的障碍地图；飞手根据前视 RGB、相机扫描点云及侧向测距选择各段目标。
+- 依次通过三道挡墙：N≈14 m 走东侧（航线 E≈9.5 m），N≈32 m 走西侧（E≈−8.2 m），N≈48 m 再走东侧（E≈8.4 m）。第三道墙端在对正后从第二视角复核；以更靠东的 E≈5.1 m 回波作为墙端估计。第三道墙后，RGB 看见绿色降落区，深度与 LiDAR 均显示前方约 N=74 m 为端墙。
+- 巡航采样最高地速约 3.36 m/s、最高高度 3.28 m；控制样本中运动方向 LiDAR 最小回波 4.8 m，航向管内深度估计最小 4.58 m（二者是传感器观测，不是全程真实最小净空）。
+- 着陆前 `airspace` 状态（42.4 s，step 2119）：距目标中心 0.2 m，高 3.1 m AGL，地速约 0.26 m/s，未报告接触。原始锁步控制与扫描摘要见 `flight-record/pilot.jsonl`。
+
+## 环境判定
+
+着陆前状态不是最终判定；以 `airspace` 的着陆事件和终局裁决为准。
+
+`airspace` 终局记录：`{"sim_time":45.7,"step":2287,"phase":"ended","verdict":{"aircraft":{"A1":{"distance_to_goal":0.2,"outcome":"arrived"}},"outcome":"arrived","sim_time":45.7},"aircraft":{"aircraft":"A1","arrived":true,"state":"landed","distance_to_goal":0.2,"battery_percent":99.9}}`

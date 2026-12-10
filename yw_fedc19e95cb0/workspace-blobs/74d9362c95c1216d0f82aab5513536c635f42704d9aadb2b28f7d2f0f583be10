@@ -1,0 +1,75 @@
+"""Minimal HTTP client for the airspace member gateway (lockstep flight)."""
+import json
+import os
+import urllib.request
+
+URL = os.environ.get("HT_AIRSPACE_URL") or ""
+TOKEN = os.environ.get("HT_RESOURCE_TOKEN", "")
+_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+
+def _raw(path, body=None):
+    req = urllib.request.Request(
+        URL.rstrip("/") + path,
+        data=None if body is None else json.dumps(body).encode(),
+        headers={"Authorization": "Bearer " + TOKEN, "Content-Type": "application/json"},
+    )
+    try:
+        with _OPENER.open(req, timeout=120) as ans:
+            return ans.read(), dict((k.lower(), v) for k, v in ans.headers.items())
+    except urllib.error.HTTPError as err:
+        raise RuntimeError(f"{path} -> {err.code}: {err.read().decode('utf-8', 'replace')}")
+
+
+def ask(path, body=None):
+    data, _ = _raw(path, body)
+    return json.loads(data)
+
+
+def status():
+    return ask("/member/status")
+
+
+def me(name="A1"):
+    st = status()
+    for row in st["aircraft"]:
+        if row["aircraft"] == name:
+            row["_sim_time"] = st["sim_time"]
+            row["_phase"] = st["phase"]
+            return row
+    raise RuntimeError("no aircraft " + name)
+
+
+def step(seconds):
+    return ask("/member/step", {"seconds": float(seconds)})
+
+
+def gimbal(name, pitch=None, yaw=None):
+    body = {"aircraft": name}
+    if pitch is not None:
+        body["pitch_deg"] = float(pitch)
+    if yaw is not None:
+        body["yaw_deg"] = float(yaw)
+    return ask("/member/gimbal", body)
+
+
+def depth(name="A1"):
+    import numpy as np
+    import struct
+    raw, headers = _raw(f"/member/camera/{name}.depth")
+    w = int(headers["x-depth-width"])
+    h = int(headers["x-depth-height"])
+    return np.frombuffer(raw, dtype="<f4").reshape(h, w)
+
+
+def command(name, action, **kw):
+    body = {"aircraft": name, "action": action}
+    body.update({k: v for k, v in kw.items() if v is not None})
+    return ask("/member/command", body)
+
+
+def fly(name, action, step_seconds=None, **kw):
+    """Send a command; optionally advance the lockstep clock while it runs."""
+    if step_seconds:
+        kw["step_seconds"] = step_seconds
+    return command(name, action, **kw)

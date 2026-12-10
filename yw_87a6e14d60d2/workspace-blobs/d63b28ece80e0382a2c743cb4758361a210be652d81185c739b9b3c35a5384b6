@@ -1,0 +1,75 @@
+import json
+import os
+import struct
+import urllib.request
+import urllib.error
+from pathlib import Path
+import numpy as np
+
+
+def _get_airspace_url():
+    import subprocess
+    return subprocess.check_output(["ht-resource", "url", "airspace"]).decode("utf-8").strip().rstrip("/")
+
+
+AIRSPACE_URL = _get_airspace_url()
+TOKEN = os.environ.get("HT_RESOURCE_TOKEN", "")
+OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+
+def ask_raw(path, body=None, timeout=30.0):
+    data = None if body is None else json.dumps(body).encode("utf-8")
+    req = urllib.request.Request(
+        AIRSPACE_URL + path,
+        data=data,
+        headers={
+            "Authorization": "Bearer " + TOKEN,
+            "Content-Type": "application/json",
+        },
+    )
+    with OPENER.open(req, timeout=timeout) as resp:
+        headers = {k.lower(): v for k, v in resp.headers.items()}
+        return resp.read(), resp.headers.get_content_type(), headers
+
+
+def ask_json(path, body=None):
+    raw, _, _ = ask_raw(path, body)
+    return json.loads(raw)
+
+
+def get_status():
+    return ask_json("/member/status")
+
+
+def get_brief():
+    return ask_json("/member/brief")
+
+
+def send_command(aircraft, action, **kwargs):
+    body = {"aircraft": aircraft, "action": action}
+    for k, v in kwargs.items():
+        if v is not None:
+            body[k] = v
+    return ask_json("/member/command", body)
+
+
+def step_sim(seconds):
+    return ask_json("/member/step", {"seconds": float(seconds)})
+
+
+def set_gimbal(aircraft, pitch_deg=None, yaw_deg=None):
+    body = {"aircraft": aircraft}
+    if pitch_deg is not None:
+        body["pitch_deg"] = float(pitch_deg)
+    if yaw_deg is not None:
+        body["yaw_deg"] = float(yaw_deg)
+    return ask_json("/member/gimbal", body)
+
+
+def get_depth(aircraft="A1"):
+    raw, kind, headers = ask_raw(f"/member/camera/{aircraft}.depth")
+    w = int(headers.get("x-depth-width", "640"))
+    h = int(headers.get("x-depth-height", "360"))
+    sim_t = float(headers.get("x-sim-time", "0.0"))
+    arr = np.frombuffer(raw, dtype="<f4").reshape((h, w)).copy()
+    return arr, sim_t

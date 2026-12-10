@@ -1,0 +1,45 @@
+import json, math, subprocess, sys
+import numpy as np
+def sh(*a):
+    r = subprocess.run(a, capture_output=True, text=True)
+    try: return json.loads(r.stdout)
+    except Exception: print(r.stdout, r.stderr); raise
+fl = sh("ht-role", "flight")
+G = fl["gates"]
+V = float(sys.argv[1]) if len(sys.argv) > 1 else 4.0
+LA, DT = 2.5, 0.2
+pts = [(0, 0, 0.5), (4, 0, 2.0)]
+for g in G:
+    n, e, h = g["position"]; hd = math.radians(g["heading_deg"])
+    d = 3.5
+    pts.append((n - d*math.cos(hd), e - d*math.sin(hd), h))
+    pts.append((n, e, h))
+    pts.append((n + d*math.cos(hd), e + d*math.sin(hd), h))
+pts.append((84, 0, 2.0))
+pts = np.array(pts, float)
+seg = 0
+def state():
+    a = sh("ht-role", "aircraft")["aircraft"][0]
+    return a
+while True:
+    a = state()
+    if a.get("verdict") or a["state"] in ("crashed",): print(a); break
+    p = np.array([a["north"], a["east"], a["height"]])
+    # advance segment
+    while seg < len(pts) - 2 and np.dot(pts[seg+1] - pts[seg], p - pts[seg+1]) > -0.5:
+        seg += 1
+    A, B = pts[seg], pts[seg+1]
+    L = np.linalg.norm(B - A); u = (B - A) / L
+    s = np.clip(np.dot(p - A, u), 0, L)
+    tgt = A + u * min(s + LA, L)
+    if seg + 1 < len(pts) - 1 and s + LA > L:  # blend into next segment
+        rem = s + LA - L; C = pts[seg+2]; uu = (C-B)/np.linalg.norm(C-B)
+        tgt = B + uu * rem
+    err = tgt - p
+    hv = err[:2]; nh = np.linalg.norm(hv)
+    vh = hv / max(nh, 1e-6) * V
+    vu = float(np.clip(1.5 * err[2], -2, 2))
+    print(f"t={a['sim_time']:.1f} seg={seg} p={p.round(2)} v=({a['velocity_north']:.1f},{a['velocity_east']:.1f},{a['velocity_up']:.1f})", flush=True)
+    if a["distance_to_goal"] < 2.5 and seg >= len(pts) - 2: break
+    sh("ht-role", "fly", "A1", "velocity", "--north", f"{vh[0]:.3f}", "--east", f"{vh[1]:.3f}", "--up", f"{vu:.3f}", "--seconds", "1", "--step-seconds", str(DT))
+print("approach done")

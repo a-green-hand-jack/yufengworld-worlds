@@ -1,0 +1,43 @@
+"""Thin client for the airspace gateway used from this sandbox."""
+import json
+import os
+import urllib.error
+import urllib.request
+
+BASE = os.environ['HT_RESOURCE_URL'].rstrip('/')
+TOKEN = os.environ.get('HT_RESOURCE_TOKEN', '')
+
+
+def ask(path, body=None, timeout=60):
+    req = urllib.request.Request(
+        BASE + '/' + path.lstrip('/'),
+        data=json.dumps(body).encode() if body is not None else None,
+        headers={'Content-Type': 'application/json',
+                 'Authorization': 'Bearer ' + TOKEN},
+        method='POST' if body is not None else 'GET')
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            return json.loads(r.read())
+    except urllib.error.HTTPError as e:
+        raw = e.read().decode('utf-8', 'replace')
+        try:
+            raw = json.loads(raw).get('error') or raw
+        except ValueError:
+            pass
+        raise RuntimeError(f'{path} HTTP {e.code}: {raw}') from None
+
+
+def status():
+    return ask('/member/status')
+
+
+def brief():
+    return ask('/member/brief')
+
+
+def command(body):
+    return ask('/member/command', body)
+
+
+def step(seconds):
+    return ask('/member/step', {'seconds': seconds})

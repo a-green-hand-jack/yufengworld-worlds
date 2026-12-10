@@ -1,0 +1,361 @@
+#!/usr/bin/env python3
+"""Online closed-loop perception & lockstep flight controller for quadrotor A1.
+
+Fuses real-time state telemetry, 360-deg LiDAR obstacle scans, and gimbaled
+metric depth-camera perception to navigate the enclosed twin-column corridor
+(s2-staggered-twin-columns) under steady lateral wind and land gently at [60, 0].
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import math
+import pathlib
+import subprocess
+import sys
+from typing import Any
+
+import numpy as np
+
+CRUISE_HEIGHT_M = 3.5
+HOVER_PRELAND_HEIGHT_M = 1.0
+GOAL_NE = np.array([60.0, 0.0], dtype=float)
+LOOKAHEAD_M = 3.2
+STEP_DT_S = 0.4
+
+# Smooth corridor-centerline reference waypoints [North, East] in metres:
+# Passes Column 1 via the 10 m wide East gap (east = +7.5 m, 5.0 m clearance)
+# and Column 2 via the 10 m wide West gap (east = -7.5 m, 5.0 m clearance).
+WAYPOINTS_NE = np.array(
+    [
+        [0.0, 0.0],
+        [7.0, 7.5],
+        [18.0, 7.5],
+        [28.0, 7.5],
+        [30.0, 0.0],
+        [32.0, -7.5],
+        [42.0, -7.5],
+        [53.0, -7.5],
+        [60.0, 0.0],
+    ],
+    dtype=float,
+)
+
+LOG_PATH = pathlib.Path("/hutian/repo/flight_log.json")
+DEPTH_TMP_PATH = pathlib.Path("/tmp/depth_live.npy")
+
+
+def run_ht_role(*args: str) -> dict[str, Any]:
+    cmd = ["ht-role", *args]
+    proc = subprocess.run(cmd, capture_output=True, text=True, check=True)
+    return json.loads(proc.stdout)
+
+
+def wrap_deg_180(angle_deg: float) -> float:
+    return ((angle_deg + 180.0) % 360.0) - 180.0
+
+
+class PolylineTracker:
+    def __init__(self, waypoints: np.ndarray) -> None:
+        self.wps = waypoints
+        self.diffs = np.diff(waypoints, axis=0)
+        self.seg_lens = np.linalg.norm(self.diffs, axis=1)
+        self.cum_s = np.concatenate([[0.0], np.cumsum(self.seg_lens)])
+        self.total_s = float(self.cum_s[-1])
+
+    def point_at_s(self, s: float) -> np.ndarray:
+        s_clamped = float(np.clip(s, 0.0, self.total_s))
+        idx = int(np.searchsorted(self.cum_s, s_clamped, side="right") - 1)
+        idx = max(0, min(idx, len(self.seg_lens) - 1))
+        u = (s_clamped - self.cum_s[idx]) / max(float(self.seg_lens[idx]), 1e-9)
+        return self.wps[idx] + u * self.diffs[idx]
+
+    def project_s(self, pos: np.ndarray, min_s: float = 0.0) -> float:
+        best_d = 1e9
+        best_s = min_s
+        for i, seg_len in enumerate(self.seg_lens):
+            seg_end_s = float(self.cum_s[i + 1])
+            if seg_end_s < min_s - 0.5:
+                continue
+            a = self.wps[i]
+            ab = self.diffs[i]
+            u = float(np.clip(np.dot(pos - a, ab) / max(float(np.dot(ab, ab)), 1e-9), 0.0, 1.0))
+            s_cand = float(self.cum_s[i]) + u * float(seg_len)
+            if s_cand < min_s - 0.5:
+                continue
+            proj = a + u * ab
+            d = float(np.linalg.norm(pos - proj))
+            if d < best_d:
+                best_d = d
+                best_s = s_cand
+        return max(best_s, min_s)
+
+
+def sample_depth_perception(heading_deg: float, desired_bearing_deg: float) -> dict[str, float]:
+    rel_yaw = float(np.clip(wrap_deg_180(desired_bearing_deg - heading_deg), -85.0, 85.0))
+    run_ht_role(
+        "camera",
+        "A1",
+        "--pitch",
+        "0.0",
+        "--yaw",
+        f"{rel_yaw:.1f}",
+        "--depth",
+        str(DEPTH_TMP_PATH),
+    )
+    depth = np.load(DEPTH_TMP_PATH)
+    band = depth[150:210, :]
+
+    def valid_median(patch: np.ndarray) -> float:
+        valid = patch[patch > 0.1]
+        return float(np.median(valid)) if valid.size > 0 else 50.0
+
+    return {
+        "gimbal_yaw_deg": round(rel_yaw, 2),
+        "left_depth_m": round(valid_median(band[:, 40:200]), 2),
+        "center_depth_m": round(valid_median(band[:, 240:400]), 2),
+        "right_depth_m": round(valid_median(band[:, 440:600]), 2),
+    }
+
+
+def compute_lidar_repulsion(obstacles: list[dict[str, Any]], height_m: float) -> tuple[np.ndarray, float]:
+    rep = np.zeros(2, dtype=float)
+    min_dist = 60.0
+    for obs in obstacles:
+        rises_to = float(obs.get("rises_to", 18.0))
+        if rises_to < height_m - 0.5:
+            continue
+        dist = float(obs["distance"])
+        min_dist = min(min_dist, dist)
+        if dist < 3.0:
+            rad = math.radians(float(obs["bearing_deg"]))
+            away = np.array([-math.cos(rad), -math.sin(rad)], dtype=float)
+            rep += 1.8 * (3.0 - dist) * away
+    return rep, min_dist
+
+
+def load_log() -> dict[str, Any]:
+    if LOG_PATH.exists():
+        return json.loads(LOG_PATH.read_text())
+    return {"steps": [], "summary": {}}
+
+
+def save_log(data: dict[str, Any]) -> None:
+    LOG_PATH.write_text(json.dumps(data, indent=2))
+
+
+def run_approach() -> None:
+    tracker = PolylineTracker(WAYPOINTS_NE)
+    log_data = load_log()
+    s_prev = 0.0
+    step_idx = 0
+
+    while True:
+        state = run_ht_role("aircraft")
+        if state.get("phase") != "flying" or state.get("verdict") is not None:
+            print("Flight ended during approach:", json.dumps(state))
+            save_log(log_data)
+            return
+
+        ac = state["aircraft"][0]
+        sim_t = float(state["sim_time"])
+        pos = np.array([float(ac["north"]), float(ac["east"])], dtype=float)
+        height = float(ac["height"])
+        vel_3d = np.array(
+            [float(ac["velocity_north"]), float(ac["velocity_east"]), float(ac["velocity_up"])],
+            dtype=float,
+        )
+        speed_3d = float(np.linalg.norm(vel_3d))
+        heading_deg = float(ac["heading_deg"]) % 360.0
+        dist_goal = float(np.linalg.norm(GOAL_NE - pos))
+
+        rep_vel, min_lidar_m = compute_lidar_repulsion(ac.get("obstacles", []), height)
+
+        s_now = tracker.project_s(pos, min_s=max(0.0, s_prev - 0.3))
+        s_prev = max(s_prev, s_now)
+
+        if dist_goal <= 0.85:
+            print(
+                f"[t={sim_t:.2f}s] Reached goal overhead: N={pos[0]:.2f}, E={pos[1]:.2f}, "
+                f"H={height:.2f}, dist_goal={dist_goal:.2f}m"
+            )
+            break
+
+        target = tracker.point_at_s(s_now + LOOKAHEAD_M)
+        dir_vec = target - pos
+        dir_norm = float(np.linalg.norm(dir_vec))
+        dir_unit = dir_vec / max(dir_norm, 1e-6)
+
+        p_near = tracker.point_at_s(s_now + 0.5)
+        p_far = tracker.point_at_s(s_now + 4.5)
+        seg_far = p_far - p_near
+        seg_far_unit = seg_far / max(float(np.linalg.norm(seg_far)), 1e-6)
+        turn_cos = float(np.dot(dir_unit, seg_far_unit))
+
+        v_cruise = 5.0 if turn_cos > 0.85 else 3.8
+        v_mag = min(v_cruise, max(0.75, 0.85 * dist_goal)) if dist_goal < 6.0 else v_cruise
+        v_ne = dir_unit * v_mag + rep_vel
+
+        des_bearing = math.degrees(math.atan2(v_ne[1], v_ne[0])) % 360.0
+        depth_info = None
+        if step_idx % 3 == 0:
+            depth_info = sample_depth_perception(heading_deg, des_bearing)
+            if abs(depth_info["gimbal_yaw_deg"]) < 25.0 and depth_info["center_depth_m"] < 3.5 and dist_goal > 4.0:
+                scale = min(1.0, max(0.35, (depth_info["center_depth_m"] - 1.5) / 2.0))
+                v_ne *= scale
+
+        v_horiz = float(np.linalg.norm(v_ne))
+        if v_horiz > 5.2:
+            v_ne *= 5.2 / v_horiz
+
+        v_up = float(np.clip(1.2 * (CRUISE_HEIGHT_M - height), -1.2, 1.2))
+
+        log_entry: dict[str, Any] = {
+            "stage": "cruise",
+            "sim_time": round(sim_t, 2),
+            "north": round(float(pos[0]), 3),
+            "east": round(float(pos[1]), 3),
+            "height": round(height, 3),
+            "speed_3d": round(speed_3d, 3),
+            "dist_goal_2d": round(dist_goal, 3),
+            "min_lidar_m": round(min_lidar_m, 3),
+            "battery_percent": float(ac["battery_percent"]),
+            "cmd_vel_ne_up": [round(float(v_ne[0]), 3), round(float(v_ne[1]), 3), round(v_up, 3)],
+        }
+        if depth_info is not None:
+            log_entry["depth"] = depth_info
+        log_data["steps"].append(log_entry)
+
+        if step_idx % 4 == 0:
+            print(
+                f"[t={sim_t:5.2f}s] N={pos[0]:6.2f} E={pos[1]:6.2f} H={height:4.2f} "
+                f"V={speed_3d:4.2f}m/s minLiDAR={min_lidar_m:5.2f}m goalDist={dist_goal:5.2f}m"
+                + (f" depthC={depth_info['center_depth_m']:.1f}m" if depth_info else "")
+            )
+
+        run_ht_role(
+            "fly",
+            "A1",
+            "velocity",
+            "--north",
+            f"{v_ne[0]:.3f}",
+            "--east",
+            f"{v_ne[1]:.3f}",
+            "--up",
+            f"{v_up:.3f}",
+            "--seconds",
+            "1.5",
+            "--step-seconds",
+            f"{STEP_DT_S:.2f}",
+        )
+        step_idx += 1
+
+        if sim_t > 72.0:
+            print("Approaching time limit; switching directly to landing stage.")
+            break
+
+    # Pre-landing low hover stabilization at (60.0, 0.0, 1.0 m)
+    for k in range(16):
+        state = run_ht_role("aircraft")
+        if state.get("phase") != "flying" or state.get("verdict") is not None:
+            break
+        ac = state["aircraft"][0]
+        sim_t = float(state["sim_time"])
+        pos = np.array([float(ac["north"]), float(ac["east"])], dtype=float)
+        height = float(ac["height"])
+        vel_3d = np.array(
+            [float(ac["velocity_north"]), float(ac["velocity_east"]), float(ac["velocity_up"])],
+            dtype=float,
+        )
+        speed_3d = float(np.linalg.norm(vel_3d))
+        dist_goal = float(np.linalg.norm(GOAL_NE - pos))
+        _, min_lidar_m = compute_lidar_repulsion(ac.get("obstacles", []), height)
+
+        log_data["steps"].append(
+            {
+                "stage": "preland_stabilize",
+                "sim_time": round(sim_t, 2),
+                "north": round(float(pos[0]), 3),
+                "east": round(float(pos[1]), 3),
+                "height": round(height, 3),
+                "speed_3d": round(speed_3d, 3),
+                "dist_goal_2d": round(dist_goal, 3),
+                "min_lidar_m": round(min_lidar_m, 3),
+                "battery_percent": float(ac["battery_percent"]),
+            }
+        )
+        print(
+            f"[preland t={sim_t:5.2f}s] N={pos[0]:6.2f} E={pos[1]:6.2f} H={height:4.2f} "
+            f"V={speed_3d:4.2f}m/s goalDist={dist_goal:4.2f}m"
+        )
+        if dist_goal < 0.35 and height < 1.15 and speed_3d < 0.25:
+            print("Stabilized at low hover directly over goal pad.")
+            break
+
+        run_ht_role(
+            "fly",
+            "A1",
+            "goto",
+            "--north",
+            "60.0",
+            "--east",
+            "0.0",
+            "--height",
+            f"{HOVER_PRELAND_HEIGHT_M:.2f}",
+            "--speed",
+            "1.2",
+            "--step-seconds",
+            "0.5",
+        )
+
+    steps = log_data["steps"]
+    if steps:
+        log_data["summary"] = {
+            "logged_steps": len(steps),
+            "last_sim_time_s": steps[-1]["sim_time"],
+            "max_speed_3d_m_s": max(s["speed_3d"] for s in steps),
+            "max_height_m": max(s["height"] for s in steps),
+            "min_horizontal_lidar_clearance_m": min(s["min_lidar_m"] for s in steps),
+            "preland_position_ne_h": [steps[-1]["north"], steps[-1]["east"], steps[-1]["height"]],
+            "preland_goal_error_m": steps[-1]["dist_goal_2d"],
+            "battery_percent": steps[-1]["battery_percent"],
+        }
+    save_log(log_data)
+    print("Saved telemetry summary:", json.dumps(log_data["summary"], indent=2))
+
+
+def run_land() -> None:
+    print("Executing final controlled touchdown on [60.0, 0.0]...")
+    resp = run_ht_role("fly", "A1", "land", "--step-seconds", "0.5")
+    print("Initial land step:", json.dumps(resp))
+    for _ in range(30):
+        state = run_ht_role("aircraft")
+        ac = state["aircraft"][0]
+        print(
+            f"[land t={state['sim_time']:5.2f}s] phase={state.get('phase')} state={ac.get('state')} "
+            f"arrived={ac.get('arrived')} N={ac['north']:.2f} E={ac['east']:.2f} H={ac['height']:.2f} "
+            f"v_up={ac['velocity_up']:.2f} verdict={state.get('verdict')}"
+        )
+        if state.get("verdict") is not None or state.get("phase") != "flying" or ac.get("arrived"):
+            break
+        step_resp = run_ht_role("step", "--seconds", "0.5")
+        if step_resp.get("phase") != "flying":
+            final_state = run_ht_role("aircraft")
+            print("Final aircraft state:", json.dumps(final_state))
+            break
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--stage", choices=["approach", "land"], required=True)
+    args = parser.parse_args()
+    if args.stage == "approach":
+        run_approach()
+    else:
+        run_land()
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

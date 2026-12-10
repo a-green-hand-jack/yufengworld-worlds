@@ -1,0 +1,164 @@
+#!/usr/bin/env python3
+"""Closed-loop guidance of A1 through the triple chicane (lockstep clock).
+
+Each iteration reads the aircraft state, computes a world-frame velocity
+command (carrot on a polyline through the gap centres, height hold), sends it
+and advances the simulation by DT.  Resumable: progress is kept in STATE.
+
+usage: fly_a1.py [max_iterations]
+"""
+import json
+import math
+import os
+import subprocess
+import sys
+
+NAME = "A1"
+DT = 0.2
+H_REF = 2.5
+CRUISE = 4.0
+CORNER = 2.8
+LOOKAHEAD = 2.5
+GOAL = (47.0, 0.0)
+# (north, east): gap 1 east side, gap 2 west side, gap 3 east side
+PATH = [(0.0, 0.0), (9.5, 4.4), (14.5, 4.4), (21.5, -4.6), (26.5, -4.6),
+        (33.5, 4.4), (38.5, 4.4), GOAL]
+OBST = [((-8.0, 55.0), (-37.2, -7.2)), ((-8.0, 55.0), (7.2, 37.2)),
+        ((-8.0, -6.0), (-7.2, 7.2)), ((53.0, 55.0), (-7.2, 7.2)),
+        ((11.0, 13.0), (-7.2, 2.0)), ((23.0, 25.0), (-2.0, 7.2)),
+        ((35.0, 37.0), (-7.2, 2.0))]
+HERE = os.path.dirname(os.path.abspath(__file__))
+STATE = os.path.join(HERE, "flight_state.json")
+LOG = os.path.join(HERE, "flight_log.jsonl")
+
+SEG = [math.dist(PATH[i], PATH[i + 1]) for i in range(len(PATH) - 1)]
+CUM = [0.0]
+for d in SEG:
+    CUM.append(CUM[-1] + d)
+TOTAL = CUM[-1]
+
+
+def run(*args):
+    out = subprocess.run(["ht-role", *args], capture_output=True, text=True)
+    if out.returncode != 0:
+        raise RuntimeError(f"ht-role {args}: {out.stdout} {out.stderr}")
+    return json.loads(out.stdout)
+
+
+def point_at(s):
+    s = min(max(s, 0.0), TOTAL)
+    for i, d in enumerate(SEG):
+        if s <= CUM[i + 1] or i == len(SEG) - 1:
+            f = (s - CUM[i]) / d
+            a, b = PATH[i], PATH[i + 1]
+            return (a[0] + f * (b[0] - a[0]), a[1] + f * (b[1] - a[1]))
+
+
+def project(pos, s_prev):
+    """Arc length of the closest path point, searched ahead of s_prev only."""
+    best, best_d = s_prev, float("inf")
+    for i, d in enumerate(SEG):
+        a, b = PATH[i], PATH[i + 1]
+        f = ((pos[0] - a[0]) * (b[0] - a[0]) + (pos[1] - a[1]) * (b[1] - a[1])) / (d * d)
+        f = min(max(f, 0.0), 1.0)
+        s = CUM[i] + f * d
+        if s < s_prev - 0.5 or s > s_prev + 6.0:
+            continue
+        q = (a[0] + f * (b[0] - a[0]), a[1] + f * (b[1] - a[1]))
+        dd = math.dist(pos, q)
+        if dd < best_d:
+            best, best_d = s, dd
+    return max(best, s_prev), best_d
+
+
+def clearance(pos):
+    c = float("inf")
+    for (n0, n1), (e0, e1) in OBST:
+        dn = max(n0 - pos[0], 0.0, pos[0] - n1)
+        de = max(e0 - pos[1], 0.0, pos[1] - e1)
+        c = min(c, math.hypot(dn, de))
+    return c
+
+
+def speed_at(s):
+    v = CRUISE
+    for c in CUM[1:-1]:
+        if -3.0 <= s - c <= 1.5:
+            v = CORNER
+    return v
+
+
+def main():
+    max_iter = int(sys.argv[1]) if len(sys.argv) > 1 else 10 ** 6
+    st = {"s": 0.0, "phase": "climb"}
+    if os.path.exists(STATE):
+        st = json.load(open(STATE))
+    log = open(LOG, "a")
+    for _ in range(max_iter):
+        world = run("aircraft")
+        a = world["aircraft"][0]
+        pos = (a["north"], a["east"])
+        h = a["height"]
+        vel = (a["velocity_north"], a["velocity_east"], a["velocity_up"])
+        rec = {"t": world["sim_time"], "pos": [round(x, 2) for x in pos], "h": round(h, 2),
+               "vel": [round(x, 2) for x in vel], "clr": round(clearance(pos), 2),
+               "state": a["state"], "phase": st["phase"],
+               "lidar": {int(o["bearing_deg"]): o["distance"] for o in a["obstacles"]
+                         if o["bearing_deg"] in (0.0, 90.0, 270.0)}}
+        if world.get("verdict") or a["state"] != "flying" or world["phase"] != "flying":
+            rec["verdict"] = world.get("verdict")
+            rec["arrived"] = a.get("arrived")
+            print(json.dumps(rec), flush=True)
+            log.write(json.dumps(rec) + "\n")
+            break
+        dgoal = math.dist(pos, GOAL)
+        if st["phase"] == "climb":
+            if h > 1.4:
+                st["phase"] = "follow"
+            else:
+                cmd = None  # let the takeoff command run
+        if st["phase"] == "follow":
+            st["s"], xt = project(pos, st["s"])
+            rec["s"], rec["xt"] = round(st["s"], 2), round(xt, 2)
+            if TOTAL - st["s"] < 3.0 or dgoal < 3.0:
+                st["phase"] = "final"
+            else:
+                tgt = point_at(st["s"] + LOOKAHEAD)
+                d = math.dist(pos, tgt)
+                v = min(speed_at(st["s"]), 0.9 * dgoal + 0.5)
+                up = max(-1.0, min(1.5, 1.2 * (H_REF - h)))
+                cmd = (v * (tgt[0] - pos[0]) / d, v * (tgt[1] - pos[1]) / d, up)
+        if st["phase"] in ("final", "descend"):
+            vn, ve = 0.9 * (GOAL[0] - pos[0]), 0.9 * (GOAL[1] - pos[1])
+            m = math.hypot(vn, ve)
+            if m > 2.5:
+                vn, ve = vn * 2.5 / m, ve * 2.5 / m
+            if st["phase"] == "final" and dgoal < 1.0 and math.hypot(vel[0], vel[1]) < 1.2:
+                st["phase"] = "descend"
+            if st["phase"] == "final":
+                up = max(-1.0, min(1.0, 1.2 * (1.8 - h)))
+            else:
+                up = -1.0 if h > 0.9 else -0.5
+            cmd = (vn, ve, up)
+            if st["phase"] == "descend" and h < 0.35:
+                cmd = "land"
+        if cmd is None:
+            ev = run("step", "--seconds", str(DT))
+        elif cmd == "land":
+            st["phase"] = "landing"
+            ev = run("fly", NAME, "land", "--step-seconds", str(DT))
+        elif st["phase"] == "landing":
+            ev = run("step", "--seconds", str(DT))
+        else:
+            rec["cmd"] = [round(x, 2) for x in cmd]
+            ev = run("fly", NAME, "velocity", "--north", f"{cmd[0]:.3f}", "--east", f"{cmd[1]:.3f}",
+                     "--up", f"{cmd[2]:.3f}", "--seconds", "1.0", "--step-seconds", str(DT))
+        if ev.get("events"):
+            rec["events"] = ev["events"]
+        print(json.dumps(rec), flush=True)
+        log.write(json.dumps(rec) + "\n")
+        json.dump(st, open(STATE, "w"))
+
+
+if __name__ == "__main__":
+    main()

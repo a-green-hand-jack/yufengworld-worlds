@@ -1,0 +1,36 @@
+import json, subprocess, math, time, numpy as np
+from concurrent.futures import ThreadPoolExecutor
+ex = ThreadPoolExecutor(2)
+def sh(*a): return subprocess.run(a, capture_output=True, text=True).stdout
+def state(): return json.loads(sh('ht-role','aircraft','A1'))['aircraft'][0]
+def depth():
+    sh('ht-role','camera','A1','--pitch','0','--depth','/tmp/dd.npy'); return np.load('/tmp/dd.npy')
+H=3.0; log=open('/tmp/flight.log','w')
+while True:
+    fs=ex.submit(state); fd=ex.submit(depth); s=fs.result(); d=fd.result()
+    if s['state']!='flying' or s.get('arrived'): print('end',s['state']); break
+    hd=s['heading_deg']; d=np.where(d<=0,50,d)
+    band=d[130:230]
+    best=None
+    for th in range(-45,46,5):
+        c=320+320*math.tan(math.radians(th)); w=int(320*math.tan(math.radians(10))/math.cos(math.radians(th))**2*0.5)+10
+        lo=max(0,int(c)-w); hi=min(640,int(c)+w)
+        clr=np.percentile(band[:,lo:hi],5)
+        ab=(hd+th+180)%360-180
+        sc=min(clr,18)-0.12*abs(th)-0.08*abs(ab)
+        if best is None or sc>best[0]: best=(sc,th,clr)
+    sc,th,clr=best
+    front=np.percentile(band[:,260:380],5)
+    # ring repulsion
+    push=0
+    for o in s['obstacles']:
+        if o['distance']<3.0:
+            rel=(o['bearing_deg']-hd+180)%360-180
+            push+= -math.copysign(1,rel)*(3.0-o['distance'])*8 if abs(rel)<100 else 0
+    tgt=hd+th+push
+    spd=max(0.8,min(4.5,0.35*(front-3)))
+    climb=max(-1,min(1,(H-s['height'])*0.8))
+    ht='ht-role fly A1 heading --heading %.1f --speed %.2f --climb %.2f --seconds 1.2'%(tgt%360,spd,climb)
+    sh(*ht.split())
+    line='n=%.1f e=%.1f h=%.1f hd=%.0f th=%d clr=%.1f front=%.1f push=%.1f spd=%.1f'%(s['north'],s['east'],s['height'],hd,th,clr,front,push,spd)
+    print(line,flush=True)

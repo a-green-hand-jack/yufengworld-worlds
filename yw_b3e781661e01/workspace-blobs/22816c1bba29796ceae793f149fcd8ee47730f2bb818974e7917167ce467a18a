@@ -1,0 +1,78 @@
+#!/usr/bin/env python3
+"""Closed-loop flight of A1: low layer (3.5 m), east of centreline, south -> north, land at (23, 0)."""
+import json, math, subprocess, sys, time
+
+GOAL_N, GOAL_E = 23.0, 0.0
+BIAS_N, BIAS_E = 0.16, -0.32      # telemetry at t=0 minus known start (-23, 0)
+H_CRUISE, V_CRUISE, DT = 3.5, 5.3, 0.2
+LOG = open(sys.argv[1] if len(sys.argv) > 1 else "/hutian/repo/flight/a1_log.jsonl", "a")
+
+def sh(*args):
+    r = subprocess.run(["ht-role", *args], capture_output=True, text=True, timeout=120)
+    try:
+        return json.loads(r.stdout)
+    except Exception:
+        return {"raw": r.stdout[-300:], "err": r.stderr[-300:]}
+
+def clip(x, lo, hi): return max(lo, min(hi, x))
+
+def wall(obs, bearing, h):
+    for o in obs:
+        if abs(o["bearing_deg"] - bearing) < 1 and o["rises_to"] > h + 0.4 and 0.3 < o["distance"] < 20:
+            return o["distance"]
+    return None
+
+integ_e, passed, phase, landing_sent = 0.0, False, "cruise", False
+t_wall0 = time.time()
+while time.time() - t_wall0 < 560:
+    d = sh("aircraft")
+    if "aircraft" not in d:
+        print("bad state", d, flush=True); continue
+    a = d["aircraft"][0]; t = d["sim_time"]
+    if d.get("verdict") is not None or d.get("phase") != "flying":
+        print("END", json.dumps({k: d.get(k) for k in ("phase", "verdict", "sim_time")}), flush=True); break
+    n, e_tel, h, agl = a["north"] - BIAS_N, a["east"] - BIAS_E, a["height"], a["agl_m"]
+    obs = a.get("obstacles") or []
+    de, dw = wall(obs, 90, h), wall(obs, 270, h)
+    e_lid = (dw - de) / 2 if de is not None and dw is not None else None
+    e = e_tel if e_lid is None else 0.6 * e_lid + 0.4 * e_tel
+    half = (de + dw) / 2 if e_lid is not None else None
+    c = next((c for c in a.get("contacts") or []), None)
+    if c is not None and c["north"] < a["north"] - 2.0: passed = True
+    if n > 12.0: passed = True
+    off = 1.5 if half is None else clip(half - 2.0, 0.4, 1.5)
+    tgt_e = GOAL_E if passed else off
+    dn, dist = GOAL_N - n, math.hypot(GOAL_N - n, GOAL_E - e)
+    hs = math.hypot(a["velocity_north"], a["velocity_east"])
+    rec = dict(t=t, n=round(n, 2), e_tel=round(e_tel, 2), e_lid=e_lid, de=de, dw=dw, h=h, agl=agl,
+               vn=a["velocity_north"], ve=a["velocity_east"], vu=a["velocity_up"], state=a["state"],
+               phase=phase, passed=passed, contact=c and [c["north"], c["east"], c["height"]])
+    if a.get("arrived") or (a["state"] == "landed" and t > 3):
+        rec["cmd"] = "step-only"; LOG.write(json.dumps(rec) + "\n"); LOG.flush()
+        if phase != "done": print("LANDED", json.dumps(rec), flush=True)
+        phase = "done"
+        r = sh("step", "--seconds", "0.5")
+        if r.get("phase") not in (None, "flying") or r.get("verdict"): print("END", json.dumps(r)[:600], flush=True); break
+        continue
+    if phase == "cruise" and dist < 0.7 and hs < 1.0: phase = "descend"
+    if phase == "descend" and dist > 1.3: phase = "cruise"
+    err_e = tgt_e - e
+    integ_e = clip(integ_e + 0.4 * err_e * DT, -1.5, 1.5)
+    ve = clip(1.3 * err_e + integ_e, -2.5, 2.5)
+    vn = clip(0.8 * dn, -V_CRUISE, V_CRUISE)
+    if phase == "descend":
+        vu = -1.3 if agl > 1.2 else -0.6
+    else:
+        h_t = H_CRUISE if dist > 7 else 2.0
+        vu = clip(1.5 * (h_t - h), -1.5, 2.5)
+        if h < 1.5 and dist > 10: vn = min(vn, 2.5)  # leave the pad climbing first
+    if phase == "descend" and agl < 0.35:
+        rec["cmd"] = "land"; LOG.write(json.dumps(rec) + "\n"); LOG.flush()
+        r = sh("fly", "A1", "land", "--step-seconds", str(DT)); landing_sent = True
+    else:
+        rec["cmd"] = [round(vn, 2), round(ve, 2), round(vu, 2)]; LOG.write(json.dumps(rec) + "\n"); LOG.flush()
+        r = sh("fly", "A1", "velocity", "--north", f"{vn:.2f}", "--east", f"{ve:.2f}", "--up", f"{vu:.2f}",
+               "--seconds", "1.0", "--step-seconds", str(DT))
+    if int(round(t * 5)) % 5 == 0: print(json.dumps(rec), flush=True)
+    if "accepted" not in r and "sim_time" not in r: print("resp", json.dumps(r)[:300], flush=True)
+print("script exit", flush=True)

@@ -1,0 +1,166 @@
+# A1 跨栈控制与抗风记录
+
+本记录区分飞行当时的局部有噪观测与环境事后判决。环境最终返回值见下方及原始记录；飞行当时的观测仅作过程证据。
+
+## 当时观测与操作
+
+- 环境 `px4`，物理 250 Hz、控制 25 Hz、锁步推进；48 s 时限，7 m/s 限速，10 m 限高，无重置。环境风矢量为北 -0.5、东 -2.2 m/s。
+- 上层使用 `goto`/`takeoff`/`land`；由 PX4 处理位置、速度、姿态和角速度控制，任务指定 EKF2 状态融合。仅将 `MPC_XY_VEL_MAX` 从 12 限制到 5.5 m/s；其他已读取的参数未改动。未声称读取过内部 EKF 创新或电机输出。
+- 先升空，再用机载方向障碍距离与双目 Z 深度图寻找豁口。对可见门框、墙面和底面反投影并拟合平面；根据门洞相对位置修正高度和横向目标，避免只依赖带噪的绝对坐标。`perceive.py` 是初次远距估计工具；近距平面拟合和后续观测进一步修正了该估计，最终门前指令高度 3.55 m、东向 4.25 m。
+- 第一挡墙从右侧通过；15.7 s 的观测位于北 23.00、东 3.97 m，门内上下净空各报 0.4 m，16.5 s 已无门内竖直净空约束。第二挡墙从左侧通过；22.7 s 位于北 38.09、东 -5.16 m。以上是机载观测，不是环境门检验结论。
+- 巡航指令通常 4 m/s，门前 2–3 m/s，穿门 2.5 m/s；通过短步长反馈观察横风造成的侧移和转弯惯性，先留出门后距离再换道。未手动增加开环风补偿，主要依靠 PX4 闭环及上层航点修正。
+- 26.7 s：北 48.91、东 0.42 m，高度 1.97 m，观测水平速度约 0.03 m/s，距目标约 1.0 m，随后下达 `land`。27.7 s：离地约 1.0 m，距目标约 0.9 m，仍在下降；此时尚未宣告到达。
+
+## 原始证据
+
+`records/flight.json` 保存包线；`records/params-initial.json` 保存初始参数；`records/state-*.json` 保存观测；`records/view-*.jpg` 和 `records/depth-*.npy` 保存机载视觉及深度。`records/commands.json` 记录已执行的控制节点。感知存在噪声、缓存更新和定位偏差，离散采样不能证明全程最大速度或最小净空；这些以环境记录为准。
+
+## 环境最终记录
+
+`records/final-step.json` 与 `records/final-state.json` 保存最后推进与状态返回。
+
+```json
+{
+  "step": {
+    "events": [
+      {
+        "aircraft": "A1",
+        "kind": "arrived",
+        "sim_time": 30.42,
+        "text": "A1 has landed at its goal",
+        "wake": true
+      },
+      {
+        "kind": "ended",
+        "sim_time": 30.42,
+        "text": "the flight ended: arrived",
+        "wake": true
+      }
+    ],
+    "phase": "ended",
+    "sim_time": 30.42
+  },
+  "state": {
+    "aircraft": [
+      {
+        "agl_m": 0.0,
+        "aircraft": "A1",
+        "airframe": "quadrotor",
+        "angular_velocity_body": [
+          -0.27,
+          0.44,
+          -0.8
+        ],
+        "arrived": true,
+        "battery_percent": 99.9,
+        "camera_pitch_deg": -35.0,
+        "camera_yaw_deg": 0.0,
+        "clearance_down_m": 0.6,
+        "clearance_up_m": null,
+        "command": {
+          "action": "land",
+          "since": 26.7,
+          "status": "done"
+        },
+        "contacts": [],
+        "distance_to_goal": 0.6,
+        "east": 0.14,
+        "goal": [
+          48.0,
+          0.0
+        ],
+        "goal_ground_m": 0.0,
+        "heading_deg": 341.2,
+        "height": 0.0,
+        "north": 48.58,
+        "obstacles": [
+          {
+            "bearing_deg": 0.0,
+            "distance": 1.2,
+            "rises_to": 1.5
+          },
+          {
+            "bearing_deg": 30.0,
+            "distance": 1.1,
+            "rises_to": 1.8
+          },
+          {
+            "bearing_deg": 60.0,
+            "distance": 1.1,
+            "rises_to": 2.1
+          },
+          {
+            "bearing_deg": 90.0,
+            "distance": 1.1,
+            "rises_to": 1.8
+          },
+          {
+            "bearing_deg": 120.0,
+            "distance": 1.2,
+            "rises_to": 2.4
+          },
+          {
+            "bearing_deg": 150.0,
+            "distance": 1.2,
+            "rises_to": 3.5
+          },
+          {
+            "bearing_deg": 180.0,
+            "distance": 1.2,
+            "rises_to": 7.4
+          },
+          {
+            "bearing_deg": 210.0,
+            "distance": 1.3,
+            "rises_to": 7.6
+          },
+          {
+            "bearing_deg": 240.0,
+            "distance": 1.3,
+            "rises_to": 3.1
+          },
+          {
+            "bearing_deg": 270.0,
+            "distance": 1.3,
+            "rises_to": 2.3
+          },
+          {
+            "bearing_deg": 300.0,
+            "distance": 1.2,
+            "rises_to": 2.6
+          },
+          {
+            "bearing_deg": 330.0,
+            "distance": 1.2,
+            "rises_to": 2.0
+          }
+        ],
+        "pitch_deg": -0.3,
+        "roll_deg": 0.9,
+        "specific_force_body": [
+          -0.21,
+          -0.3,
+          -9.69
+        ],
+        "state": "landed",
+        "velocity_east": 0.02,
+        "velocity_north": -0.11,
+        "velocity_up": -0.07
+      }
+    ],
+    "phase": "ended",
+    "sim_time": 30.4,
+    "step": 760,
+    "verdict": {
+      "aircraft": {
+        "A1": {
+          "distance_to_goal": 0.7,
+          "outcome": "arrived"
+        }
+      },
+      "outcome": "arrived",
+      "sim_time": 30.4
+    }
+  }
+}
+```

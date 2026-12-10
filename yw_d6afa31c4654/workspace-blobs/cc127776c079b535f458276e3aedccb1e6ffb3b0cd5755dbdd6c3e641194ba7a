@@ -1,0 +1,135 @@
+#!/usr/bin/env python3
+"""Capture depth frames from an aircraft, unproject to world points, and print a coarse occupancy map."""
+import json, math, os, subprocess, sys
+import numpy as np
+import urllib.request
+
+TOKEN = os.environ["HT_RESOURCE_TOKEN"]
+
+def airspace_url():
+    return subprocess.check_output(["ht-resource", "url", "airspace"]).decode().strip()
+
+BASE = airspace_url()
+
+def get(path, raw=False):
+    req = urllib.request.Request(BASE + path, headers={"Authorization": "Bearer " + TOKEN})
+    with urllib.request.urlopen(req) as r:
+        data = r.read()
+        return data if raw else json.loads(data)
+
+
+def state():
+    return get("/member/status")
+
+
+def set_camera(name, pitch, yaw):
+    # camera gimbal is set by the role command; use ht-role camera without output (0 s advance)
+    subprocess.run(["ht-role", "camera", name, "--pitch", str(pitch), "--yaw", str(yaw)],
+                   capture_output=True)
+
+
+def depth(name):
+    req = urllib.request.Request(BASE + "/member/camera/%s.depth" % name,
+                                 headers={"Authorization": "Bearer " + TOKEN})
+    with urllib.request.urlopen(req) as r:
+        w = int(r.headers["X-Depth-Width"]); h = int(r.headers["X-Depth-Height"])
+        buf = r.read()
+    a = np.frombuffer(buf, dtype="<f4").reshape(h, w).astype(np.float64)
+    return a
+
+
+def rgb(name, path):
+    req = urllib.request.Request(BASE + "/member/camera/%s" % name,
+                                 headers={"Authorization": "Bearer " + TOKEN})
+    with urllib.request.urlopen(req) as r:
+        open(path, "wb").write(r.read())
+
+
+FX, FY, CX, CY = 320.0, 320.0, 320.0, 180.0
+MOUNT = np.array([0.25, 0.0, -0.05])  # forward, right, down? (mount_xyz)
+
+
+def unproject(D, pitch_deg, yaw_deg, heading_deg, north, east, height):
+    h, w = D.shape
+    us, vs = np.meshgrid(np.arange(w), np.arange(h))
+    x = (us - CX) / FX
+    y = (vs - CY) / FY
+    # camera axes: x right, y down, z forward
+    pts = np.stack([x * D, y * D, D], axis=-1).reshape(-1, 3)
+    pts = pts[np.isfinite(pts).all(axis=1)]
+    # keep valid depth
+    pts = pts[pts[:, 2] > 0.05]
+    # mount offset: 0.25 forward in body frame (forward, right, down)
+    pts_body = pts + np.array([0.25, 0.0, 0.05])[::-1] * 0  # mount handled below
+    # rotate camera pitch about camera x axis: pitch>0 looks up
+    p = math.radians(pitch_deg)
+    Rx = np.array([[1, 0, 0], [0, math.cos(p), -math.sin(p)], [0, math.sin(p), math.cos(p)]])
+    # yaw about z (up axis after conversion)
+    yy = math.radians(yaw_deg)
+    # convert camera (x right, y down, z fwd) to body (fwd, right, down)
+    # camera_frame -> body: fwd = z, right = x, down = y
+    # apply pitch first (rotate about right axis -> use x), then yaw about down axis
+    body = np.stack([pts[:, 2], pts[:, 0], pts[:, 1]], axis=1)  # fwd,right,down
+    # pitch: rotate in fwd/down plane; pitch up positive means camera points up -> fwd' = fwd*cos + ... 
+    cp, sp = math.cos(math.radians(pitch_deg)), math.sin(math.radians(pitch_deg))
+    fwd = body[:, 0] * cp + body[:, 2] * (-sp) * -1
+    # simpler: rotation about right axis by -pitch in (fwd,down)
+    fwd2 = body[:, 0] * math.cos(-p) - body[:, 2] * math.sin(-p)
+    down2 = body[:, 0] * math.sin(-p) + body[:, 2] * math.cos(-p)
+    body[:, 0] = fwd2
+    body[:, 2] = down2
+    # yaw: rotate about down axis in (fwd,right): positive yaw = to the right
+    cy, sy = math.cos(yaw_deg * math.pi / 180.0), math.sin(yaw_deg * math.pi / 180.0)
+    fwd3 = body[:, 0] * cy + body[:, 1] * sy
+    right3 = -body[:, 0] * sy + body[:, 1] * cy
+    body[:, 0] = fwd3
+    body[:, 1] = right3
+    # mount: offset forward 0.25, down 0.05
+    body[:, 0] += 0.25
+    body[:, 2] -= 0.05
+    # heading: heading 0 = north; body fwd -> (north, east)
+    hd = math.radians(heading_deg)
+    dn = body[:, 0] * math.cos(hd) - body[:, 1] * math.sin(hd)
+    de = body[:, 0] * math.sin(hd) + body[:, 1] * math.cos(hd)
+    up = -body[:, 2]
+    return np.stack([dn + north, de + east, up + height], axis=1)
+
+
+def main():
+    name = sys.argv[1] if len(sys.argv) > 1 else "A1"
+    yaws = [float(v) for v in sys.argv[2].split(",")] if len(sys.argv) > 2 else [-90, -60, -30, 0, 30, 60, 90]
+    pitches = [float(v) for v in sys.argv[3].split(",")] if len(sys.argv) > 3 else [0.0]
+    st = state()
+    me = [a for a in st["aircraft"] if a["aircraft"] == name][0]
+    allpts = []
+    for p in pitches:
+        for y in yaws:
+            set_camera(name, p, y)
+            D = depth(name)
+            pts = unproject(D, p, y, me["heading_deg"], me["north"], me["east"], me["height"])
+            allpts.append(pts)
+    P = np.concatenate(allpts, axis=0)
+    np.save("/tmp/opencode/cloud_%s.npy" % name, P)
+    print("points", len(P))
+    print("pos north=%.2f east=%.2f h=%.2f heading=%.1f t=%.2f" % (
+        me["north"], me["east"], me["height"], me["heading_deg"], st["sim_time"]))
+    # occupancy grid: cell 0.5 m, height band 0.5..12
+    band = P[(P[:, 2] > 0.4) & (P[:, 2] < 11.9)]
+    print("band points", len(band))
+    res = 1.0
+    n0, e0 = -40, -20
+    W, H = 80, 40
+    grid = np.zeros((H, W), dtype=np.int32)
+    for p in band:
+        i = int((p[0] - n0) / res); j = int((p[1] - e0) / res)
+        if 0 <= i < H and 0 <= j < W:
+            grid[i, j] += 1
+    chars = " .:-=+*#%@"
+    print("    " + "".join(str((e0 + k) % 10) for k in range(W)))
+    for i in range(H - 1, -1, -1):
+        row = "".join(chars[min(9, int(math.log10(grid[i, j] + 1) * 3))] for j in range(W))
+        print("%4d" % (n0 + i) + row)
+
+
+if __name__ == "__main__":
+    main()

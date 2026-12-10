@@ -1,0 +1,112 @@
+import air, csv, math, os, sys, time
+
+LOG = os.environ.get("LOG", "/hutian/repo/runs/mission.csv")
+os.makedirs(os.path.dirname(LOG), exist_ok=True)
+DT = float(os.environ.get("DT", "0.1"))
+SIM_LIMIT = 118.0
+MAX_CMD_SPEED = 7.0
+CRUISE_ALT = float(os.environ.get("CRUISE_ALT", "4.5"))
+
+st = air.status()
+a = st["aircraft"][0]
+start_t = st["sim_time"]
+goal_prev = list(a["goal"])
+t_prev = st["sim_time"]
+deck_v = [0.0, 0.0]
+
+f = open(LOG, "w", newline="")
+w = csv.writer(f)
+w.writerow(["t", "n", "e", "h", "vn", "ve", "vu", "gn", "ge", "gvx", "gvy",
+            "dist", "state", "arrived", "cmd_n", "cmd_e", "cmd_up", "alt_t"])
+
+phase = "takeoff"
+log_every = 0.0
+try:
+    while True:
+        st = air.status()
+        if st.get("phase") != "flying" or st.get("verdict") is not None:
+            print("FLIGHT ENDED phase=%s verdict=%s" % (st.get("phase"), st.get("verdict")), flush=True)
+            break
+        a = st["aircraft"][0]
+        t = st["sim_time"]
+        n, e, h = a["north"], a["east"], a["height"]
+        vn, ve, vu = a["velocity_north"], a["velocity_east"], a["velocity_up"]
+        gn, ge = a["goal"]
+        dist = a["distance_to_goal"]
+        dt = max(t - t_prev, 1e-6)
+        raw_vn = (gn - goal_prev[0]) / dt
+        raw_ve = (ge - goal_prev[1]) / dt
+        alpha = 0.35 if t > start_t + 0.25 else 0.15
+        deck_v[0] += alpha * (raw_vn - deck_v[0])
+        deck_v[1] += alpha * (raw_ve - deck_v[1])
+        goal_prev = [gn, ge]
+        t_prev = t
+
+        # relative position error (deck - aircraft)
+        en = gn - n
+        ee = ge - e
+        d = math.hypot(en, ee)
+        # horizontal velocity: track deck + pull toward deck position
+        kv = 1.7
+        cn = deck_v[0] + kv * en
+        ce = deck_v[1] + kv * ee
+        # cap total commanded horizontal speed
+        cs = math.hypot(cn, ce)
+        if cs > MAX_CMD_SPEED:
+            cn *= MAX_CMD_SPEED / cs
+            ce *= MAX_CMD_SPEED / cs
+        # relative horizontal speed estimate
+        rvn, rve = vn - deck_v[0], ve - deck_v[1]
+        rel = math.hypot(rvn, rve)
+
+        # altitude schedule
+        if d > 9.0:
+            alt_t = CRUISE_ALT
+        elif d > 4.0:
+            alt_t = 3.0
+        elif d > 2.0:
+            alt_t = 1.8
+        elif d > 1.0:
+            alt_t = 1.2
+        else:
+            alt_t = 0.3
+        if alt_t <= 0.4:
+            up = -0.65
+        else:
+            up = max(-0.7, min(1.5, 1.5 * (alt_t - h)))
+        if h < 0.45 and a["state"] != "landed":
+            up = min(up, 0.0)
+
+        # if landed but not arrived, take off again for another attempt
+        if a["state"] == "landed" and not a["arrived"] and t > start_t + 2.0:
+            if t - start_t < SIM_LIMIT - 15:
+                air.command("A1", "takeoff", seconds=1.0, step_seconds=1.0)
+                goal_prev = list(air.ac()["goal"]); t_prev = air.status()["sim_time"]
+                continue
+            else:
+                print("landed away from deck, no time left", flush=True)
+                break
+
+        if t - start_t > SIM_LIMIT:
+            print("sim limit reached", flush=True)
+            break
+
+        air.command("A1", "velocity", north=cn, east=ce, up=up, seconds=max(0.5, DT),
+                    step_seconds=DT)
+
+        if a["arrived"] or t - log_every >= 0.5:
+            log_every = t
+            print("t=%6.2f d=%5.2f h=%4.2f dn=(%6.2f,%6.2f) deckv=(%5.2f,%5.2f) rel=%4.2f cmd=(%5.2f,%5.2f,%5.2f) %s" % (
+                t, d, h, en, ee, deck_v[0], deck_v[1], rel, cn, ce, up, a["state"]), flush=True)
+        w.writerow([round(t, 3), n, e, h, vn, ve, vu, gn, ge, deck_v[0], deck_v[1],
+                    dist, a["state"], a["arrived"], cn, ce, up, alt_t])
+        f.flush()
+        if a["arrived"]:
+            print("ARRIVED at t=%.2f dist=%.2f" % (t, dist), flush=True)
+            break
+finally:
+    f.close()
+
+st = air.status()
+a = st["aircraft"][0]
+print("FINAL", air.fmt(st), "verdict=", st.get("verdict"), flush=True)

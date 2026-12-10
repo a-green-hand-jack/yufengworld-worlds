@@ -1,0 +1,92 @@
+#!/usr/bin/env python3
+"""Tower lockstep loop: step 1 s, read tracks, release A2 when A1 is out of the gap."""
+import json, math, subprocess, sys, time, os
+
+STATE = "/hutian/repo/tower/state.json"
+LOG = "/hutian/repo/tower/tracks.log"
+FREQ = "2"
+NORTH_MOUTH = (4.5, 14.0)  # east, north
+CLEAR_NORTH = 20.0         # A1 >= 6 m beyond the north mouth
+WALL = float(sys.argv[1]) if len(sys.argv) > 1 else 480.0
+
+
+def sh(*a):
+    return subprocess.run(a, capture_output=True, text=True, cwd="/hutian/repo").stdout
+
+
+def js(*a):
+    out = sh(*a)
+    try:
+        return json.loads(out)
+    except Exception:
+        return {"_raw": out}
+
+
+st = {"released": False, "a1": None, "a2": None, "a1_in_north_leg": False, "a1_seen_gap": False}
+if os.path.exists(STATE):
+    st.update(json.load(open(STATE)))
+
+
+def save():
+    json.dump(st, open(STATE, "w"))
+
+
+def a1_reported_clear():
+    try:
+        cs = json.loads(sh("forge", "api", "repos/world/tower/issues/%s/comments" % FREQ))
+    except Exception:
+        return False
+    return any(c["user"]["login"] == "pilot-a" and c["id"] > 9 and "CLEAR OF GAP" in c["body"].upper() for c in cs)
+
+
+def say(body):
+    print("RADIO:", body, flush=True)
+    sh("forge", "issue", "comment", FREQ, "-b", body)
+
+
+t0 = time.time()
+while time.time() - t0 < WALL:
+    r = js("ht-role", "step", "--seconds", "1")
+    tr = js("ht-role", "tracks")
+    t = tr.get("sim_time", r.get("sim_time"))
+    seen = {x["aircraft"]: x for x in tr.get("stations", {}).get("tower", [])}
+    line = json.dumps({"t": t, "events": r.get("events"), "seen": seen, "phase": tr.get("phase"), "verdict": tr.get("verdict")})
+    open(LOG, "a").write(line + "\n")
+    print(line, flush=True)
+    if tr.get("verdict") or tr.get("phase") != "flying" or "_raw" in r or "_raw" in tr:
+        print("STOP: verdict/phase/raw", r, flush=True)
+        break
+    if r.get("events"):
+        print("EVENTS", r["events"], flush=True)
+    for k, key in (("A1", "a1"), ("A2", "a2")):
+        if k in seen:
+            st[key] = dict(seen[k], t=t)
+    a1, a2 = seen.get("A1"), seen.get("A2")
+    if a1:
+        st["a1_seen_gap"] = True
+        if a1["east"] > 1.5 and a1["north"] > 3.0:
+            st["a1_in_north_leg"] = True
+    if not st["released"]:
+        # A2 must not be near the mouth or in the gap before release
+        if a2 and (a2["north"] < 14.0 or math.hypot(a2["east"] - NORTH_MOUTH[0], a2["north"] - NORTH_MOUTH[1]) < 6.0):
+            say("**A2 HOLD — TOWER: you are inside 6 m of the north mouth without clearance (track E%.1f N%.1f at t=%.1f). Back out north-east to N21 E13 at 9 m.**" % (a2["east"], a2["north"], t))
+            save(); print("STOP: A2 early", flush=True); break
+        basis = None
+        if a1 and a1["north"] >= CLEAR_NORTH:
+            basis = "my track shows A1 at E%.1f N%.1f, height %.1f" % (a1["east"], a1["north"], a1["height"])
+        elif st["a1_in_north_leg"]:
+            l = st["a1"]
+            vn = max(0.0, l["speed"] * math.cos(math.radians(l["heading_deg"])))
+            est = l["north"] + 0.8 * vn * (t - l["t"])
+            if not a1 and a1_reported_clear():
+                basis = "A1 reports clear of the gap; my last track of A1 was E%.1f N%.1f at t=%.1f northbound %.1f m/s, then lost in the wall's radar shadow" % (l["east"], l["north"], l["t"], vn)
+            elif not a1 and est >= CLEAR_NORTH:
+                basis = "my last track of A1 was E%.1f N%.1f at t=%.1f northbound %.1f m/s, then lost in the wall's radar shadow; dead-reckoned at 80%% of that speed A1 is now past N%.0f" % (l["east"], l["north"], l["t"], vn, CLEAR_NORTH)
+        if basis:
+            st["released"] = True; st["released_t"] = t
+            say("**A2 CLEARED — TOWER, sim t=%.1f. A2: enter the north mouth now, 9 m, N14 E4.5 → N0 E4.5 → N0 E−4.5 → N−14 E−4.5 → goal. Basis: %s. A1: continue to goal at 5 m, do not turn back toward the mouth.**" % (t, basis))
+        elif t >= 30.0 and not st["a1_seen_gap"]:
+            save(); print("STOP: A1 never seen in gap by t=30", flush=True); break
+    save()
+save()
+print("LOOP END wall", round(time.time() - t0), flush=True)

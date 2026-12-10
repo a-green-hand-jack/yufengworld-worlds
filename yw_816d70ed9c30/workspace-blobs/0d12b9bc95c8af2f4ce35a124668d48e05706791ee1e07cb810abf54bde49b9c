@@ -1,0 +1,53 @@
+import numpy as np, json, sys
+
+def load(f):
+    return np.load(f)
+
+def to_world(d, pos, heading_deg, pitch_deg, yaw_deg, mount=(0.25,0,-0.05)):
+    h,w = d.shape
+    fx=fy=320.0; cx=320.0; cy=180.0
+    u = np.arange(w)[None,:].repeat(h,0)
+    v = np.arange(h)[:,None].repeat(w,1)
+    Z = d
+    X = (u-cx)*Z/fx   # right
+    Y = (v-cy)*Z/fy   # down
+    valid = Z>0.05
+    X=X[valid]; Y=Y[valid]; Z=Z[valid]
+    # camera frame: forward f, right r, down dn
+    p = np.stack([X,Y,Z],1)
+    Rp = np.radians(pitch_deg); Ry = np.radians(yaw_deg)
+    # rotate yaw about down axis (camera yaw right positive = rotate toward right)
+    # start: f=(0,0,1), r=(1,0,0), d=(0,1,0)
+    def rot_about(axis, ang):
+        c,s = np.cos(ang), np.sin(ang)
+        if axis=='y':  # about down axis: right x forward
+            return np.array([[c,0,-s],[0,1,0],[s,0,c]])
+        if axis=='x':  # about right axis: forward/up
+            return np.array([[1,0,0],[0,c,-s],[0,s,c]])
+    R = rot_about('y', Ry) @ rot_about('x', Rp)
+    pc = p @ R.T
+    # to aircraft body: fwd, right, up  -> body = [pc z, pc x, -pc y]
+    b = np.stack([pc[:,2], pc[:,0], -pc[:,1]],1)
+    b[:,0]+=mount[0]; b[:,1]+=mount[1]; b[:,2]+=mount[2]
+    # rotor to world: heading clockwise from north. north = 0. fwd in world = (cos, sin)
+    th = np.radians(heading_deg)
+    n = b[:,0]*np.cos(th) - b[:,1]*np.sin(th)
+    e = b[:,0]*np.sin(th) + b[:,1]*np.cos(th)
+    up = b[:,2]
+    return np.stack([n+pos[0], e+pos[1], up+pos[2]],1)
+
+if __name__=='__main__':
+    f = sys.argv[1]; pos=(float(sys.argv[2]),float(sys.argv[3]),float(sys.argv[4]))
+    hd=float(sys.argv[5]); pt=float(sys.argv[6]); yw=float(sys.argv[7])
+    d=load(f)
+    P=to_world(d,pos,hd,pt,yw)
+    np.save('/tmp/opencode/scan/w.npy',P)
+    print('points',len(P))
+    # top-down grid 0.25 m
+    cell=0.25
+    for zlo,zhi,name in [(0.2,3.0,'low')]:
+        m=(P[:,2]>zlo)&(P[:,2]<zhi)
+        Q=P[m]
+        if len(Q)==0: continue
+        ni=np.round(Q[:,0]/cell).astype(int); ei=np.round(Q[:,1]/cell).astype(int)
+        print(name,'n',len(Q),'north',Q[:,0].min(),Q[:,0].max(),'east',Q[:,1].min(),Q[:,1].max(),'up',Q[:,2].min(),Q[:,2].max())

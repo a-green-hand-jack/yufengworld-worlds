@@ -1,0 +1,102 @@
+import urllib.request
+import json
+import os
+import math
+import sys
+import time
+
+URL_BASE = 'http://172.17.0.1:39639/r/airspace/member'
+TOKEN = os.environ.get('HT_RESOURCE_TOKEN', '')
+
+def api_call(path, body=None):
+    data = json.dumps(body).encode() if body is not None else None
+    req = urllib.request.Request(
+        URL_BASE + path,
+        data=data,
+        headers={'Authorization': 'Bearer ' + TOKEN, 'Content-Type': 'application/json'}
+    )
+    with urllib.request.urlopen(req) as resp:
+        return json.loads(resp.read())
+
+def get_status():
+    return api_call('/status')
+
+def send_command(body):
+    return api_call('/command', body)
+
+def step_sim(dt):
+    return api_call('/step', {'seconds': dt})
+
+def run_segment(max_duration=5.0, dt=0.1):
+    st = get_status()
+    ac = st['aircraft'][0]
+    prev_goal = ac['goal']
+    prev_time = st['sim_time']
+    
+    start_sim_time = st['sim_time']
+    target_end_time = start_sim_time + max_duration
+    
+    print(f"Starting segment at sim_time={start_sim_time:.2f}, target_end={target_end_time:.2f}")
+    
+    while True:
+        st = get_status()
+        ac = st['aircraft'][0]
+        sim_time = st['sim_time']
+        
+        if st.get('verdict') or ac.get('arrived') or st.get('phase') != 'flying':
+            print(f"Terminal condition reached: verdict={st.get('verdict')}, arrived={ac.get('arrived')}, phase={st.get('phase')}")
+            break
+            
+        if sim_time >= target_end_time - 1e-4:
+            print(f"Segment duration reached at sim_time={sim_time:.2f}")
+            break
+            
+        # Current state
+        pos = (ac['north'], ac['east'], ac['height'])
+        vel = (ac['velocity_north'], ac['velocity_east'], ac['velocity_up'])
+        speed = math.sqrt(vel[0]**2 + vel[1]**2 + vel[2]**2)
+        goal = ac['goal']
+        dist = ac['distance_to_goal']
+        
+        # Estimate goal velocity
+        dt_goal = sim_time - prev_time
+        if dt_goal > 1e-4:
+            v_goal_n = (goal[0] - prev_goal[0]) / dt_goal
+            v_goal_e = (goal[1] - prev_goal[1]) / dt_goal
+        else:
+            v_goal_n = 0.5
+            v_goal_e = 0.0
+            
+        prev_goal = goal
+        prev_time = sim_time
+        
+        # Determine control command based on distance
+        horiz_dist = math.sqrt((pos[0] - goal[0])**2 + (pos[1] - goal[1])**2)
+        
+        # Lead the target
+        lead_time = min(1.0, max(0.2, horiz_dist / 4.0))
+        target_n = goal[0] + v_goal_n * lead_time
+        target_e = goal[1] + v_goal_e * lead_time
+        
+        cmd_speed = min(3.8, max(1.5, horiz_dist * 0.8))
+        cmd_height = 2.5
+        
+        # Send goto command
+        send_command({
+            'aircraft': 'A1',
+            'action': 'goto',
+            'north': target_n,
+            'east': target_e,
+            'height': cmd_height,
+            'speed': cmd_speed
+        })
+        
+        # Step simulation
+        step_sim(dt)
+        
+        if int(sim_time * 10) % 10 == 0:  # print every ~1s
+            print(f"t={sim_time:.2f}s | pos=({pos[0]:.2f}, {pos[1]:.2f}, {pos[2]:.2f}) | vel=({vel[0]:.2f}, {vel[1]:.2f}, {vel[2]:.2f}, spd={speed:.2f}) | goal=({goal[0]:.2f}, {goal[1]:.2f}, vg=({v_goal_n:.2f}, {v_goal_e:.2f})) | dist={horiz_dist:.2f}m")
+
+if __name__ == '__main__':
+    max_d = float(sys.argv[1]) if len(sys.argv) > 1 else 3.0
+    run_segment(max_duration=max_d)

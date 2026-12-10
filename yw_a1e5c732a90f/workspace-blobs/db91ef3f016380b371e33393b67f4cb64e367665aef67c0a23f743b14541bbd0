@@ -1,0 +1,13 @@
+# A1 flight observations
+
+Flight: s2-staggered-twin-columns, privileged lockstep, no resets.
+
+`events.jsonl` records actual ht-role commands, responses and telemetry. RGB/depth pairs were obtained during flight, before explicit advancement of the lockstep clock.
+
+Observed route: takeoff, (N5,E7.5,H5), (N30,E7.5,H5), (N30,E-7.5,H5), (N54,E-7.5,H5), (N60,E0,H3). Cruise command speed 3 m/s; final approach 2.5 m/s.
+
+Used public geometry and live depth/obstacle telemetry. The initial image showed the east gap; the crossing view and obstacle bearings confirmed room to move west; the second-entry image showed the west gap and destination pad. The downward image confirmed the pad below before landing. Aircraft telemetry was checked after each short simulation advancement. Onboard goto/hover control performed continuous stabilization and position tracking.
+
+The takeoff command reported completion at about H2.1 despite its height argument; the subsequent goto brought the aircraft to H5.0. This was observed and accommodated during flight.
+
+The summary contains sampled measurements, not all-time extrema. At this checkpoint the aircraft is above the goal and final landing/verdict is pending. The environment owns the final flight record and verdict.

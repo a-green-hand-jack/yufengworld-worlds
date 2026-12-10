@@ -1,0 +1,222 @@
+import math
+import numpy as np
+
+
+def rot_x(deg):
+    r = math.radians(deg)
+    c, s = math.cos(r), math.sin(r)
+    return np.array([[1.0, 0.0, 0.0], [0.0, c, -s], [0.0, s, c]])
+
+
+def rot_y(deg):
+    r = math.radians(deg)
+    c, s = math.cos(r), math.sin(r)
+    return np.array([[c, 0.0, s], [0.0, 1.0, 0.0], [-s, 0.0, c]])
+
+
+def rot_z(deg):
+    r = math.radians(deg)
+    c, s = math.cos(r), math.sin(r)
+    return np.array([[c, -s, 0.0], [s, c, 0.0], [0.0, 0.0, 1.0]])
+
+
+class OccupancyMap:
+    """2D occupancy & free-space grid in world (North, East) coordinates."""
+
+    def __init__(self, n_min=-8.0, n_max=64.0, e_min=-13.0, e_max=13.0, res=0.25):
+        self.n_min = n_min
+        self.n_max = n_max
+        self.e_min = e_min
+        self.e_max = e_max
+        self.res = res
+        self.hn = int(round((n_max - n_min) / res))
+        self.we = int(round((e_max - e_min) / res))
+        self.occ = np.zeros((self.hn, self.we), dtype=np.float32)
+        self.free = np.zeros((self.hn, self.we), dtype=np.float32)
+        self.fx = 320.0
+        self.fy = 320.0
+        self.cx = 320.0
+        self.cy = 180.0
+        self.mount_frd = np.array([0.25, 0.0, 0.05], dtype=np.float64)
+
+    def world_to_grid(self, n, e):
+        ni = int(math.floor((n - self.n_min) / self.res))
+        ei = int(math.floor((e - self.e_min) / self.res))
+        return ni, ei
+
+    def grid_to_world(self, ni, ei):
+        n = self.n_min + (ni + 0.5) * self.res
+        e = self.e_min + (ei + 0.5) * self.res
+        return n, e
+
+    def in_bounds(self, ni, ei):
+        return 0 <= ni < self.hn and 0 <= ei < self.we
+
+    def project_depth_wall_points(self, depth, pos_n, pos_e, height, hdg, roll, pitch, cam_yaw, cam_pitch=0.0, u_step=4, v_step=4, max_range=26.0):
+        """Project valid wall depth pixels (world height 0.8..7.0m) into world (N, E) median points per column."""
+        R_b2w = rot_z(hdg) @ rot_y(pitch) @ rot_x(roll)
+        R_c2w = R_b2w @ rot_z(cam_yaw) @ rot_y(cam_pitch)
+        pos_ned = np.array([pos_n, pos_e, -height], dtype=np.float64)
+        cam_ned = pos_ned + R_b2w @ self.mount_frd
+
+        # Subsample grid of pixels
+        vs_idx = np.arange(20, 320, v_step)
+        us_idx = np.arange(16, 624, u_step)
+        sub = depth[np.ix_(vs_idx, us_idx)]  # (V, U)
+
+        valid = (sub > 0.4) & (sub < max_range)
+        # Vectorized projection for all subsampled pixels
+        vv, uu = np.meshgrid(vs_idx, us_idx, indexing="ij")
+        zs = sub
+        xs = (uu - self.cx) / self.fx * zs
+        ys = (vv - self.cy) / self.fy * zs
+
+        # Compute world NED coordinates: cam_ned + R_c2w @ [zs, xs, ys]
+        wn = cam_ned[0] + R_c2w[0, 0] * zs + R_c2w[0, 1] * xs + R_c2w[0, 2] * ys
+        we = cam_ned[1] + R_c2w[1, 0] * zs + R_c2w[1, 1] * xs + R_c2w[1, 2] * ys
+        wd = cam_ned[2] + R_c2w[2, 0] * zs + R_c2w[2, 1] * xs + R_c2w[2, 2] * ys
+        wh = -wd  # world height up
+
+        wall_mask = valid & (wh >= 0.8) & (wh <= 7.5)
+
+        hits = []
+        for j in range(len(us_idx)):
+            m = wall_mask[:, j]
+            if np.count_nonzero(m) >= 5:
+                z_med = float(np.median(zs[m, j]))
+                # Keep points close to z_med to reject foreground/background mixing at edges
+                near = m & (np.abs(zs[:, j] - z_med) < max(0.6, 0.06 * z_med))
+                if np.count_nonzero(near) >= 4:
+                    hn_val = float(np.median(wn[near, j]))
+                    he_val = float(np.median(we[near, j]))
+                    hits.append((hn_val, he_val, z_med))
+        return float(cam_ned[0]), float(cam_ned[1]), hits
+
+    def integrate_depth(self, depth, pos_n, pos_e, height, hdg, roll, pitch, cam_yaw, cam_pitch=0.0):
+        cam_n, cam_e, hits = self.project_depth_wall_points(
+            depth, pos_n, pos_e, height, hdg, roll, pitch, cam_yaw, cam_pitch
+        )
+        for hn_val, he_val, z_med in hits:
+            # Raycast free space up to 0.7m before hit (capped at 22m)
+            dist = math.hypot(hn_val - cam_n, he_val - cam_e)
+            free_dist = min(max(0.0, dist - 0.75), 22.0)
+            if free_dist > 0.5:
+                n_steps = int(free_dist / (self.res * 0.8))
+                if n_steps > 0:
+                    ts = np.linspace(0.0, free_dist / max(dist, 1e-6), n_steps)
+                    rns = cam_n + ts * (hn_val - cam_n)
+                    res = cam_e + ts * (he_val - cam_e)
+                    nis = np.floor((rns - self.n_min) / self.res).astype(int)
+                    eis = np.floor((res - self.e_min) / self.res).astype(int)
+                    ok = (nis >= 0) & (nis < self.hn) & (eis >= 0) & (eis < self.we)
+                    w_free = 1.0 if z_med < 18.0 else 0.5
+                    self.free[nis[ok], eis[ok]] += w_free
+
+            # Mark occupied cell (higher weight at closer range where stereo is sharp)
+            ni, ei = self.world_to_grid(hn_val, he_val)
+            if self.in_bounds(ni, ei):
+                if z_med < 12.0:
+                    w_occ = 2.0
+                elif z_med < 18.0:
+                    w_occ = 1.2
+                else:
+                    w_occ = 0.6
+                self.occ[ni, ei] += w_occ
+        return hits
+
+    def integrate_lidar(self, obstacles, pos_n, pos_e):
+        for obs in obstacles:
+            if obs.get("rises_to", 0.0) < 1.0:
+                continue
+            d = float(obs["distance"])
+            if d <= 0.2 or d > 4.5:
+                continue
+            b_rad = math.radians(float(obs["bearing_deg"]))
+            hn_val = pos_n + d * math.cos(b_rad)
+            he_val = pos_e + d * math.sin(b_rad)
+            ni, ei = self.world_to_grid(hn_val, he_val)
+            if self.in_bounds(ni, ei):
+                self.occ[ni, ei] += 4.0
+
+    def get_occupied_mask(self):
+        # Cell is occupied if strong occ hits and not overwhelmingly contradicted by free rays
+        mask = (self.occ >= 2.0) & (self.occ >= 0.12 * self.free)
+        # Always enforce outer corridor boundaries we measured (E <= -11.0, E >= +11.0, N <= -6.0)
+        e_coords = self.e_min + (np.arange(self.we) + 0.5) * self.res
+        n_coords = self.n_min + (np.arange(self.hn) + 0.5) * self.res
+        mask[:, e_coords <= -10.95] = True
+        mask[:, e_coords >= 10.95] = True
+        mask[n_coords <= -5.95, :] = True
+        return mask
+
+    def compute_clearance_map(self):
+        """Compute Euclidean distance (m) to nearest occupied cell using fast two-pass chamfer/BFS approximation."""
+        occ = self.get_occupied_mask()
+        # Simple fast exact distance transform using multi-source Dijkstra/heap or squared Euclidean
+        # With grid 288x104, exact 2D distance transform via scipy? Check if scipy exists, else vectorized L2
+        try:
+            from scipy.ndimage import distance_transform_edt
+            return distance_transform_edt(~occ) * self.res
+        except ImportError:
+            pass
+        # Fast 1D-separable Felzenszwalb exact Euclidean distance transform in pure numpy!
+        inf = 1e9
+        dt = np.where(occ, 0.0, inf).astype(np.float64)
+        # Pass 1: along rows (E axis)
+        # Actually for 288x104, iterative chamfer (8-neighbor) is ~10 lines and super fast in numpy!
+        # Let's do exact separable parabola envelope or 15-iter chamfer (accurate to <0.1m up to 4m!)
+        # We only care accurately up to 4.5m (=18 cells), so 20 sweeps of 3x3 chamfer takes <3ms!
+        d = np.where(occ, 0.0, 20.0).astype(np.float32)
+        s1 = self.res
+        s2 = self.res * 1.41421356
+        for _ in range(20):
+            # 4-neighbors
+            d[1:, :] = np.minimum(d[1:, :], d[:-1, :] + s1)
+            d[:-1, :] = np.minimum(d[:-1, :], d[1:, :] + s1)
+            d[:, 1:] = np.minimum(d[:, 1:], d[:, :-1] + s1)
+            d[:, :-1] = np.minimum(d[:, :-1], d[:, 1:] + s1)
+            # diagonals
+            d[1:, 1:] = np.minimum(d[1:, 1:], d[:-1, :-1] + s2)
+            d[1:, :-1] = np.minimum(d[1:, :-1], d[:-1, 1:] + s2)
+            d[:-1, 1:] = np.minimum(d[:-1, 1:], d[1:, :-1] + s2)
+            d[:-1, :-1] = np.minimum(d[:-1, :-1], d[1:, 1:] + s2)
+        return d
+
+    def render_ascii(self, pos_n=None, pos_e=None, path=None, n_lo=-6.0, n_hi=58.0, step_cells=2):
+        occ = self.get_occupied_mask()
+        path_cells = set()
+        if path:
+            for pn, pe in path:
+                ni, ei = self.world_to_grid(pn, pe)
+                path_cells.add((ni // step_cells, ei // step_cells))
+        p_ni, p_ei = (-1, -1)
+        if pos_n is not None and pos_e is not None:
+            p_ni, p_ei = self.world_to_grid(pos_n, pos_e)
+            p_ni //= step_cells
+            p_ei //= step_cells
+
+        ni_lo = max(0, int((n_lo - self.n_min) / self.res)) // step_cells
+        ni_hi = min(self.hn - 1, int((n_hi - self.n_min) / self.res)) // step_cells
+        ei_lo = max(0, int((-11.5 - self.e_min) / self.res)) // step_cells
+        ei_hi = min(self.we - 1, int((11.5 - self.e_min) / self.res)) // step_cells
+
+        lines = []
+        for bi in range(ni_hi, ni_lo - 1, -1):
+            n_val = self.n_min + (bi * step_cells + step_cells * 0.5) * self.res
+            chars = []
+            for bj in range(ei_lo, ei_hi + 1):
+                if bi == p_ni and bj == p_ei:
+                    chars.append("A")
+                    continue
+                sub_occ = occ[bi*step_cells:(bi+1)*step_cells, bj*step_cells:(bj+1)*step_cells]
+                sub_free = self.free[bi*step_cells:(bi+1)*step_cells, bj*step_cells:(bj+1)*step_cells]
+                if np.any(sub_occ):
+                    chars.append("#")
+                elif (bi, bj) in path_cells:
+                    chars.append("*")
+                elif np.max(sub_free) >= 1.0:
+                    chars.append(".")
+                else:
+                    chars.append(" ")
+            lines.append(f"{n_val:5.1f} " + "".join(chars))
+        return "\n".join(lines)

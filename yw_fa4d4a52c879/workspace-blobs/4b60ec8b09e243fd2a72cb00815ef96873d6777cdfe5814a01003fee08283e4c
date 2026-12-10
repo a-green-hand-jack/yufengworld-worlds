@@ -1,0 +1,16 @@
+import json, sys
+from api import *
+log = open('probe.jsonl', 'a')
+def rec(tag):
+    f, a = status()
+    row = dict(tag=tag, t=f['sim_time'], n=a['north'], e=a['east'], h=a['height'], vn=a['velocity_north'],
+               ve=a['velocity_east'], vu=a['velocity_up'], hd=a['heading_deg'], st=a['state'], verdict=f['verdict'])
+    log.write(json.dumps(row) + '\n'); log.flush()
+    print(row)
+    return f, a
+r = command('takeoff', step_seconds=0.5)
+print('takeoff ->', json.dumps(r)[:600])
+for i in range(7):
+    rec('takeoff'); r = step(0.5)
+print('step ->', json.dumps(r)[:600])
+rec('takeoff')

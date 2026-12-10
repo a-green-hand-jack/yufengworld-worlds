@@ -1,0 +1,7 @@
+# `pilot-a` — 随机扰动大幅摆动甲板预测跟踪与回转窗口着陆
+
+本仓库包含 `pilot-a` 岗位执飞四旋翼 `A1`（场景 `s3-randomized-deck-landing`）的在线甲板运动辨识、前馈-反馈伴飞控制脚本与完整飞行遥测策略记录：
+
+- [`docs/flight_control_strategy.md`](docs/flight_control_strategy.md)：甲板在线运动辨识结果、抗风与滤波控制策略、机载飞行过程及最终裁决记录
+- [`scripts/deck_landing_controller.py`](scripts/deck_landing_controller.py)：在线正弦+漂移最小二乘辨识、运动学互补滤波、前馈-反馈速度跟踪与回转低速窗口着陆控制程序
+- [`logs/flight_telemetry.json`](logs/flight_telemetry.json)：`0.20 s` 步长完整飞行遥测与辨识参数存档

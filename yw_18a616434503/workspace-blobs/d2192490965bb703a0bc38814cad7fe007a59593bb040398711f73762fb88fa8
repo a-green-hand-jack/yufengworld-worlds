@@ -1,0 +1,40 @@
+#!/usr/bin/env python3
+"""Print an ASCII top-down occupancy map of a world-frame point cloud.
+
+Usage: python3 map_all.py CLOUD.npy [ZLO ZHI]
+Only points with ZLO <= up < ZHI are kept (default 1.0..4.0, i.e. wall height band).
+Grid is 1 m; '#' strong, '+' medium, '.' weak return.
+"""
+import sys
+
+import numpy as np
+
+
+def main():
+    pts = np.load(sys.argv[1])
+    zlo = float(sys.argv[2]) if len(sys.argv) > 2 else 1.0
+    zhi = float(sys.argv[3]) if len(sys.argv) > 3 else 4.0
+    p = pts[(pts[:, 2] > zlo) & (pts[:, 2] < zhi)]
+    step = 1.0
+    nmin, nmax, emin, emax = -26.0, 26.0, -24.0, 24.0
+    gn, ge = int((nmax - nmin) / step), int((emax - emin) / step)
+    grid = np.zeros((gn, ge), dtype=int)
+    for x, y, _z in p:
+        i, j = int((x - nmin) / step), int((y - emin) / step)
+        if 0 <= i < gn and 0 <= j < ge:
+            grid[i, j] += 1
+    thr = max(3, int(len(p) / gn / ge * 1.5))
+    print("z in [%g,%g) pts=%d thr=%d" % (zlo, zhi, len(p), thr))
+    for i in range(gn - 1, -1, -1):
+        north = nmin + i * step
+        row = ""
+        for j in range(ge):
+            c = grid[i, j]
+            row += "#" if c > thr * 3 else ("+" if c > thr else ("." if c > 0 else " "))
+        print("%5.0f %s" % (north, row))
+    print("      " + "".join(str((int(emin + j * step) // 10) % 10) for j in range(ge)))
+    print("      " + "".join(str(abs(int(emin + j * step)) % 10) for j in range(ge)))
+
+
+if __name__ == "__main__":
+    main()

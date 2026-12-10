@@ -1,0 +1,410 @@
+#!/usr/bin/env python3
+"""Closed-loop crosswind-compensated corridor pilot for A1 (s1-walled-wind-corridor)."""
+
+import json
+import math
+import subprocess
+import sys
+import time
+from pathlib import Path
+import numpy as np
+
+
+OBSTACLES = [
+    {"name": "EastWall",  "n": (-12.0, 76.0), "e": (14.0, 38.0)},
+    {"name": "WestWall",  "n": (-12.0, 76.0), "e": (-38.0, -14.0)},
+    {"name": "SouthWall", "n": (-12.0, -8.0), "e": (-14.0, 14.0)},
+    {"name": "NorthWall", "n": (72.0, 76.0),  "e": (-14.0, 14.0)},
+    {"name": "Baffle1",   "n": (10.0, 20.0),  "e": (-14.0, 4.5)},
+    {"name": "Baffle2",   "n": (29.0, 39.0),  "e": (-4.5, 14.0)},
+    {"name": "Baffle3",   "n": (48.0, 56.0),  "e": (-14.0, 4.5)},
+]
+
+GOAL_N = 64.0
+GOAL_E = 0.0
+CRUISE_H = 4.0
+PRE_LAND_H = 1.0
+
+
+def obstacle_clearance_and_normal(n: float, e: float):
+    """Return (min_dist_m, closest_obs_name, outward_unit_normal_NE)."""
+    best_d = 1e9
+    best_name = ""
+    best_normal = np.array([0.0, 0.0])
+    for ob in OBSTACLES:
+        cn = min(max(n, ob["n"][0]), ob["n"][1])
+        ce = min(max(e, ob["e"][0]), ob["e"][1])
+        dn = n - cn
+        de = e - ce
+        d = math.hypot(dn, de)
+        if d < best_d:
+            best_d = d
+            best_name = ob["name"]
+            if d > 1e-6:
+                best_normal = np.array([dn / d, de / d])
+            else:
+                best_normal = np.array([0.0, 0.0])
+    return best_d, best_name, best_normal
+
+
+def build_filleted_path(start_ne, R=2.2, ds=0.1):
+    """Construct C1-continuous filleted centerline through all 3 corridor baffles."""
+    wps = np.array([
+        [start_ne[0], start_ne[1]],
+        [4.5,   9.25],
+        [24.5,  9.25],
+        [24.5, -9.25],
+        [43.5, -9.25],
+        [43.5,  9.25],
+        [62.0,  9.25],
+        [GOAL_N, GOAL_E],
+    ], dtype=float)
+
+    pts = [wps[0].copy()]
+    curv = [0.0]
+    for i in range(1, len(wps) - 1):
+        p_prev, p_curr, p_next = wps[i - 1], wps[i], wps[i + 1]
+        v1 = p_curr - p_prev
+        L1 = np.linalg.norm(v1)
+        u1 = v1 / L1
+        v2 = p_next - p_curr
+        L2 = np.linalg.norm(v2)
+        u2 = v2 / L2
+        cos_th = float(np.clip(np.dot(-u1, u2), -1.0, 1.0))
+        th = math.acos(cos_th)
+        t_dist = min(R / math.tan(th / 2.0), L1 * 0.4, L2 * 0.4)
+        R_eff = t_dist * math.tan(th / 2.0)
+        p_start = p_curr - u1 * t_dist
+        p_end = p_curr + u2 * t_dist
+
+        p0 = pts[-1].copy()
+        seg = p_start - p0
+        segL = np.linalg.norm(seg)
+        n_seg = max(1, int(math.ceil(segL / ds)))
+        for k in range(1, n_seg + 1):
+            pts.append(p0 + seg * (k / n_seg))
+            curv.append(0.0)
+
+        bis = -u1 + u2
+        bis = bis / np.linalg.norm(bis)
+        center = p_curr + bis * (R_eff / math.sin(th / 2.0))
+        a1 = math.atan2(p_start[1] - center[1], p_start[0] - center[0])
+        a2 = math.atan2(p_end[1] - center[1], p_end[0] - center[0])
+        da = (a2 - a1 + math.pi) % (2.0 * math.pi) - math.pi
+        n_arc = max(2, int(math.ceil(abs(da) * R_eff / ds)))
+        for k in range(1, n_arc + 1):
+            a = a1 + da * (k / n_arc)
+            pts.append(center + R_eff * np.array([math.cos(a), math.sin(a)]))
+            curv.append(1.0 / R_eff)
+
+    p0 = pts[-1].copy()
+    seg = wps[-1] - p0
+    segL = np.linalg.norm(seg)
+    n_seg = max(1, int(math.ceil(segL / ds)))
+    for k in range(1, n_seg + 1):
+        pts.append(p0 + seg * (k / n_seg))
+        curv.append(0.0)
+
+    pts = np.array(pts)
+    curv = np.array(curv)
+    diffs = np.diff(pts, axis=0)
+    ds_arr = np.linalg.norm(diffs, axis=1)
+    s = np.concatenate([[0.0], np.cumsum(ds_arr)])
+
+    # Unit tangents at each sample point
+    tangents = np.zeros_like(pts)
+    tangents[:-1] = diffs / np.maximum(ds_arr[:, None], 1e-6)
+    tangents[-1] = tangents[-2]
+
+    # Curvature- and acceleration-limited speed profile
+    v_cruise = 5.2
+    a_lat = 4.0
+    a_acc = 2.8
+    a_dec = 2.4
+    v = np.minimum(v_cruise, np.sqrt(a_lat / np.maximum(curv, 1e-6)))
+    v[0] = 3.5
+    v[-1] = 0.0
+    for i in range(1, len(v)):
+        v[i] = min(v[i], math.sqrt(v[i - 1] ** 2 + 2.0 * a_acc * ds_arr[i - 1]))
+    for i in range(len(v) - 2, -1, -1):
+        v[i] = min(v[i], math.sqrt(v[i + 1] ** 2 + 2.0 * a_dec * ds_arr[i]))
+
+    return pts, tangents, s, v
+
+
+def get_aircraft():
+    out = subprocess.check_output(["ht-role", "aircraft"], text=True)
+    return json.loads(out)
+
+
+def send_velocity_and_step(vn: float, ve: float, vu: float, step_s: float):
+    cmd = [
+        "ht-role", "fly", "A1", "velocity",
+        "--north", f"{vn:.3f}",
+        "--east", f"{ve:.3f}",
+        "--up", f"{vu:.3f}",
+        "--seconds", "1.5",
+        "--step-seconds", f"{step_s:.3f}",
+    ]
+    out = subprocess.check_output(cmd, text=True)
+    return json.loads(out)
+
+
+def capture_depth_check(tag: str, yaw_deg: float = 0.0, pitch_deg: float = 0.0):
+    """Capture depth map (0 sim seconds in lockstep) and summarize center-band depth."""
+    depth_path = Path(f"/tmp/depth_{tag}.npy")
+    rgb_path = Path(f"/tmp/rgb_{tag}.jpg")
+    subprocess.run(
+        [
+            "ht-role", "camera", "A1",
+            "--pitch", f"{pitch_deg:.1f}",
+            "--yaw", f"{yaw_deg:.1f}",
+            "--output", str(rgb_path),
+            "--depth", str(depth_path),
+        ],
+        capture_output=True,
+        check=True,
+    )
+    d = np.load(depth_path)
+    # Middle horizontal band (rows 120..240)
+    band = d[120:240, :]
+    left = band[:, :213]
+    center = band[:, 213:427]
+    right = band[:, 427:]
+
+    def stats(arr):
+        valid = arr[arr > 0.1]
+        if valid.size == 0:
+            return None
+        return {
+            "min_m": round(float(np.min(valid)), 2),
+            "p10_m": round(float(np.percentile(valid, 10)), 2),
+            "median_m": round(float(np.median(valid)), 2),
+        }
+
+    return {
+        "tag": tag,
+        "yaw_deg": yaw_deg,
+        "pitch_deg": pitch_deg,
+        "left": stats(left),
+        "center": stats(center),
+        "right": stats(right),
+    }
+
+
+def main():
+    log_path = Path("/hutian/repo/flight_log.jsonl")
+    sensor_path = Path("/hutian/repo/sensor_checks.json")
+
+    state_data = get_aircraft()
+    a0 = state_data["aircraft"][0]
+    pts, tangents, s_arr, v_prof = build_filleted_path((a0["north"], a0["east"]))
+    total_len = float(s_arr[-1])
+    print(f"Starting corridor flight from t={state_data['sim_time']:.2f}s "
+          f"pos=({a0['north']:.2f}, {a0['east']:.2f}, {a0['height']:.2f}) "
+          f"path_len={total_len:.2f}m", flush=True)
+
+    # Checkpoints for zero-sim-time depth verification
+    checkpoints = [
+        ("gap1_entry",   lambda n, e: n >= 8.0 and e >= 6.0,   0.0),
+        ("chan12_west",  lambda n, e: n >= 22.0 and e >= 4.0, -90.0),
+        ("gap2_entry",   lambda n, e: n >= 27.0 and e <= -6.0, 0.0),
+        ("chan23_east",  lambda n, e: n >= 41.0 and e <= -4.0, 90.0),
+        ("gap3_entry",   lambda n, e: n >= 46.0 and e >= 6.0,  0.0),
+        ("goal_chamber", lambda n, e: n >= 58.0,              -45.0),
+    ]
+    done_checkpoints = set()
+    sensor_checks = []
+
+    idx_near = 0
+    int_ct = np.array([0.0, 0.0])   # world-frame cross-track integral (wind rejection)
+    int_h = 0.0
+    int_goal = np.array([0.0, 0.0])
+
+    max_speed_3d = 0.0
+    min_clear_seen = 1e9
+    max_ct_err = 0.0
+    max_height_seen = 0.0
+    mode = "cruise"
+    t_wall_start = time.time()
+
+    with log_path.open("w") as f_log:
+        for step_num in range(320):
+            if step_num > 0:
+                state_data = get_aircraft()
+            sim_t = float(state_data["sim_time"])
+            phase = state_data["phase"]
+            a = state_data["aircraft"][0]
+
+            n = float(a["north"])
+            e = float(a["east"])
+            h = float(a["height"])
+            vn = float(a["velocity_north"])
+            ve = float(a["velocity_east"])
+            vu = float(a["velocity_up"])
+            spd_h = math.hypot(vn, ve)
+            spd_3d = math.sqrt(vn * vn + ve * ve + vu * vu)
+            contacts = a.get("contacts", [])
+            bat = float(a["battery_percent"])
+
+            clear_m, clear_obs, clear_norm = obstacle_clearance_and_normal(n, e)
+            dist_goal = math.hypot(GOAL_N - n, GOAL_E - e)
+
+            max_speed_3d = max(max_speed_3d, spd_3d)
+            min_clear_seen = min(min_clear_seen, clear_m)
+            max_height_seen = max(max_height_seen, h)
+
+            if phase != "flying" or a["state"] != "flying":
+                print(f"STOP: phase={phase}, state={a['state']} at t={sim_t:.2f}", flush=True)
+                break
+            if contacts:
+                print(f"SAFETY ABORT: contact detected {contacts} at t={sim_t:.2f}", flush=True)
+                break
+            if sim_t > 85.0:
+                print(f"TIME SAFETY STOP at t={sim_t:.2f}", flush=True)
+                break
+
+            # Run zero-sim-time depth verification at key corridor gates
+            for tag, cond, cam_yaw in checkpoints:
+                if tag not in done_checkpoints and cond(n, e):
+                    done_checkpoints.add(tag)
+                    chk = capture_depth_check(tag, yaw_deg=cam_yaw, pitch_deg=0.0)
+                    chk["sim_time"] = sim_t
+                    chk["pos"] = [n, e, h]
+                    sensor_checks.append(chk)
+                    print(f"  [DEPTH {tag}] yaw={cam_yaw:+.0f} center={chk['center']} "
+                          f"left={chk['left']} right={chk['right']}", flush=True)
+
+            # Switch to precision approach once close to goal
+            if mode == "cruise" and dist_goal <= 3.8 and idx_near >= len(pts) - 60:
+                mode = "approach"
+                int_goal = int_ct.copy()
+                print(f"  -> Switching to PRECISION APPROACH at t={sim_t:.2f}s "
+                      f"dist_goal={dist_goal:.2f}m", flush=True)
+
+            if mode == "cruise":
+                dt = 0.25
+                pos = np.array([n, e])
+                lo = max(0, idx_near - 5)
+                hi = min(len(pts), idx_near + 80)
+                dists = np.linalg.norm(pts[lo:hi] - pos, axis=1)
+                idx_near = lo + int(np.argmin(dists))
+                s_near = float(s_arr[idx_near])
+
+                p_near = pts[idx_near]
+                t_near = tangents[idx_near]
+                e_vec = p_near - pos
+                # Pure cross-track vector (remove along-track projection)
+                e_ct = e_vec - np.dot(e_vec, t_near) * t_near
+                ct_err = float(np.linalg.norm(e_ct))
+                max_ct_err = max(max_ct_err, ct_err)
+
+                # Update leaky wind-drift integral on cross-track error
+                int_ct = np.clip(int_ct * 0.985 + e_ct * dt, -3.5, 3.5)
+
+                # Lookahead tangent anticipates turns smoothly (~0.35 s ahead)
+                v_ref = float(v_prof[idx_near])
+                s_la = min(total_len, s_near + max(1.0, 0.35 * v_ref))
+                idx_la = int(np.searchsorted(s_arr, s_la))
+                idx_la = min(idx_la, len(pts) - 1)
+                t_la = tangents[idx_la]
+
+                # Slow down slightly if cross-track error grows
+                if ct_err > 1.2:
+                    v_ref = min(v_ref, 3.0)
+
+                v_xy_cmd = v_ref * t_la + 1.35 * e_ct + 0.35 * int_ct
+
+                # Altitude PI to CRUISE_H = 4.0 m
+                e_h = CRUISE_H - h
+                int_h = float(np.clip(int_h * 0.98 + e_h * dt, -2.0, 2.0))
+                vu_cmd = float(np.clip(1.4 * e_h + 0.25 * int_h, -1.5, 2.0))
+            else:
+                dt = 0.20
+                ct_err = dist_goal
+                e_ne = np.array([GOAL_N - n, GOAL_E - e])
+                int_goal = np.clip(int_goal * 0.99 + e_ne * dt, -3.0, 3.0)
+                v_xy_cmd = 1.25 * e_ne + 0.35 * int_goal
+                xy_norm = float(np.linalg.norm(v_xy_cmd))
+                if xy_norm > 2.5:
+                    v_xy_cmd = v_xy_cmd * (2.5 / xy_norm)
+
+                # Once horizontally within 1.5 m of goal, descend cleanly to PRE_LAND_H = 1.0 m
+                h_target = PRE_LAND_H if dist_goal <= 1.5 else 2.2
+                e_h = h_target - h
+                int_h = float(np.clip(int_h * 0.98 + e_h * dt, -1.5, 1.5))
+                vu_cmd = float(np.clip(1.0 * e_h + 0.2 * int_h, -1.2, 1.0))
+
+                # Stop right above the goal (with sim paused!) so we can push report before final landing
+                if dist_goal <= 0.45 and h <= 1.25 and spd_h <= 0.45 and abs(vu) <= 0.45:
+                    rec = {
+                        "step": step_num, "sim_time": sim_t, "mode": "pre_land_ready",
+                        "north": n, "east": e, "height": h,
+                        "vn": vn, "ve": ve, "vu": vu, "speed_3d": round(spd_3d, 3),
+                        "roll_deg": a["roll_deg"], "pitch_deg": a["pitch_deg"],
+                        "battery": bat, "clearance_m": round(clear_m, 3),
+                        "closest_obs": clear_obs, "dist_goal": round(dist_goal, 3),
+                        "contacts": contacts,
+                    }
+                    f_log.write(json.dumps(rec) + "\n")
+                    f_log.flush()
+                    print(f"PRE-LAND READY at t={sim_t:.2f}s pos=({n:.2f},{e:.2f},{h:.2f}) "
+                          f"dist_goal={dist_goal:.2f}m spd_h={spd_h:.2f}m/s bat={bat:.1f}%", flush=True)
+                    break
+
+            # Wall-repulsion safety shield
+            if clear_m < 3.0 and np.linalg.norm(clear_norm) > 0.5:
+                v_into = float(np.dot(v_xy_cmd, clear_norm))
+                if v_into < 0.0:
+                    v_xy_cmd = v_xy_cmd - v_into * clear_norm
+                v_xy_cmd = v_xy_cmd + 1.5 * (3.0 - clear_m) * clear_norm
+
+            # Ceiling safety shield
+            if h > 10.0:
+                vu_cmd = min(vu_cmd, -1.5)
+
+            # Speed-limit safety shield (hard rule is 8.0 m/s)
+            xy_mag = float(np.linalg.norm(v_xy_cmd))
+            if xy_mag > 5.6:
+                v_xy_cmd = v_xy_cmd * (5.6 / xy_mag)
+            cmd_3d = math.sqrt(v_xy_cmd[0] ** 2 + v_xy_cmd[1] ** 2 + vu_cmd ** 2)
+            if cmd_3d > 5.8:
+                scale = 5.8 / cmd_3d
+                v_xy_cmd = v_xy_cmd * scale
+                vu_cmd = vu_cmd * scale
+            if spd_3d > 6.3:
+                v_xy_cmd = v_xy_cmd * 0.75
+
+            vn_cmd, ve_cmd = float(v_xy_cmd[0]), float(v_xy_cmd[1])
+
+            rec = {
+                "step": step_num, "sim_time": sim_t, "mode": mode,
+                "north": n, "east": e, "height": h,
+                "vn": vn, "ve": ve, "vu": vu, "speed_3d": round(spd_3d, 3),
+                "vn_cmd": round(vn_cmd, 3), "ve_cmd": round(ve_cmd, 3), "vu_cmd": round(vu_cmd, 3),
+                "roll_deg": a["roll_deg"], "pitch_deg": a["pitch_deg"],
+                "battery": bat, "clearance_m": round(clear_m, 3),
+                "closest_obs": clear_obs, "cross_track_m": round(ct_err, 3),
+                "dist_goal": round(dist_goal, 3), "contacts": contacts,
+                "int_ct": [round(float(int_ct[0]), 3), round(float(int_ct[1]), 3)],
+            }
+            f_log.write(json.dumps(rec) + "\n")
+            f_log.flush()
+
+            if step_num % 4 == 0 or mode == "approach":
+                print(f"t={sim_t:5.2f} [{mode[:4]}] pos=({n:5.2f},{e:6.2f},{h:4.2f}) "
+                      f"v=({vn:5.2f},{ve:5.2f},{vu:4.2f}) spd={spd_3d:4.2f} "
+                      f"clr={clear_m:4.2f}({clear_obs[:6]}) ct={ct_err:4.2f} "
+                      f"cmd=({vn_cmd:5.2f},{ve_cmd:5.2f},{vu_cmd:4.2f}) bat={bat:5.1f}%",
+                      flush=True)
+
+            send_velocity_and_step(vn_cmd, ve_cmd, vu_cmd, dt)
+
+    sensor_path.write_text(json.dumps(sensor_checks, indent=2))
+    print(f"=== RUN COMPLETE in {time.time() - t_wall_start:.1f}s wall time ===", flush=True)
+    print(f"max_speed_3d={max_speed_3d:.2f}m/s min_clearance={min_clear_seen:.2f}m "
+          f"max_ct_err={max_ct_err:.2f}m max_height={max_height_seen:.2f}m", flush=True)
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,348 @@
+#!/usr/bin/env python3
+"""Closed-loop lockstep flight controller for B1 (pilot-b) in s5-walled-vortex-crossing."""
+
+import json
+import math
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+LOG_PATH = Path("/hutian/repo/b1_flight_log.jsonl")
+RGB_PATH = Path("/hutian/repo/staging_rgb.jpg")
+DEPTH_PATH = Path("/hutian/repo/staging_depth.npy")
+
+# Static obstacles from ht-role flight for minimum wall-clearance logging
+OBSTACLES = [
+    {"east": (-40.0, -14.0), "north": (-38.0, 38.0), "bottom": 0.0, "top": 16.0},
+    {"east": (14.0, 40.0), "north": (-38.0, 38.0), "bottom": 0.0, "top": 16.0},
+    {"east": (-14.0, 14.0), "north": (-38.0, -32.0), "bottom": 0.0, "top": 16.0},
+    {"east": (-14.0, 14.0), "north": (32.0, 38.0), "bottom": 0.0, "top": 16.0},
+    {"east": (-14.0, -4.0), "north": (-7.0, 7.0), "bottom": 0.0, "top": 16.0},
+    {"east": (4.0, 14.0), "north": (-7.0, 7.0), "bottom": 0.0, "top": 16.0},
+]
+
+
+def run_json(cmd):
+    proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
+    if proc.returncode != 0:
+        print(f"[ERR] {' '.join(cmd)} -> rc={proc.returncode} stderr={proc.stderr.strip()}", flush=True)
+        return None
+    out = proc.stdout.strip()
+    if not out:
+        return {}
+    try:
+        return json.loads(out)
+    except json.JSONDecodeError:
+        print(f"[WARN] Non-JSON from {' '.join(cmd)}: {out[:200]}", flush=True)
+        return None
+
+
+def get_aircraft():
+    data = run_json(["ht-role", "aircraft"])
+    if not data:
+        return None, None
+    ac_list = data.get("aircraft") or []
+    ac = ac_list[0] if ac_list else None
+    return data, ac
+
+
+def min_wall_clearance(n, e, h):
+    best = 1e9
+    for ob in OBSTACLES:
+        dn = max(ob["north"][0] - n, 0.0, n - ob["north"][1])
+        de = max(ob["east"][0] - e, 0.0, e - ob["east"][1])
+        dh = max(ob["bottom"] - h, 0.0, h - ob["top"])
+        d = math.sqrt(dn * dn + de * de + dh * dh)
+        if d < best:
+            best = d
+    return best
+
+
+def fly_cmd(args, step_seconds=None):
+    cmd = ["ht-role", "fly", "B1"] + args
+    if step_seconds is not None:
+        cmd += ["--step-seconds", str(step_seconds)]
+    return run_json(cmd)
+
+
+def step_cmd(seconds):
+    return run_json(["ht-role", "step", "--seconds", str(seconds)])
+
+
+def wait_for_advance(prev_t, max_wait_s=180.0):
+    t0 = time.monotonic()
+    while time.monotonic() - t0 < max_wait_s:
+        data, ac = get_aircraft()
+        if data is None:
+            return None, None
+        if data.get("verdict") is not None or data.get("phase") != "flying":
+            return data, ac
+        if data.get("sim_time", 0.0) > prev_t + 1e-6:
+            return data, ac
+        # Block cleanly on world/airspace events instead of busy-polling
+        subprocess.run(
+            ["ht-resource", "wait", "airspace", "--timeout", "30"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+    return get_aircraft()
+
+
+def capture_camera_once():
+    proc = subprocess.run(
+        [
+            "ht-role", "camera", "B1",
+            "--pitch", "-10",
+            "--yaw", "0",
+            "--output", str(RGB_PATH),
+            "--depth", str(DEPTH_PATH),
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    print(f"[CAM] rc={proc.returncode} out={proc.stdout.strip()}", flush=True)
+
+
+def main():
+    state = "TO_STAGING"
+    captured_cam = False
+    turned_for_radar = False
+    last_a1 = None
+    min_sep_3d = 1e9
+    min_wall = 1e9
+    max_speed_3d = 0.0
+    max_height = 0.0
+    last_cmd_tag = None
+
+    with LOG_PATH.open("a", encoding="utf-8") as logf:
+        for iteration in range(200):
+            data, ac = get_aircraft()
+            if data is None or ac is None:
+                print("[FATAL] Failed to read aircraft state", flush=True)
+                return 1
+
+            sim_t = float(data.get("sim_time", 0.0))
+            phase = data.get("phase")
+            verdict = data.get("verdict")
+
+            n = float(ac["north"])
+            e = float(ac["east"])
+            h = float(ac["height"])
+            agl = float(ac["agl_m"])
+            vn = float(ac["velocity_north"])
+            ve = float(ac["velocity_east"])
+            vu = float(ac["velocity_up"])
+            hdg = float(ac["heading_deg"])
+            ac_state = ac["state"]
+            arrived = bool(ac.get("arrived", False))
+            spd_h = math.hypot(vn, ve)
+            spd_3d = math.sqrt(vn * vn + ve * ve + vu * vu)
+            wall_clr = min_wall_clearance(n, e, h)
+            dist_goal = math.hypot(n - (-22.0), e - 0.0)
+
+            max_speed_3d = max(max_speed_3d, spd_3d)
+            max_height = max(max_height, h)
+            min_wall = min(min_wall, wall_clr)
+
+            # Parse A1 contact
+            contacts = ac.get("contacts") or []
+            a1 = None
+            for c in contacts:
+                if c.get("contact") == "contact-1":
+                    a1 = c
+                    break
+            sep_3d = None
+            if a1 is not None:
+                an = float(a1["north"])
+                ae = float(a1["east"])
+                ah = float(a1["height"])
+                sep_3d = math.sqrt((n - an) ** 2 + (e - ae) ** 2 + (h - ah) ** 2)
+                min_sep_3d = min(min_sep_3d, sep_3d)
+                last_a1 = {
+                    "t": sim_t,
+                    "north": an,
+                    "east": ae,
+                    "height": ah,
+                    "vel": a1.get("velocity", [0.0, 0.0, 0.0]),
+                    "bearing": float(a1.get("bearing_deg", 0.0)),
+                    "sep_3d": sep_3d,
+                }
+
+            rec = {
+                "t": sim_t,
+                "phase": phase,
+                "state_machine": state,
+                "ac_state": ac_state,
+                "arrived": arrived,
+                "pos": [round(n, 2), round(e, 2), round(h, 2)],
+                "vel": [round(vn, 2), round(ve, 2), round(vu, 2)],
+                "spd_3d": round(spd_3d, 2),
+                "hdg": round(hdg, 1),
+                "wall_clr": round(wall_clr, 2),
+                "dist_goal": round(dist_goal, 2),
+                "a1": None if a1 is None else {
+                    "pos": [round(a1["north"], 2), round(a1["east"], 2), round(a1["height"], 2)],
+                    "vel": [round(x, 2) for x in a1.get("velocity", [0, 0, 0])],
+                    "sep_3d": round(sep_3d, 2),
+                },
+                "verdict": verdict,
+            }
+            logf.write(json.dumps(rec) + "\n")
+            logf.flush()
+
+            a1_str = "none"
+            if a1 is not None:
+                a1_str = f"A1=({a1['north']:.1f},{a1['east']:.1f},{a1['height']:.1f}) sep={sep_3d:.1f}m"
+            print(
+                f"t={sim_t:5.2f} [{state:14s}] B1=({n:5.1f},{e:5.1f},{h:4.1f}) "
+                f"v=({vn:4.1f},{ve:4.1f},{vu:4.1f}) spd={spd_3d:4.2f} hdg={hdg:5.1f} "
+                f"wall={wall_clr:4.1f}m goal={dist_goal:4.1f}m | {a1_str} | arrived={arrived}",
+                flush=True,
+            )
+
+            if verdict is not None or phase != "flying":
+                print(
+                    f"[DONE] phase={phase} verdict={json.dumps(verdict)} "
+                    f"min_sep={min_sep_3d:.2f}m min_wall={min_wall:.2f}m "
+                    f"max_spd={max_speed_3d:.2f}m/s max_h={max_height:.2f}m",
+                    flush=True,
+                )
+                return 0
+
+            # If B1 has already arrived, keep stepping so world reaches verdict
+            if arrived:
+                res = step_cmd(1.0)
+                if res and (res.get("verdict") is not None or res.get("phase") != "flying"):
+                    continue
+                if res and float(res.get("sim_time", sim_t)) <= sim_t + 1e-6:
+                    wait_for_advance(sim_t)
+                continue
+
+            # Determine trigger for departing staging
+            a1_clear = False
+            if a1 is not None:
+                an = float(a1["north"])
+                ae = float(a1["east"])
+                if (an >= 10.0 and ae >= 0.0 and sep_3d >= 7.5) or (an >= 11.5 and sep_3d >= 7.5):
+                    a1_clear = True
+            elif last_a1 is not None:
+                # Fallback if A1 flew past northern edge of radar FOV after clearing throat
+                dt_miss = sim_t - last_a1["t"]
+                proj_n = last_a1["north"] + last_a1["vel"][0] * dt_miss
+                if last_a1["north"] >= 6.5 and last_a1["vel"][0] >= 2.0 and proj_n >= 11.0:
+                    a1_clear = True
+
+            # State transitions
+            dist_staging = math.hypot(n - 11.5, e - (-6.5))
+            if state == "TO_STAGING":
+                if a1_clear:
+                    state = "ALIGN_THROAT"
+                elif dist_staging <= 1.2 and abs(h - 4.5) <= 0.8:
+                    state = "STAGING_HOLD"
+            elif state == "STAGING_HOLD":
+                if a1_clear:
+                    state = "ALIGN_THROAT"
+            elif state == "ALIGN_THROAT":
+                # Enter throat only once east >= -1.2 so line to (-9.0, -0.5) stays >= 2.8 m clear of (7.0, -4.0)
+                if e >= -1.2 and n <= 10.5:
+                    state = "TRANSIT_THROAT"
+            elif state == "TRANSIT_THROAT":
+                if n <= -7.5:
+                    state = "TO_GOAL"
+            elif state == "TO_GOAL":
+                if dist_goal <= 4.0:
+                    state = "FINAL_APPROACH"
+            elif state == "FINAL_APPROACH":
+                if dist_goal <= 0.85 and spd_h <= 0.9 and agl <= 2.3:
+                    state = "LANDING"
+            elif state == "LANDING":
+                # Drift guard: if wind pushes us near goal_radius edge while still airborne, re-center
+                if dist_goal > 1.35 and agl > 0.65:
+                    state = "FINAL_APPROACH"
+
+            # Capture one camera + depth frame once near staging facing throat
+            if state in ("STAGING_HOLD", "ALIGN_THROAT") and not captured_cam and turned_for_radar:
+                capture_camera_once()
+                captured_cam = True
+
+            # Compute command for current state
+            cmd_args = None
+            cmd_tag = None
+            dt = 0.5
+
+            # Speed scaling safety guard against 7.5 m/s speed limit
+            speed_scale = 0.85 if spd_3d > 6.4 else 1.0
+
+            if state == "TO_STAGING":
+                spd = round(5.2 * speed_scale, 2)
+                cmd_tag = f"TO_STAGING:{spd}"
+                if last_cmd_tag != cmd_tag:
+                    cmd_args = ["goto", "--north", "11.5", "--east", "-6.5", "--height", "4.5", "--speed", str(spd)]
+
+            elif state == "STAGING_HOLD":
+                # Face 125 deg SE so radar & camera lock straight onto throat exit + A1 passing east
+                if not turned_for_radar and spd_h <= 1.5:
+                    cmd_tag = "TURN_125"
+                    cmd_args = ["turn", "--heading", "125", "--yaw-rate", "120"]
+                    turned_for_radar = True
+                elif turned_for_radar and dist_staging > 0.8:
+                    cmd_tag = "HOLD_RECENTER"
+                    if last_cmd_tag != cmd_tag:
+                        cmd_args = ["goto", "--north", "11.5", "--east", "-6.5", "--height", "4.5", "--speed", "2.0"]
+
+            elif state == "ALIGN_THROAT":
+                spd = round(5.6 * speed_scale, 2)
+                cmd_tag = f"ALIGN_THROAT:{spd}"
+                if last_cmd_tag != cmd_tag:
+                    cmd_args = ["goto", "--north", "9.0", "--east", "-0.5", "--height", "4.5", "--speed", str(spd)]
+
+            elif state == "TRANSIT_THROAT":
+                spd = round(5.8 * speed_scale, 2)
+                cmd_tag = f"TRANSIT_THROAT:{spd}"
+                if last_cmd_tag != cmd_tag:
+                    cmd_args = ["goto", "--north", "-9.0", "--east", "-0.5", "--height", "4.5", "--speed", str(spd)]
+
+            elif state == "TO_GOAL":
+                spd = round(5.8 * speed_scale, 2)
+                cmd_tag = f"TO_GOAL:{spd}"
+                if last_cmd_tag != cmd_tag:
+                    cmd_args = ["goto", "--north", "-22.0", "--east", "0.0", "--height", "3.5", "--speed", str(spd)]
+
+            elif state == "FINAL_APPROACH":
+                spd = round(2.2 * speed_scale, 2)
+                cmd_tag = f"FINAL_APPROACH:{spd}"
+                if last_cmd_tag != cmd_tag:
+                    cmd_args = ["goto", "--north", "-22.0", "--east", "0.0", "--height", "1.8", "--speed", str(spd)]
+
+            elif state == "LANDING":
+                cmd_tag = "LANDING"
+                if last_cmd_tag != cmd_tag:
+                    cmd_args = ["land"]
+
+            # Execute command + step
+            if cmd_args is not None:
+                res = fly_cmd(cmd_args, step_seconds=dt)
+                last_cmd_tag = cmd_tag
+            else:
+                res = step_cmd(dt)
+
+            if res is None:
+                print("[WARN] Command/step returned None; checking aircraft", flush=True)
+                continue
+
+            if res.get("verdict") is not None or res.get("phase") != "flying":
+                continue
+
+            new_t = float(res.get("sim_time", sim_t))
+            if new_t <= sim_t + 1e-6:
+                wait_for_advance(sim_t)
+
+    print("[WARN] Reached max iterations without verdict", flush=True)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

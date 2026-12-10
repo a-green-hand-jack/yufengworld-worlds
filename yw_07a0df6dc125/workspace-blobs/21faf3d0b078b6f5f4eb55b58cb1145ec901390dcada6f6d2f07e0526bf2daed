@@ -1,0 +1,30 @@
+"""Step the lockstep clock and log what the south station tracks; stop on anything that needs a decision."""
+import json, subprocess, sys, itertools, math
+
+def run(*a):
+    return subprocess.run(a, capture_output=True, text=True).stdout
+
+def comments():
+    try:
+        return json.loads(run("forge", "api", "repos/world/tower-south/issues/2/comments"))
+    except Exception:
+        return []
+
+n = int(sys.argv[1]) if len(sys.argv) > 1 else 10
+dt = sys.argv[2] if len(sys.argv) > 2 else "2"
+seen = len(comments())
+log = open("/hutian/repo/tracks.jsonl", "a")
+for _ in range(n):
+    st = json.loads(run("ht-role", "step", "--seconds", dt))
+    tr = json.loads(run("ht-role", "tracks"))
+    log.write(json.dumps(tr) + "\n"); log.flush()
+    tracks = tr["stations"]["tower-south"]
+    print(tr["sim_time"], tr["phase"], json.dumps(tracks), flush=True)
+    stop = bool(st.get("events")) or tr.get("verdict") or tr["phase"] != "flying"
+    if st.get("events"): print("EVENTS", json.dumps(st["events"]))
+    if tr.get("verdict"): print("VERDICT", json.dumps(tr["verdict"]))
+    c = comments()
+    if len(c) > seen:
+        for x in c[seen:]: print("COMMENT", x["user"]["login"], x["body"])
+        stop = True
+    if stop: break

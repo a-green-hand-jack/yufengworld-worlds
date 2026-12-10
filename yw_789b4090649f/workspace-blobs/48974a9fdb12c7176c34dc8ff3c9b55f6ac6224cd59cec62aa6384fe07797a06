@@ -1,0 +1,185 @@
+#!/usr/bin/env python3
+import json
+import subprocess
+import time
+import math
+import sys
+
+def run_cmd(args):
+    res = subprocess.run(args, capture_output=True, text=True)
+    if res.returncode != 0:
+        print(f"Error running {args}: {res.stderr}", file=sys.stderr)
+    return res.stdout.strip()
+
+def get_aircraft():
+    out = run_cmd(["ht-role", "aircraft"])
+    try:
+        data = json.loads(out)
+        for ac in data.get("aircraft", []):
+            if ac.get("aircraft") == "B1":
+                return ac, data
+        return None, data
+    except Exception as e:
+        print(f"Failed to parse aircraft: {e}, out={out}", file=sys.stderr)
+        return None, {}
+
+def fly(cmd, **kwargs):
+    args = ["ht-role", "fly", "B1", cmd]
+    for k, v in kwargs.items():
+        arg_name = "--" + k.replace("_", "-")
+        args.extend([arg_name, str(v)])
+    out = run_cmd(args)
+    try:
+        return json.loads(out)
+    except:
+        return {"raw": out}
+
+def step(seconds=0.5):
+    out = run_cmd(["ht-role", "step", "--seconds", str(seconds)])
+    try:
+        return json.loads(out)
+    except:
+        return {"raw": out}
+
+def dist_2d(p1, p2):
+    return math.hypot(p1[0] - p2[0], p1[1] - p2[1])
+
+def main():
+    print("Starting B1 Autonomous Relay Flight Controller...")
+    
+    # Check initial state
+    b1, env = get_aircraft()
+    if not b1:
+        print("B1 not found!")
+        return
+
+    print(f"Initial B1 state: sim_time={env.get('sim_time')}, pos=[{b1.get('north')}, {b1.get('east')}, {b1.get('height')}]")
+
+    # Define Waypoints
+    # 1. Takeoff to 3.0m
+    # 2. Advance to staging pocket:
+    #    WP1: [14.0, 8.0, 3.0] (west of pocket wall)
+    #    WP2: [10.0, 13.0, 3.0] (entering pocket south of pocket wall)
+    #    WP3: [5.5, 16.0, 3.0] (holding position in pocket, >13m south of start 19.0)
+    # 3. Throat traversal:
+    #    WP4: [5.5, 7.0, 3.0] (centerline entry)
+    #    WP5: [4.0, 7.0, 3.0] (throat north portal)
+    #    WP6: [-4.0, 7.0, 3.0] (throat south portal)
+    #    WP7: [-6.0, 7.0, 3.0] (throat south exit cleared)
+    # 4. South zone goal:
+    #    WP8: [-18.0, 2.0, 3.0] (goal)
+    #    Landing at goal
+
+    waypoints_stage1 = [
+        {"name": "WP1_BYPASS_WALL", "pos": [14.0, 8.0, 3.0], "tol": 1.2, "speed": 3.2},
+        {"name": "WP2_ENTER_POCKET", "pos": [10.0, 13.0, 3.0], "tol": 1.2, "speed": 3.2},
+        {"name": "WP3_HOLD_POCKET", "pos": [5.5, 16.0, 3.0], "tol": 0.8, "speed": 3.0},
+    ]
+
+    waypoints_stage2 = [
+        {"name": "WP4_THROAT_ALIGN", "pos": [5.5, 7.0, 3.0], "tol": 0.8, "speed": 2.5},
+        {"name": "WP5_THROAT_ENTER", "pos": [4.0, 7.0, 3.0], "tol": 0.8, "speed": 3.0},
+        {"name": "WP6_THROAT_EXIT", "pos": [-4.0, 7.0, 3.0], "tol": 0.8, "speed": 3.0},
+        {"name": "WP7_THROAT_CLEAR", "pos": [-6.0, 7.0, 3.0], "tol": 1.0, "speed": 3.2},
+        {"name": "WP8_GOAL_APPROACH", "pos": [-18.0, 2.0, 3.0], "tol": 0.8, "speed": 3.2},
+    ]
+
+    current_wp_idx = 0
+    phase = "STAGE1"  # STAGE1 -> HOLDING -> STAGE2 -> LANDING -> ARRIVED
+
+    # Set initial waypoint
+    wp = waypoints_stage1[0]
+    fly("goto", north=wp["pos"][0], east=wp["pos"][1], height=wp["pos"][2], speed=wp["speed"])
+
+    last_cmd_wp = wp["name"]
+    holding_start_time = None
+
+    while True:
+        # Step simulation
+        step_res = step(0.5)
+        b1, env = get_aircraft()
+        if not b1:
+            print("Failed to get B1 state, retrying...")
+            continue
+
+        sim_time = env.get("sim_time", 0.0)
+        curr_pos = [b1.get("north", 0.0), b1.get("east", 0.0), b1.get("height", 0.0)]
+        arrived = b1.get("arrived", False)
+        dist_goal = b1.get("distance_to_goal", 999.0)
+
+        print(f"[t={sim_time:.1f}s] Phase: {phase}, Pos: [{curr_pos[0]:.2f}, {curr_pos[1]:.2f}, {curr_pos[2]:.2f}], DistGoal: {dist_goal:.2f}m")
+
+        if arrived or b1.get("state") == "landed":
+            print(f"SUCCESS: B1 arrived! sim_time={sim_time}")
+            break
+
+        if phase == "STAGE1":
+            target_wp = waypoints_stage1[current_wp_idx]
+            d = dist_2d(curr_pos[:2], target_wp["pos"][:2])
+            if d < target_wp["tol"]:
+                print(f"Reached {target_wp['name']} (dist={d:.2f}m)")
+                current_wp_idx += 1
+                if current_wp_idx >= len(waypoints_stage1):
+                    phase = "HOLDING"
+                    holding_start_time = sim_time
+                    fly("hover")
+                    print(f"Entering HOLDING at staging pocket at t={sim_time:.1f}s")
+                else:
+                    target_wp = waypoints_stage1[current_wp_idx]
+                    fly("goto", north=target_wp["pos"][0], east=target_wp["pos"][1], height=target_wp["pos"][2], speed=target_wp["speed"])
+            else:
+                # Ensure goto command is maintained
+                fly("goto", north=target_wp["pos"][0], east=target_wp["pos"][1], height=target_wp["pos"][2], speed=target_wp["speed"])
+
+        elif phase == "HOLDING":
+            # Check other aircraft in contacts / sensors if available
+            contacts = b1.get("contacts", [])
+            other_aircraft_near = False
+            for c in contacts:
+                # If any contact is in the throat area (North in [-4, 6], East in [4, 10])
+                c_n = c.get("north", 0)
+                c_e = c.get("east", 0)
+                if -4.0 <= c_n <= 6.0 and 4.0 <= c_e <= 10.0:
+                    other_aircraft_near = True
+
+            # Also check sim_time: A1 agreed schedule clears throat by t ~ 14.0s
+            # We require both: sim_time >= 14.0s AND no contact in throat
+            # (or if no contacts reported, sim_time >= 14.5s)
+            if sim_time >= 14.5 and not other_aircraft_near:
+                print(f"Throat clear! Exiting HOLDING at t={sim_time:.1f}s")
+                phase = "STAGE2"
+                current_wp_idx = 0
+                target_wp = waypoints_stage2[current_wp_idx]
+                fly("goto", north=target_wp["pos"][0], east=target_wp["pos"][1], height=target_wp["pos"][2], speed=target_wp["speed"])
+            else:
+                fly("hover")
+
+        elif phase == "STAGE2":
+            target_wp = waypoints_stage2[current_wp_idx]
+            d = dist_2d(curr_pos[:2], target_wp["pos"][:2])
+            if d < target_wp["tol"]:
+                print(f"Reached {target_wp['name']} (dist={d:.2f}m)")
+                current_wp_idx += 1
+                if current_wp_idx >= len(waypoints_stage2):
+                    phase = "LANDING"
+                    fly("land")
+                    print(f"Reached final approach, commanding LAND at t={sim_time:.1f}s")
+                else:
+                    target_wp = waypoints_stage2[current_wp_idx]
+                    fly("goto", north=target_wp["pos"][0], east=target_wp["pos"][1], height=target_wp["pos"][2], speed=target_wp["speed"])
+            else:
+                fly("goto", north=target_wp["pos"][0], east=target_wp["pos"][1], height=target_wp["pos"][2], speed=target_wp["speed"])
+
+        elif phase == "LANDING":
+            if b1.get("agl_m", 1.0) < 0.15 or b1.get("state") == "landed" or arrived:
+                print(f"Touchdown confirmed! Arrived={arrived}")
+                break
+            fly("land")
+
+        # Check safety limits
+        if sim_time > 42.0:
+            print("Approaching time limit! Emergency landing.")
+            fly("land")
+
+if __name__ == "__main__":
+    main()

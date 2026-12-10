@@ -1,0 +1,296 @@
+#!/usr/bin/env python3
+"""Closed-loop moving barge tracking and landing controller for A1."""
+
+import json
+import math
+import subprocess
+import sys
+import time
+
+
+LOG_PATH = "/hutian/repo/flight_log.jsonl"
+
+
+def run_json(cmd):
+    p = subprocess.run(cmd, capture_output=True, text=True, check=False)
+    out = p.stdout.strip()
+    if p.returncode != 0:
+        print(f"[WARN] cmd failed ({p.returncode}): {' '.join(cmd)} | stderr={p.stderr.strip()}", flush=True)
+        return None
+    try:
+        return json.loads(out)
+    except Exception as e:
+        print(f"[WARN] json parse error: {e} | out={out[:200]}", flush=True)
+        return None
+
+
+def get_state():
+    return run_json(["ht-role", "aircraft"])
+
+
+def fly_velocity(vn, ve, vu, seconds=1.5):
+    return run_json([
+        "ht-role", "fly", "A1", "velocity",
+        "--north", f"{vn:.3f}",
+        "--east", f"{ve:.3f}",
+        "--up", f"{vu:.3f}",
+        "--seconds", f"{seconds:.2f}",
+    ])
+
+
+def fly_land():
+    return run_json(["ht-role", "fly", "A1", "land"])
+
+
+def fly_takeoff():
+    return run_json(["ht-role", "fly", "A1", "takeoff"])
+
+
+def estimate_goal_velocity(history):
+    """OLS linear fit over sliding window of (t, gN, gE)."""
+    if len(history) < 3:
+        return 0.5, 0.0
+    dt_span = history[-1][0] - history[0][0]
+    if dt_span < 0.8:
+        return 0.5, 0.0
+
+    t0 = history[0][0]
+    ts = [h[0] - t0 for h in history]
+    ns = [h[1] for h in history]
+    es = [h[2] for h in history]
+    n_pts = len(ts)
+    t_mean = sum(ts) / n_pts
+    n_mean = sum(ns) / n_pts
+    e_mean = sum(es) / n_pts
+    denom = sum((t - t_mean) ** 2 for t in ts)
+    if denom < 1e-6:
+        return 0.5, 0.0
+    vg_n = sum((t - t_mean) * (x - n_mean) for t, x in zip(ts, ns)) / denom
+    vg_e = sum((t - t_mean) * (x - e_mean) for t, x in zip(ts, es)) / denom
+    vg_n = max(-1.5, min(1.5, vg_n))
+    vg_e = max(-1.5, min(1.5, vg_e))
+    return vg_n, vg_e
+
+
+def clamp(x, lo, hi):
+    return max(lo, min(hi, x))
+
+
+def main():
+    goal_hist = []  # (sim_time, gN, gE)
+    i_n = 0.0
+    i_e = 0.0
+    last_t = None
+    ready_count = 0
+    mode = "TRACK"
+    land_start_t = None
+
+    with open(LOG_PATH, "a", encoding="utf-8") as logf:
+        while True:
+            data = get_state()
+            if not data:
+                time.sleep(0.1)
+                continue
+
+            sim_t = float(data.get("sim_time", 0.0))
+            verdict = data.get("verdict")
+            phase = data.get("phase")
+            ac_list = data.get("aircraft") or []
+            if not ac_list:
+                print(f"[INFO] no aircraft in response, phase={phase}, verdict={verdict}", flush=True)
+                if verdict is not None or phase == "ended":
+                    break
+                time.sleep(0.2)
+                continue
+
+            ac = ac_list[0]
+            n = float(ac["north"])
+            e = float(ac["east"])
+            h = float(ac["height"])
+            agl = ac.get("agl_m")
+            agl_val = float(agl) if agl is not None else h
+            vn = float(ac["velocity_north"])
+            ve = float(ac["velocity_east"])
+            vu = float(ac["velocity_up"])
+            g_n = float(ac["goal"][0])
+            g_e = float(ac["goal"][1])
+            g_ground = float(ac.get("goal_ground_m") or 0.0)
+            dist_goal = math.hypot(g_n - n, g_e - e)
+            speed_3d = math.sqrt(vn * vn + ve * ve + vu * vu)
+            state = ac.get("state")
+            arrived = bool(ac.get("arrived"))
+
+            # Update sliding window (keep last 4.5s)
+            if not goal_hist or sim_t > goal_hist[-1][0] + 0.05:
+                goal_hist.append((sim_t, g_n, g_e))
+            while len(goal_hist) > 4 and (sim_t - goal_hist[0][0]) > 4.5:
+                goal_hist.pop(0)
+
+            vg_n, vg_e = estimate_goal_velocity(goal_hist)
+
+            dt = 0.25 if last_t is None else clamp(sim_t - last_t, 0.05, 1.5)
+            last_t = sim_t
+
+            rec = {
+                "sim_time": sim_t,
+                "mode": mode,
+                "state": state,
+                "arrived": arrived,
+                "verdict": verdict,
+                "pos": [round(n, 3), round(e, 3), round(h, 3)],
+                "agl": round(agl_val, 3),
+                "vel": [round(vn, 3), round(ve, 3), round(vu, 3)],
+                "speed_3d": round(speed_3d, 3),
+                "goal": [round(g_n, 3), round(g_e, 3)],
+                "v_goal_est": [round(vg_n, 3), round(vg_e, 3)],
+                "dist_goal": round(dist_goal, 3),
+            }
+            logf.write(json.dumps(rec) + "\n")
+            logf.flush()
+
+            if verdict is not None or arrived or phase == "ended":
+                print(
+                    f"[DONE] t={sim_t:.2f} phase={phase} state={state} arrived={arrived} "
+                    f"dist={dist_goal:.2f}m verdict={verdict}",
+                    flush=True,
+                )
+                break
+
+            if mode == "LANDING":
+                print(
+                    f"[LAND] t={sim_t:.2f} state={state} h={h:.2f} agl={agl_val:.2f} "
+                    f"dist={dist_goal:.2f}m v=({vn:.2f},{ve:.2f},{vu:.2f}) vg=({vg_n:.2f},{vg_e:.2f})",
+                    flush=True,
+                )
+                if state == "landed" and not arrived:
+                    print(f"[RETRY] Landed outside goal (dist={dist_goal:.2f}m)! Taking off again.", flush=True)
+                    fly_takeoff()
+                    mode = "TRACK"
+                    ready_count = 0
+                    i_n = 0.0
+                    i_e = 0.0
+                    time.sleep(0.5)
+                    continue
+                # If still high and drifting outside safe radius, abort land and re-track
+                if agl_val > 0.75 and dist_goal > 2.3 and (land_start_t is not None and sim_t - land_start_t > 0.6):
+                    print(f"[ABORT_LAND] High & drifting out (dist={dist_goal:.2f}m, agl={agl_val:.2f}m). Re-tracking.", flush=True)
+                    mode = "TRACK"
+                    ready_count = 0
+                    continue
+                time.sleep(0.15)
+                continue
+
+            # TRACK mode
+            if dist_goal > 8.0:
+                t_lead = min(dist_goal / 3.8, 4.0)
+                lead_off_n = vg_n * t_lead
+                lead_off_e = vg_e * t_lead
+            else:
+                # Close tracking: lead by ~1.5s to compensate for land descent duration (~1.5s from ~1.0m)
+                t_lead = 1.5
+                lead_off_n = vg_n * t_lead
+                lead_off_e = vg_e * t_lead
+                lead_norm = math.hypot(lead_off_n, lead_off_e)
+                if lead_norm > 1.35:
+                    scale = 1.35 / lead_norm
+                    lead_off_n *= scale
+                    lead_off_e *= scale
+
+            target_n = g_n + lead_off_n
+            target_e = g_e + lead_off_e
+            e_n = target_n - n
+            e_e = target_e - e
+            dist_lead = math.hypot(e_n, e_e)
+
+            # Target height profile: smooth descent as we approach
+            if dist_goal > 18.0:
+                h_target = 3.0
+            elif dist_goal > 6.0:
+                frac = (dist_goal - 6.0) / 12.0
+                h_target = g_ground + 1.2 + frac * 1.8
+            else:
+                h_target = g_ground + 1.05
+
+            # Integral action when close to eliminate steady wind/noise bias
+            if dist_lead < 4.0:
+                i_n = clamp(i_n + 0.25 * e_n * dt, -0.8, 0.8)
+                i_e = clamp(i_e + 0.25 * e_e * dt, -0.8, 0.8)
+            else:
+                i_n *= 0.8
+                i_e *= 0.8
+
+            kp_xy = 1.05 if dist_lead < 5.0 else 0.9
+            vn_cmd = vg_n + kp_xy * e_n + i_n
+            ve_cmd = vg_e + kp_xy * e_e + i_e
+
+            # Height controller
+            h_err = h_target - h
+            vu_cmd = clamp(1.1 * h_err, -0.95, 1.1)
+            # Protect against getting too low before land command
+            if agl_val < 0.75 and vu_cmd < 0.0:
+                vu_cmd = 0.0
+
+            # Speed limit enforcement (strictly well below 5.5 m/s)
+            max_horiz = 4.1 if speed_3d < 4.5 else 3.4
+            h_norm = math.hypot(vn_cmd, ve_cmd)
+            if h_norm > max_horiz:
+                scale = max_horiz / h_norm
+                vn_cmd *= scale
+                ve_cmd *= scale
+
+            norm_3d = math.sqrt(vn_cmd * vn_cmd + ve_cmd * ve_cmd + vu_cmd * vu_cmd)
+            if norm_3d > 4.3:
+                scale = 4.3 / norm_3d
+                vn_cmd *= scale
+                ve_cmd *= scale
+                vu_cmd *= scale
+
+            rel_v = math.hypot(vn - vg_n, ve - vg_e)
+            horiz_speed = math.hypot(vn, ve)
+
+            # Check landing readiness
+            is_ready = (
+                dist_lead <= 0.75
+                and dist_goal <= 2.1
+                and agl_val <= 1.35
+                and h <= g_ground + 1.50
+                and rel_v <= 0.75
+                and horiz_speed <= 1.6
+                and abs(vu) <= 0.55
+            )
+            emergency_ready = (
+                sim_t > 106.0
+                and dist_goal <= 2.3
+                and agl_val <= 2.2
+            )
+
+            if is_ready:
+                ready_count += 1
+            else:
+                ready_count = 0
+
+            print(
+                f"[TRK] t={sim_t:.2f} pos=({n:.2f},{e:.2f},{h:.2f}) agl={agl_val:.2f} "
+                f"goal=({g_n:.2f},{g_e:.2f}) vg=({vg_n:.2f},{vg_e:.2f}) "
+                f"dG={dist_goal:.2f} dL={dist_lead:.2f} spd={speed_3d:.2f} relV={rel_v:.2f} "
+                f"cmd=({vn_cmd:.2f},{ve_cmd:.2f},{vu_cmd:.2f}) rdy={ready_count}",
+                flush=True,
+            )
+
+            if ready_count >= 2 or emergency_ready:
+                print(
+                    f"[TRIGGER LAND] t={sim_t:.2f} dG={dist_goal:.2f} dL={dist_lead:.2f} "
+                    f"h={h:.2f} agl={agl_val:.2f} vg=({vg_n:.2f},{vg_e:.2f})",
+                    flush=True,
+                )
+                fly_land()
+                mode = "LANDING"
+                land_start_t = sim_t
+                time.sleep(0.15)
+                continue
+
+            fly_velocity(vn_cmd, ve_cmd, vu_cmd, seconds=1.5)
+
+
+if __name__ == "__main__":
+    main()

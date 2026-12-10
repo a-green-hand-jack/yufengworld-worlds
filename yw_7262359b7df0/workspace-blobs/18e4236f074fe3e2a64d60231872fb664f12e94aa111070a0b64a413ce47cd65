@@ -1,0 +1,21 @@
+import sys,json,subprocess,time,math
+sys.path.insert(0,'/hutian/repo')
+from st import state
+def show(d):
+    a=d['aircraft'][0]
+    print('t',d['sim_time'],a['state'],'N',a['north'],'E',a['east'],'H',a['height'],'hdg',a['heading_deg'],'v',a['velocity_north'],a['velocity_east'],a['velocity_up'],'cmd',(a['command'] or {}).get('action'),(a['command'] or {}).get('status'),'arr',a['arrived'],'verdict',d['verdict'])
+    if a['contacts']: print('contacts',a['contacts'])
+    print(' '.join(f"{int(o['bearing_deg'])}:{o['distance']}@({a['north']+o['distance']*math.cos(math.radians(o['bearing_deg'])):.0f},{a['east']+o['distance']*math.sin(math.radians(o['bearing_deg'])):.0f})^{o['rises_to']}" for o in a['obstacles']))
+def adv(args,secs,wall=240):
+    t0=state()['sim_time']
+    r=subprocess.run(['ht-role']+args+(['--step-seconds',str(secs)] if args[0]=='fly' else ['--seconds',str(secs)]),capture_output=True,text=True)
+    print(r.stdout.strip()[:300],r.stderr.strip()[:300])
+    w0=time.time()
+    while time.time()-w0<wall:
+        d=state()
+        if d['sim_time']>=t0+secs-1e-6 or d['verdict']: break
+        time.sleep(1.0)
+    show(d); return d
+if __name__=='__main__':
+    secs=float(sys.argv[1]); args=sys.argv[2:]
+    adv(args,secs)

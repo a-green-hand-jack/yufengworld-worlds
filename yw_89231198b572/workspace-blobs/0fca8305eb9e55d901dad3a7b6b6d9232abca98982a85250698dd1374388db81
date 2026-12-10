@@ -1,0 +1,115 @@
+#!/usr/bin/env python3
+import json
+import os
+import sys
+import time
+import urllib.request
+import math
+
+TOKEN = os.environ.get('HT_RESOURCE_TOKEN', '')
+BASE_URL = 'http://172.17.0.1:45433/r/airspace'
+
+def call_api(path, body=None):
+    url = f"{BASE_URL}{path}"
+    data = json.dumps(body).encode() if body is not None else None
+    req = urllib.request.Request(
+        url,
+        data=data,
+        headers={
+            'Authorization': f'Bearer {TOKEN}',
+            'Content-Type': 'application/json'
+        }
+    )
+    with urllib.request.urlopen(req, timeout=30) as resp:
+        return json.loads(resp.read().decode())
+
+def get_status():
+    return call_api('/member/status')
+
+def send_fly(action, **kwargs):
+    body = {'aircraft': 'A1', 'action': action}
+    body.update(kwargs)
+    return call_api('/member/command', body)
+
+def step(seconds=1.0):
+    return call_api('/member/step', {'seconds': seconds})
+
+def get_a1(status):
+    for a in status['aircraft']:
+        if a['aircraft'] == 'A1':
+            return a
+    return None
+
+def dist_2d(n1, e1, n2, e2):
+    return math.sqrt((n1 - n2)**2 + (e1 - e2)**2)
+
+def main():
+    print("Fetching initial status...")
+    status = get_status()
+    a1 = get_a1(status)
+    print(f"Sim time: {status['sim_time']:.2f}s, Phase: {status['phase']}")
+    print(f"A1 pos: north={a1['north']:.2f}, east={a1['east']:.2f}, height={a1['height']:.2f}, state={a1['state']}")
+    
+    waypoints = [
+        # (north, east, height, speed, desc)
+        (10.0, 9.0, 3.0, 3.0, "Align with gap 1"),
+        (17.0, 9.0, 3.0, 3.0, "Traverse gap 1"),
+        (24.0, 9.0, 3.0, 3.0, "Exit gap 1"),
+        (29.0, 0.0, 3.0, 3.0, "Diagonal dogleg transition"),
+        (34.0, -9.0, 3.0, 3.0, "Align with gap 2"),
+        (41.0, -9.0, 3.0, 3.0, "Traverse gap 2"),
+        (48.0, -9.0, 3.0, 3.0, "Exit gap 2"),
+        (53.0, -4.0, 3.0, 3.0, "Approach goal zone"),
+        (58.0, 0.0, 3.0, 2.5, "Directly above goal target")
+    ]
+    
+    for i, (target_n, target_e, target_h, spd, desc) in enumerate(waypoints):
+        print(f"\n--- Waypoint {i+1}/{len(waypoints)}: {desc} -> ({target_n}, {target_e}, {target_h}) ---")
+        res = send_fly('goto', north=target_n, east=target_e, height=target_h, speed=spd)
+        print(f"Goto accepted: {res}")
+        
+        # Step simulation until waypoint reached
+        wp_done = False
+        steps_count = 0
+        max_steps = 60 # max 30s per segment
+        while not wp_done and steps_count < max_steps:
+            step_res = step(0.5)
+            steps_count += 1
+            status = get_status()
+            a1 = get_a1(status)
+            d = dist_2d(a1['north'], a1['east'], target_n, target_e)
+            cmd_status = a1.get('command', {}).get('status')
+            events = step_res.get('events', [])
+            
+            print(f"[{status['sim_time']:.2f}s] pos: ({a1['north']:.2f}, {a1['east']:.2f}, {a1['height']:.2f}), dist_to_wp: {d:.2f}m, cmd: {cmd_status}")
+            
+            if d < 0.6 or cmd_status == 'done':
+                print(f"Waypoint {i+1} reached!")
+                wp_done = True
+                break
+                
+            if status['phase'] != 'flying':
+                print(f"Phase changed to {status['phase']}! Verdict: {status.get('verdict')}")
+                return
+
+    # Now execute landing
+    print("\n--- At goal target! Executing LAND ---")
+    send_fly('land')
+    landed = False
+    land_steps = 0
+    while not landed and land_steps < 40:
+        step_res = step(0.5)
+        land_steps += 1
+        status = get_status()
+        a1 = get_a1(status)
+        print(f"[{status['sim_time']:.2f}s] Landing... pos: ({a1['north']:.2f}, {a1['east']:.2f}, {a1['height']:.2f}), state={a1['state']}, arrived={a1['arrived']}")
+        if a1['state'] == 'landed' or status.get('verdict') is not None or status['phase'] != 'flying':
+            landed = True
+            print("Landing complete!")
+            break
+
+    print("\nFinal Status:")
+    print(json.dumps(status, indent=2))
+
+if __name__ == '__main__':
+    main()

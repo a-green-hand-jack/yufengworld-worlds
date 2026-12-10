@@ -1,0 +1,151 @@
+"""Closed-loop state estimator and wind-compensated flight helper for A2 (pilot-b)."""
+
+import json
+import math
+import subprocess
+from typing import Any, Dict, List, Optional, Tuple
+
+
+def run_json(cmd: List[str]) -> Dict[str, Any]:
+    out = subprocess.check_output(cmd, text=True)
+    return json.loads(out.strip().splitlines()[-1])
+
+
+def get_aircraft() -> Dict[str, Any]:
+    data = run_json(["ht-role", "aircraft"])
+    ac = data["aircraft"][0]
+    ac["_sim_time"] = data.get("sim_time", 0.0)
+    ac["_phase"] = data.get("phase")
+    ac["_verdict"] = data.get("verdict")
+    return ac
+
+
+def obs_map(ac: Dict[str, Any]) -> Dict[int, Tuple[float, float]]:
+    """Map world bearing_deg (int: 0, 30, ..., 330) -> (distance_m, rises_to_m)."""
+    res: Dict[int, Tuple[float, float]] = {}
+    for o in ac.get("obstacles", []):
+        b = int(round(float(o["bearing_deg"]))) % 360
+        res[b] = (float(o["distance"]), float(o["rises_to"]))
+    return res
+
+
+def estimate_position(
+    ac: Dict[str, Any],
+    bias_n: float,
+    bias_e: float,
+    stage: str,
+) -> Tuple[float, float, float, Dict[str, Any]]:
+    """
+    Fuse bias-corrected telemetry with direct LiDAR wall distances in world bearings.
+    Bearings: 0=North (+N), 90=East (+E), 180=South (-N), 270=West (-E).
+
+    Known Z-throat geometry (verified by 3D metric depth from both A1 & A2):
+      - North outer barrier face: N = +10.0 m (solid for E < +3.3 and E > +8.7)
+      - Leg 1 (North throat): E in [+3.3, +8.7] (center +6.0), N from +10.0 down to -2.6 (South wall at -2.6)
+      - Leg 2 (Middle Z):     N in [-2.6, +2.6] (center 0.0),  E from +8.7 down to -8.7 (West wall at -8.7)
+      - Leg 3 (South throat): E in [-8.7, -3.3] (center -6.0), N from +2.6 down to -10.0
+      - South outer barrier face: N = -10.0 m (solid for E > -3.3 and E < -8.7)
+    """
+    raw_n = float(ac["north"])
+    raw_e = float(ac["east"])
+    h = float(ac["agl_m"]) if ac.get("agl_m") is not None else float(ac["height"])
+
+    n_est = raw_n - bias_n
+    e_est = raw_e - bias_e
+    om = obs_map(ac)
+    diag: Dict[str, Any] = {"n_tel_corr": round(n_est, 2), "e_tel_corr": round(e_est, 2)}
+
+    def valid_wall(b: int, max_d: float = 15.0) -> Optional[float]:
+        if b in om:
+            d, r = om[b]
+            if 0.3 < d < max_d and r > h + 0.5:
+                return d
+        return None
+
+    if stage == "HOLD_NORTH":
+        # When East > 9.0 and North > 10.0, bearing 180 hits N = +10.0 outer wall
+        d180 = valid_wall(180, 15.0)
+        if d180 is not None and e_est > 9.0:
+            n_lidar = 10.0 + d180
+            diag["n_lidar_180"] = round(n_lidar, 2)
+            n_est = 0.65 * n_lidar + 0.35 * n_est
+
+    elif stage == "LEG1_SOUTH":
+        # Inside North leg (E in [3.3, 8.7], N in [-2.6, 10.0])
+        d90 = valid_wall(90, 6.0)
+        d270 = valid_wall(270, 6.0)
+        if d90 is not None and d270 is not None and (4.5 <= d90 + d270 <= 6.3):
+            # Both East (+8.7) and West (+3.3) walls visible!
+            e_lidar = 6.0 + 0.5 * (d270 - d90)
+            diag["e_lidar_pair"] = round(e_lidar, 2)
+            e_est = 0.85 * e_lidar + 0.15 * e_est
+        elif d90 is not None and d90 < 4.8:
+            # Near Bend 1 (N in [-2.6, +2.6]), West opens up while East wall remains at +8.7
+            e_lidar = 8.7 - d90
+            diag["e_lidar_90"] = round(e_lidar, 2)
+            e_est = 0.80 * e_lidar + 0.20 * e_est
+        # Approaching Bend 1 South wall at N = -2.6
+        d180 = valid_wall(180, 9.0)
+        if d180 is not None and n_est < 6.0:
+            n_lidar = -2.6 + d180
+            diag["n_lidar_180"] = round(n_lidar, 2)
+            n_est = 0.80 * n_lidar + 0.20 * n_est
+
+    elif stage == "LEG2_WEST":
+        # Inside Middle Z-corridor (N in [-2.6, +2.6], E from +6.0 to -6.0)
+        d0 = valid_wall(0, 6.0)
+        d180 = valid_wall(180, 6.0)
+        if d0 is not None and d180 is not None and (4.3 <= d0 + d180 <= 6.2):
+            n_lidar = 0.5 * (d180 - d0)
+            diag["n_lidar_pair"] = round(n_lidar, 2)
+            n_est = 0.85 * n_lidar + 0.15 * n_est
+        elif d0 is not None and d0 < 4.8 and e_est < -2.5:
+            # Entering Bend 2 (E in [-8.7, -3.3]), South opens up while North wall remains at +2.6
+            n_lidar = 2.6 - d0
+            diag["n_lidar_0"] = round(n_lidar, 2)
+            n_est = 0.80 * n_lidar + 0.20 * n_est
+        # Approaching Bend 2 West wall at E = -8.7
+        d270 = valid_wall(270, 12.0)
+        if d270 is not None and e_est < 2.0:
+            e_lidar = -8.7 + d270
+            diag["e_lidar_270"] = round(e_lidar, 2)
+            e_est = 0.80 * e_lidar + 0.20 * e_est
+
+    elif stage == "LEG3_SOUTH":
+        # Inside South leg (E in [-8.7, -3.3], N from 0.0 to -10.0)
+        d90 = valid_wall(90, 6.0)
+        d270 = valid_wall(270, 6.0)
+        if d90 is not None and d270 is not None and (4.5 <= d90 + d270 <= 6.3):
+            e_lidar = -6.0 + 0.5 * (d270 - d90)
+            diag["e_lidar_pair"] = round(e_lidar, 2)
+            e_est = 0.85 * e_lidar + 0.15 * e_est
+        elif d270 is not None and d270 < 4.8 and n_est > -3.5:
+            e_lidar = -8.7 + d270
+            diag["e_lidar_270"] = round(e_lidar, 2)
+            e_est = 0.80 * e_lidar + 0.20 * e_est
+
+    elif stage == "FINAL_SOUTH":
+        # South of barrier (N < -10.0); once E > -2.5, bearing 0 hits South outer wall at N = -10.0
+        d0 = valid_wall(0, 16.0)
+        if d0 is not None and e_est > -2.0:
+            n_lidar = -10.0 - d0
+            diag["n_lidar_0"] = round(n_lidar, 2)
+            n_est = 0.70 * n_lidar + 0.30 * n_est
+
+    return n_est, e_est, h, diag
+
+
+def clamp_vec3(vn: float, ve: float, vu: float, max_horiz: float, max_up: float, max_3d: float = 5.2) -> Tuple[float, float, float]:
+    vh = math.hypot(vn, ve)
+    if vh > max_horiz and vh > 1e-6:
+        s = max_horiz / vh
+        vn *= s
+        ve *= s
+    vu = max(-max_up, min(max_up, vu))
+    v3 = math.sqrt(vn * vn + ve * ve + vu * vu)
+    if v3 > max_3d and v3 > 1e-6:
+        s = max_3d / v3
+        vn *= s
+        ve *= s
+        vu *= s
+    return vn, ve, vu

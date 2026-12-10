@@ -1,0 +1,110 @@
+import json
+import math
+import subprocess
+import numpy as np
+
+def run_json(cmd):
+    p = subprocess.run(cmd, capture_output=True, text=True)
+    return p.returncode, p.stdout.strip(), p.stderr.strip()
+
+def scan_panorama(yaws=(-60, -20, 20, 60), pitch=0.0):
+    rc, out, _ = run_json(["ht-role", "aircraft", "A1"])
+    st = json.loads(out)["aircraft"][0]
+    n0, e0, h0 = st["north"], st["east"], st["height"]
+    hdg0 = st["heading_deg"]
+    print(f"Aircraft A1 pose (noisy telemetry): N={n0:.2f}, E={e0:.2f}, H={h0:.2f}, hdg={hdg0:.1f}, sim_time={json.loads(out)['sim_time']}")
+    print("Obstacles summary:", [(o["bearing_deg"], o["distance"], o["rises_to"]) for o in st.get("obstacles", [])])
+
+    # Camera intrinsics: fx=320, fy=320, cx=320, cy=180, width=640, height=360
+    # mount_xyz = [0.25, 0.0, -0.05] in body frame (forward, right, up)
+    pts_n, pts_e, pts_h = [], [], []
+    u_grid = np.arange(0, 640, 4)
+    v_grid = np.arange(0, 360, 4)
+    uu, vv = np.meshgrid(u_grid, v_grid)
+    x_cam = (uu - 320.0) / 320.0  # right per unit Z
+    y_cam = (vv - 180.0) / 320.0  # down per unit Z
+
+    for yaw in yaws:
+        # Set gimbal (ignore 503 if server throws on gimbal POST response)
+        subprocess.run(["ht-role", "camera", "A1", "--pitch", str(pitch), "--yaw", str(yaw)], capture_output=True)
+        rc2, out2, _ = run_json(["ht-role", "aircraft", "A1"])
+        st2 = json.loads(out2)["aircraft"][0]
+        cyaw = st2["camera_yaw_deg"]
+        cpitch = st2["camera_pitch_deg"]
+        dfile = f"/tmp/scans/depth_{int(yaw)}.npy"
+        rc3, out3, err3 = run_json(["ht-role", "camera", "A1", "--depth", dfile])
+        if rc3 != 0:
+            print(f"Depth failed at yaw {yaw}: {out3} {err3}")
+            continue
+        d = np.load(dfile)[::4, ::4]  # Z-depth in camera frame
+        valid = (d > 0.8) & (d < 49.0)
+        z = d[valid]
+        xc = x_cam[valid] * z
+        yc = y_cam[valid] * z  # +down
+
+        # Camera frame: forward=z, right=xc, up=-yc
+        # Apply pitch (+up): f1 = z*cos(p) - (-yc)*sin(p)? Wait: pitch +up tilts camera nose up:
+        # A vector [f_c, r_c, u_c] in camera frame rotated by pitch (+up) into yawed-body frame:
+        # When camera pitches UP by p: camera forward points [cos p, 0, sin p], camera up points [-sin p, 0, cos p]
+        pr = math.radians(cpitch)
+        f_p = z * math.cos(pr) - (-yc) * math.sin(pr)
+        u_p = z * math.sin(pr) + (-yc) * math.cos(pr)
+        r_p = xc
+
+        # Total world azimuth of camera forward = hdg0 + cyaw (clockwise from North)
+        az = math.radians(hdg0 + cyaw)
+        # Forward unit vector in (North, East): (cos az, sin az)
+        # Right unit vector in (North, East): (-sin az, cos az)? Wait! Clockwise from North:
+        # az=0 (North): fwd=(1, 0), right=(0, 1) = East!
+        # az=90 (East): fwd=(0, 1), right=(-1, 0) = South!
+        # So fwd = (cos az, sin az), right = (-sin az, cos az)! Let's check az=0: (-sin 0, cos 0) = (0, 1) YES! az=90: (-1, 0) = South YES!
+        hdg_rad = math.radians(hdg0)
+        cam_n = n0 + 0.25 * math.cos(hdg_rad)
+        cam_e = e0 + 0.25 * math.sin(hdg_rad)
+        cam_h = h0 - 0.05
+
+        pn = cam_n + f_p * math.cos(az) - r_p * math.sin(az)
+        pe = cam_e + f_p * math.sin(az) + r_p * math.cos(az)
+        ph = cam_h + u_p
+        pts_n.append(pn)
+        pts_e.append(pe)
+        pts_h.append(ph)
+
+    # Reset camera forward
+    subprocess.run(["ht-role", "camera", "A1", "--pitch", "0", "--yaw", "0"], capture_output=True)
+
+    if not pts_n:
+        return
+    pn = np.concatenate(pts_n)
+    pe = np.concatenate(pts_e)
+    ph = np.concatenate(pts_h)
+
+    # Print top-down ASCII occupancy map for wall points (height between 1.0 and 11.0 m)
+    wall = (ph > 1.2) & (ph < 11.5)
+    wn, we = pn[wall], pe[wall]
+    print(f"Wall points: {len(wn)}, N range [{wn.min():.1f}, {wn.max():.1f}], E range [{we.min():.1f}, {we.max():.1f}]")
+    grid = {}
+    for n, e in zip(wn, we):
+        gn = int(round(n))
+        ge = int(round(e))
+        grid[(gn, ge)] = grid.get((gn, ge), 0) + 1
+
+    print("Top-down wall map (rows=North from 5 down to -30, cols=East from -18 to +22):")
+    header = "N\\E  " + "".join(f"{e:3d}" if e % 2 == 0 else "   " for e in range(-18, 23, 1))
+    print("     " + "".join(f"{abs(e)//10 if e%2==0 else ' '}" for e in range(-18, 23)))
+    print("     " + "".join(f"{abs(e)%10 if e%2==0 else ' '}" for e in range(-18, 23)))
+    for n in range(5, -31, -1):
+        row = []
+        for e in range(-18, 23):
+            if int(round(n0)) == n and int(round(e0)) == e:
+                row.append("A")
+            elif grid.get((n, e), 0) >= 3:
+                row.append("#")
+            elif grid.get((n, e), 0) >= 1:
+                row.append(".")
+            else:
+                row.append(" ")
+        print(f"{n:4d} " + "".join(row))
+
+if __name__ == "__main__":
+    scan_panorama((-75, -35, 0, 35, 75), pitch=5.0)

@@ -1,0 +1,66 @@
+#!/usr/bin/env python3
+"""Quick sensor & telemetry analyzer for A1 in lockstep flight."""
+import json
+import math
+import subprocess
+import sys
+import numpy as np
+
+
+def get_aircraft():
+    out = subprocess.check_output(["ht-role", "aircraft"], text=True)
+    data = json.loads(out)
+    a = data["aircraft"][0]
+    return data, a
+
+
+def summarize(data, a):
+    vn, ve, vu = a["velocity_north"], a["velocity_east"], a["velocity_up"]
+    spd_h = math.hypot(vn, ve)
+    spd_3d = math.sqrt(vn * vn + ve * ve + vu * vu)
+    print(
+        f"t={data['sim_time']:.2f}s step={data['step']} state={a['state']} "
+        f"N={a['north']:+.2f} E={a['east']:+.2f} H={a['height']:.2f} (agl={a['agl_m']:.2f}) "
+        f"hdg={a['heading_deg']:.1f} "
+        f"v=({vn:+.2f},{ve:+.2f},{vu:+.2f}) |vh|={spd_h:.2f} |v3|={spd_3d:.2f} "
+        f"dist_goal={a['distance_to_goal']:.2f} arrived={a['arrived']}"
+    )
+    if a["contacts"]:
+        print("  CONTACTS:", a["contacts"])
+    obs = {int(round(o["bearing_deg"])): o["distance"] for o in a["obstacles"]}
+    obs_str = " ".join(f"{b:3d}:{obs[b]:4.1f}" for b in sorted(obs))
+    print(f"  LIDAR: {obs_str}")
+
+
+def scan_depth(tag, a):
+    npy_path = f"/hutian/repo/scans/{tag}.npy"
+    subprocess.check_call(
+        ["ht-role", "camera", "A1", "--depth", npy_path],
+        stdout=subprocess.DEVNULL,
+    )
+    d = np.load(npy_path)
+    # Rows 100..175 are near/just above horizon
+    wall_d = np.median(d[100:175, :], axis=0)
+    hdg = math.radians(a["heading_deg"])
+    # Camera mount 0.25m forward
+    cn = a["north"] + 0.25 * math.cos(hdg)
+    ce = a["east"] + 0.25 * math.sin(hdg)
+    print(f"  DEPTH ({tag}, hdg={a['heading_deg']:.1f} deg, cam≈({cn:+.2f},{ce:+.2f})):")
+    for u in range(0, 640, 32):
+        z = float(wall_d[u])
+        if z <= 0.1:
+            continue
+        x_n = (u - 320.0) / 320.0
+        # forward = z, right = z * x_n
+        fwd = z
+        rgt = z * x_n
+        pn = cn + fwd * math.cos(hdg) - rgt * math.sin(hdg)
+        pe = ce + fwd * math.sin(hdg) + rgt * math.cos(hdg)
+        print(f"    u={u:3d} x_n={x_n:+.2f} Z={z:5.2f} -> N={pn:+6.2f}, E={pe:+6.2f}")
+
+
+if __name__ == "__main__":
+    data, a = get_aircraft()
+    summarize(data, a)
+    if len(sys.argv) > 1:
+        scan_depth(sys.argv[1], a)

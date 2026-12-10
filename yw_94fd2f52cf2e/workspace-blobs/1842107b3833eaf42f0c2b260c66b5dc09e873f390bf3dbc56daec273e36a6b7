@@ -1,0 +1,30 @@
+from lib import *
+from scan import scan
+import sys
+def leg(pts, speed, tmax, tol=0.6, dt=0.4, final_hold=True, minclear=1.2):
+    if len(pts) == 1:
+        cmd('goto', north=pts[0][0], east=pts[0][1], height=pts[0][2], speed=speed)
+    else:
+        cmd('path', points=[list(p) for p in pts], speed=speed)
+    t0 = None
+    while True:
+        step(dt); a = status()
+        if t0 is None: t0 = a['sim_time']
+        ob = sorted(a['obstacles'], key=lambda o: o['distance'])[:2]
+        print(brief(a), 'near', [(o['bearing_deg'], o['distance']) for o in ob], a['command'].get('status') if a['command'] else None)
+        if a['verdict'] or a['state'] not in ('flying',): print('STATE', a['state'], a['verdict']); break
+        if ob and ob[0]['distance'] < minclear:
+            print('TOO CLOSE -> hover'); cmd('hover'); break
+        d = math.hypot(a['north'] - pts[-1][0], a['east'] - pts[-1][1])
+        if d < tol: break
+        if a['sim_time'] - t0 > tmax: print('TMAX'); break
+    return a
+if __name__ == '__main__':
+    v = [float(x) for x in sys.argv[3:]]
+    pts = [tuple(v[i:i+3]) for i in range(0, len(v), 3)]
+    a = leg(pts, float(sys.argv[1]), float(sys.argv[2]))
+    n,e,h = scan(a)
+    np.savez('/tmp/f/scan_%.1f.npz' % a['sim_time'], n=n, e=e, h=h)
+    n0 = math.floor(a['north']) - 2
+    G = grid(n,e,h,a['height']-0.8,a['height']+0.8,n0,n0+50); G = G[:max(np.nonzero(G.sum(1))[0].max()+2, 4)]; show(G, n0, mark=(a["north"], a["east"]))
+    print(a['obstacles'])

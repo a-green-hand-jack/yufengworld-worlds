@@ -1,0 +1,158 @@
+#!/usr/bin/env python3
+"""Closed-loop 3D stereo-depth + lidar perception and telemetry inspector for A1."""
+import json
+import math
+import subprocess
+import sys
+import numpy as np
+
+CORRIDOR_HALF_WIDTH = 7.5  # Corridor walls at true East = -7.5m and +7.5m
+DEPTH_MOUNT_PITCH_DEG = -10.0  # Fixed body-mounted stereo depth pitch
+
+
+def run_json(cmd):
+    out = subprocess.check_output(cmd, text=True)
+    return json.loads(out)
+
+
+def project_depth_body_level(depth, ac):
+    """
+    Project (360, 640) metric Z-depth into roll/pitch-leveled body frame
+    (fwd_lvl, right_lvl, up_lvl) relative to aircraft CG, BEFORE applying heading.
+    Also returns world-relative (dNorth, dEast, dUp) using telemetry heading_deg.
+    """
+    z = depth[::2, ::2].astype(np.float64)
+    v, u = np.mgrid[0:360:2, 0:640:2]
+    valid = (z > 0.20) & (z < 49.5)
+    zv = z[valid]
+    uv = u[valid]
+    vv = v[valid]
+
+    x_c = (uv - 320.0) / 320.0 * zv
+    y_c = (vv - 180.0) / 320.0 * zv
+    p_cam = np.stack([zv, x_c, -y_c], axis=0)
+
+    ca, sa = math.cos(math.radians(DEPTH_MOUNT_PITCH_DEG)), math.sin(math.radians(DEPTH_MOUNT_PITCH_DEG))
+    R_cp = np.array([[ca, 0.0, -sa], [0.0, 1.0, 0.0], [sa, 0.0, ca]])
+    mount = np.array([[0.25], [0.0], [-0.05]])
+    p_body = (R_cp @ p_cam) + mount
+
+    cr, sr = math.cos(math.radians(ac["roll_deg"])), math.sin(math.radians(ac["roll_deg"]))
+    R_roll = np.array([[1.0, 0.0, 0.0], [0.0, cr, sr], [0.0, -sr, cr]])
+    cp_b, sp_b = math.cos(math.radians(ac["pitch_deg"])), math.sin(math.radians(ac["pitch_deg"]))
+    R_pitch = np.array([[cp_b, 0.0, -sp_b], [0.0, 1.0, 0.0], [sp_b, 0.0, cp_b]])
+
+    p_lvl = R_pitch @ (R_roll @ p_body)
+
+    ch, sh = math.cos(math.radians(ac["heading_deg"])), math.sin(math.radians(ac["heading_deg"]))
+    R_yaw = np.array([[ch, -sh, 0.0], [sh, ch, 0.0], [0.0, 0.0, 1.0]])
+    p_world = R_yaw @ p_lvl
+    return p_lvl, p_world
+
+
+def analyze_corridor(depth, ac):
+    """Analyze walls, true East, baffles, and gaps from depth map."""
+    p_lvl, p_world = project_depth_body_level(depth, ac)
+    dn, de, du = p_world[0], p_world[1], p_world[2]
+    h_abs = du + ac["agl_m"] + 0.25
+
+    # Obstacle mask: well above floor (> 0.65m) and below ceiling (< 9.5m)
+    m_obs = (h_abs > 0.65) & (h_abs < 9.5) & (dn > 0.4)
+    dn_o, de_o, h_o = dn[m_obs], de[m_obs], h_abs[m_obs]
+
+    # Estimate true East from outer corridor walls (using bins in dNorth 3..24m)
+    # In each 2m dNorth bin, check extreme left (p2) and extreme right (p98)
+    right_wall_dists = []
+    left_wall_dists = []
+    for n0 in range(4, 24, 2):
+        bm = (dn_o >= n0) & (dn_o < n0 + 2)
+        if bm.sum() > 40:
+            sub_e = de_o[bm]
+            # Check if near expected wall given telemetry East (within +-2.5m bias)
+            e_est_r = CORRIDOR_HALF_WIDTH - ac["east"]
+            e_est_l = -CORRIDOR_HALF_WIDTH - ac["east"]
+            r_pts = sub_e[np.abs(sub_e - e_est_r) < 2.2]
+            l_pts = sub_e[np.abs(sub_e - e_est_l) < 2.2]
+            if len(r_pts) > 25:
+                right_wall_dists.append(float(np.median(r_pts)))
+            if len(l_pts) > 25:
+                left_wall_dists.append(float(np.median(l_pts)))
+
+    east_true_candidates = []
+    if right_wall_dists:
+        d_rw = float(np.median(right_wall_dists))
+        east_true_candidates.append(CORRIDOR_HALF_WIDTH - d_rw)
+    if left_wall_dists:
+        d_lw = float(np.median(left_wall_dists))
+        east_true_candidates.append(-CORRIDOR_HALF_WIDTH - d_lw)
+    east_true = float(np.mean(east_true_candidates)) if east_true_candidates else ac["east"]
+
+    return {
+        "dn_o": dn_o,
+        "de_o": de_o,
+        "east_true": east_true,
+        "bias_east": ac["east"] - east_true,
+        "has_wall_lock": len(east_true_candidates) > 0,
+        "rw_med": float(np.median(right_wall_dists)) if right_wall_dists else None,
+        "lw_med": float(np.median(left_wall_dists)) if left_wall_dists else None,
+    }
+
+
+def summarize_state(depth_path=None):
+    st = run_json(["ht-role", "aircraft"])
+    ac = st["aircraft"][0]
+    vn, ve, vu = ac["velocity_north"], ac["velocity_east"], ac["velocity_up"]
+    spd = math.sqrt(vn * vn + ve * ve + vu * vu)
+    print(
+        f"[t={st['sim_time']:.2f}s step={st['step']} phase={st['phase']} verdict={st['verdict']}] "
+        f"state={ac['state']} arrived={ac['arrived']} cmd={ac['command']}"
+    )
+    print(
+        f"  Pos(telem): N={ac['north']:.2f} E={ac['east']:.2f} H={ac['height']:.2f} (AGL={ac['agl_m']:.2f}) "
+        f"dist_goal={ac['distance_to_goal']:.2f} | Att: R={ac['roll_deg']:.1f} P={ac['pitch_deg']:.1f} Y={ac['heading_deg']:.1f}"
+    )
+    print(
+        f"  Vel: vN={vn:.2f} vE={ve:.2f} vU={vu:.2f} | 3D_speed={spd:.2f} m/s | "
+        f"Clearance: up={ac['clearance_up_m']} dn={ac['clearance_down_m']} contacts={ac['contacts']}"
+    )
+    obs_str = " ".join(
+        f"{int(o['bearing_deg'])}°:{o['distance']:.1f}m(h{o['rises_to']:.1f})"
+        for o in ac.get("obstacles", [])
+    )
+    print(f"  Lidar360: {obs_str}")
+
+    if depth_path:
+        d = np.load(depth_path)
+        info = analyze_corridor(d, ac)
+        print(
+            f"  WallLock={info['has_wall_lock']} (dE_L={info['lw_med']}, dE_R={info['rw_med']}) "
+            f"=> East_true={info['east_true']:.2f}m (telem_bias_E={info['bias_east']:+.2f}m)"
+        )
+        dn_o, de_o = info["dn_o"], info["de_o"]
+        e_true_pts = de_o + info["east_true"]
+
+        # Map in TRUE East (-8..+8m, step 0.5m -> 33 cols, col 16 is East_true=0) vs dNorth (0..36m)
+        rows_n = 37
+        cols_e = 33
+        grid = np.full((rows_n, cols_e), " ")
+        for n_pt, et_pt in zip(dn_o, e_true_pts):
+            ni = int(round(n_pt))
+            ei = int(round((et_pt + 8.0) / 0.5))
+            if 0 <= ni < rows_n and 0 <= ei < cols_e:
+                grid[ni, ei] = "#"
+        drone_ei = max(0, min(cols_e - 1, int(round((info["east_true"] + 8.0) / 0.5))))
+        grid[0, drone_ei] = "A"
+        print("  Corridor Map (dNorth +0..+36m ahead vs TRUE East -8..+8m, A=drone, |=E_true 0):")
+        print("      -8  -6  -4  -2   0  +2  +4  +6  +8")
+        for ni in range(rows_n - 1, -1, -1):
+            rc = list(grid[ni])
+            if rc[16] == " ":
+                rc[16] = ":"
+            line = "".join(rc)
+            if ni <= 24 or "#" in line:
+                print(f"  +{ni:02d} {line}")
+
+
+if __name__ == "__main__":
+    dp = sys.argv[1] if len(sys.argv) > 1 else None
+    summarize_state(dp)

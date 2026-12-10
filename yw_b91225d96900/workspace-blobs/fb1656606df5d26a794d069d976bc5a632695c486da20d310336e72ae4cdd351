@@ -1,0 +1,9 @@
+#!/bin/sh
+# last comments on tower frequency (#2)
+forge api repos/world/tower/issues/2/comments | python3 -c "
+import sys,json
+n=int(sys.argv[1]) if len(sys.argv)>1 else 3
+cs=json.load(sys.stdin)
+print('ncomments',len(cs))
+for c in cs[-n:]:
+    print('--',c['id'],c['user']['login'],':',c['body'][:700])" "$@"

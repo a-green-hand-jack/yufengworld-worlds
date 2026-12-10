@@ -1,0 +1,54 @@
+"""Reactive depth-camera gap follower for the chicane. Usage: nav.py N_STEPS"""
+import json, subprocess, sys, math
+import numpy as np
+
+GOAL = (44.0, 0.0)
+H = 4.0
+STEP = 1.0
+
+def sh(*a):
+    return subprocess.run(a, capture_output=True, text=True).stdout
+
+def state():
+    return json.loads(sh('ht-role', 'aircraft'))['aircraft'][0]
+
+def depth():
+    sh('ht-role', 'camera', 'A1', '--pitch', '0', '--depth', '/tmp/nd.npy')
+    return np.load('/tmp/nd.npy')
+
+def free_by_az(d):
+    band = d[90:200]
+    band = np.where(band <= 0.1, 50.0, band)
+    col = np.percentile(band, 10, axis=0)
+    az = np.degrees(np.arctan((np.arange(640) - 320) / 320.0))
+    return az, col
+
+def main(n):
+    for i in range(n):
+        s = state()
+        if s['distance_to_goal'] < 3 or s.get('arrived'):
+            break
+        d = depth()
+        az, col = free_by_az(d)
+        hdg = s['heading_deg']
+        gb = math.degrees(math.atan2(GOAL[1] - s['east'], GOAL[0] - s['north'])) % 360
+        # smooth: clearance over a +-8 deg window (min), so the vehicle fits through
+        best = None
+        for a in range(-40, 41, 4):
+            m = (az > a - 9) & (az < a + 9)
+            c = float(col[m].min())
+            rel = ((gb - hdg + 540) % 360) - 180
+            score = min(c, 14.0) - 0.08 * abs(a - rel)
+            if best is None or score > best[0]:
+                best = (score, a, c)
+        _, a, c = best
+        dirn = math.radians(hdg + a)
+        v = 1.0 + min(c - 4.0, 6.0) * 0.4 if c > 4 else 0.5
+        v = max(0.5, min(v, 4.0))
+        vn, ve = v * math.cos(dirn), v * math.sin(dirn)
+        vup = 0.6 * (H - s['height'])
+        out = sh('ht-role', 'fly', 'A1', 'velocity', '--north', f'{vn:.2f}', '--east', f'{ve:.2f}',
+                 '--up', f'{vup:.2f}', '--seconds', str(STEP), '--step-seconds', str(STEP))
+        print(f"t={json.loads(out).get('sim_time')} N={s['north']:.1f} E={s['east']:.1f} h={s['height']:.1f} hdg={hdg:.0f} az={a} free={c:.1f} v={v:.1f}", flush=True)
+
+main(int(sys.argv[1]))

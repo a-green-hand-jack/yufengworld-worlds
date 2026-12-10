@@ -1,0 +1,78 @@
+"""Capture a set of camera depth frames and build a coarse world map."""
+import json
+import sys
+import numpy as np
+import sim
+import frames
+
+
+def scan(poses, tag):
+    out = []
+    for pitch, yaw in poses:
+        d, _ = sim.depth_array(pitch=pitch, yaw=yaw)
+        pose = sim.me()
+        P = frames.world_cloud(d, pose, pitch, yaw)
+        out.append({'pitch': pitch, 'yaw': yaw, 'pose': pose,
+                    'points': P[d > 0].astype(np.float32)})
+    np.savez_compressed('/tmp/f/scan_%s.npz' % tag,
+                        **{'p%d_y%d' % (p, y): np.array(f['points']) for p, y, f in
+                           [(f['pitch'], f['yaw'], f) for f in out]})
+    return out
+
+
+def render(points, cell=0.5, north=(-2, 56), east=(-12, 14), floors=0.35):
+    lo = {}
+    hi = {}
+    for P in points:
+        if len(P) == 0:
+            continue
+        i = np.floor((P[:, 0] - north[0]) / cell).astype(int)
+        j = np.floor((P[:, 1] - east[0]) / cell).astype(int)
+        h = P[:, 2]
+        for a, b, c in zip(i, j, h):
+            k = (a, b)
+            if k in lo:
+                if c < lo[k]:
+                    lo[k] = c
+                if c > hi[k]:
+                    hi[k] = c
+            else:
+                lo[k] = hi[k] = c
+    nr = int((north[1] - north[0]) / cell)
+    nc = int((east[1] - east[0]) / cell)
+    lines = []
+    header = '      ' + ''.join(str(int(east[0] + b * cell) % 10) for b in range(nc))
+    lines.append(header)
+    for a in range(nr):
+        line = ''
+        for b in range(nc):
+            v = hi.get((a, b))
+            if v is None:
+                line += ' '
+            elif v < floors:
+                line += '.'
+            elif v < 1.0:
+                line += '-'
+            elif v < 2.5:
+                line += '+'
+            elif v < 5.0:
+                line += '#'
+            else:
+                line += '@'
+        lines.append('%6.1f %s' % (north[0] + a * cell, line))
+    return '\n'.join(lines)
+
+
+def load(tag):
+    z = np.load('/tmp/f/scan_%s.npz' % tag)
+    return [z[k] for k in z.files]
+
+
+if __name__ == '__main__':
+    tag = sys.argv[1]
+    if tag == 'show':
+        print(render(load(sys.argv[2])))
+    else:
+        poses = [(-15, 0), (-15, -35), (-15, 35), (-30, -60), (-30, 60), (-5, -50), (-5, 50)]
+        scan(poses, tag)
+        print(render(load(tag)))

@@ -1,0 +1,32 @@
+#!/usr/bin/env python3
+"""Land only after validating actual goal proximity; retain environment answers."""
+import math
+from fly_corridor import command, record, save, FLIGHT
+s = command('aircraft')
+a = s['aircraft'][0]
+goal = FLIGHT['your_aircraft']['A1']['goal']
+distance = math.hypot(a['north']-goal[0], a['east']-goal[1])
+speed = math.sqrt(sum(a[k]**2 for k in ('velocity_north','velocity_east','velocity_up')))
+if s['phase'] != 'flying' or distance>0.8 or speed>0.7 or s['sim_time']>105:
+    raise RuntimeError('Landing preconditions not met')
+save('prelanding.json',s)
+record('landing_command',command('fly','A1','land'))
+while s['phase']=='flying' and not s.get('verdict'):
+    answer = command('step','--seconds',0.5)
+    record('landing_step',answer)
+    save('latest_landing_step.json',answer)
+    print(answer,flush=True)
+    s = command('aircraft')
+    record('state',s)
+    save('landing_state.json',s)
+    if s.get('verdict') or s['phase']!='flying':
+        save('environment_final.json',s)
+        print('HUTIAN_WAKE: Environment final record: '+str(s),flush=True)
+        break
+    a=s['aircraft'][0]
+    if a['arrived']:
+        print('HUTIAN_WAKE: Environment reports A1 arrived.',flush=True)
+        break
+    if s['sim_time']>115:
+        command('fly','A1','hover')
+        raise RuntimeError('Landing did not complete in expected time')

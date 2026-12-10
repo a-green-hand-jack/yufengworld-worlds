@@ -1,0 +1,133 @@
+"""A1 closed-loop lockstep pilot; no flight time passes during computation.
+Uses privileged geometry, metric depth and live lidar/state. Stops before landing
+so the pilot can preserve the record before the environment closes the flight.
+"""
+import json, math, pathlib, subprocess, os, urllib.request, urllib.error
+import numpy as np
+ROOT=pathlib.Path(__file__).resolve().parent
+CFG=json.loads((ROOT/'config.json').read_text())
+LOG=ROOT/'telemetry.jsonl'
+
+def raw(path,body=None):
+    global API
+    if API is None:
+        r=subprocess.run(['ht-resource','url','airspace'],capture_output=True,text=True)
+        if r.returncode: raise RuntimeError(r.stderr)
+        API=r.stdout.strip()
+    request=urllib.request.Request(API+path,data=None if body is None else json.dumps(body).encode(),
+      headers={'Authorization':'Bearer '+os.environ.get('HT_RESOURCE_TOKEN',''),'Content-Type':'application/json'})
+    try:
+        with urllib.request.build_opener(urllib.request.ProxyHandler({})).open(request,timeout=90) as response:
+            return response.read(),dict(response.headers)
+    except urllib.error.HTTPError as error:
+        raise RuntimeError(str(error)+': '+error.read().decode()) from None
+
+API=None
+
+def cli(*args):
+    if args[0]=='aircraft': return json.loads(raw('/member/status')[0])
+    if args[0]=='fly':
+        body={'aircraft':args[1],'action':args[2]}
+        for key,value in zip(args[3::2],args[4::2]):
+            body[key.removeprefix('--').replace('-','_')]=float(value)
+        return json.loads(raw('/member/command',body)[0])
+    if args[0]=='camera':
+        opts=dict(zip(args[2::2],args[3::2]))
+        raw('/member/gimbal',{'aircraft':args[1],'pitch_deg':float(opts['--pitch']),'yaw_deg':float(opts['--yaw'])})
+        pathlib.Path(opts['--output']).write_bytes(raw('/member/camera/'+args[1]+'.jpg')[0])
+        data,headers=raw('/member/camera/'+args[1]+'.depth')
+        headers={k.lower():v for k,v in headers.items()}
+        d=np.frombuffer(data,dtype='<f4').reshape(int(headers['x-depth-height']),int(headers['x-depth-width']))
+        np.save(opts['--depth'],d)
+        return {}
+    raise ValueError(args)
+
+def state():
+    s=cli('aircraft'); a=s['aircraft'][0]
+    with LOG.open('a') as f: f.write(json.dumps(s,ensure_ascii=False)+'\n')
+    if s.get('verdict') or s['phase']!='flying':
+        raise RuntimeError('Environment ended: '+json.dumps(s))
+    if a.get('contacts'): raise RuntimeError('Contact reported')
+    return s,a
+
+def clearance(a):
+    p=np.array([a['north'],a['east'],a['height']])
+    distances=[]
+    for o in CFG['obstacles']:
+        lo=np.array([o['north'][0],o['east'][0],o['bottom']])
+        hi=np.array([o['north'][1],o['east'][1],o['top']])
+        distances.append(float(np.linalg.norm(np.maximum(np.maximum(lo-p,p-hi),0))))
+    return min(distances)
+
+def image(label,a):
+    cli('camera','A1','--pitch',0,'--yaw',0,'--output',ROOT/(label+'.jpg'),'--depth',ROOT/(label+'_depth.npy'))
+    d=np.load(ROOT/(label+'_depth.npy'))
+    # Robust median of a small central band. Camera's optical axis points north
+    # while yaw is held near zero by the onboard velocity controller.
+    row=np.median(d[175:186,:],axis=0)
+    nwall=25.1-a['north']-.25
+    result={'label':label,'pose':a,'center_depth_m':float(np.median(d[175:186,315:326])),
+            'central_row_depth_percentiles':np.percentile(row[row>0],[5,50,95]).tolist()}
+    if label=='portal_entry':
+        mask=row>nwall+.7
+        # Select contiguous free-space interval containing the principal point.
+        l=r=320
+        while l>0 and mask[l-1]: l-=1
+        while r<639 and mask[r+1]: r+=1
+        result.update({'wall_optical_distance_m':nwall,'open_pixel_interval':[l,r],
+                       'center_looks_through':bool(mask[320]),
+                       'approx_open_east_m':[a['east']+(l-320)*nwall/320,a['east']+(r-320)*nwall/320]})
+        if not mask[320] or r-l<100:
+            raise RuntimeError('Depth camera did not verify portal opening: '+json.dumps(result))
+    (ROOT/(label+'_observation.json')).write_text(json.dumps(result,ensure_ascii=False,indent=2))
+    print('OBSERVATION',label,result['center_depth_m'],flush=True)
+
+# Corners place the entire aircraft beyond wall ends before crossing laterally.
+# Gate center is E=-3.5, H=1.9, equidistant from floor and beam underside.
+WAYPOINTS=[('first_gap',8.,6.,4.5),('first_wall_clear',17.,6.,4.5),
+ ('portal_entry',20.5,-3.5,1.9),('portal_clear',30.,-3.5,1.9),
+ ('last_gap',34.,6.,4.),('last_wall_clear',43.,6.,4.),
+ ('goal_approach',51.8,0.,1.)]
+s,a=state()
+minclear=100.; maxspeed=0.; maxheight=0.
+for label,n,e,h in WAYPOINTS:
+    target=np.array([n,e,h])
+    print('TARGET',label,target.tolist(),flush=True)
+    for iteration in range(350):
+        s,a=state()
+        pos=np.array([a['north'],a['east'],a['height']])
+        vel=np.array([a['velocity_north'],a['velocity_east'],a['velocity_up']])
+        err=target-pos
+        minclear=min(minclear,clearance(a))
+        maxspeed=max(maxspeed,float(np.linalg.norm(vel)))
+        maxheight=max(maxheight,a['height'])
+        if s['sim_time']>49: raise RuntimeError('Navigation time reserve exhausted')
+        if clearance(a)<.65: raise RuntimeError('Geometric safety margin exhausted')
+        if np.linalg.norm(err[:2])<.48 and abs(err[2])<.25:
+            image(label,a)
+            print('REACHED',label,'t=',s['sim_time'],'p=',pos.tolist(),flush=True)
+            break
+        # Outer position loop, measured-velocity damping and bounded climb.
+        # Onboard velocity feedback rejects the steady lateral wind.
+        command=1.45*err-.28*vel
+        horizontal=float(np.linalg.norm(command[:2]))
+        cap=4.2 if label!='goal_approach' else 3.8
+        if horizontal>cap: command[:2]*=cap/horizontal
+        command[2]=np.clip(command[2],-1.8,1.8)
+        # Lidar confirms the impending barrier before increasing the horizon.
+        # The 0-degree return includes beam/floor and is conservatively logged;
+        # privilege geometry supplies the full 3D envelope at the low opening.
+        front=[o['distance'] for o in a.get('obstacles',[]) if abs(o['bearing_deg'])<1]
+        if a['north']<24 and a['north']>21 and front and front[0]<1.0:
+            raise RuntimeError('Unexpected frontal lidar obstruction')
+        cli('fly','A1','velocity','--north',command[0],'--east',command[1],
+            '--up',command[2],'--seconds',.6,'--step-seconds',.2)
+    else: raise RuntimeError('Waypoint convergence failure')
+# Brake and hold at the measured position without advancing flight time.
+cli('fly','A1','hover')
+s,a=state()
+summary={'status':'prelanding_hold','sim_time':s['sim_time'],'position':[a['north'],a['east'],a['height']],
+         'max_sampled_speed_m_s':maxspeed,'max_sampled_height_m':maxheight,
+         'min_sampled_center_obstacle_distance_m':minclear,'last_state':s}
+(ROOT/'navigation_summary.json').write_text(json.dumps(summary,ensure_ascii=False,indent=2))
+print('HUTIAN_WAKE: navigation complete; holding for record and landing',flush=True)

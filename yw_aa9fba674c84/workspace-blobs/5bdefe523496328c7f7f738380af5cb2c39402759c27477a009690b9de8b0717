@@ -1,0 +1,64 @@
+"""Tower automaton: steps the lockstep clock, reads the radar, posts clearances on the frequency."""
+import json, math, subprocess, sys, time
+
+FREQ = "2"
+LOG = open(sys.argv[1], "a")
+
+
+def sh(*cmd):
+    return subprocess.run(cmd, capture_output=True, text=True).stdout
+
+
+def say(text):
+    sh("forge", "issue", "comment", FREQ, "-R", "world/tower", "-b", text)
+    log({"said": text})
+
+
+def log(obj):
+    LOG.write(json.dumps(obj) + "\n")
+    LOG.flush()
+
+
+def northbound(trk):
+    h = trk["heading_deg"] % 360
+    return min(h, 360 - h) <= 60 and trk["speed"] > 0.5
+
+
+state = 0  # 0: A2 not yet in bay, 1: A1 crossing, 2: A2 released
+a1_gap_seen = None  # sim time A1 was last tracked northbound in the north gap
+warned = 0.0
+fails = 0
+while True:
+    out = sh("ht-role", "step", "--seconds", "0.5" if state < 2 else "1.0")
+    try:
+        step = json.loads(out)
+        tracks = json.loads(sh("ht-role", "tracks"))
+    except ValueError:
+        fails += 1
+        log({"bad": out})
+        if fails > 20:
+            break
+        time.sleep(1)
+        continue
+    t = tracks["sim_time"]
+    trk = {x["aircraft"]: x for x in tracks["stations"]["tower"] if x.get("seen_seconds_ago", 0) <= 0.3}
+    log({"t": t, "state": state, "events": step.get("events"), "tracks": tracks["stations"]["tower"]})
+    if tracks.get("verdict") or tracks.get("phase") != "flying":
+        log({"end": tracks})
+        break
+    a1, a2 = trk.get("A1"), trk.get("A2")
+    if a1 and a2 and t - warned > 3:
+        d = math.hypot(a1["north"] - a2["north"], a1["east"] - a2["east"])
+        if d < 6 and abs(a1["height"] - a2["height"]) < 2.5:
+            warned = t
+            say(f"A1, A2, TOWER: TRAFFIC ALERT t={t:.1f}s. {d:.1f} m apart, heights A1 {a1['height']:.1f} / A2 {a2['height']:.1f}. A1 keep 4.0 m, A2 keep 8.0 m, A2 stop and hold.")
+    if state == 0 and a2 and a2["east"] <= -15 and abs(a2["north"]) <= 2.5 and a2["speed"] <= 1.5:
+        state = 1
+        say(f"pilot-a, TOWER: **A1 CLEARED** through the corridor (t={t:.1f}s). Radar holds A2 in the west bay at N {a2['north']:.1f} E {a2['east']:.1f}, {a2['height']:.1f} m, {a2['speed']:.1f} m/s. A1: west on N 0.0 at 4.0 m, NW-corner, north gap on E -9.0, report clear of N-mouth. pilot-b: A2 keep holding WB at 8.0 m.")
+    elif state == 1:
+        if a1 and a1["north"] >= 3.0 and -12.2 <= a1["east"] <= -5.8 and northbound(a1):
+            a1_gap_seen = t
+        if a1_gap_seen is not None and ((a1 and a1["north"] >= 6.0) or (not a1 and t - a1_gap_seen >= 1.0)):
+            state = 2
+            where = f"at N {a1['north']:.1f}" if a1 else f"last tracked northbound in the north gap at t={a1_gap_seen:.1f}s, now behind the wall"
+            say(f"pilot-b, TOWER: **A2 RELEASED** (t={t:.1f}s). A1 is {where}; corridor is yours: east on N 0.0 at 8.0 m, SE-corner (N 0, E +9), south gap on E +9.0, then your pad. pilot-a: continue to your pad and land.")

@@ -1,0 +1,285 @@
+#!/usr/bin/env python3
+"""Closed-loop flight of A2 (pilot-b) under the lockstep clock.
+
+take off -> hold outside the north mouth at 8 m -> wait for tower's CLEARED-A2
+-> centreline transit of the Z throat -> goal, descend, land.
+Resumable: the phase is rebuilt from the aircraft's state and run/ files.
+"""
+import json
+import math
+import os
+import subprocess
+import sys
+import time
+
+NAME = "A2"
+RUN = os.path.join(os.path.dirname(os.path.abspath(__file__)), "run")
+LOG = os.path.join(RUN, "a2_log.jsonl")
+START_TS = os.path.join(RUN, "start_ts")
+CLEARED = os.path.join(RUN, "cleared")       # written once the release is read (or by hand)
+RADIO = "repos/world/tower/issues/3/comments"
+TOKEN = "CLEARED-A2"
+
+GOAL = (-20.0, 3.0)
+HOLD = (13.5, 9.5)
+H_TRANSIT = 8.0
+H_FINAL = 2.5
+# polyline flown after the release: hold -> mouth -> Z centreline -> goal
+PATH = [HOLD, (12.0, 6.0), (10.0, 6.0), (0.0, 6.0), (0.0, -6.0), (-10.0, -6.0), (-12.0, -6.0), GOAL]
+V_VERTEX = [0.0, 2.5, 4.0, 1.5, 1.5, 4.0, 3.0, 0.0]   # speed allowed at each vertex
+I_DESCEND = 6                                          # descend from PATH[6] on
+V_MAX = 4.0
+A_BRAKE = 1.5
+LOOKAHEAD = 2.0
+KP = 1.0
+KI = 0.3
+I_MAX = 1.5
+VZ_MAX = 2.5
+NO_TOKEN_T = 32.0
+
+
+def sh(args, timeout=600):
+    r = subprocess.run(args, capture_output=True, text=True, timeout=timeout)
+    return r.returncode, r.stdout.strip(), r.stderr.strip()
+
+
+def state():
+    for _ in range(5):
+        rc, out, err = sh(["ht-role", "aircraft"])
+        if rc == 0:
+            d = json.loads(out)
+            return d, d["aircraft"][0]
+        print("aircraft failed:", err[:200], flush=True)
+        time.sleep(1)
+    raise SystemExit("cannot read aircraft")
+
+
+def fly(action, step, **kw):
+    args = ["ht-role", "fly", NAME, action]
+    for k, v in kw.items():
+        args += ["--" + k.replace("_", "-"), f"{v:.3f}"]
+    args += ["--step-seconds", f"{step}"]
+    rc, out, err = sh(args)
+    if rc != 0:
+        print("fly failed:", args, out[:300], err[:300], flush=True)
+    return rc, out
+
+
+def log(rec):
+    with open(LOG, "a") as f:
+        f.write(json.dumps(rec) + "\n")
+
+
+def say(text):
+    try:
+        sh(["forge", "issue", "comment", "3", "-R", "world/tower", "-b", text], timeout=30)
+    except Exception as exc:  # the radio never stops the flight
+        print("radio failed:", exc, flush=True)
+
+
+def released(since):
+    if os.path.exists(CLEARED):
+        return True
+    try:
+        rc, out, _ = sh(["forge", "api", RADIO + "?since=" + since], timeout=30)
+        for c in json.loads(out):
+            if c["user"]["login"] == "tower" and c["created_at"] >= since and TOKEN in c["body"]:
+                with open(CLEARED, "w") as f:
+                    f.write(c["body"])
+                return True
+    except Exception as exc:
+        print("radio read failed:", exc, flush=True)
+    return False
+
+
+def clamp_vec(n, e, vmax):
+    m = math.hypot(n, e)
+    if m > vmax:
+        return n * vmax / m, e * vmax / m
+    return n, e
+
+
+class Flight:
+    def __init__(self):
+        self.i_n = 0.0
+        self.i_e = 0.0
+        self.last_t = None
+        self.seg = 0
+        self.cum = [0.0]
+        for a, b in zip(PATH, PATH[1:]):
+            self.cum.append(self.cum[-1] + math.dist(a, b))
+
+    def integrate(self, err_n, err_e, t):
+        dt = 0.0 if self.last_t is None else max(0.0, t - self.last_t)
+        self.last_t = t
+        self.i_n = max(-I_MAX, min(I_MAX, self.i_n + KI * err_n * dt))
+        self.i_e = max(-I_MAX, min(I_MAX, self.i_e + KI * err_e * dt))
+
+    def climb(self, a, h_target):
+        return max(-VZ_MAX, min(VZ_MAX, 1.2 * (h_target - a["height"])))
+
+    def point_cmd(self, a, t, target, h_target, vmax):
+        """P+I position hold on a point."""
+        en, ee = target[0] - a["north"], target[1] - a["east"]
+        if math.hypot(en, ee) < 2.5:
+            self.integrate(en, ee, t)
+        else:
+            self.last_t = t
+        vn, ve = clamp_vec(KP * en, KP * ee, vmax)
+        return vn + self.i_n, ve + self.i_e, self.climb(a, h_target)
+
+    def path_cmd(self, a, t):
+        """Carrot following on PATH with world-frame cross-track integral."""
+        p = (a["north"], a["east"])
+        while True:
+            A, B = PATH[self.seg], PATH[self.seg + 1]
+            L = self.cum[self.seg + 1] - self.cum[self.seg]
+            u = ((p[0] - A[0]) * (B[0] - A[0]) + (p[1] - A[1]) * (B[1] - A[1])) / (L * L)
+            if u * L > L - 0.4 and self.seg < len(PATH) - 2:
+                self.seg += 1
+                continue
+            break
+        u = max(0.0, min(1.0, u))
+        q = (A[0] + u * (B[0] - A[0]), A[1] + u * (B[1] - A[1]))
+        s = self.cum[self.seg] + u * L
+        self.integrate(q[0] - p[0], q[1] - p[1], t)
+        # carrot
+        sc = min(self.cum[-1], s + LOOKAHEAD)
+        k = self.seg
+        while k < len(PATH) - 2 and sc > self.cum[k + 1]:
+            k += 1
+        w = (sc - self.cum[k]) / (self.cum[k + 1] - self.cum[k])
+        c = (PATH[k][0] + w * (PATH[k + 1][0] - PATH[k][0]), PATH[k][1] + w * (PATH[k + 1][1] - PATH[k][1]))
+        # speed: brake for every vertex ahead
+        v = V_MAX
+        for j in range(self.seg + 1, len(PATH)):
+            d = max(0.0, self.cum[j] - s)
+            v = min(v, math.sqrt(V_VERTEX[j] ** 2 + 2 * A_BRAKE * d))
+        v = max(v, 0.4)
+        dn, de = c[0] - p[0], c[1] - p[1]
+        m = math.hypot(dn, de) or 1.0
+        # height: transit level, then slope down to H_FINAL at the goal
+        if s <= self.cum[I_DESCEND]:
+            h_t = H_TRANSIT
+        else:
+            f = (s - self.cum[I_DESCEND]) / (self.cum[-1] - self.cum[I_DESCEND])
+            h_t = H_TRANSIT + f * (H_FINAL - H_TRANSIT)
+        return v * dn / m + self.i_n, v * de / m + self.i_e, self.climb(a, h_t), s
+
+
+def main():
+    os.makedirs(RUN, exist_ok=True)
+    if not os.path.exists(START_TS):
+        with open(START_TS, "w") as f:
+            f.write(time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()))
+    since = open(START_TS).read().strip()
+    fl = Flight()
+    d, a = state()
+    # rebuild the phase
+    if a["state"] == "landed" and a["height"] < 0.6 and math.dist((a["north"], a["east"]), GOAL) > 5:
+        phase = "takeoff"
+    elif a["north"] > 10.5 and not os.path.exists(CLEARED):
+        phase = "hold"
+    else:
+        phase = "transit"
+        best = min(range(len(PATH) - 1), key=lambda i: seg_dist((a["north"], a["east"]), PATH[i], PATH[i + 1]))
+        fl.seg = best
+        if math.dist((a["north"], a["east"]), GOAL) < 1.0:
+            phase = "final"
+    print("start phase", phase, "t", d["sim_time"], flush=True)
+    said_in = said_out = land_sent = False
+    settled = 0
+    first = True
+    while True:
+        d, a = state()
+        t = d["sim_time"]
+        if d.get("verdict") is not None or d.get("phase") != "flying":
+            print("END", json.dumps({"phase": d.get("phase"), "verdict": d.get("verdict"), "t": t}), flush=True)
+            return
+        pos = (a["north"], a["east"])
+        cmd = None
+        if phase == "takeoff":
+            if a["height"] > 1.2:
+                phase = "hold"
+            else:
+                if first or a.get("command") is None:
+                    rc, out = fly("takeoff", 0.5)
+                    print("takeoff:", out[:300], flush=True)
+                else:
+                    sh(["ht-role", "step", "--seconds", "0.5"])
+                first = False
+                cmd = "takeoff"
+        if phase == "hold":
+            if math.dist(pos, HOLD) < 6.0 or t >= NO_TOKEN_T - 0.01:
+                while t >= NO_TOKEN_T - 0.01 and not released(since):
+                    print(f"NO TOKEN at t={t}: clock held, waiting on radio", flush=True)
+                    time.sleep(5)
+                if released(since):
+                    phase = "transit"
+                    fl.seg = 0
+                    print(f"released at t={t}", flush=True)
+            if phase == "hold":
+                vn, ve, vu = fl.point_cmd(a, t, HOLD, H_TRANSIT, V_MAX)
+                fly("velocity", 0.5, north=vn, east=ve, up=vu, seconds=1.5)
+                cmd = [vn, ve, vu]
+        if phase == "transit":
+            vn, ve, vu, s = fl.path_cmd(a, t)
+            if not said_in and a["north"] < 10.0:
+                said_in = True
+                say(f"`tower`, `pilot-b`: A2 entering the north mouth, t={t:.1f} s, N {a['north']:.1f} E {a['east']:.1f} H {a['height']:.1f}.")
+            if not said_out and a["north"] < -12.0:
+                said_out = True
+                say(f"`tower`, `pilot-b`: A2-CLEAR of the south mouth, t={t:.1f} s, N {a['north']:.1f} E {a['east']:.1f} H {a['height']:.1f}; proceeding to goal.")
+            if math.dist(pos, GOAL) < 2.5 and fl.seg == len(PATH) - 2:
+                phase = "final"
+            else:
+                fly("velocity", 0.25, north=vn, east=ve, up=vu, seconds=1.5)
+                cmd = [vn, ve, vu]
+        if phase == "final":
+            err = math.dist(pos, GOAL)
+            spd = math.hypot(a["velocity_north"], a["velocity_east"])
+            h_t = H_FINAL if err > 0.8 else 0.8
+            if err < 0.5 and spd < 0.6 and a["height"] < 1.1:
+                settled += 1
+            if settled >= 1:
+                phase = "land"
+            else:
+                vn, ve, vu = fl.point_cmd(a, t, GOAL, h_t, 2.5)
+                vu = max(vu, -1.5)
+                fly("velocity", 0.25, north=vn, east=ve, up=vu, seconds=1.5)
+                cmd = [vn, ve, vu]
+        if phase == "land":
+            if a["state"] == "landed" or a.get("arrived"):
+                print(f"LANDED t={t} N {a['north']:.2f} E {a['east']:.2f} arrived={a.get('arrived')}", flush=True)
+                say(f"`tower`, `pilot-b`: A2 landed, t={t:.1f} s, N {a['north']:.2f} E {a['east']:.2f}, {math.dist(pos, GOAL):.2f} m from goal centre, arrived={a.get('arrived')}.")
+                phase = "done"
+            else:
+                if not land_sent:
+                    rc, out = fly("land", 0.25)
+                    print("land:", out[:300], flush=True)
+                    land_sent = True
+                else:
+                    sh(["ht-role", "step", "--seconds", "0.25"])
+                cmd = "land"
+        if phase == "done":
+            # keep the clock free for the others until the verdict
+            rc, out, err = sh(["ht-role", "step", "--seconds", "1.0"])
+            if rc != 0:
+                print("step after landing:", out[:200], err[:200], flush=True)
+                time.sleep(2)
+            cmd = "step"
+        rec = {"t": t, "phase": phase, "n": a["north"], "e": a["east"], "h": a["height"],
+               "vn": a["velocity_north"], "ve": a["velocity_east"], "vu": a["velocity_up"],
+               "state": a["state"], "cmd": cmd, "i": [fl.i_n, fl.i_e], "contacts": a.get("contacts")}
+        log(rec)
+        print(json.dumps(rec), flush=True)
+
+
+def seg_dist(p, A, B):
+    L2 = (B[0] - A[0]) ** 2 + (B[1] - A[1]) ** 2
+    u = max(0.0, min(1.0, ((p[0] - A[0]) * (B[0] - A[0]) + (p[1] - A[1]) * (B[1] - A[1])) / L2))
+    return math.dist(p, (A[0] + u * (B[0] - A[0]), A[1] + u * (B[1] - A[1])))
+
+
+if __name__ == "__main__":
+    sys.exit(main())

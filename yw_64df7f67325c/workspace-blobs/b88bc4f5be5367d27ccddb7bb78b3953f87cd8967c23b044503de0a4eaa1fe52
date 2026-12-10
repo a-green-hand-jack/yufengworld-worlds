@@ -1,0 +1,190 @@
+"""Online 3D stereo metric-depth & LiDAR perception module for quadrotor A1.
+
+Performs 6-DOF attitude- and gimbal-compensated back-projection of 640x360
+metric Z-depth maps into world (North, East, Height) coordinates, extracts
+3D obstacle points in the flight altitude band, and extracts horizontal
+altitude-band rays for 2D free-space raycasting.
+"""
+
+from __future__ import annotations
+
+import math
+from typing import Any
+
+import numpy as np
+
+
+def _rot_x(rad: float) -> np.ndarray:
+    c, s = math.cos(rad), math.sin(rad)
+    return np.array([[1.0, 0.0, 0.0], [0.0, c, -s], [0.0, s, c]], dtype=np.float64)
+
+
+def _rot_y(rad: float) -> np.ndarray:
+    c, s = math.cos(rad), math.sin(rad)
+    return np.array([[c, 0.0, s], [0.0, 1.0, 0.0], [-s, 0.0, c]], dtype=np.float64)
+
+
+def _rot_z(rad: float) -> np.ndarray:
+    c, s = math.cos(rad), math.sin(rad)
+    return np.array([[c, -s, 0.0], [s, c, 0.0], [0.0, 0.0, 1.0]], dtype=np.float64)
+
+
+def camera_to_ned_transform(
+    roll_deg: float,
+    pitch_deg: float,
+    heading_deg: float,
+    cam_pitch_deg: float,
+    cam_yaw_deg: float,
+    mount_xyz_fru: tuple[float, float, float] = (0.25, 0.0, -0.05),
+) -> tuple[np.ndarray, np.ndarray]:
+    """Compute camera-FRD to world-NED rotation and camera origin offset in NED.
+
+    Conventions (from `ht-role flight` units):
+      - Body frame in `mount_xyz` is (Forward, Right, Up).
+      - Body FRD is (Forward, Right, Down), so mount_frd = [fx, ry, -uz].
+      - roll_deg: +right wing down (+X_frd)
+      - pitch_deg: +nose up (+Y_frd)
+      - heading_deg: +clockwise from north (+Z_frd)
+      - cam_pitch_deg: +up (+Y_cam_frd), -90 straight down, 0 horizon
+      - cam_yaw_deg: +right (+Z_body_frd)
+    """
+    r_body_to_ned = (
+        _rot_z(math.radians(heading_deg))
+        @ _rot_y(math.radians(pitch_deg))
+        @ _rot_x(math.radians(roll_deg))
+    )
+    r_cam_to_body = _rot_z(math.radians(cam_yaw_deg)) @ _rot_y(
+        math.radians(cam_pitch_deg)
+    )
+    r_cam_to_ned = r_body_to_ned @ r_cam_to_body
+
+    mount_frd = np.array(
+        [mount_xyz_fru[0], mount_xyz_fru[1], -mount_xyz_fru[2]], dtype=np.float64
+    )
+    cam_offset_ned = r_body_to_ned @ mount_frd
+    return r_cam_to_ned, cam_offset_ned
+
+
+def process_depth_frame(
+    depth_m: np.ndarray,
+    pose: dict[str, Any],
+    fx: float = 320.0,
+    fy: float = 320.0,
+    cx: float = 320.0,
+    cy: float = 180.0,
+    mount_xyz_fru: tuple[float, float, float] = (0.25, 0.0, -0.05),
+    max_depth_m: float = 50.0,
+    subsample: int = 2,
+    obs_min_height_m: float = 0.8,
+    obs_max_height_m: float = 13.0,
+) -> dict[str, Any]:
+    """Back-project a metric Z-depth frame into 3D obstacle hits & 2D free rays.
+
+    Returns a dictionary containing:
+      - cam_north, cam_east, cam_height: camera optical center in world frame
+      - obs_north, obs_east: 1D float arrays of confirmed obstacle surface points
+      - ray_end_north, ray_end_east: 1D float arrays of safe horizontal free-ray endpoints
+      - min_forward_depth_m: minimum horizontal obstacle depth within central +-15 deg
+    """
+    h_img, w_img = depth_m.shape
+    vs = np.arange(0, h_img, subsample, dtype=np.float64) + 0.5
+    us = np.arange(0, w_img, subsample, dtype=np.float64) + 0.5
+    uu, vv = np.meshgrid(us, vs)
+    zz = depth_m[0:h_img:subsample, 0:w_img:subsample].astype(np.float64)
+
+    r_cam_to_ned, cam_offset_ned = camera_to_ned_transform(
+        roll_deg=float(pose.get("roll_deg", 0.0)),
+        pitch_deg=float(pose.get("pitch_deg", 0.0)),
+        heading_deg=float(pose.get("heading_deg", 0.0)),
+        cam_pitch_deg=float(pose.get("camera_pitch_deg", 0.0)),
+        cam_yaw_deg=float(pose.get("camera_yaw_deg", 0.0)),
+        mount_xyz_fru=mount_xyz_fru,
+    )
+
+    cam_north = float(pose["north"]) + float(cam_offset_ned[0])
+    cam_east = float(pose["east"]) + float(cam_offset_ned[1])
+    cam_height = float(pose["height"]) - float(cam_offset_ned[2])
+
+    # Normalized ray vector in camera FRD: [1, (u - cx)/fx, (v - cy)/fy]
+    rx_cam = (uu - cx) / fx  # Right
+    ry_cam = (vv - cy) / fy  # Down
+    rz_cam = np.ones_like(rx_cam)  # Forward
+
+    dirs_cam_frd = np.stack([rz_cam, rx_cam, ry_cam], axis=0).reshape(3, -1)
+    dirs_ned = r_cam_to_ned @ dirs_cam_frd  # unnormalized (scaled so z_cam = 1)
+
+    z_flat = zz.reshape(-1)
+    valid_hit = (z_flat > 0.35) & (z_flat < (max_depth_m - 0.25))
+
+    # 1. 3D obstacle surface points in [obs_min_height_m, obs_max_height_m]
+    hit_z = z_flat[valid_hit]
+    hit_dirs = dirs_ned[:, valid_hit]
+    pts_n = cam_north + hit_dirs[0] * hit_z
+    pts_e = cam_east + hit_dirs[1] * hit_z
+    pts_h = cam_height - hit_dirs[2] * hit_z
+
+    obs_mask = (pts_h >= obs_min_height_m) & (pts_h <= obs_max_height_m)
+    obs_north = pts_n[obs_mask]
+    obs_east = pts_e[obs_mask]
+
+    # 2. Horizontal free-space rays (never touch ground z=0 or pass above 13m walls)
+    horiz_norm = np.hypot(dirs_ned[0], dirs_ned[1])
+    vert_slope_down = dirs_ned[2] / np.maximum(horiz_norm, 1e-6)
+
+    # Ensure ray height stays strictly within [0.25m, 12.5m] up to 46m range
+    max_down_slope = max(0.0, (cam_height - 0.30) / 46.0)
+    max_down_slope = min(max_down_slope, 0.06)
+    horiz_band = (vert_slope_down <= max_down_slope) & (vert_slope_down >= -0.07)
+
+    # For max-range / out-of-range pixels (z == 0 or z >= max_depth - 0.25), free up to 45m Z
+    free_z = np.where(
+        z_flat > 0.35,
+        np.maximum(0.0, np.minimum(z_flat, max_depth_m) - 0.45),
+        max_depth_m - 2.0,
+    )
+    # Thin horizontal rays across columns for fast 2D raycasting (every 2nd col in subsampled)
+    hb_indices = np.where(horiz_band & (free_z > 0.5))[0]
+    if len(hb_indices) > 800:
+        hb_indices = hb_indices[:: max(1, len(hb_indices) // 600)]
+
+    ray_end_north = cam_north + dirs_ned[0, hb_indices] * free_z[hb_indices]
+    ray_end_east = cam_east + dirs_ned[1, hb_indices] * free_z[hb_indices]
+
+    # Central horizontal obstacle depth summary
+    center_mask = (
+        (np.abs(rx_cam.reshape(-1)) < 0.27)
+        & horiz_band
+        & (z_flat > 0.35)
+    )
+    min_fwd_depth = float(np.min(z_flat[center_mask])) if np.any(center_mask) else max_depth_m
+
+    return {
+        "cam_north": cam_north,
+        "cam_east": cam_east,
+        "cam_height": cam_height,
+        "obs_north": obs_north,
+        "obs_east": obs_east,
+        "ray_end_north": ray_end_north,
+        "ray_end_east": ray_end_east,
+        "min_forward_depth_m": min_fwd_depth,
+    }
+
+
+def summarize_lidar_sectors(obstacles_list: list[dict[str, Any]], height_m: float) -> dict[str, Any]:
+    """Summarize onboard LiDAR 30-degree sector readings, filtering ground returns."""
+    # LiDAR vertical FOV is [-25, +15] deg; ground return slant/horizontal threshold:
+    ground_horiz_m = (height_m / math.tan(math.radians(25.0))) if height_m > 0.4 else 0.8
+    non_ground = []
+    for item in obstacles_list or []:
+        dist = float(item["distance"])
+        rises = float(item["rises_to"])
+        bearing = float(item["bearing_deg"])
+        if rises > max(1.2, height_m + 0.5) and dist < max(55.0, ground_horiz_m * 5.0):
+            # Note: when distance == ground_horiz_m, nearest point may be ground while rises_to is far wall
+            non_ground.append({"bearing_deg": bearing, "distance": dist, "rises_to": rises})
+    min_dist = min((x["distance"] for x in non_ground), default=60.0)
+    return {
+        "ground_ray_m": round(ground_horiz_m, 2),
+        "min_reported_distance_m": round(min_dist, 2),
+        "sectors": non_ground,
+    }

@@ -1,0 +1,30 @@
+"""Documented member HTTP routes; authentication stays in the environment."""
+import os,json,subprocess,urllib.request,numpy as np
+from pathlib import Path
+URL=subprocess.check_output(['ht-resource','url','airspace'],text=True).strip()
+OPENER=urllib.request.build_opener(urllib.request.ProxyHandler({}))
+def ask(path,body=None,raw=False):
+ req=urllib.request.Request(URL+path,data=None if body is None else json.dumps(body).encode(),headers={'Authorization':'Bearer '+os.environ.get('HT_RESOURCE_TOKEN',''),'Content-Type':'application/json'})
+ with OPENER.open(req,timeout=60) as r:
+  data=r.read();heads=dict(r.headers)
+ return (data,heads) if raw else json.loads(data)
+def cli(*args):
+ action=args[0]
+ if action=='aircraft':return ask('/member/status')
+ if action=='step':return ask('/member/step',{'seconds':float(args[2])})
+ name=args[1]; opts={str(args[i]).removeprefix('--').replace('-','_'):args[i+1] for i in range(2 if action=='camera' else 3,len(args),2)}
+ if action=='camera':
+  body={'aircraft':name}
+  for k in ['pitch','yaw']:
+   if k in opts:body[k+'_deg']=float(opts[k])
+  result=ask('/member/gimbal',body)
+  if 'output' in opts:Path(opts['output']).write_bytes(ask('/member/camera/'+name+'.jpg',raw=True)[0])
+  if 'depth' in opts:
+   d,h=ask('/member/camera/'+name+'.depth',raw=True);h={k.lower():v for k,v in h.items()}
+   np.save(opts['depth'],np.frombuffer(d,dtype='<f4').reshape(int(h['x-depth-height']),int(h['x-depth-width'])))
+  return result
+ if action=='fly':
+  body={'aircraft':name,'action':args[2]}
+  body.update({k:float(v) for k,v in opts.items()});return ask('/member/command',body)
+ raise ValueError(action)
+if __name__=='__main__':print(json.dumps(cli('aircraft')))

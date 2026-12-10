@@ -1,0 +1,84 @@
+{
+  "scene": "s7-px4-crosswind-chicane",
+  "observed_by_onboard_sensors": {
+    "outer_walls_m": {
+      "west_east_m": -7.2,
+      "east_east_m": 7.2,
+      "south_north_m": -5.0,
+      "north_north_m": 49.0
+    },
+    "baffles_observed": [
+      {
+        "id": 1,
+        "north_front_m": 10.0,
+        "north_back_est_m": 11.4,
+        "blocked_east_range_m": [
+          -7.2,
+          1.0
+        ],
+        "gap_east_range_m": [
+          1.0,
+          7.2
+        ],
+        "transit_east_cmd_m": 4.3,
+        "min_clearance_observed_m": 2.5
+      },
+      {
+        "id": 2,
+        "north_front_m": 21.0,
+        "north_back_est_m": 23.3,
+        "blocked_east_range_m": [
+          -1.0,
+          7.2
+        ],
+        "gap_east_range_m": [
+          -7.2,
+          -1.0
+        ],
+        "transit_east_cmd_m": -3.9,
+        "min_clearance_observed_m": 2.8
+      },
+      {
+        "id": 3,
+        "north_front_m": 32.8,
+        "north_back_est_m": 34.1,
+        "blocked_east_range_m": [
+          -7.2,
+          1.0
+        ],
+        "gap_east_range_m": [
+          1.0,
+          7.2
+        ],
+        "transit_east_cmd_m": 4.3,
+        "min_clearance_observed_m": 2.2
+      }
+    ],
+    "px4_tuned_params": {
+      "MPC_THR_HOVER": 0.6,
+      "MPC_XY_P": 1.2,
+      "MPC_XY_VEL_P_ACC": 2.5,
+      "MPC_XY_VEL_I_ACC": 1.5,
+      "MPC_XY_VEL_MAX": 4.5,
+      "MPC_Z_VEL_MAX_DN_landing": 0.7
+    },
+    "pre_landing_hover_check": {
+      "sim_time_s": 30.7,
+      "telemetry_pos_neh_m": [
+        44.09,
+        -0.18,
+        2.11
+      ],
+      "lidar_wall_distances_m": {
+        "north_0deg": 5.1,
+        "east_90deg": 7.1,
+        "south_180deg": 9.9,
+        "west_270deg": 7.2
+      },
+      "wall_localized_pos_ne_m": [
+        43.9,
+        0.05
+      ]
+    }
+  }
+}

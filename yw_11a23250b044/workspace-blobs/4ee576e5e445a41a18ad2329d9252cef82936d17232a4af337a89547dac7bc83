@@ -1,0 +1,80 @@
+#!/usr/bin/env python3
+"""A1 telemetry feedback, lidar clearance guard and synchronized stereo logging.
+Waypoints are chosen only from observed RGB/depth, never from a scene map.
+Each step explicitly advances the lockstep clock; no wall-clock polling.
+"""
+import argparse,json,math,subprocess,pathlib,os,urllib.request,numpy as np
+ROOT=pathlib.Path('/hutian/repo'); OUT=ROOT/'flight';OUT.mkdir(exist_ok=True)
+BASE=subprocess.check_output(['ht-resource','url','airspace'],text=True).strip()
+OPENER=urllib.request.build_opener(urllib.request.ProxyHandler({}))
+def request(path,body=None):
+ req=urllib.request.Request(BASE+path,data=None if body is None else json.dumps(body).encode(),headers={'Authorization':'Bearer '+os.environ['HT_RESOURCE_TOKEN'],'Content-Type':'application/json'})
+ with OPENER.open(req,timeout=40) as r:return r.read(),dict(r.headers)
+def api(path,body=None):return json.loads(request(path,body)[0])
+def cli(*args):
+ if args[0]=='aircraft':return api('/member/status')
+ if args[0]=='fly':
+  body={'aircraft':args[1],'action':args[2]}
+  body.update({str(args[k])[2:].replace('-','_'):float(args[k+1]) for k in range(3,len(args),2)})
+  return api('/member/command',body)
+ if args[0]=='camera':
+  opts={str(args[k])[2:]:args[k+1] for k in range(2,len(args),2)}
+  result=api('/member/gimbal',{'aircraft':args[1],'pitch_deg':float(opts['pitch']),'yaw_deg':float(opts['yaw'])})
+  jpg,_=request('/member/camera/'+args[1]+'.jpg');pathlib.Path(opts['output']).write_bytes(jpg)
+  raw,h=request('/member/camera/'+args[1]+'.depth');h={k.lower():v for k,v in h.items()}
+  np.save(opts['depth'],np.frombuffer(raw,dtype='<f4').reshape(int(h['x-depth-height']),int(h['x-depth-width'])))
+  result.update(file=opts['output'],depth_file=opts['depth']);return result
+ raise ValueError(args)
+def log(kind,data):
+ with (OUT/'record.jsonl').open('a') as f:f.write(json.dumps({'kind':kind,'data':data},ensure_ascii=False)+'\n')
+def observe():
+ x=cli('aircraft'); log('telemetry',x);return x
+def camera(s,label):
+ a=s['aircraft'][0];yaw=((0-a['heading_deg']+180)%360)-180
+ yaw=max(-90,min(90,yaw))
+ base=OUT/label
+ result=cli('camera','A1','--pitch',0,'--yaw',yaw,'--output',str(base)+'.jpg','--depth',str(base)+'.npy')
+ log('camera',{'telemetry':s,'capture':result}); return result
+
+def run(points,speed,dt):
+ s=observe();last_camera=-100
+ for k,target in enumerate(points):
+  target=np.array(target,dtype=float)
+  log('observed_waypoint',{'target':target.tolist(),'speed':speed})
+  while True:
+   a=s['aircraft'][0]
+   if s['phase']!='flying':return
+   if s['sim_time']>93:raise RuntimeError('Landing reserve reached')
+   pos=np.array([a['north'],a['east'],a['height']]);err=target-pos
+   if np.linalg.norm(err[:2])<0.55 and abs(err[2])<0.35:break
+   vel=1.6*err;vel[2]=np.clip(vel[2],-1.2,1.2)
+   norm=np.linalg.norm(vel[:2]);vel[:2]*=min(1,speed/max(norm,1e-6))
+   # Range bins are world bearings. Guard motion toward nearby surfaces;
+   # require two adjacent bins to avoid treating a gap edge as a closed gap.
+   bearing=math.degrees(math.atan2(vel[1],vel[0]))%360
+   bins=sorted(a['obstacles'],key=lambda o:abs((o['bearing_deg']-bearing+180)%360-180))[:2]
+   clearance=max(o['distance'] for o in bins) if bins else 60
+   limit=max(0,min(speed,1.1*(clearance-2)))
+   if norm>0:vel[:2]*=min(1,limit/max(np.linalg.norm(vel[:2]),1e-6))
+   if a['height']>10 or a['height']<1:raise RuntimeError('Altitude guard')
+   if clearance<1.6:raise RuntimeError('Clearance guard')
+   if s['sim_time']-last_camera>=1.2:
+    camera(s,f"frame-{s['step']:05d}");last_camera=s['sim_time']
+   command={'north':float(vel[0]),'east':float(vel[1]),'up':float(vel[2]),'dt':dt,'clearance':clearance}
+   log('control',command)
+   step=cli('fly','A1','velocity','--north',vel[0],'--east',vel[1],'--up',vel[2],'--seconds',dt+0.4,'--step-seconds',dt)
+   log('step',step);s=observe()
+  print(json.dumps({'waypoint':target.tolist(),'sim_time':s['sim_time'],'position':[a['north'],a['east'],a['height']]}),flush=True)
+ # Stop without advancing, then obtain a final synchronized view.
+ cli('fly','A1','velocity','--north',0,'--east',0,'--up',0,'--seconds',20)
+ camera(s,f"survey-{s['step']:05d}")
+ print('HUTIAN_WAKE: observed waypoints reached; ready for next local survey',flush=True)
+ return s
+if __name__=='__main__':
+ p=argparse.ArgumentParser();p.add_argument('--point',nargs=3,type=float,action='append',required=True);p.add_argument('--speed',type=float,default=3.5);p.add_argument('--dt',type=float,default=0.3)
+ args=p.parse_args()
+ try:run(args.point,args.speed,args.dt)
+ except Exception as e:
+  log('controller_stop',{'error':str(e)})
+  cli('fly','A1','velocity','--north',0,'--east',0,'--up',0,'--seconds',20)
+  raise

@@ -1,0 +1,38 @@
+"""Capture depth at several camera yaws and print a top-down occupancy grid (north rows, east cols)."""
+import json, subprocess, sys, numpy as np
+def sh(*a): return subprocess.run(a, capture_output=True, text=True, check=True).stdout
+def state():
+    x = json.loads(sh('ht-role', 'aircraft'))['aircraft'][0]; return x
+def scan(yaws=(-60, 0, 60), pitch=0, hband=(0.8, 6.0)):
+    s = state(); pts = []
+    for yw in yaws:
+        sh('ht-role', 'camera', 'A1', '--pitch', str(pitch), '--yaw', str(yw), '--depth', '/tmp/w/s.npy')
+        s = state(); d = np.load('/tmp/w/s.npy')
+        v, u = np.nonzero(d > 0); Z = d[v, u]
+        xr = (u - 320) / 320 * Z; yd = (v - 180) / 320 * Z
+        p = np.radians(s['camera_pitch_deg']); 
+        fwd = Z * np.cos(p) - (-yd) * np.sin(p) * -1  # placeholder replaced below
+        up = -yd * np.cos(p) + Z * np.sin(p)
+        fwd = Z * np.cos(p) + yd * np.sin(p)
+        h = np.radians(s['heading_deg'] + s['camera_yaw_deg'])
+        n = s['north'] + fwd * np.cos(h) - xr * np.sin(h)
+        e = s['east'] + fwd * np.sin(h) + xr * np.cos(h)
+        z = s['height'] + up
+        k = (z > hband[0]) & (z < hband[1])
+        pts.append(np.c_[n[k], e[k]])
+    sh('ht-role', 'camera', 'A1', '--pitch', '0', '--yaw', '0')
+    return s, np.vstack(pts)
+if __name__ == '__main__':
+    yaws = [float(a) for a in sys.argv[1:]] or [-60, 0, 60]
+    s, P = scan(yaws)
+    np.save('/tmp/w/pts.npy', P)
+    print('pose n=%.2f e=%.2f h=%.2f hd=%.0f vn=%.2f ve=%.2f t=%s' % (s['north'], s['east'], s['height'], s['heading_deg'], s['velocity_north'], s['velocity_east'], json.loads(sh('ht-role','aircraft'))['sim_time']))
+    n0 = int(np.floor(s['north'])) ; rows = range(n0 + 22, n0 - 2, -1)
+    print('      ' + ''.join('%-5d' % e for e in range(-10, 11, 5)))
+    H = {}
+    for n, e in P:
+        H[(int(np.floor(n)), int(np.floor(e)))] = H.get((int(np.floor(n)), int(np.floor(e))), 0) + 1
+    for r in rows:
+        line = ''.join(('#' if H.get((r, c), 0) > 3 else ('+' if H.get((r, c), 0) else '.')) for c in range(-10, 11))
+        if r == int(np.floor(s['north'])): line = ''.join('A' if c == int(np.floor(s['east'])) else ch for c, ch in zip(range(-10, 11), line))
+        print('%5d ' % r + line)

@@ -1,0 +1,10 @@
+# A1 闭环飞行记录
+
+- `controller.py`：只用与官方 `ht-role` 相同的授权 `/member` HTTP 接口的在线锁步控制程序，0.2 秒观测与控制周期。
+- `flight_config.json`：本次公开地图、飞机、规则和固定风。
+- `telemetry.jsonl`：逐样本状态、近距障碍/contacts、指令、相机统计与路径点事件。
+- `observations/`：RGB JPEG 与 float32 公制 Z 深度 NPY。
+- `route_validation.json`：计划路径采样净空检查；不等同于实际飞行结果。
+- `analyze.py`、`summary.json`、`复盘.md`：实际轨迹统计与简明复盘。
+
+运行由 `ht-resource run local-compute -- python3 -u /hutian/repo/flight/controller.py` 承载，记录与指令通过同一官方接口，不访问模拟器内部状态。末段在离地约 1 m 保留锁步检查点；最终落地后将环境 verdict 加入记录。

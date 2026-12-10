@@ -1,0 +1,49 @@
+import json, subprocess, sys, math, os, urllib.request
+import numpy as np
+from pathlib import Path
+
+LOG=Path('/hutian/repo/flight/telemetry.jsonl')
+URL=subprocess.check_output(['ht-resource','url','airspace'],text=True).strip().rstrip('/')
+OPENER=urllib.request.build_opener(urllib.request.ProxyHandler({}))
+def call(*args):
+    if args[0]=='aircraft':path='/member/status';body=None
+    elif args[0]=='fly':
+        path='/member/command';body={'aircraft':args[1],'action':args[2]}
+        for k,v in zip(args[3::2],args[4::2]):body[k[2:].replace('-','_')]=float(v)
+    request=urllib.request.Request(URL+path,data=None if body is None else json.dumps(body).encode(),headers={'Authorization':'Bearer '+os.environ.get('HT_RESOURCE_TOKEN',''),'Content-Type':'application/json'})
+    with OPENER.open(request,timeout=30) as r:return json.load(r)
+def norm(v):return float(np.linalg.norm(v))
+def record(x):
+    with LOG.open('a') as f:f.write(json.dumps(x)+'\n')
+
+end=float(sys.argv[1]); altitude=float(sys.argv[2]) if len(sys.argv)>2 else 3.0
+history=[]
+if LOG.exists():
+    for l in LOG.read_text().splitlines():
+        r=json.loads(l)
+        if r.get('type')=='sense':history.append(r['data'])
+s=call('aircraft');record({'type':'sense','data':s})
+for i in range(1000):
+    a=s['aircraft'][0];t=s['sim_time']
+    if s.get('verdict') or s['phase']!='flying' or t>=end-1e-5:
+        print(json.dumps(s),flush=True);break
+    history.append(s);history=[h for h in history if t-h['sim_time']<=1.4]
+    ts=np.array([h['sim_time']-t for h in history]);gs=np.array([h['aircraft'][0]['goal'] for h in history])
+    unique=len(set(ts))
+    vg=np.zeros(2);ag=np.zeros(2)
+    if unique>=3 and np.ptp(ts)>=0.5:
+        c=np.polynomial.polynomial.polyfit(ts,gs,2);vg=c[1];ag=2*c[2]
+    elif unique>=2:
+        c=np.polynomial.polynomial.polyfit(ts,gs,1);vg=c[1]
+    pos=np.array([a['north'],a['east']]);goal=np.array(a['goal']);v=np.array([a['velocity_north'],a['velocity_east']])
+    error=goal-pos
+    cmd=vg+0.9*error+0.35*ag
+    if norm(cmd)>6.2:cmd*=6.2/norm(cmd)
+    up=float(np.clip(1.0*(altitude-a['height']),-0.65,0.8))
+    dt=min(0.25,end-t)
+    entry={'type':'control','t':t,'pos':pos.tolist(),'goal':goal.tolist(),'vg':vg.tolist(),'ag':ag.tolist(),'error':norm(error),'rel_v':norm(v-vg),'velocity':[*cmd,up],'altitude':altitude}
+    record(entry)
+    if i%4==0:print(json.dumps(entry),flush=True)
+    result=call('fly','A1','velocity','--north',cmd[0],'--east',cmd[1],'--up',up,'--seconds',dt+0.1,'--step-seconds',dt)
+    record({'type':'step','data':result})
+    s=call('aircraft');record({'type':'sense','data':s})

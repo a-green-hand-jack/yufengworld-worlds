@@ -1,0 +1,39 @@
+import json, os, urllib.request, numpy as np
+ctx = json.load(open(os.environ['HT_RESOURCE_CONTEXT']))
+def _find(o):
+    if isinstance(o, dict):
+        if o.get('id') == 'airspace' and o.get('url'): return o['url']
+        for v in o.values():
+            r = _find(v)
+            if r: return r
+    elif isinstance(o, list):
+        for v in o:
+            r = _find(v)
+            if r: return r
+URL = (_find(ctx) or 'http://172.17.0.1:41267/r/airspace').rstrip('/')
+_op = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+def ask(path, body=None):
+    rq = urllib.request.Request(URL + path, data=None if body is None else json.dumps(body).encode(),
+        headers={'Authorization': 'Bearer ' + os.environ.get('HT_RESOURCE_TOKEN', ''), 'Content-Type': 'application/json'})
+    try:
+        with _op.open(rq, timeout=120) as a:
+            return a.read(), {k.lower(): v for k, v in a.headers.items()}
+    except urllib.error.HTTPError as e:
+        raise RuntimeError(f'{e.code}: {e.read().decode("utf-8","replace")}')
+def status():
+    s = json.loads(ask('/member/status')[0]); return s
+def cmd(action, **kw):
+    b = {'aircraft': 'A1', 'action': action}; b.update(kw)
+    return json.loads(ask('/member/command', b)[0])
+def step(s):
+    return json.loads(ask('/member/step', {'seconds': s})[0])
+def gimbal(pitch=None, yaw=None):
+    b = {'aircraft': 'A1'}
+    if pitch is not None: b['pitch_deg'] = pitch
+    if yaw is not None: b['yaw_deg'] = yaw
+    return json.loads(ask('/member/gimbal', b)[0])
+def depth():
+    raw, h = ask('/member/camera/A1.depth')
+    return np.frombuffer(raw, dtype='<f4').reshape(int(h['x-depth-height']), int(h['x-depth-width'])), h
+def jpg(fn):
+    raw, h = ask('/member/camera/A1.jpg'); open(fn, 'wb').write(raw)

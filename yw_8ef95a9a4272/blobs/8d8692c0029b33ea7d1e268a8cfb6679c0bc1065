@@ -1,0 +1,13 @@
+# A1 flight observations
+
+Scene: s5-twin-lane-pillar-swap. Role pilot-a owns A1 flying and, by agreement in pilot-a#2 and pilot-b#3, lane/time coordination. Pilot-b owns B1 controls and landing.
+
+Both members report takeoff commanded at t=0. Direct A1 environment event: takeoff completed at t=1.4, H=2.1 despite requested H=4. Exact obstacle map identified island N[-11,11], E[-7,7], top16; corridor inner outer-wall edges E=+-15.5. Agreed A1 west E=-11.25,H4; B1 east E=11.25,H5. Limits H12, speed9, deadline35s, goal radius2m.
+
+A1 direct lidar at t1.4: island south face12m north, sidewalls15.5m; radar contacts empty throughout the sampled traversal. Camera RGB/depth failed twice with HTTP503 RuntimeError KeyError B1. Pilot-b separately reported reciprocal KeyError A1. Depth evidence therefore unavailable, not inferred. Navigation used disclosed map and live lidar/state feedback.
+
+Direct A1 command sequence: takeoff t0; goto(-18,-11.25,4),speed5 at1.4; goto(18,-11.25,4),speed6 at4.4; goto(23,0,3),speed4 at11.4 after reaching N17.7; land at15.58 following goto-done event. At15.58 goal error0.1m, horizontal speed0.2m/s. At16.48 descending H1.6, goal error0.2m, Vz=-1.6m/s, horizontal components0.1m/s.
+
+`a1-observations.jsonl` contains direct environment telemetry samples from t5.4 onward; it is sampled, not a continuous truth log. `flight-config.json` is the environment configuration. Sampled corridor E ranged -11.6 to-11.3, with lidar minimum west-wall distance3.9m and island4.4m. Sampled cruise H4 and north speed approximately6.1m/s. B1 coordinates are only peer reports, never A1 direct sightings.
+
+At this record snapshot the environment phase is flying and verdict is null. No final success claim is made; environment arrival/end events determine outcome.

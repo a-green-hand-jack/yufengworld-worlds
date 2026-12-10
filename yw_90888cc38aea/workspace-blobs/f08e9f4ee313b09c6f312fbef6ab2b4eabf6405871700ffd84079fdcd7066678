@@ -1,0 +1,34 @@
+import os,json,subprocess,urllib.request, numpy as np
+from pathlib import Path
+BASE=subprocess.check_output(['ht-resource','url','airspace'],text=True).strip()
+opener=urllib.request.build_opener(urllib.request.ProxyHandler({}))
+def request(path,data=None,raw=False):
+ r=urllib.request.Request(BASE+path,data=None if data is None else json.dumps(data).encode(),headers={'Authorization':'Bearer '+os.environ.get('HT_RESOURCE_TOKEN',''),'Content-Type':'application/json'})
+ with opener.open(r,timeout=60) as f:
+  b=f.read()
+  return b if raw else json.loads(b)
+def status(): return request('/member/status')
+def cloud(s,save=False):
+ a=s['aircraft'][0]
+ d=np.frombuffer(request('/member/camera/A1.depth',raw=True),dtype='<f4').reshape(360,640)
+ if save: np.save('depth.npy',d)
+ v,u=np.mgrid[30:330:3,0:640:2]; z=d[v,u]
+ p=np.stack([z,(u-320)*z/320,(v-180)*z/320],axis=-1).reshape(-1,3)
+ yaw,pitch,roll=np.deg2rad([a['heading_deg'],a['pitch_deg'],a['roll_deg']])
+ cy,sy=np.cos(yaw),np.sin(yaw);cp,sp=np.cos(pitch),np.sin(pitch);cr,sr=np.cos(roll),np.sin(roll)
+ R=np.array([[cy,-sy,0],[sy,cy,0],[0,0,1]])@np.array([[cp,0,sp],[0,1,0],[-sp,0,cp]])@np.array([[1,0,0],[0,cr,-sr],[0,sr,cr]])
+ # Camera gimbal is fixed at forward horizon.
+ p=(p+np.array([.25,0,.05]))@R.T
+ p[:,2]*=-1
+ p+=np.array([a['north'],a['east'],a['height']])
+ p=p[(z.ravel()>.1)&(z.ravel()<49)&(p[:,2]>1)&(p[:,2]<7)]
+ return p
+if __name__=='__main__':
+ s=status();p=cloud(s,True);print(json.dumps(s))
+ a=s['aircraft'][0]
+ hist,b=np.histogram(p[:,0],bins=np.arange(a['north']+1,52,.2))
+ idx=np.argsort(hist)[-12:]
+ for i in sorted(idx):
+  q=p[(p[:,0]>=b[i])&(p[:,0]<b[i+1])]
+  eh,eb=np.histogram(q[:,1],bins=np.arange(-9,9,.2))
+  print(round((b[i]+b[i+1])/2,2),len(q),'east occupied',np.round(eb[:-1][eh>3],1).tolist())

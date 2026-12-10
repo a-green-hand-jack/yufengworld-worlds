@@ -1,0 +1,238 @@
+"""Two-stage 3D gate traversal and moving-deck pursuit landing controller for A1.
+
+Implements:
+1. OnlineDeckEstimator: Identifies moving deck kinematics
+   N(t) = N0 + vN * t
+   E(t) = E0 + Asin * sin(w * t) + Acos * cos(w * t)
+   from sequential aircraft goal observations.
+2. TwoStageFlightController:
+   - Stage 1: Crosswind-compensated 3D aperture gate alignment and traversal.
+   - Stage 2: Lead-pursuit intercept, velocity-synchronized accompaniment,
+     and low-lateral-rate soft landing trigger.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+import json
+import math
+import subprocess
+from typing import List, Optional, Sequence, Tuple
+
+import numpy as np
+
+
+@dataclass(frozen=True)
+class GateSpec:
+    """3D aperture gate geometry in NEU coordinates (metres)."""
+
+    north_min: float = 13.1
+    north_max: float = 14.9
+    east_min: float = -7.0
+    east_max: float = -2.0
+    height_min: float = 1.8
+    height_max: float = 6.2
+    clear_north: float = 16.8
+
+    @property
+    def east_center(self) -> float:
+        return 0.5 * (self.east_min + self.east_max)
+
+    @property
+    def height_center(self) -> float:
+        return 0.5 * (self.height_min + self.height_max)
+
+
+@dataclass(frozen=True)
+class FlightConstraints:
+    """Hard safety and mission constraints."""
+
+    height_limit_m: float = 13.0
+    speed_limit_m_s: float = 8.5
+    cmd_speed_ceiling_m_s: float = 6.3
+    crash_speed_m_s: float = 2.8
+    goal_radius_m: float = 2.2
+    time_limit_s: float = 48.0
+
+
+@dataclass(frozen=True)
+class DeckKinematics:
+    """Identified moving-deck motion model parameters."""
+
+    n0: float
+    vn: float
+    e0: float
+    a_sin: float
+    a_cos: float
+    omega: float
+    rmse_east: float
+
+    @property
+    def amplitude(self) -> float:
+        return math.hypot(self.a_sin, self.a_cos)
+
+    def predict(self, t: float) -> Tuple[float, float, float, float]:
+        """Return (north, east, v_north, v_east) at simulation time t."""
+        n = self.n0 + self.vn * t
+        vn = self.vn
+        wt = self.omega * t
+        e = self.e0 + self.a_sin * math.sin(wt) + self.a_cos * math.cos(wt)
+        ve = self.omega * (self.a_sin * math.cos(wt) - self.a_cos * math.sin(wt))
+        return n, e, vn, ve
+
+
+class OnlineDeckEstimator:
+    """Online least-squares estimator for northward + laterally oscillating deck."""
+
+    def __init__(self, omega_min: float = 0.15, omega_max: float = 0.80, grid_size: int = 1301):
+        self.omega_grid = np.linspace(omega_min, omega_max, grid_size)
+        self.observations: List[Tuple[float, float, float]] = []
+
+    def update(self, t: float, goal_north: float, goal_east: float) -> None:
+        if not self.observations or abs(self.observations[-1][0] - t) > 1e-6:
+            self.observations.append((float(t), float(goal_north), float(goal_east)))
+
+    def fit(self) -> DeckKinematics:
+        if len(self.observations) < 4:
+            raise ValueError("Need at least 4 observations to identify deck kinematics.")
+        ts = np.array([o[0] for o in self.observations], dtype=np.float64)
+        ns = np.array([o[1] for o in self.observations], dtype=np.float64)
+        es = np.array([o[2] for o in self.observations], dtype=np.float64)
+
+        vn, n0 = np.polyfit(ts, ns, 1)
+        best_mse = float("inf")
+        best_tuple = (0.0, 0.0, 0.0, 0.314159)
+
+        for w in self.omega_grid:
+            wt = w * ts
+            design = np.column_stack([np.ones_like(ts), np.sin(wt), np.cos(wt)])
+            coef, _, _, _ = np.linalg.lstsq(design, es, rcond=None)
+            mse = float(np.mean((design @ coef - es) ** 2))
+            if mse < best_mse:
+                best_mse = mse
+                best_tuple = (float(coef[0]), float(coef[1]), float(coef[2]), float(w))
+
+        e0, a_sin, a_cos, omega = best_tuple
+        return DeckKinematics(
+            n0=float(n0),
+            vn=float(vn),
+            e0=e0,
+            a_sin=a_sin,
+            a_cos=a_cos,
+            omega=omega,
+            rmse_east=math.sqrt(best_mse),
+        )
+
+
+@dataclass
+class TwoStageFlightController:
+    """Closed-loop velocity + landing controller with crosswind compensation."""
+
+    gate: GateSpec = field(default_factory=GateSpec)
+    constraints: FlightConstraints = field(default_factory=FlightConstraints)
+    wind_ff_north: float = 0.20
+    wind_ff_east: float = -0.35
+    dt: float = 0.20
+    int_n: float = 0.0
+    int_e: float = 0.0
+    int_h: float = 0.0
+
+    def _clamp_speed(self, vn: float, ve: float, vu: float, ceiling: Optional[float] = None) -> Tuple[float, float, float]:
+        cap = ceiling if ceiling is not None else self.constraints.cmd_speed_ceiling_m_s
+        spd = math.sqrt(vn * vn + ve * ve + vu * vu)
+        if spd > cap and spd > 1e-9:
+            scale = cap / spd
+            return vn * scale, ve * scale, vu * scale
+        return vn, ve, vu
+
+    def compute_stage1_velocity(
+        self, n: float, e: float, h: float, vn_cur: float, ve_cur: float, vu_cur: float
+    ) -> Tuple[float, float, float]:
+        """Compute world-frame velocity command for Stage 1 gate alignment and traversal."""
+        ee = self.gate.east_center - e
+        eh = self.gate.height_center - h
+
+        self.int_e = max(-1.2, min(1.2, self.int_e + 0.35 * ee * self.dt))
+        self.int_h = max(-0.8, min(0.8, self.int_h + 0.30 * eh * self.dt))
+
+        ve_cmd = max(-3.5, min(3.5, 1.45 * ee - 0.30 * ve_cur + self.int_e + self.wind_ff_east))
+        vu_cmd = max(-2.5, min(2.5, 1.40 * eh - 0.25 * vu_cur + self.int_h))
+
+        if 10.5 <= n < 13.0 and (abs(ee) > 0.65 or abs(eh) > 0.65):
+            vn_cmd = max(0.0, min(2.0, 1.0 * (11.8 - n)))
+        else:
+            vn_cmd = 4.8 + self.wind_ff_north
+
+        return self._clamp_speed(vn_cmd, ve_cmd, vu_cmd)
+
+    def compute_stage2_command(
+        self,
+        t: float,
+        n: float,
+        e: float,
+        h: float,
+        agl_m: float,
+        vn_cur: float,
+        ve_cur: float,
+        vu_cur: float,
+        model: DeckKinematics,
+    ) -> Tuple[str, Tuple[float, float, float]]:
+        """Compute ('land', (0,0,0)) or ('velocity', (vn, ve, vu)) for Stage 2 deck pursuit."""
+        nd_now, ed_now, vnd_now, ved_now = model.predict(t)
+        horiz_err = math.hypot(n - nd_now, e - ed_now)
+        rel_vn = vn_cur - vnd_now
+        rel_ve = ve_cur - ved_now
+        rel_h_speed = math.hypot(rel_vn, rel_ve)
+
+        # Touchdown window check: tightly centered, low AGL, low lateral deck speed, low relative speed
+        if (
+            agl_m <= 0.68
+            and horiz_err <= 0.55
+            and abs(ved_now) <= 0.48
+            and rel_h_speed <= 0.65
+            and abs(vu_cur) <= 0.85
+        ):
+            return "land", (0.0, 0.0, 0.0)
+
+        nd_ref, ed_ref, vnd_ref, ved_ref = model.predict(t + 0.10)
+        dn_now = nd_ref - n
+        if dn_now > 2.5:
+            t_lead = min(3.5, max(0.0, (dn_now - 1.5) / 4.5))
+            _, ed_ref, _, ved_ref = model.predict(t + 0.10 + t_lead)
+
+        # Lead slightly in North (+0.20 m) when close so touchdown during disarm stays centered
+        north_lead = 0.20 if horiz_err < 1.2 else 0.15
+        en = (nd_ref + north_lead) - n
+        ee = ed_ref - e
+
+        if horiz_err < 2.5:
+            self.int_n = max(-0.8, min(0.8, self.int_n + 0.35 * en * self.dt))
+            self.int_e = max(-0.8, min(0.8, self.int_e + 0.40 * ee * self.dt))
+
+        # Smooth altitude descent profile tied to horizontal tracking accuracy
+        if horiz_err > 1.2:
+            h_ref = 1.25 + 0.45 * min(6.0, horiz_err)
+            vu_cap = 1.5
+        elif horiz_err > 0.60:
+            h_ref = 0.90
+            vu_cap = 0.85
+        else:
+            h_ref = 0.55
+            vu_cap = 0.60
+
+        eh = h_ref - h
+        self.int_h = max(-0.5, min(0.5, self.int_h + 0.20 * eh * self.dt))
+
+        vn_cmd = vnd_ref + self.wind_ff_north + 1.35 * en - 0.25 * (vn_cur - vnd_ref) + self.int_n
+        ve_ff = ved_ref if dn_now <= 3.5 else 0.30 * ved_ref
+        ve_cmd = ve_ff + self.wind_ff_east + 1.45 * ee - 0.25 * (ve_cur - ve_ff) + self.int_e
+        vu_cmd = max(-vu_cap, min(vu_cap, 1.20 * eh - 0.20 * vu_cur + self.int_h))
+
+        vn_cmd = max(-3.0, min(5.6, vn_cmd))
+        ve_cmd = max(-3.5, min(3.5, ve_cmd))
+        return "velocity", self._clamp_speed(vn_cmd, ve_cmd, vu_cmd)
+
+
+def run_ht_json(args: Sequence[str]) -> dict:
+    out = subprocess.check_output(["ht-role", *args])
+    return json.loads(out)

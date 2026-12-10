@@ -1,0 +1,31 @@
+import json, math, subprocess, time
+def ac():
+    return json.loads(subprocess.check_output(['ht-role','aircraft']))['aircraft'][0]
+def vel(n,e,u,s=0.6):
+    subprocess.call(['ht-role','fly','A1','velocity','--north',f'{n:.2f}','--east',f'{e:.2f}','--up',f'{u:.2f}','--seconds',str(s)],stdout=subprocess.DEVNULL)
+H=3.5; V=3.0
+while True:
+    a=ac()
+    if a['state']=='landed' and a['distance_to_goal']<3: break
+    n,e,h=a['north'],a['east'],a['height']
+    dg=a['distance_to_goal']
+    if dg<2.0: break
+    # sector ranges (unknown = far)
+    d={o['bearing_deg']:o['distance'] for o in a['obstacles']}
+    fn=fe=0.0
+    for b in range(0,360,30):
+        r=d.get(float(b),15.0)
+        r=min(r,15.0)
+        # repulsion from near obstacles, attraction (weight) to open directions
+        rad=math.radians(b)
+        w=(15.0-r)/15.0
+        fn-=w**2*math.cos(rad)*2.0; fe-=w**2*math.sin(rad)*2.0
+        # openness drives toward far sectors in forward half
+        if math.cos(rad)>-0.2:
+            fn+=(r/15.0)**3*math.cos(rad); fe+=(r/15.0)**3*math.sin(rad)
+    fn+=0.8  # goal pull
+    fe+=-0.02*e
+    m=math.hypot(fn,fe); fn,fe=fn/m,fe/m
+    sp=V
+    print(f"n={n:.1f} e={e:.1f} h={h:.1f} v=({a['velocity_north']:.1f},{a['velocity_east']:.1f}) cmd=({fn*sp:.1f},{fe*sp:.1f}) min={min(d.values()):.1f}",flush=True)
+    vel(fn*sp,fe*sp,(H-h)*1.0)

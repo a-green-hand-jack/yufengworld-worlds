@@ -1,0 +1,321 @@
+#!/usr/bin/env python3
+import argparse
+from dataclasses import asdict, dataclass
+import json
+import math
+import os
+from pathlib import Path
+import subprocess
+from urllib.request import ProxyHandler, Request, build_opener
+
+import numpy as np
+
+
+NAME = "A1"
+CRUISE_HEIGHT = 3.3
+DT = 0.60
+RESERVE = 0.90
+
+
+class Hold(Exception):
+    pass
+
+
+def clip(value, limit):
+    return float(np.clip(value, -limit, limit))
+
+
+def angle_error(target, current):
+    return (target - current + 180) % 360 - 180
+
+
+def bearing(vector):
+    return math.degrees(math.atan2(vector[1], vector[0]))
+
+
+class Airspace:
+    def __init__(self):
+        self.url = subprocess.check_output(["ht-resource", "url", "airspace"], text=True).strip().rstrip("/")
+        self.opener = build_opener(ProxyHandler({}))
+
+    def request(self, path, body=None):
+        data = None if body is None else json.dumps(body).encode()
+        headers = {"Authorization": "Bearer " + os.environ["HT_RESOURCE_TOKEN"], "Content-Type": "application/json"}
+        with self.opener.open(Request(f"{self.url}/member/{path}", data, headers), timeout=60) as response:
+            return response.read(), response.headers
+
+    def json(self, path, body=None):
+        return json.loads(self.request(path, body)[0])
+
+    def command(self, action, **fields):
+        result = self.json("command", {"aircraft": NAME, "action": action, **fields})
+        if not result.get("accepted"):
+            raise Hold(f"command not accepted: {result}")
+        return result
+
+
+@dataclass(frozen=True)
+class Gap:
+    near: float
+    far: float
+    west: float
+    east: float
+
+    @property
+    def center(self):
+        return (self.west + self.east) / 2
+
+
+def derive_gaps(brief):
+    start, goal = (brief["your_aircraft"][NAME][key] for key in ("start", "goal"))
+    walls = [box for box in brief["obstacles"] if box["bottom"] < CRUISE_HEIGHT < box["top"]]
+    sides = [box["east"] for box in walls if box["north"][0] < start[0] < goal[0] < box["north"][1]]
+    west = max(interval[1] for interval in sides if interval[1] < start[1])
+    east = min(interval[0] for interval in sides if interval[0] > start[1])
+    slabs = {}
+    for box in walls:
+        near, far = box["north"]
+        if start[0] < near < far < goal[0]:
+            slabs.setdefault((near, far), []).append(box["east"])
+    gaps = []
+    for (near, far), intervals in sorted(slabs.items()):
+        free, cursor = [], west
+        for lower, upper in sorted(intervals):
+            if lower > cursor:
+                free.append((cursor, lower))
+            cursor = max(cursor, upper)
+        if cursor < east:
+            free.append((cursor, east))
+        lower, upper = max(free, key=lambda pair: pair[1] - pair[0])
+        if upper - lower < 4 * RESERVE:
+            raise Hold("insufficient nominal width")
+        gaps.append(Gap(near, far, lower, upper))
+    if len(gaps) != 4:
+        raise Hold(f"expected four interior walls, found {len(gaps)}")
+    return gaps
+
+
+def camera_rotation(heading, pitch, roll, yaw):
+    ch, sh = math.cos(heading), math.sin(heading)
+    cp, sp = math.cos(pitch), math.sin(pitch)
+    cr, sr = math.cos(roll), math.sin(roll)
+    cy, sy = math.cos(yaw), math.sin(yaw)
+    return (np.array([[ch, -sh, 0], [sh, ch, 0], [0, 0, 1]])
+            @ np.array([[cp, 0, -sp], [0, 1, 0], [sp, 0, cp]])
+            @ np.array([[1, 0, 0], [0, cr, sr], [0, -sr, cr]])
+            @ np.array([[cy, -sy, 0], [sy, cy, 0], [0, 0, 1]]))
+
+
+class Pilot:
+    def __init__(self, air, brief, output):
+        self.air, self.brief, self.output = air, brief, output
+        output.mkdir(exist_ok=True, parents=True)
+        self.log = (output / "telemetry.jsonl").open("a", encoding="utf-8", buffering=1)
+        self.gaps = derive_gaps(brief)
+        self.boxes = np.array([[box["north"], box["east"]] for box in brief["obstacles"]], dtype=float)
+        self.camera = brief["your_aircraft"][NAME]["sensors"]["camera"]
+        self.bias = np.zeros(2)
+        self.previous_velocity = None
+        self.last = None
+
+    def record(self, event, **fields):
+        self.log.write(json.dumps({"event": event, **fields}, ensure_ascii=False) + "\n")
+
+    def observe(self):
+        status = self.air.json("status")
+        state = next(row for row in status["aircraft"] if row["aircraft"] == NAME)
+        self.last = status
+        self.record("state", sim_time=status["sim_time"], step=status.get("step"), phase=status["phase"],
+                    verdict=status.get("verdict"), **state)
+        return state
+
+    def static_clearance(self, points):
+        delta = np.maximum(self.boxes[None, :, :, 0] - points[:, None, :],
+                           points[:, None, :] - self.boxes[None, :, :, 1])
+        return float(np.linalg.norm(np.maximum(delta, 0), axis=-1).min())
+
+    def verify_gap(self, number, gap, state):
+        position = np.array([state["north"], state["east"], state["height"]])
+        target = np.array([gap.far + 0.6, gap.center, CRUISE_HEIGHT])
+        yaw = clip(angle_error(bearing(target - position), state["heading_deg"]), 80)
+        aimed = self.air.json("gimbal", {"aircraft": NAME, "pitch_deg": 0.0, "yaw_deg": yaw})
+        angles = map(math.radians, [state["heading_deg"], state["pitch_deg"], state["roll_deg"],
+                                    aimed.get("camera_yaw_deg", yaw)])
+        rotation = camera_rotation(*angles)
+        origin = position + camera_rotation(*map(math.radians, [state["heading_deg"], state["pitch_deg"],
+                                                                state["roll_deg"], 0])) @ self.camera["mount_xyz"]
+        raw, headers = self.air.request(f"camera/{NAME}.depth")
+        width, height = int(headers["X-Depth-Width"]), int(headers["X-Depth-Height"])
+        capture_time = float(headers["X-Sim-Time"])
+        depth = np.frombuffer(raw, dtype="<f4").reshape(height, width)
+        photo_name = f"gate-{number}-step-{self.last['step']}.jpg"
+        image, _ = self.air.request(f"camera/{NAME}.jpg")
+        (self.output / photo_name).write_bytes(image)
+        intrinsic = np.array(self.camera["intrinsic_cv"])
+        samples = []
+        for offset in (-0.7, 0.0, 0.7):
+            look = target + [0, offset, 0]
+            forward, right, up = rotation.T @ (look - origin)
+            if forward <= 0:
+                raise Hold("gate behind camera at verification point")
+            column = round(intrinsic[0, 2] + intrinsic[0, 0] * right / forward)
+            row = round(intrinsic[1, 2] - intrinsic[1, 1] * up / forward)
+            window = depth[max(0, row - 22):min(height, row + 23), max(0, column - 6):min(width, column + 7)]
+            valid = window[np.isfinite(window) & (window > 0)]
+            samples.append({"offset_m": offset, "pixel": [column, row], "required_z_m": float(forward),
+                            "valid_fraction": valid.size / window.size if window.size else 0.0,
+                            "observed_z_m": float(np.median(valid)) if valid.size else 0.0})
+        fresh = abs(capture_time - self.last["sim_time"]) <= 0.36
+        passed = fresh and all(item["valid_fraction"] >= 0.6 and item["observed_z_m"] >= item["required_z_m"]
+                               for item in samples)
+        self.record("gate_depth", gate=number, sim_time=self.last["sim_time"], depth_time=capture_time,
+                    passed=passed, samples=samples, rgb=photo_name)
+        print(f"Gate {number} depth {'clear' if passed else 'not confirmed'}: {samples}", flush=True)
+        return passed
+
+    def velocity(self, state, target, speed, crossing=False, height=CRUISE_HEIGHT):
+        position = np.array([state["north"], state["east"]])
+        measured = np.array([state["velocity_north"], state["velocity_east"]])
+        error = target - position
+        distance = float(np.linalg.norm(error))
+        desired = 1.28 * error
+        if crossing:
+            desired[1] = clip(1.65 * error[1], 0.9)
+        cap = min(speed, 0.25 + math.sqrt(3.2 * distance))
+        if np.linalg.norm(desired) > cap:
+            desired *= cap / np.linalg.norm(desired)
+        heading = bearing(desired)
+        local_walls = [row["distance"] for row in state["obstacles"] if row["rises_to"] > state["height"]
+                       and abs(angle_error(heading, row["bearing_deg"])) <= 23]
+        if local_walls:
+            cap = min(cap, max(0.0, 1.4 * (min(local_walls) - 0.95)))
+            if np.linalg.norm(desired) > cap:
+                desired *= cap / np.linalg.norm(desired)
+        if self.previous_velocity is not None and np.linalg.norm(desired - self.previous_velocity) < 0.8:
+            self.bias = np.clip(0.84 * self.bias + 0.16 * (self.previous_velocity - measured), -0.35, 0.35)
+        else:
+            self.bias *= 0.8
+        correction = (desired - measured) * 0.24 + self.bias
+        request = desired + np.clip(correction, -0.65, 0.65)
+        if cap < speed and np.linalg.norm(request) > cap:
+            request *= cap / np.linalg.norm(request)
+        coast = position + 0.32 * measured
+        projected = coast + 0.58 * request
+        path = np.vstack((np.linspace(position, coast, 4), np.linspace(coast, projected, 7)))
+        clearance = self.static_clearance(path)
+        if clearance < RESERVE:
+            raise Hold(f"predicted clearance {clearance:.2f} m at {position.tolist()}")
+        for contact in state.get("contacts", []):
+            if (contact.get("distance", math.inf) < 8
+                    and abs(angle_error(heading, contact.get("bearing_deg", heading))) < 30):
+                raise Hold("near forward airborne radar contact")
+        up = clip(1.25 * (height - state["height"]) - 0.20 * state["velocity_up"], 1.0)
+        self.previous_velocity = request
+        self.record("velocity", sim_time=self.last["sim_time"], target=target.tolist(),
+                    command=[*request.tolist(), up], bias=self.bias.tolist(), lidar_forward_m=min(local_walls, default=None),
+                    map_clearance_m=self.static_clearance(position[None, :]), projected_clearance_m=clearance)
+        return self.air.command("velocity", north=float(request[0]), east=float(request[1]), up=up,
+                                seconds=1.2, step_seconds=DT)
+
+    def progress(self, result):
+        if result.get("events") or result.get("phase") != "flying":
+            self.record("step", **result)
+        if result.get("phase") != "flying":
+            self.observe()
+            raise Hold(f"flight ended: {self.last['verdict']}")
+
+    def waypoint(self, target, label, speed, tolerance, crossing=False, height=CRUISE_HEIGHT):
+        target = np.array(target, dtype=float)
+        self.previous_velocity = None
+        for _ in range(42):
+            state = self.observe()
+            if self.last["phase"] != "flying":
+                raise Hold(f"flight ended: {self.last['verdict']}")
+            if self.last["sim_time"] > self.brief["rules"]["time_limit_s"] - 5:
+                raise Hold("insufficient time margin for another route segment")
+            if state["height"] > self.brief["rules"]["height_limit_m"] - 1:
+                raise Hold("altitude safety margin reached")
+            speed_now = math.hypot(state["velocity_north"], state["velocity_east"])
+            if math.hypot(state["north"] - target[0], state["east"] - target[1]) <= tolerance and speed_now < 0.8:
+                if abs(state["height"] - height) < 0.45:
+                    self.record("waypoint", sim_time=self.last["sim_time"], label=label, target=target.tolist())
+                    print(f"{self.last['sim_time']:.2f}s {label}: "
+                          f"{state['north']:.1f}, {state['east']:.1f}, {state['height']:.1f} m", flush=True)
+                    return state
+            self.progress(self.velocity(state, target, speed, crossing, height))
+        raise Hold(f"failed to settle at {label}")
+
+    def route(self, first, last):
+        state = self.observe()
+        if state["state"] == "landed" and self.last["sim_time"] == 0:
+            self.progress(self.air.command("takeoff", height=CRUISE_HEIGHT, step_seconds=1.2))
+            self.progress(self.air.json("step", {"seconds": 0.7}))
+        for number in range(first, last + 1):
+            gap = self.gaps[number - 1]
+            state = self.waypoint((gap.near - 3.1, gap.center), f"gate {number} align", 3.9, 0.42)
+            for attempt in range(3):
+                if self.verify_gap(number, gap, state):
+                    break
+                if attempt == 2:
+                    raise Hold(f"gate {number}: camera did not confirm centre of opening")
+                self.progress(self.velocity(state, np.array([gap.near - 3.1, gap.center]), 0.55))
+                state = self.observe()
+            self.waypoint((gap.far + 2.3, gap.center), f"gate {number} clear", 2.65, 0.42, crossing=True)
+        if last == len(self.gaps):
+            goal = self.brief["your_aircraft"][NAME]["goal"]
+            self.waypoint(goal, "landing approach", 3.35, 0.37)
+
+    def land(self):
+        state = self.observe()
+        goal = self.brief["your_aircraft"][NAME]["goal"]
+        miss = math.hypot(state["north"] - goal[0], state["east"] - goal[1])
+        if miss > 0.55 or math.hypot(state["velocity_north"], state["velocity_east"]) > 0.8:
+            raise Hold("not stabilized at the landing target")
+        self.record("landing_requested", sim_time=self.last["sim_time"], horizontal_error_m=miss)
+        result = self.air.command("land", step_seconds=0.5)
+        for _ in range(30):
+            self.record("landing_step", **result)
+            state = self.observe()
+            if state.get("arrived") or self.last["phase"] != "flying":
+                print(json.dumps(self.last, ensure_ascii=False), flush=True)
+                return
+            result = self.air.json("step", {"seconds": 0.35})
+        raise Hold("landing did not complete in the monitored descent window")
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--output", type=Path, default=Path("flight-record"))
+    parser.add_argument("--plan", action="store_true")
+    parser.add_argument("--from-gate", type=int, default=1, choices=range(1, 5))
+    parser.add_argument("--through-gate", type=int, default=4, choices=range(1, 5))
+    parser.add_argument("--land", action="store_true")
+    args = parser.parse_args()
+    if args.from_gate > args.through_gate:
+        parser.error("--from-gate cannot be after --through-gate")
+    air = Airspace()
+    brief = air.json("brief")
+    if brief["clock"] != "lockstep":
+        parser.error("this controller requires lockstep")
+    gaps = derive_gaps(brief)
+    if args.plan:
+        print(json.dumps([asdict(gap) | {"center": gap.center} for gap in gaps], indent=2))
+        return
+    pilot = Pilot(air, brief, args.output)
+    (args.output / "brief.json").write_text(json.dumps(brief, indent=2) + "\n", encoding="utf-8")
+    try:
+        if args.land:
+            pilot.land()
+        else:
+            pilot.route(args.from_gate, args.through_gate)
+    except Hold as error:
+        pilot.record("hold", reason=str(error), sim_time=pilot.last["sim_time"] if pilot.last else None)
+        if pilot.last and pilot.last["phase"] == "flying":
+            air.command("hover")
+        raise SystemExit(str(error)) from error
+    finally:
+        pilot.log.close()
+
+
+if __name__ == "__main__":
+    main()

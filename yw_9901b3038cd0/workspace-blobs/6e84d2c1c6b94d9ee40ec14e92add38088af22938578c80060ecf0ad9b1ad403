@@ -1,0 +1,8 @@
+import numpy as np,sys
+p=np.load(sys.argv[1]);
+# Print robust north-facing depth profile in image-column bins.
+if p.ndim==2 and p.shape[1]==640:
+ for j in range(0,640,20):
+  z=p[145:195,j:j+20];z=z[z>0];print(j,round(float(np.median(z)),2))
+else:
+ for x in p[::20]:print(np.round(x,2).tolist())

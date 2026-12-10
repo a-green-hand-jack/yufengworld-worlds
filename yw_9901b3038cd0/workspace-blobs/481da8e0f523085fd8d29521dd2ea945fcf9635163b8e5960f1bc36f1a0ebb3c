@@ -1,0 +1,70 @@
+"""Sensor-only lockstep closed-loop flight; no simulator map access."""
+import os,json,urllib.request,subprocess,sys,math,time
+from pathlib import Path
+import numpy as np
+ROOT=Path('/hutian/repo/flight');ROOT.mkdir(exist_ok=True)
+URL=subprocess.check_output(['ht-resource','url','airspace'],text=True).strip()
+OP=urllib.request.build_opener(urllib.request.ProxyHandler({}))
+def req(path,body=None,raw=False):
+ r=urllib.request.Request(URL+path,data=None if body is None else json.dumps(body).encode(),headers={'Authorization':'Bearer '+os.environ['HT_RESOURCE_TOKEN'],'Content-Type':'application/json'})
+ with OP.open(r,timeout=60) as f: b=f.read()
+ return b if raw else json.loads(b)
+def log(kind,data):
+ with (ROOT/'record.jsonl').open('a') as f:f.write(json.dumps({'kind':kind,'data':data})+'\n')
+def status():
+ s=req('/member/status');log('status',s);return s
+
+def scan(s,save=True,yaw_world=0):
+ a=s['aircraft'][0]; h=a['heading_deg'];gy=(yaw_world-h+180)%360-180
+ gy=float(np.clip(gy,-90,90));req('/member/gimbal',{'aircraft':'A1','pitch_deg':0,'yaw_deg':gy})
+ d=np.frombuffer(req('/member/camera/A1.depth',raw=True),dtype='<f4').reshape(360,640)
+ # Median over an elevated horizontal image strip suppresses stereo speckle.
+ z=np.nanmedian(np.where(d[145:195]>0,d[145:195],np.nan),axis=0)
+ angle=math.radians(h+gy);u=(np.arange(640)-320)/320
+ n=a['north']+.25*math.cos(math.radians(h))+z*math.cos(angle)-u*z*math.sin(angle)
+ e=a['east']+.25*math.sin(math.radians(h))+z*math.sin(angle)+u*z*math.cos(angle)
+ cloud=np.column_stack([n,e]);cloud=cloud[np.isfinite(cloud).all(axis=1)]
+ if save:
+  stamp=f"{s['sim_time']:06.2f}_{yaw_world}"
+  np.save(ROOT/(stamp+'.npy'),d);np.save(ROOT/(stamp+'_points.npy'),cloud)
+  (ROOT/(stamp+'.jpg')).write_bytes(req('/member/camera/A1.jpg',raw=True))
+ log('scan',{'time':s['sim_time'],'yaw':yaw_world,'points':cloud[::8].tolist()})
+ return cloud
+
+def move(target,speed=2.5,max_seconds=10):
+ s=status();start=s['sim_time'];p=None;v=None;integral=np.zeros(3);cloud=np.empty((0,2));k=0
+ while s['phase']=='flying' and s['sim_time']-start<max_seconds:
+  a=s['aircraft'][0];meas=np.array([a['north'],a['east'],a['height']]);vm=np.array([a['velocity_north'],a['velocity_east'],a['velocity_up']])
+  p=meas if p is None else .55*meas+.45*(p+v*.2)
+  v=vm if v is None else .6*vm+.4*v
+  err=np.array(target)-p
+  desired=err*np.array([1.35,1.35,1.5]);norm=np.linalg.norm(desired[:2]);desired[:2]*=min(1,speed/max(norm,1e-6));desired[2]=np.clip(desired[2],-1,1)
+  # Slowly estimate residual ground-speed error from wind and load.
+  integral=np.clip(integral+(desired-v)*.2,-.35,.35)
+  cmd=desired+integral*.35
+  if k%2==0:cloud=scan(s,save=k%10==0)
+  # Lidar returns are near-range guard rails; stop translation toward close obstacles.
+  guard=[]
+  for o in a.get('obstacles',[]):
+   if o.get('rises_to',0)<p[2]-.5:continue
+   angle=math.radians(o['bearing_deg']);direction=np.array([math.cos(angle),math.sin(angle)])
+   toward=float(cmd[:2]@direction);allowed=max(0,(o['distance']-1.05)*1.0)
+   if toward>allowed:cmd[:2]-=(toward-allowed)*direction;guard.append(o)
+  if guard:log('lidar_guard',{'time':s['sim_time'],'returns':guard})
+  h=math.radians(a['heading_deg']);yawerr=(0-a['heading_deg']+180)%360-180
+  body={'aircraft':'A1','action':'stick','forward':float(cmd[0]*math.cos(h)+cmd[1]*math.sin(h)), 'right':float(-cmd[0]*math.sin(h)+cmd[1]*math.cos(h)), 'up':float(cmd[2]),'yaw_rate':float(np.clip(2*yawerr,-60,60)), 'seconds':.4,'step_seconds':.2}
+  log('control',{'time':s['sim_time'],'target':target,'filtered':p.tolist(),'command':body})
+  result=req('/member/command',body);log('step',result)
+  s=status();k+=1
+  if k%5==0:print(json.dumps({'t':s['sim_time'],'p':[a['north'],a['east'],a['height']],'target':target,'err':np.round(err,2).tolist()}),flush=True)
+  if np.linalg.norm(err[:2])<.4 and abs(err[2])<.4 and np.linalg.norm(v[:2])<.7:break
+ if s['phase']=='flying':scan(s)
+ else:(ROOT/'verdict.json').write_text(json.dumps(s,ensure_ascii=False,indent=2))
+ print(json.dumps(s),flush=True)
+ return s
+if __name__=='__main__':
+ if sys.argv[1]=='scan':
+  s=status()
+  for y in map(float,sys.argv[2:] or ['0']):scan(s,yaw_world=y)
+  print(json.dumps(s))
+ else:move(list(map(float,sys.argv[1:4])),float(sys.argv[4]),float(sys.argv[5]))

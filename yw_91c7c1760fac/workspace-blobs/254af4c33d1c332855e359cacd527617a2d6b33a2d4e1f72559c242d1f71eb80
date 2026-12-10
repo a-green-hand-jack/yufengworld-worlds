@@ -1,0 +1,31 @@
+import json, math, subprocess
+from pathlib import Path
+LOG=Path('flight-records/control.jsonl')
+def cli(*args):
+    p=subprocess.run(['ht-role',*map(str,args)],text=True,capture_output=True,check=True)
+    return json.loads(p.stdout)
+def record(kind,data):
+    with LOG.open('a') as f:f.write(json.dumps({'kind':kind,'data':data},ensure_ascii=False)+'\n')
+def observe():
+    s=cli('aircraft');record('observation',s);return s
+
+def command(vn,ve,vu,dt):
+    c={'north':vn,'east':ve,'up':vu,'dt':dt};record('control',c)
+    r=cli('fly','A1','velocity','--north',vn,'--east',ve,'--up',vu,'--seconds',max(.5,dt+0.1),'--step-seconds',dt)
+    record('response',r);return r
+if __name__=='__main__':
+    s=observe(); prev=None
+    for i in range(50):
+        a=s['aircraft'][0];t=s['sim_time'];g=a['goal'];err=[g[0]-a['north'],g[1]-a['east']]
+        if prev:
+            dt=t-prev[0];vg=[(g[j]-prev[1][j])/dt for j in range(2)]
+        else:vg=[.911,-.231]
+        if a['distance_to_goal']<8 or s['phase']!='flying':break
+        v=[vg[j]+.8*err[j] for j in range(2)];norm=math.hypot(*v)
+        if norm>4.4:v=[x*4.4/norm for x in v]
+        up=max(-.4,min(.4,.9*(2.3-a['height'])))
+        r=command(*v,up,.5)
+        prev=(t,g);s=observe()
+        if i%2==0 or s['phase']!='flying':
+            b=s['aircraft'][0];print(json.dumps({'t':s['sim_time'],'p':[b['north'],b['east'],b['height']],'g':b['goal'],'v':[b['velocity_north'],b['velocity_east'],b['velocity_up']],'d':b['distance_to_goal'],'phase':s['phase'],'verdict':s['verdict']}),flush=True)
+        if s['phase']!='flying':break

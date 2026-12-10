@@ -1,0 +1,104 @@
+"""Lockstep feedback pilot. Only uses member CLI and published flight geometry."""
+import argparse, json, math, subprocess, os, urllib.request
+from pathlib import Path
+import numpy as np
+ROOT=Path(__file__).resolve().parent
+POINTS=[(6,-8.2,'1_left_blind'),(6,8.2,'1_right_open'),
+        (20.5,8.2,'2_right_blind'),(20.5,-8.2,'2_left_open'),
+        (35,-8.2,'3_left_blind'),(35,8.2,'3_right_open'),
+        (49.5,8.2,'exit'),(53.5,0,'goal')]
+
+BASE=subprocess.check_output(['ht-resource','url','airspace'],text=True).strip()
+OPENER=urllib.request.build_opener(urllib.request.ProxyHandler({}))
+def request(path,body=None):
+    req=urllib.request.Request(BASE+path,data=None if body is None else json.dumps(body).encode(),
+        headers={'Authorization':'Bearer '+os.environ.get('HT_RESOURCE_TOKEN',''),'Content-Type':'application/json'})
+    with OPENER.open(req,timeout=30) as r: return r.read(),r.headers
+
+def cli(*args):
+    args=list(map(str,args)); cmd=args[0]
+    if cmd=='aircraft': return json.loads(request('/member/status')[0])
+    if cmd=='step': return json.loads(request('/member/step',{'seconds':float(args[2])})[0])
+    if cmd=='fly':
+        body={'aircraft':args[1],'action':args[2]}
+        for k,v in zip(args[3::2],args[4::2]): body[k[2:].replace('-','_')]=float(v)
+        return json.loads(request('/member/command',body)[0])
+    if cmd=='camera':
+        opts=dict(zip(args[2::2],args[3::2]))
+        request('/member/gimbal',{'aircraft':args[1],'pitch_deg':float(opts['--pitch']),'yaw_deg':float(opts['--yaw'])})
+        picture,_=request('/member/camera/'+args[1]+'.jpg');Path(opts['--output']).write_bytes(picture)
+        raw,h=request('/member/camera/'+args[1]+'.depth')
+        depth=np.frombuffer(raw,dtype='<f4').reshape(int(h['X-Depth-Height']),int(h['X-Depth-Width']))
+        np.save(opts['--depth'],depth)
+        return {}
+    raise ValueError(cmd)
+
+def save(name,data):
+    (ROOT/name).write_text(json.dumps(data,ensure_ascii=False,indent=2))
+
+def record(state,extra=None):
+    with (ROOT/'telemetry.jsonl').open('a') as f:
+        f.write(json.dumps({'observation':state,'control':extra})+'\n')
+    save('latest.json',state)
+
+def scan(label,a):
+    # Velocity mode retains heading; gimbal points along world north.
+    yaw=(0-a['heading_deg']+180)%360-180
+    if abs(yaw)>90: raise RuntimeError('Camera cannot face north with current heading')
+    cli('camera','A1','--pitch',max(-90,min(20,-a['pitch_deg'])), '--yaw',yaw,
+        '--output',ROOT/(label+'.jpg'),'--depth',ROOT/(label+'.npy'))
+    z=np.load(ROOT/(label+'.npy'))
+    roi=z[165:195,305:335]; valid=roi[roi>0]
+    summary={'label':label,'position':[a['north'],a['east'],a['height']],
+             'heading':a['heading_deg'],'center_depth_m':float(np.median(valid)) if valid.size else None,
+             'center_depth_p10_p90':np.percentile(valid,[10,90]).tolist() if valid.size else []}
+    save(label+'.json',summary)
+    print('SCAN '+json.dumps(summary),flush=True)
+
+p=argparse.ArgumentParser();p.add_argument('--through',type=int,default=7);p.add_argument('--land',action='store_true');args=p.parse_args()
+checkpoint=ROOT/'checkpoint.json'
+start=json.loads(checkpoint.read_text())['next'] if checkpoint.exists() else 0
+state=cli('aircraft');record(state)
+filtered=None
+for i in range(start,args.through+1):
+    n,e,label=POINTS[i]
+    while True:
+        a=state['aircraft'][0]
+        if state['phase']!='flying': raise RuntimeError('Flight ended: '+json.dumps(state))
+        pos=np.array([a['north'],a['east'],a['height']],float)
+        vel=np.array([a['velocity_north'],a['velocity_east'],a['velocity_up']],float)
+        # Mild exponential smoothing, propagated to current time to avoid delay.
+        filtered=pos if filtered is None else .8*pos+.2*(filtered+.25*vel)
+        delta=np.array([n,e,3.0])-filtered
+        distance=float(np.linalg.norm(delta[:2]))
+        if distance<.65:
+            scan(label,a)
+            save('checkpoint.json',{'next':i+1,'sim_time':state['sim_time']})
+            print('WAYPOINT '+str(i)+' t='+str(state['sim_time']),flush=True)
+            break
+        if state['sim_time']>62: raise RuntimeError('Time reserve for landing reached')
+        speed=math.hypot(*vel[:2])
+        if speed>6.5 or a['height']>8.0 or a['contacts']:
+            cli('fly','A1','hover');raise RuntimeError('Safety envelope reached')
+        # Position feedback corrects persistent crosswind displacement; onboard
+        # velocity control supplies attitude and motor response compensation.
+        desired=1.45*delta[:2]-.20*vel[:2]
+        cap=min(5.1,math.sqrt(2*2.2*distance))
+        norm=float(np.linalg.norm(desired))
+        if norm>cap: desired*=cap/norm
+        up=float(np.clip(1.3*delta[2]-.15*vel[2],-1.0,1.0))
+        command={'north':float(desired[0]),'east':float(desired[1]),'up':up,'target':label}
+        cli('fly','A1','velocity','--north',desired[0],'--east',desired[1], '--up',up,'--seconds',.5)
+        event=cli('step','--seconds',.25)
+        state=cli('aircraft');record(state,{'command':command,'step_result':event})
+    filtered=None
+cli('fly','A1','hover')
+save('prelanding.json',state)
+print('HUTIAN_WAKE: route stage complete, t='+str(state['sim_time']),flush=True)
+if args.land:
+    cli('fly','A1','land')
+    while state['phase']=='flying':
+        event=cli('step','--seconds',.2)
+        state=cli('aircraft');record(state,{'landing_event':event})
+    save('verdict.json',state)
+    print('VERDICT '+json.dumps(state),flush=True)

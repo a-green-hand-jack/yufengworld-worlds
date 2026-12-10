@@ -1,0 +1,111 @@
+import json
+import math
+import subprocess
+import numpy as np
+
+
+def run_cmd(args, timeout=60):
+    p = subprocess.run(args, capture_output=True, text=True, timeout=timeout)
+    return p.returncode, p.stdout.strip(), p.stderr.strip()
+
+
+def get_aircraft():
+    rc, out, err = run_cmd(["ht-role", "aircraft"], timeout=30)
+    if rc != 0:
+        raise RuntimeError(f"ht-role aircraft failed: {out} {err}")
+    return json.loads(out)
+
+
+def get_depth(path="/tmp/b1_depth.npy"):
+    rc, out, err = run_cmd(["ht-role", "camera", "B1", "--depth", path], timeout=30)
+    if rc != 0:
+        return None
+    try:
+        return np.load(path)
+    except Exception:
+        return None
+
+
+def set_gimbal(pitch=0.0, yaw=0.0):
+    # Note: server may return 503 KeyError 'A1' AFTER applying gimbal to B1.
+    run_cmd(["ht-role", "camera", "B1", "--pitch", str(pitch), "--yaw", str(yaw)], timeout=15)
+
+
+def fly_cmd(args):
+    rc, out, err = run_cmd(["ht-role", "fly", "B1"] + [str(a) for a in args], timeout=30)
+    return rc, out
+
+
+def step_sim(seconds=0.5, timeout=180):
+    rc, out, err = run_cmd(["ht-role", "step", "--seconds", str(seconds)], timeout=timeout)
+    if rc != 0:
+        return {"error": out or err, "rc": rc}
+    try:
+        return json.loads(out)
+    except Exception:
+        return {"raw": out}
+
+
+def depth_to_world(depth, pos_n, pos_e, pos_u, heading_deg, cam_pitch_deg=0.0, cam_yaw_deg=0.0):
+    """Project 640x360 Z-depth map to world (N, E, U) arrays.
+    Intrinsics: fx=fy=320, cx=320, cy=180.
+    Mount xyz in body (fwd, right, up): [0.25, 0.0, -0.05].
+    Camera gimbal: pitch (+up, -down), yaw (+right, -left).
+    """
+    H, W = depth.shape
+    u = np.arange(W, dtype=np.float32)[None, :]
+    v = np.arange(H, dtype=np.float32)[:, None]
+    Z = depth.astype(np.float32)
+    valid = (Z > 0.2) & (Z < 49.5)
+
+    xc = (u - 320.0) / 320.0 * Z
+    yc = (v - 180.0) / 320.0 * Z
+
+    # Camera frame (xc right, yc down, Z fwd) -> pitch rotated -> yaw rotated -> body (fwd, right, up)
+    p = math.radians(cam_pitch_deg)
+    cp, sp = math.cos(p), math.sin(p)
+    fwd_p = Z * cp + yc * sp
+    right_p = xc
+    up_p = Z * sp - yc * cp
+
+    y = math.radians(cam_yaw_deg)
+    cy, sy = math.cos(y), math.sin(y)
+    fwd_b = fwd_p * cy - right_p * sy + 0.25
+    right_b = fwd_p * sy + right_p * cy
+    up_b = up_p - 0.05
+
+    # Body (fwd, right, up) -> World (N, E, U) with heading clockwise from North
+    hdg = math.radians(heading_deg)
+    ch, sh = math.cos(hdg), math.sin(hdg)
+    # fwd unit vector in (N, E): (cos(hdg), sin(hdg))
+    # right unit vector in (N, E): (-sin(hdg), cos(hdg))
+    N = pos_n + fwd_b * ch - right_b * sh
+    E = pos_e + fwd_b * sh + right_b * ch
+    U = pos_u + up_b
+    return N, E, U, valid
+
+
+def analyze_slice_ahead(depth, pos_n, pos_e, pos_u, heading_deg, cam_pitch_deg=0.0, cam_yaw_deg=0.0,
+                        u_min=1.0, u_max=11.0):
+    """Compute column-wise median (N, E, dist) for points in altitude band [u_min, u_max]."""
+    N, E, U, valid = depth_to_world(depth, pos_n, pos_e, pos_u, heading_deg, cam_pitch_deg, cam_yaw_deg)
+    band = valid & (U >= u_min) & (U <= u_max)
+    # Bin into 64 angular strips (10 pixels each)
+    strips = []
+    for c0 in range(0, 640, 10):
+        m = band[:, c0:c0+10]
+        if np.count_nonzero(m) > 15:
+            ns = N[:, c0:c0+10][m]
+            es = E[:, c0:c0+10][m]
+            zs = depth[:, c0:c0+10][m]
+            strips.append((c0 + 5, float(np.median(ns)), float(np.median(es)), float(np.median(zs))))
+    return strips
+
+
+def lidar_sector_map(obstacles):
+    """Return dict bearing_deg -> distance from aircraft obstacles list."""
+    out = {}
+    for o in obstacles or []:
+        b = int(round(o.get("bearing_deg", 0))) % 360
+        out[b] = float(o.get("distance", 99.0))
+    return out

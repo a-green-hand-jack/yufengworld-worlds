@@ -1,0 +1,40 @@
+import json, math, subprocess, pathlib
+log=open('/hutian/repo/a1-control.jsonl','a',buffering=1)
+import os, urllib.request
+base=subprocess.check_output(['ht-resource','url','airspace'],text=True).strip().rstrip('/')
+opener=urllib.request.build_opener(urllib.request.ProxyHandler({}))
+def cli(*args):
+    command=args[0];body=None
+    if command=='aircraft': path='/member/status'
+    elif command=='step': path='/member/step';body={'seconds':float(args[2])}
+    elif command=='fly':
+        path='/member/command';body={'aircraft':args[1],'action':args[2]}
+        for i in range(3,len(args),2): body[str(args[i]).lstrip('-').replace('-','_')]=args[i+1]
+    request=urllib.request.Request(base+path,data=None if body is None else json.dumps(body).encode(),headers={'Authorization':'Bearer '+os.environ['HT_RESOURCE_TOKEN'],'Content-Type':'application/json'})
+    with opener.open(request,timeout=120) as response: return json.load(response)
+def state():
+    s=cli('aircraft'); log.write(json.dumps(s)+'\n'); return s
+def report(msg): print('HUTIAN_WAKE: '+msg,flush=True)
+waypoints=[(-13,-6,5,4,'south_staged'),(0,-6,5,3.8,'first_corner'),(0,6,5,3.8,'second_corner'),(12.5,6,5,4,'north_exit'),(16,0,4,4,'exit_separated'),(20,-3,1.2,4,'goal_aligned')]
+for n,e,h,v,label in waypoints:
+    cli('fly','A1','goto','--north',n,'--east',e,'--height',h,'--speed',v)
+    while True:
+        s=state()
+        if s['phase']!='flying': report('environment '+json.dumps(s)); raise SystemExit
+        a=s['aircraft'][0]
+        dist=math.sqrt((a['north']-n)**2+(a['east']-e)**2+(a['height']-h)**2)
+        speed=math.sqrt(sum(a[k]**2 for k in ('velocity_north','velocity_east','velocity_up')))
+        if dist<0.55 and speed<1.15:
+            report(f'A1 {label} t={s["sim_time"]} pos={[a["north"],a["east"],a["height"]]} vel={speed:.2f}')
+            break
+        if s['sim_time']>60: report('A1 nearing time limit '+json.dumps(s))
+        cli('step','--seconds',0.5)
+cli('fly','A1','land')
+while True:
+    s=state(); a=s['aircraft'][0]
+    if a['arrived'] or s['phase']!='flying': report('A1 terminal '+json.dumps(s));break
+    cli('step','--seconds',0.5)
+# A landed participant must continue contributing horizons for the other aircraft.
+while s['phase']=='flying':
+    cli('step','--seconds',0.5);s=state()
+report('A1 final '+json.dumps(s))

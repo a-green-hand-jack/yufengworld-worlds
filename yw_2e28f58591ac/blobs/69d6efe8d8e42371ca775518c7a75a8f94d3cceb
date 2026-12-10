@@ -1,0 +1,154 @@
+#!/usr/bin/env python3
+"""Phase 2: Closed-loop approach to moving carrier deck and 3.0m AGL companion tracking."""
+
+import json
+import math
+import numpy as np
+from controller import DeckEstimator, ScalarKF, get_aircraft_state, run_json
+
+
+def clamp_vec2(v: np.ndarray, max_norm: float) -> np.ndarray:
+    n = float(np.linalg.norm(v))
+    if n > max_norm and n > 1e-9:
+        return v * (max_norm / n)
+    return v
+
+
+def main() -> None:
+    deck = DeckEstimator()
+    deck.add(0.0, [28.0, -2.5])
+    deck.add(0.04, [28.052, -2.491])
+
+    with open("/hutian/repo/telemetry_log.jsonl") as f:
+        hist = [json.loads(line) for line in f]
+
+    kf_n = ScalarKF(hist[0]["N"], hist[0]["vn"], sigma_a=2.5, r_p=0.14, r_v=0.11)
+    kf_e = ScalarKF(hist[0]["E"], hist[0]["ve"], sigma_a=2.5, r_p=0.14, r_v=0.14)
+    kf_z = ScalarKF(hist[0]["agl"], hist[0]["vu"], sigma_a=2.5, r_p=0.05, r_v=0.10)
+
+    prev_t = hist[0]["t"]
+    deck.add(prev_t, hist[0]["goal"])
+    for r in hist[1:]:
+        dt = r["t"] - prev_t
+        if dt > 0:
+            kf_n.predict(dt)
+            kf_e.predict(dt)
+            kf_z.predict(dt)
+            kf_n.update(r["N"], r["vn"])
+            kf_e.update(r["E"], r["ve"])
+            kf_z.update(r["agl"], r["vu"])
+            deck.add(r["t"], r["goal"])
+            prev_t = r["t"]
+
+    int_err = np.zeros(2, dtype=float)
+    int_z = 0.0
+    agl_target = 3.0
+    dt_step = 0.20
+    n_steps = 50  # 10.0s -> sim_time ~ 12.96s
+
+    for k in range(n_steps):
+        step_idx, sim_t, ac, full = get_aircraft_state()
+        if full.get("phase") != "flying" or full.get("verdict") is not None:
+            print(f"Flight ended early at t={sim_t}: phase={full.get('phase')}, verdict={full.get('verdict')}")
+            break
+
+        dt = sim_t - prev_t
+        if dt > 1e-5:
+            kf_n.predict(dt)
+            kf_e.predict(dt)
+            kf_z.predict(dt)
+            n_hat, vn_hat = kf_n.update(ac["north"], ac["velocity_north"])
+            e_hat, ve_hat = kf_e.update(ac["east"], ac["velocity_east"])
+            z_hat, vz_hat = kf_z.update(ac["agl_m"], ac["velocity_up"])
+            deck.add(sim_t, ac["goal"])
+            prev_t = sim_t
+        else:
+            n_hat, vn_hat = float(kf_n.x[0]), float(kf_n.x[1])
+            e_hat, ve_hat = float(kf_e.x[0]), float(kf_e.x[1])
+            z_hat, vz_hat = float(kf_z.x[0]), float(kf_z.x[1])
+            deck.add(sim_t, ac["goal"])
+
+        g_pos, g_vel, g_acc = deck.current_kinematics()
+        p_hat = np.array([n_hat, e_hat], dtype=float)
+        err = g_pos - p_hat
+        dist = float(np.linalg.norm(err))
+
+        # Update horizontal integral when within 4.0m of deck
+        if dist < 4.0 and dt > 0:
+            int_err += err * dt
+            int_err = clamp_vec2(int_err, 1.2 / 0.28)  # max integral contribution 1.2 m/s
+
+        # Relative closing velocity saturated at 4.0 m/s during long-range approach
+        v_rel_des = clamp_vec2(1.05 * err, 4.0)
+        v_ff = g_vel + 0.30 * g_acc
+        v_cmd_h = v_ff + v_rel_des + 0.28 * int_err
+        v_cmd_h = clamp_vec2(v_cmd_h, 5.1)  # well below 7.5 m/s speed limit
+
+        # Vertical control to 3.0m AGL with integral payload compensation
+        err_z = agl_target - z_hat
+        if dt > 0:
+            int_z = max(-2.0, min(2.0, int_z + err_z * dt))
+        vu_cmd = float(np.clip(1.1 * err_z + 0.25 * int_z, -0.8, 1.0))
+        if ac["agl_m"] < 1.6:
+            vu_cmd = max(vu_cmd, 0.8)
+
+        cmd = [
+            "ht-role", "fly", "A1", "velocity",
+            "--north", f"{v_cmd_h[0]:.3f}",
+            "--east", f"{v_cmd_h[1]:.3f}",
+            "--up", f"{vu_cmd:.3f}",
+            "--seconds", "1.0",
+            "--step-seconds", f"{dt_step:.2f}",
+        ]
+        step_res = run_json(cmd)
+
+        rec = {
+            "step": step_idx,
+            "t": sim_t,
+            "state": ac["state"],
+            "cmd": ac["command"],
+            "N": ac["north"],
+            "E": ac["east"],
+            "H": ac["height"],
+            "agl": ac["agl_m"],
+            "clr_dn": ac["clearance_down_m"],
+            "vn": ac["velocity_north"],
+            "ve": ac["velocity_east"],
+            "vu": ac["velocity_up"],
+            "roll": ac["roll_deg"],
+            "pitch": ac["pitch_deg"],
+            "yaw": ac["heading_deg"],
+            "goal": ac["goal"],
+            "goal_gnd": ac["goal_ground_m"],
+            "sf": ac["specific_force_body"],
+            "n_hat": round(n_hat, 4),
+            "e_hat": round(e_hat, 4),
+            "z_hat": round(z_hat, 4),
+            "vn_hat": round(vn_hat, 4),
+            "ve_hat": round(ve_hat, 4),
+            "g_vel": [round(float(g_vel[0]), 4), round(float(g_vel[1]), 4)],
+            "g_acc": [round(float(g_acc[0]), 4), round(float(g_acc[1]), 4)],
+            "v_cmd": [round(float(v_cmd_h[0]), 4), round(float(v_cmd_h[1]), 4), round(vu_cmd, 4)],
+            "int_err": [round(float(int_err[0]), 4), round(float(int_err[1]), 4), round(int_z, 4)],
+            "dist_hat": round(dist, 4),
+            "events": step_res.get("events", []),
+        }
+        with open("/hutian/repo/telemetry_log.jsonl", "a") as f:
+            f.write(json.dumps(rec) + "\n")
+
+        if k % 5 == 0 or k >= n_steps - 5:
+            spd_meas = math.sqrt(ac["velocity_north"]**2 + ac["velocity_east"]**2 + ac["velocity_up"]**2)
+            print(
+                f"t={sim_t:5.2f} pos_hat=({n_hat:6.2f},{e_hat:6.2f},{z_hat:4.2f}) "
+                f"goal=({ac['goal'][0]:6.2f},{ac['goal'][1]:6.2f}) dist_hat={dist:5.2f} "
+                f"v_cmd=({v_cmd_h[0]:5.2f},{v_cmd_h[1]:5.2f},{vu_cmd:4.2f}) spd={spd_meas:4.2f} agl={ac['agl_m']:4.2f} gnd={ac['goal_ground_m']}"
+            )
+
+    # Capture final state after 50th step and downward depth camera
+    step_idx, sim_t, ac, full = get_aircraft_state()
+    print(f"FINAL t={sim_t:5.2f} state={ac['state']} N={ac['north']} E={ac['east']} H={ac['height']} agl={ac['agl_m']} clr_dn={ac['clearance_down_m']} goal={ac['goal']} goal_gnd={ac['goal_ground_m']} dist_rep={ac['distance_to_goal']}")
+    run_json(["ht-role", "camera", "A1", "--pitch", "-90", "--yaw", "0", "--output", "/tmp/down_3m.jpg", "--depth", "/tmp/down_3m.npy"])
+
+
+if __name__ == "__main__":
+    main()

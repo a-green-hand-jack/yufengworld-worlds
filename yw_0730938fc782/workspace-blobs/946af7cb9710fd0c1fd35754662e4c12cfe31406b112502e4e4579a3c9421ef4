@@ -1,0 +1,159 @@
+#!/usr/bin/env python3
+"""Closed-loop flight of A1 through G1->G2->G3 to the goal, in lockstep.
+
+Position setpoints come from the brief's published gate truth (privileged mode).
+Each cycle: read state, compute world velocity setpoint (P law + saturation),
+send it and advance the lockstep clock by DT.  Logs every cycle to flight_log.csv.
+"""
+import csv
+import json
+import math
+import os
+import sys
+import time
+
+import flightlib as f
+
+DT = 0.05
+KP = 1.2
+LOG = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'flight_log.csv')
+
+# (north, east, height, speed cap) waypoints, in order.  Gate centres:
+# G1 (14.0, 3.0, 3.2), G2 (28.0, -3.0, 5.9), G3 (42.0, 2.8, 3.4)
+WAYPOINTS = [
+    (8.0, 3.0, 3.2, 3.0),     # line up with G1 well before the wall
+    (14.0, 3.0, 3.2, 2.6),    # G1 centre
+    (19.0, 3.0, 3.2, 3.0),
+    (23.0, -3.0, 5.9, 3.0),   # climb/shift to G2 line before its wall
+    (28.0, -3.0, 5.9, 2.6),   # G2 centre
+    (33.0, -3.0, 5.9, 3.0),
+    (37.0, 2.8, 3.4, 3.0),    # descend/shift to G3 line before its wall
+    (42.0, 2.8, 3.4, 2.6),    # G3 centre
+    (47.0, 2.8, 3.4, 3.0),
+    (50.5, 1.2, 2.6, 2.5),
+    (54.0, 0.0, 2.0, 1.6),    # goal
+]
+
+GATES = [
+    ('G1', 14.0, 3.0, 3.2, 2.5, 2.4),
+    ('G2', 28.0, -3.0, 5.9, 2.5, 2.4),
+    ('G3', 42.0, 2.8, 3.4, 2.5, 2.4),
+]
+
+SPEED_LIMIT = 8.0
+HEIGHT_LIMIT = 9.5
+TIME_LIMIT = 68.0
+
+
+def sat_norm(v, limit):
+    n = math.sqrt(sum(x * x for x in v))
+    if n <= limit or n == 0.0:
+        return v
+    return [x * limit / n for x in v]
+
+
+def main():
+    brief = f.brief()
+    print('rules', json.dumps(brief.get('rules')), flush=True)
+    print('wind', brief.get('wind'), 'clock', brief.get('clock'), flush=True)
+
+    wp = 0
+    crossed = {g[0]: False for g in GATES}
+    min_margin = {g[0]: {'lateral': 9.9, 'vertical': 9.9} for g in GATES}
+    events = []
+    rows = []
+    t0 = time.time()
+    last_print = -1.0
+
+    with open(LOG, 'w', newline='') as handle:
+        writer = csv.writer(handle)
+        writer.writerow(['sim_time', 'north', 'east', 'height', 'vn', 've', 'vu',
+                         'heading', 'roll', 'pitch', 'wp', 'state', 'phase', 'verdict',
+                         'events'])
+
+        while True:
+            st = f.status()
+            sim_t = st['sim_time']
+            phase = st.get('phase')
+            verdict = st.get('verdict')
+            if phase not in (None, 'flying'):
+                print('phase changed to', phase, 'verdict', verdict, flush=True)
+                break
+            if verdict is not None:
+                print('verdict', verdict, flush=True)
+                break
+            if sim_t > TIME_LIMIT - 6.0:
+                print('time guard at', sim_t, flush=True)
+                break
+
+            ac = st['aircraft'][0]
+            p = [ac['north'], ac['east'], ac['height']]
+
+            # advance waypoint when close enough (or when we are at the last one)
+            while wp < len(WAYPOINTS) - 1:
+                w = WAYPOINTS[wp]
+                err = math.dist(p, w[:3])
+                if err < 0.45:
+                    wp += 1
+                else:
+                    break
+            w = WAYPOINTS[wp]
+
+            err = [w[i] - p[i] for i in range(3)]
+            vcmd = [KP * e for e in err]
+            vcmd = sat_norm(vcmd, w[3])
+            # never command a setpoint above the height limit
+            if p[2] > HEIGHT_LIMIT - 0.3 and vcmd[2] > 0:
+                vcmd[2] = 0.0
+
+            # gate bookkeeping from measured position
+            for name, gn, ge, gh, gw, ghh in GATES:
+                lat = abs(p[1] - ge)
+                ver = abs(p[2] - gh)
+                min_margin[name]['lateral'] = min(min_margin[name]['lateral'], lat)
+                min_margin[name]['vertical'] = min(min_margin[name]['vertical'], ver)
+                if not crossed[name] and abs(p[0] - gn) < 0.35:
+                    crossed[name] = True
+                    print(f'{name} crossing: n={p[0]:.2f} e={p[1]:.2f} h={p[2]:.2f} '
+                          f'lat_err={p[1]-ge:+.2f} vert_err={p[2]-gh:+.2f}', flush=True)
+                if crossed[name]:
+                    # margins only relevant while near the wall plane
+                    if abs(p[0] - gn) > 1.5:
+                        pass
+
+            body = {'aircraft': 'A1', 'action': 'velocity',
+                    'north': round(vcmd[0], 4), 'east': round(vcmd[1], 4),
+                    'up': round(vcmd[2], 4), 'seconds': max(0.2, DT * 1.5),
+                    'step_seconds': DT}
+            ans = f.command(body)
+            ev = ans.get('events') or []
+            if ev:
+                for e in ev:
+                    events.append(e)
+                    print('event', json.dumps(e), flush=True)
+
+            writer.writerow([f"{sim_t:.2f}", f"{p[0]:.3f}", f"{p[1]:.3f}", f"{p[2]:.3f}",
+                             f"{ac['velocity_north']:.3f}", f"{ac['velocity_east']:.3f}",
+                             f"{ac['velocity_up']:.3f}", f"{ac['heading_deg']:.2f}",
+                             f"{ac['roll_deg']:.2f}", f"{ac['pitch_deg']:.2f}",
+                             wp, ac['state'], phase, verdict, json.dumps(ev)])
+            handle.flush()
+
+            if sim_t - last_print >= 2.0:
+                last_print = sim_t
+                print(f"t={sim_t:5.2f} p=({p[0]:5.2f},{p[1]:+5.2f},{p[2]:4.2f}) "
+                      f"v=({ac['velocity_north']:+.2f},{ac['velocity_east']:+.2f},"
+                      f"{ac['velocity_up']:+.2f}) wp={wp} wall={time.time()-t0:.0f}s", flush=True)
+
+            if ans.get('phase') not in (None, 'flying'):
+                print('command phase changed', ans, flush=True)
+                break
+
+    print('crossed', crossed, flush=True)
+    print('min margins near gates', json.dumps(min_margin), flush=True)
+    print('events', json.dumps(events), flush=True)
+    return 0
+
+
+if __name__ == '__main__':
+    sys.exit(main())

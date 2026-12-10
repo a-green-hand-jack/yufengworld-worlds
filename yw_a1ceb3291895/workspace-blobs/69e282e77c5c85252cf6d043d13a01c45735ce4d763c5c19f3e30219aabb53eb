@@ -1,0 +1,64 @@
+#!/usr/bin/env python3
+"""Fly one leg under lockstep: command a path, step the clock, watch clearances, stop at the end.
+
+usage: leg.py SPEED STEP MAXT [--min-obs D] [--land] N,E,H [N,E,H ...]
+"""
+import json, subprocess, sys, math, time
+
+def sh(*a):
+    r = subprocess.run(['ht-role', *a], capture_output=True, text=True)
+    try:
+        return json.loads(r.stdout)
+    except Exception:
+        return {'error': (r.stdout + r.stderr)[:300]}
+
+def state():
+    d = sh('aircraft', 'A1')
+    return d, d['aircraft'][0]
+
+def main():
+    a = sys.argv[1:]
+    speed, dt, maxt = float(a[0]), float(a[1]), float(a[2])
+    a = a[3:]
+    min_obs, land = 1.8, False
+    pts = []
+    while a:
+        x = a.pop(0)
+        if x == '--min-obs':
+            min_obs = float(a.pop(0))
+        elif x == '--land':
+            land = True
+        else:
+            pts.append([float(v) for v in x.split(',')])
+    cmd = ['fly', 'A1', 'path', '--speed', str(speed)]
+    for p in pts:
+        cmd += ['--point', *map(str, p)]
+    if len(pts) == 1:
+        p = pts[0]
+        cmd = ['fly', 'A1', 'goto', '--north', str(p[0]), '--east', str(p[1]), '--height', str(p[2]), '--speed', str(speed)]
+    print(sh(*cmd))
+    d, s = state()
+    t0 = d['sim_time']
+    end = pts[-1]
+    while True:
+        r = sh('step', '--seconds', str(dt))
+        d, s = state()
+        t = d['sim_time']
+        obs = sorted(s['obstacles'], key=lambda o: o['distance'])[:3]
+        sp = math.hypot(s['velocity_north'], s['velocity_east'])
+        dist = math.hypot(s['north'] - end[0], s['east'] - end[1])
+        print(f"t={t:.1f} N={s['north']:.2f} E={s['east']:.2f} H={s['height']:.2f} v={sp:.2f} vz={s['velocity_up']:.2f} "
+              f"st={s['state']} d_end={dist:.2f} obs={[(o['bearing_deg'], o['distance']) for o in obs]} "
+              f"contacts={s['contacts']} ev={r.get('events')} wait={r.get('waiting_for')}", flush=True)
+        if d.get('verdict') or d.get('phase') != 'flying':
+            print('END', d.get('phase'), d.get('verdict')); break
+        if obs and obs[0]['distance'] < min_obs and s['height'] > 1.0:
+            print('TOO CLOSE: hover', sh('fly', 'A1', 'hover')); break
+        if dist < 0.6 and sp < 0.6 and abs(s['height'] - end[2]) < 0.5:
+            print('ARRIVED at leg end'); break
+        if t - t0 >= maxt:
+            print('MAXT'); break
+    print(json.dumps(s['obstacles']))
+    print(json.dumps({k: s[k] for k in ('north', 'east', 'height', 'heading_deg', 'command', 'clearance_up_m', 'clearance_down_m')}))
+
+main()

@@ -1,0 +1,79 @@
+"""Closed-loop tracking and landing of A1 on the drifting barge (lockstep clock)."""
+import json, subprocess, sys, math
+import numpy as np
+
+DT = 0.4
+VMAX = 4.2
+CRUISE = 5.0
+LOG = open('/hutian/repo/flight/flight_log.jsonl', 'a')
+
+
+def sh(*args):
+    out = subprocess.run(['ht-role', *args], capture_output=True, text=True)
+    try:
+        return json.loads(out.stdout)
+    except Exception:
+        print('ERR', args, out.stdout[-300:], out.stderr[-300:], flush=True)
+        return {}
+
+
+def state():
+    d = sh('aircraft')
+    a = d['aircraft'][0]
+    a.pop('obstacles', None)
+    return d, a
+
+
+hist = []
+landing = False
+for it in range(400):
+    d, a = state()
+    t = d['sim_time']
+    rec = {k: a.get(k) for k in ('north', 'east', 'height', 'agl_m', 'goal', 'distance_to_goal', 'state', 'arrived',
+                                 'velocity_north', 'velocity_east', 'velocity_up')}
+    rec.update(t=t, phase=d.get('phase'), verdict=d.get('verdict'), cmd=(a.get('command') or {}).get('action'))
+    LOG.write(json.dumps(rec) + '\n'); LOG.flush()
+    print(json.dumps(rec), flush=True)
+    if d.get('verdict') is not None or d.get('phase') != 'flying':
+        break
+    g = np.array(a['goal'], float)
+    p = np.array([a['north'], a['east']], float)
+    hist.append((t, g[0], g[1]))
+    hist = [h for h in hist if h[0] >= t - 6.0]
+    vg = np.zeros(2)
+    if len(hist) >= 4:
+        H = np.array(hist)
+        A = np.c_[H[:, 0] - t, np.ones(len(H))]
+        (vn, gn), (ve, ge) = [np.linalg.lstsq(A, H[:, i], rcond=None)[0] for i in (1, 2)]
+        vg = np.array([vn, ve])
+        n = np.linalg.norm(vg)
+        if n > 1.5:
+            vg *= 1.5 / n
+        g = 0.5 * g + 0.5 * np.array([gn, ge])
+    err = g + vg * 0.6 - p
+    dist = float(np.linalg.norm(err))
+    agl = a['agl_m']
+    if landing:
+        if a['state'] == 'landed':
+            sh('step', '--seconds', '0.4')
+            continue
+        if agl > 0.6 and dist > 2.0:
+            landing = False
+        else:
+            sh('step', '--seconds', str(DT))
+            continue
+    if dist < 1.5 and agl < 0.9:
+        r = sh('fly', 'A1', 'land', '--step-seconds', str(DT))
+        print('LAND', t, dist, agl, r, flush=True)
+        landing = True
+        continue
+    v = vg + 0.9 * err
+    n = np.linalg.norm(v)
+    if n > VMAX:
+        v *= VMAX / n
+    tgt = CRUISE if dist > 8 else (1.3 if dist > 1.5 else 0.5)
+    up = float(np.clip(1.2 * (tgt - agl), -1.5 if agl > 2.5 else -0.7, 1.5))
+    r = sh('fly', 'A1', 'velocity', '--north', f'{v[0]:.2f}', '--east', f'{v[1]:.2f}', '--up', f'{up:.2f}',
+           '--seconds', '1.0', '--step-seconds', str(DT))
+    if r.get('events'):
+        print('EVENTS', r, flush=True)

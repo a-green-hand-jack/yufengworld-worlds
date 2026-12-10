@@ -1,0 +1,210 @@
+#!/usr/bin/env python3
+import json
+import math
+import os
+import sys
+import time
+import urllib.request
+import urllib.error
+
+TOKEN = os.environ.get('HT_RESOURCE_TOKEN', '')
+BASE_URL = 'http://172.17.0.1:33999/r/airspace'
+
+OBSTACLES = [
+    # outer walls
+    {'name': 'west_wall', 'N': [-9.0, 57.0], 'E': [-9.6, -8.0]},
+    {'name': 'east_wall', 'N': [-9.0, 57.0], 'E': [8.0, 9.6]},
+    {'name': 'south_wall', 'N': [-9.0, -7.4], 'E': [-9.6, 9.6]},
+    {'name': 'north_wall', 'N': [55.4, 57.0], 'E': [-9.6, 9.6]},
+    # internal obstacles
+    {'name': 'wall1', 'N': [8.2, 9.8], 'E': [-8.0, 3.2]},
+    {'name': 'pillar1', 'N': [15.0, 17.0], 'E': [-1.0, 1.0]},
+    {'name': 'wall2', 'N': [22.2, 23.8], 'E': [-3.2, 8.0]},
+    {'name': 'pillar2', 'N': [29.0, 31.0], 'E': [-1.0, 1.0]},
+    {'name': 'wall3_w', 'N': [36.2, 37.8], 'E': [-8.0, 1.4]},
+    {'name': 'wall3_e', 'N': [36.2, 37.8], 'E': [6.2, 8.0]},
+]
+
+WAYPOINTS = [
+    [4.0, 0.4],
+    [5.8, 2.5],
+    [7.2, 5.6],
+    [9.0, 5.6],
+    [10.8, 5.6],
+    [13.0, 5.0],
+    [15.0, 4.5],
+    [16.5, 4.5],
+    # transition around pillar 1 to wall 2
+    [18.0, 3.5],
+    [19.3, -0.5],
+    [20.5, -4.5],
+    [21.5, -5.6],
+    [23.0, -5.6],
+    [24.2, -5.6],
+    [26.0, -5.0],
+    [28.0, -4.5],
+    [30.0, -4.5],
+    # transition around pillar 2 to wall 3
+    [32.0, -3.5],
+    [33.3, 0.5],
+    [34.5, 3.5],
+    [35.5, 3.8],
+    [37.0, 3.8],
+    [38.2, 3.8],
+    # goal approach
+    [40.5, 3.0],
+    [43.0, 1.8],
+    [45.5, 0.8],
+    [47.5, 0.1],
+    [48.0, 0.0]
+]
+
+def calc_min_clearance(n, e):
+    min_d = 1e9
+    closest = None
+    for obs in OBSTACLES:
+        n_min, n_max = obs['N']
+        e_min, e_max = obs['E']
+        dn = max(0.0, n_min - n, n - n_max)
+        de = max(0.0, e_min - e, e - e_max)
+        d = math.hypot(dn, de)
+        if d < min_d:
+            min_d = d
+            closest = obs['name']
+    return min_d, closest
+
+def api_call(path, body=None):
+    url = BASE_URL.rstrip('/') + path
+    headers = {
+        'Authorization': f'Bearer {TOKEN}',
+        'Content-Type': 'application/json'
+    }
+    data = json.dumps(body).encode('utf-8') if body is not None else None
+    req = urllib.request.Request(url, data=data, headers=headers)
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    with opener.open(req, timeout=30) as resp:
+        return json.loads(resp.read().decode('utf-8'))
+
+def main():
+    print("=== Starting Autonomous Flight Controller for A1 ===")
+    
+    # 1. Fetch current status
+    status = api_call('/member/status')
+    a1 = next((a for a in status.get('aircraft', []) if a['aircraft'] == 'A1'), None)
+    if not a1:
+        print("ERROR: A1 not found in status!")
+        sys.exit(1)
+        
+    print(f"Current sim_time: {status['sim_time']:.2f} s, step: {status['step']}")
+    print(f"Current position: N={a1['north']:.2f}, E={a1['east']:.2f}, H={a1['height']:.2f}")
+    
+    # 2. Build 3D points
+    flight_height = 2.5
+    points = [[float(pt[0]), float(pt[1]), flight_height] for pt in WAYPOINTS[1:]]
+    speed = 2.2
+    
+    print(f"Sending 'path' command with {len(points)} waypoints at speed {speed} m/s, height {flight_height} m...")
+    cmd_resp = api_call('/member/command', {
+        'aircraft': 'A1',
+        'action': 'path',
+        'points': points,
+        'speed': speed
+    })
+    print(f"Command response: {cmd_resp}")
+    
+    # 3. Step through the simulation in lockstep
+    dt = 0.1
+    log = []
+    landed = False
+    land_commanded = False
+    min_recorded_clearance = 1e9
+    min_recorded_info = None
+    
+    step_count = 0
+    while step_count < 1000:  # Safety upper bound: 100 seconds
+        step_count += 1
+        
+        step_resp = api_call('/member/step', {'seconds': dt})
+        sim_time = step_resp.get('sim_time', 0.0)
+        events = step_resp.get('events', [])
+        
+        status = api_call('/member/status')
+        a1 = next((a for a in status.get('aircraft', []) if a['aircraft'] == 'A1'), None)
+        if not a1:
+            print(f"ERROR: A1 not found at t={sim_time:.2f}s")
+            break
+            
+        n = a1['north']
+        e = a1['east']
+        h = a1['height']
+        vn = a1['velocity_north']
+        ve = a1['velocity_east']
+        vu = a1['velocity_up']
+        v_total = math.hypot(vn, ve, vu)
+        dist_goal = a1['distance_to_goal']
+        contacts = a1.get('contacts', [])
+        arrived = a1.get('arrived', False)
+        state = a1.get('state', '')
+        
+        c, obs_name = calc_min_clearance(n, e)
+        if c < min_recorded_clearance:
+            min_recorded_clearance = c
+            min_recorded_info = (c, obs_name, n, e, sim_time)
+            
+        log.append({
+            'sim_time': sim_time,
+            'north': n,
+            'east': e,
+            'height': h,
+            'v_total': v_total,
+            'dist_goal': dist_goal,
+            'clearance': c,
+            'state': state,
+            'arrived': arrived,
+            'contacts': contacts
+        })
+        
+        if step_count % 10 == 0 or events or contacts:
+            print(f"[{sim_time:5.2f}s] N={n:5.2f}, E={e:5.2f}, H={h:4.2f} | V={v_total:4.2f}m/s | Clear={c:4.2f}m ({obs_name:7s}) | D_goal={dist_goal:5.2f}m | State={state}")
+            if events:
+                for ev in events:
+                    print(f"  >>> Event: {ev}")
+            if contacts:
+                print(f"  !!! CONTACT DETECTED: {contacts}")
+                
+        # Check for path completion or close to goal
+        finished_path = any(ev.get('kind') == 'command' and 'finished path' in ev.get('text', '') for ev in events)
+        if (finished_path or dist_goal < 0.6) and not land_commanded:
+            print(f"\n[sim_time: {sim_time:.2f}s] Reached goal zone! Distance to goal: {dist_goal:.2f} m. Commanding 'land'...")
+            land_resp = api_call('/member/command', {
+                'aircraft': 'A1',
+                'action': 'land'
+            })
+            print(f"Land command response: {land_resp}")
+            land_commanded = True
+            
+        if land_commanded and state == 'landed':
+            print(f"\n[sim_time: {sim_time:.2f}s] A1 successfully landed!")
+            if arrived:
+                print(">>> MISSION SUCCESS: A1 has arrived within goal radius!")
+            landed = True
+            break
+            
+        if status.get('verdict') is not None:
+            print(f"\nSimulation ended with verdict: {status.get('verdict')}")
+            break
+            
+    print("\n=== Flight Execution Completed ===")
+    print(f"Final sim_time: {sim_time:.2f} s")
+    print(f"Final position: N={n:.2f}, E={e:.2f}, H={h:.2f}")
+    print(f"Final distance to goal: {dist_goal:.2f} m")
+    print(f"Arrived status: {arrived}")
+    print(f"Minimum clearance recorded: {min_recorded_info[0]:.2f} m ({min_recorded_info[1]}) at N={min_recorded_info[2]:.2f}, E={min_recorded_info[3]:.2f} (t={min_recorded_info[4]:.2f}s)")
+    
+    # Save flight telemetry log
+    with open('/hutian/repo/flight_telemetry.json', 'w') as f:
+        json.dump(log, f, indent=2)
+    print("Saved flight telemetry to /hutian/repo/flight_telemetry.json")
+
+if __name__ == '__main__':
+    main()

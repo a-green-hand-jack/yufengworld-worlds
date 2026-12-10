@@ -1,0 +1,29 @@
+"""Controlled landing; persist environment responses before reporting any conclusion."""
+from transport import cli
+from control import snapshot, move
+from pathlib import Path
+import json, numpy as np
+P=Path('flight')
+def save(s):
+ (P/'final-status.json').write_text(json.dumps(s,ensure_ascii=False,indent=2)+'\n')
+def report(s):
+ rows=[json.loads(x) for x in (P/'telemetry.jsonl').read_text().splitlines()]
+ speed=[np.linalg.norm([a['velocity_north'],a['velocity_east'],a['velocity_up']]) for r in rows for a in r['aircraft']]
+ heights=[a['height'] for r in rows for a in r['aircraft']]
+ a=s['aircraft'][0]
+ result={'source':'environment /member/status, noisy telemetry values are estimates','sim_time':s['sim_time'],'phase':s['phase'],'verdict':s.get('verdict'),'aircraft_state':a['state'],'arrived':a.get('arrived'),'reported_position':[a['north'],a['east'],a['height']],'reported_distance_to_goal':a['distance_to_goal'],'max_observed_speed_m_s':float(max(speed)),'observed_height_range_m':[min(heights),max(heights)],'reported_contacts':[r for r in rows if any(a.get('contacts') for a in r['aircraft'])]}
+ (P/'flight-result.json').write_text(json.dumps(result,ensure_ascii=False,indent=2)+'\n')
+ summary=(P/'SUMMARY.md').read_text().split('\n## 最终环境记录')[0]
+ summary+='\n## 最终环境记录\n\n环境状态记录：`final-status.json`；原始动作/步进回执：`final-events.jsonl`；统计：`flight-result.json`。\n\n```json\n'+json.dumps(result,ensure_ascii=False,indent=2)+'\n```\n\n上表位置、速度和高度为机载有噪读数；实际成败以环境 verdict 为准。\n'
+ (P/'SUMMARY.md').write_text(summary)
+if __name__=='__main__':
+ s=cli('aircraft');save(s)
+ receipt=cli('fly','A1','land')
+ with open(P/'final-events.jsonl','a') as f:f.write(json.dumps(receipt)+'\n')
+ for i in range(100):
+  receipt=cli('step','--seconds',.2)
+  (P/'terminal-receipt.json').write_text(json.dumps(receipt,ensure_ascii=False,indent=2)+'\n')
+  with open(P/'final-events.jsonl','a') as f:f.write(json.dumps(receipt)+'\n');f.flush()
+  s=cli('aircraft');save(s);snapshot(s,False);report(s)
+  if s['phase']!='flying' or s['aircraft'][0].get('arrived'):break
+ print(json.dumps(s),flush=True)

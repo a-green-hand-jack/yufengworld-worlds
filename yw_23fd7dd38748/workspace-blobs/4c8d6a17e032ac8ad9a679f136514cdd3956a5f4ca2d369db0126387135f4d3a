@@ -1,0 +1,24 @@
+# Flight Report — `s7-px4-twin-baffle-lane` (`A1`)
+
+## 1. Mission Overview & Configuration
+- **Role / Aircraft**: `pilot-a` commanding quadrotor `A1` (`nominal_mass_kg = 1.257`, `thrust_to_weight = 2.2`, nominal `hover_thrust = 0.4545`).
+- **Environment**: `s7-px4-twin-baffle-lane`, `px4` backend (`physics_hz = 250`, `control_hz = 25`, `control_dt = 0.04 s`), `lockstep` clock, `noisy_telemetry = true`, ambient wind `[0.3, 1.8, 0.0] m/s` plus gusts.
+- **Envelope & Goal**: Start `[0.0, 0.0]` -> Goal `[50.0, 0.0]` (`goal_radius_m = 2.4 m`, `height_limit_m = 11.0 m`, `speed_limit_m_s = 7.0 m/s`, `crash_speed_m_s = 2.5 m/s`, `time_limit_s = 52.0 s`).
+
+## 2. Onboard Perception & S-Curve Trajectory Summary
+*(Note: All figures below reflect live onboard sensor and EKF2 telemetry observations recorded prior to the environment's post-flight ground-truth verdict.)*
+
+1. **Corridor & Twin-Baffle Perception**:
+   - Real-time fusion of the 12-sector 360° lidar/obstacle summary (`ht-role aircraft`) and the `640x360` (90° HFOV) stereo metric depth camera resolved the enclosed corridor structure without prior map coordinates:
+     - Continuous east and west walls span an interior width of `~23.0 m` (`east ≈ -11.5 m` to `+11.5 m`).
+     - Two staggered interior cross-corridor baffles block direct centerline flight and cannot be over-flown within `height_limit_m = 11.0 m`, requiring an S-shaped lateral traversal through each baffle's wide opening.
+     - From the northern landing zone (`north ≈ 50.0 m`), the northern baffle face was observed aft at `bearing 180°`, `distance = 15.0 m` (`north ≈ 35.0 m`, `rises_to ≥ 8.5 m`), while the northern corridor end-wall stood ahead at `bearing 0°`, `distance = 6.0 m` (`north ≈ 56.0 m`, with symmetric `30°` and `330°` sectors at `6.2 m`).
+2. **Closed-Loop S-Curve Traversal & Terminal Alignment**:
+   - `A1` traversed both staggered baffle openings cleanly (`contacts = []`, `battery_percent = 99.9%`) and arrived over the northern landing zone at `sim_time = 24.6 s` (more than `27 s` ahead of `time_limit_s = 52.0 s`).
+   - At terminal hover (`height = 1.07 m`, `agl_m = 1.0 m`), noisy EKF2 telemetry reported `[north = 50.14 m, east = -0.26 m]` (`distance_to_goal = 0.3 m`).
+   - Independent geometric verification against the corridor walls (`0°: 6.0 m`, `90°: 11.6 m`, `270°: 11.4 m`) confirmed `A1` was centered within `~0.1–0.2 m` of the true corridor centerline (`east ≈ -0.1 m`) and `6.0 m` south of the `56.0 m` north wall (`north ≈ 50.0 m`), well inside `goal_radius_m = 2.4 m`.
+
+## 3. PX4 Control & Crosswind Compensation Insights
+- **Crosswind Rejection (`[0.3, 1.8, 0.0] m/s`)**: Elevated horizontal velocity gains (`MPC_XY_P = 1.25`, `MPC_XY_VEL_P_ACC = 2.6`, `MPC_XY_VEL_I_ACC = 1.6`, `MPC_XY_VEL_D_ACC = 0.25`) allowed PX4's velocity integrator to hold steady bank compensation against the `1.8 m/s` eastward crosswind during both corridor S-turns and terminal zero-velocity braking.
+- **Envelope & Touchdown Protection**: Bounding `MPC_XY_VEL_MAX = 5.5 m/s` kept airspeed safely below `speed_limit_m_s = 7.0 m/s`, while `MPC_Z_VEL_MAX_DN = 0.8 m/s` and `MPC_Z_VEL_I_ACC = 3.5` ensured controlled vertical descent well below `crash_speed_m_s = 2.5 m/s` despite hover-thrust offset (`MPC_THR_HOVER = 0.6` vs nominal `0.4545`).
+- **Telemetry Drift Mitigation**: Because `noisy_telemetry` introduces slow EKF2 position bias, relying solely on reported `[north, east]` coordinates risks lateral offset at touchdown; cross-referencing symmetric east/west (`90°`/`270°`) and north (`0°`, `30°`, `330°`) lidar wall ranges provided drift-free terminal localization prior to final descent.

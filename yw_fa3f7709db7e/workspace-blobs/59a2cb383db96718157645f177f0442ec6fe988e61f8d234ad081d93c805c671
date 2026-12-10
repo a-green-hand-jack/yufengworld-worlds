@@ -1,0 +1,9 @@
+# pilot-a — A1 机载双目闭环飞行
+
+`flight_control.py` 在锁步环境中调用 `ht-role`；本次使用 Python 3.11.2、NumPy 2.4.6。它不读取场景障碍地图。飞手依据多视角测量选择下一段端点，程序在线滤波、估计风偏、限速并反馈修正。
+
+- `python3 flight_control.py scan LABEL -65 -30 0 30 65`：在同一锁步时刻取多个角度的前视双目图及深度，输出近似墙面线段。`N` / `E` 是墙面法向坐标，随后为该坐标及另一轴上的可见范围（米）。
+- `python3 flight_control.py drive LABEL NORTH EAST --speed SPEED`：飞向由当前扫描选出的端点；每步重新采集遥测和前向深度，使用近距雷达与深度约束推进。
+- `python3 flight_control.py land`：距目标足够近且水平速度足够低时才允许原生降落，并记录环境返回。
+
+`A1_STATE` 和 `A1_LOG` 可分别设置单次飞行的滤波状态与记录路径。不同飞行应使用不同状态文件。`flight-review.md` 汇总本次判读，`flight-observations.jsonl` 保存原始推进返回和闭环采样，`flight-evidence/` 为代表性机载图像。

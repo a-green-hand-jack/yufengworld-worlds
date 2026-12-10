@@ -1,0 +1,32 @@
+#!/usr/bin/env python3
+"""Project a depth image to world points and print a coarse top-down / height summary.
+usage: depth_map.py depth.npy north east height heading_deg [cam_pitch_deg]"""
+import sys, numpy as np
+d = np.load(sys.argv[1]); N0, E0, H0, hdg = map(float, sys.argv[2:6])
+pitch = np.radians(float(sys.argv[6]) if len(sys.argv) > 6 else -10.0)
+h, w = d.shape
+u, v = np.meshgrid(np.arange(w), np.arange(h))
+x = (u - 320) / 320 * d; y = (v - 180) / 320 * d; z = d   # cam: x right, y down, z fwd
+fwd = z * np.cos(pitch) + y * np.sin(pitch)          # pitch<0 looks down
+up = -y * np.cos(pitch) + z * np.sin(pitch)
+th = np.radians(hdg)
+n = N0 + fwd * np.cos(th) - x * np.sin(th)
+e = E0 + fwd * np.sin(th) + x * np.cos(th)
+hh = H0 + up
+ok = d > 0.2
+n, e, hh = n[ok], e[ok], hh[ok]
+np.save(sys.argv[1].replace('.npy', '_pts.npy'), np.stack([n, e, hh], 1))
+# top-down occupancy for points above 0.5 m: char = height band
+obs = hh > 0.6
+ns = np.arange(26, -30, -1.0); es = np.arange(-14, 20, 1.0)
+print("     " + "".join(f"{int(x)%10}" for x in np.abs(es)), " (east -14..19)")
+for nn in ns:
+    row = ""
+    for ee in es:
+        m = obs & (n >= nn - 1) & (n < nn) & (e >= ee) & (e < ee + 1)
+        c = m.sum()
+        if c < 15: row += "."
+        else:
+            lo, hi = np.percentile(hh[m], [2, 98])
+            row += "#" if hi - lo > 2 else ("^" if lo > 3 else "o")
+    if row.strip("."): print(f"{nn:5.0f} {row}")

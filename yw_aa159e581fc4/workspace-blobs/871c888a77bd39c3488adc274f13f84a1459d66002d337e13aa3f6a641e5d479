@@ -1,0 +1,23 @@
+# A1 flight observations
+
+Source: `a1-control.jsonl`, recorded directly from A1 `/member/status` by resource job `job-3cc4aec377`. Times below are simulation seconds. These are onboard observations, not the environment's final verdict.
+
+| Event | Time | Position [north,east,height] m | Speed m/s |
+|---|---:|---|---:|
+| South staging | 4.4 | [-13.0,-6.0,5.0] | 0.89 |
+| First corner | 8.9 | [0.1,-6.0,5.0] | 0.22 |
+| Second corner | 13.1 | [0.0,6.1,5.0] | 0.20 |
+| North exit | 17.1 | [12.5,6.0,5.0] | 1.00 |
+| Exit separation | 20.0 | [16.1,-0.1,4.0] | 0.41 |
+
+Through t20, sampled maximum speed was 4.736 m/s and maximum height 5.0 m. The minimum sampled center-to-wall distance against the published obstacle rectangles was 2.5 m (t14.6). These sampled values do not replace continuous environment rule checks or account for the airframe radius.
+
+A1 entered under tower's first-passage clearance in tower#4. It maintained 5 m in the throat and diverged west after the north exit. Tower was explicitly informed of full exit and separation at t20; the release of A2 remains tower's responsibility.
+
+A forward RGB/depth request at t3.9 failed with HTTP 503, `RuntimeError: KeyError: 'A2'`. No image was obtained. Position, velocity, obstacle ranging and the published exact map remained available and were used. Tower was informed on its radio issue.
+
+## Landing observation
+
+The controller issued `land` at t22.5 after reaching the low approach point. Its first recorded `landed` and `arrived: true` status was t24.9, position [20.6,-3.7,0.3], distance to goal 0.9 m, reported velocity [0.1,-0.1,-0.5] m/s. A separate live read at t30.0 confirmed the same landed position and zero velocity. The 2 m goal radius was met.
+
+The sampled maximum speed over the complete A1 flight remained 4.736 m/s, maximum height 5.0 m. A1's resource controller continues submitting lockstep horizons after landing so A2 can finish. At t30 the global phase was still `flying` and verdict was `null`; the global result remains the environment's to determine.

@@ -1,0 +1,286 @@
+#!/usr/bin/env python3
+"""Closed-loop lockstep flight controller and sensor-fusion logger for B1 (pilot-b).
+
+Resumes seamlessly from live aircraft position (or t=0) and preserves prior telemetry.
+"""
+
+import json
+import math
+import subprocess
+from pathlib import Path
+
+TELEMETRY_DIR = Path("/tmp/telemetry")
+TELEMETRY_DIR.mkdir(parents=True, exist_ok=True)
+PART1_PATH = TELEMETRY_DIR / "b1_flight_log_part1.json"
+LOG_PATH = TELEMETRY_DIR / "b1_flight_log.json"
+
+
+def run_json(cmd, timeout=180):
+    res = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+    if res.returncode != 0:
+        raise RuntimeError(f"Command {' '.join(cmd)} failed ({res.returncode}): {res.stderr or res.stdout}")
+    return json.loads(res.stdout)
+
+
+def get_aircraft_state():
+    return run_json(["ht-role", "aircraft"], timeout=60)
+
+
+def clamp(val, lo, hi):
+    return max(lo, min(hi, val))
+
+
+def main():
+    history = []
+    camera_logs = []
+    contact_events = []
+    max_speed_seen = 0.0
+    max_height_seen = 0.0
+    min_3d_sep_seen = None
+    min_horiz_sep_seen = None
+    a1_seen_clear_north = False
+
+    if PART1_PATH.exists():
+        prev = json.loads(PART1_PATH.read_text())
+        history = prev.get("history", [])
+        camera_logs = prev.get("camera_logs", [])
+        contact_events = prev.get("contact_events", [])
+        max_speed_seen = float(prev.get("max_speed_m_s", 0.0) or 0.0)
+        max_height_seen = float(prev.get("max_height_m", 0.0) or 0.0)
+        min_3d_sep_seen = prev.get("min_3d_separation_observed_m")
+        min_horiz_sep_seen = prev.get("min_horiz_separation_observed_m")
+        a1_seen_clear_north = bool(prev.get("a1_seen_clear_north", False))
+
+    # Determine initial phase based on live state
+    init_snap = get_aircraft_state()
+    init_b1 = (init_snap.get("aircraft") or [{}])[0]
+    init_n = float(init_b1.get("north", 22.0))
+    init_h = float(init_b1.get("height", 0.3))
+    init_state = init_b1.get("state", "landed")
+    init_arrived = bool(init_b1.get("arrived", False))
+
+    if init_arrived and init_state == "landed":
+        phase_name = "DONE_WAIT_VERDICT"
+    elif init_state == "landed" and init_n > 15.0:
+        phase_name = "TAKEOFF"
+    elif init_n > 8.2:
+        phase_name = "STAGE_ALIGN"
+    elif init_n > -7.6:
+        phase_name = "THROAT_WEST"
+    else:
+        phase_name = "APPROACH_SOUTH"
+
+    trim_n = -0.10
+    trim_e = -0.25
+    land_commanded = False
+    iter_idx = len(history)
+
+    print(f"[B1] Resuming closed-loop controller in phase={phase_name} at n={init_n:.2f}, h={init_h:.2f}...", flush=True)
+
+    while True:
+        snap = get_aircraft_state()
+        sim_phase = snap.get("phase")
+        sim_time = float(snap.get("sim_time", 0.0))
+        sim_step = int(snap.get("step", 0))
+        verdict = snap.get("verdict")
+
+        ac_list = snap.get("aircraft", [])
+        b1 = ac_list[0] if ac_list else {}
+
+        n = float(b1.get("north", 22.0))
+        e = float(b1.get("east", 0.0))
+        h = float(b1.get("height", 0.3))
+        vn = float(b1.get("velocity_north", 0.0))
+        ve = float(b1.get("velocity_east", 0.0))
+        vu = float(b1.get("velocity_up", 0.0))
+        v_3d = math.sqrt(vn * vn + ve * ve + vu * vu)
+        state = b1.get("state", "")
+        arrived = bool(b1.get("arrived", False))
+        heading = float(b1.get("heading_deg", 180.0))
+        contacts = b1.get("contacts", []) or []
+        obstacles = b1.get("obstacles", []) or []
+        min_lidar_dist = min((float(o.get("distance", 999.0)) for o in obstacles), default=999.0)
+
+        max_speed_seen = max(max_speed_seen, v_3d)
+        max_height_seen = max(max_height_seen, h)
+
+        for c in contacts:
+            age = float(c.get("seen_seconds_ago", 0.0) or 0.0)
+            cn = c.get("north")
+            ce = c.get("east")
+            ch = c.get("height")
+            cdist = c.get("distance")
+            # Only update live separation stats on fresh detections (age <= 0.25s)
+            if age <= 0.25:
+                if cn is not None and ce is not None:
+                    h_sep = math.hypot(float(cn) - n, float(ce) - e)
+                    v_sep = abs(float(ch) - h) if ch is not None else 0.0
+                    sep_3d = math.hypot(h_sep, v_sep)
+                elif cdist is not None:
+                    sep_3d = float(cdist)
+                    h_sep = float(cdist)
+                else:
+                    sep_3d = None
+                    h_sep = None
+
+                if sep_3d is not None:
+                    min_3d_sep_seen = sep_3d if min_3d_sep_seen is None else min(min_3d_sep_seen, sep_3d)
+                if h_sep is not None:
+                    min_horiz_sep_seen = h_sep if min_horiz_sep_seen is None else min(min_horiz_sep_seen, h_sep)
+
+                contact_events.append({
+                    "sim_time": round(sim_time, 3),
+                    "step": sim_step,
+                    "b1_pos": [round(n, 3), round(e, 3), round(h, 3)],
+                    "contact": c,
+                })
+
+            if cn is not None:
+                cvel = c.get("velocity") or [0.0, 0.0, 0.0]
+                est_cn = float(cn) + age * float(cvel[0])
+                if est_cn >= 6.0:
+                    a1_seen_clear_north = True
+
+        dist_goal_h = math.hypot(n - (-22.0), e - 0.0)
+
+        record = {
+            "iter": iter_idx,
+            "sim_time": round(sim_time, 3),
+            "step": sim_step,
+            "sim_phase": sim_phase,
+            "ctrl_phase": phase_name,
+            "state": state,
+            "arrived": arrived,
+            "pos": [round(n, 3), round(e, 3), round(h, 3)],
+            "vel": [round(vn, 3), round(ve, 3), round(vu, 3)],
+            "v_3d": round(v_3d, 3),
+            "heading_deg": round(heading, 1),
+            "dist_goal_h": round(dist_goal_h, 3),
+            "min_lidar_m": round(min_lidar_dist, 3),
+            "contacts_count": len(contacts),
+        }
+        history.append(record)
+        iter_idx += 1
+
+        print(
+            f"[t={sim_time:5.2f}s step={sim_step:4d}] phase={phase_name:16s} "
+            f"pos=({n:6.2f}, {e:6.2f}, {h:4.2f}) v3d={v_3d:4.2f} "
+            f"state={state} arrived={arrived} dist_goal={dist_goal_h:5.2f} lidar_min={min_lidar_dist:4.2f}",
+            flush=True,
+        )
+
+        summary_data = {
+            "final_sim_time": sim_time,
+            "final_step": sim_step,
+            "sim_phase": sim_phase,
+            "verdict": verdict,
+            "arrived": arrived,
+            "max_speed_m_s": round(max_speed_seen, 4),
+            "max_height_m": round(max_height_seen, 4),
+            "min_3d_separation_observed_m": round(min_3d_sep_seen, 4) if min_3d_sep_seen is not None else None,
+            "min_horiz_separation_observed_m": round(min_horiz_sep_seen, 4) if min_horiz_sep_seen is not None else None,
+            "a1_seen_clear_north": a1_seen_clear_north,
+            "camera_logs": camera_logs,
+            "contact_events": contact_events,
+            "history": history,
+        }
+        LOG_PATH.write_text(json.dumps(summary_data, indent=2, ensure_ascii=False))
+
+        if verdict is not None or sim_phase not in ("flying", "ready", None):
+            print(f"[B1] Flight ended! sim_phase={sim_phase}, verdict={json.dumps(verdict, ensure_ascii=False)}", flush=True)
+            break
+
+        if sim_time >= 41.0:
+            print("[B1] Reached sim_time >= 41.0s, exiting loop.", flush=True)
+            break
+
+        if arrived and state == "landed":
+            phase_name = "DONE_WAIT_VERDICT"
+            run_json(["ht-role", "step", "--seconds", "1.0"], timeout=180)
+            continue
+
+        if phase_name == "THROAT_WEST":
+            if n <= -7.6:
+                phase_name = "APPROACH_SOUTH"
+            else:
+                carrot_n = max(-9.0, n - 7.5)
+                cmd_e = clamp(-3.10 - 0.65 * (e - (-3.00)), -3.85, -2.15)
+                cmd_spd = 6.5 if v_3d < 7.8 else 5.4
+                run_json([
+                    "ht-role", "fly", "B1", "goto",
+                    "--north", f"{carrot_n:.2f}",
+                    "--east", f"{cmd_e:.2f}",
+                    "--height", "7.5",
+                    "--speed", f"{cmd_spd:.2f}",
+                    "--step-seconds", "0.5",
+                ], timeout=180)
+                continue
+
+        if phase_name == "APPROACH_SOUTH":
+            if dist_goal_h <= 1.8 and h <= 2.8:
+                phase_name = "STABILIZE_LAND"
+            else:
+                if dist_goal_h > 6.5:
+                    tgt_n, tgt_e, tgt_h, spd = -22.0, -0.25, 3.8, 6.5
+                else:
+                    tgt_n, tgt_e, tgt_h, spd = -22.10, -0.30, 1.6, 3.5
+                if v_3d > 7.8:
+                    spd = min(spd, 5.0)
+                if math.hypot(tgt_n - n, tgt_e - e) < 0.35 and abs(tgt_h - h) < 0.25:
+                    phase_name = "STABILIZE_LAND"
+                else:
+                    run_json([
+                        "ht-role", "fly", "B1", "goto",
+                        "--north", f"{tgt_n:.2f}",
+                        "--east", f"{tgt_e:.2f}",
+                        "--height", f"{tgt_h:.2f}",
+                        "--speed", f"{spd:.2f}",
+                        "--step-seconds", "0.5",
+                    ], timeout=180)
+                    continue
+
+        if phase_name == "STABILIZE_LAND":
+            err_n = -22.0 - n
+            err_e = 0.0 - e
+
+            if land_commanded:
+                if dist_goal_h > 1.65 and h > 0.9 and sim_time < 34.0:
+                    land_commanded = False
+                else:
+                    run_json(["ht-role", "step", "--seconds", "0.5"], timeout=180)
+                    continue
+
+            ready_soft_land = (dist_goal_h <= 0.85 and h <= 1.90 and v_3d <= 0.85)
+            urgent_land = (sim_time >= 31.0 and dist_goal_h <= 1.55 and h <= 2.6)
+            emergency_land = (sim_time >= 34.5 and dist_goal_h <= 1.85)
+
+            if ready_soft_land or urgent_land or emergency_land:
+                land_commanded = True
+                print(
+                    f"  [B1] Issuing LAND at t={sim_time:.2f}s! dist_goal_h={dist_goal_h:.3f}m h={h:.2f}m v3d={v_3d:.3f}m/s",
+                    flush=True,
+                )
+                run_json(["ht-role", "fly", "B1", "land", "--step-seconds", "0.5"], timeout=180)
+                continue
+            else:
+                trim_n = clamp(trim_n + 0.30 * err_n, -1.2, 1.2)
+                trim_e = clamp(trim_e + 0.30 * err_e, -1.5, 1.5)
+                cmd_n = -22.0 + trim_n
+                cmd_e = 0.0 + trim_e
+                if math.hypot(cmd_n - n, cmd_e - e) < 0.35 and abs(1.25 - h) < 0.25:
+                    run_json(["ht-role", "fly", "B1", "hover", "--step-seconds", "0.5"], timeout=180)
+                else:
+                    spd = 1.8 if dist_goal_h > 0.7 else 1.1
+                    run_json([
+                        "ht-role", "fly", "B1", "goto",
+                        "--north", f"{cmd_n:.2f}",
+                        "--east", f"{cmd_e:.2f}",
+                        "--height", "1.25",
+                        "--speed", f"{spd:.2f}",
+                        "--step-seconds", "0.5",
+                    ], timeout=180)
+                continue
+
+
+if __name__ == "__main__":
+    main()

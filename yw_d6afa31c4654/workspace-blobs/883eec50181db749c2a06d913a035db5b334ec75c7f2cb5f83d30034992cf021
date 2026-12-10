@@ -1,0 +1,39 @@
+#!/usr/bin/env python3
+"""Free-corridor intervals per north slice at a height band."""
+import os, sys, math, json, subprocess
+import numpy as np, urllib.request
+exec(open("planview.py").read().split("name=sys.argv[1]")[0])
+name="A1"; zlo,zhi=float(sys.argv[1]),float(sys.argv[2])
+nlo,nhi,elo,ehi=float(sys.argv[3]),float(sys.argv[4]),float(sys.argv[5]),float(sys.argv[6])
+st=get("/member/status"); me=[a for a in st["aircraft"] if a["aircraft"]==name][0]
+NN=[];EE=[]
+for pitch in (0.0,-15.0):
+    for y in (-70,-45,-20,0,20,45,70):
+        setcam(name,pitch,y); D=depth(name)
+        a,b,c,ok=frame(D,pitch,y,me["heading_deg"],me["north"],me["east"],me["height"])
+        k=ok&(c>zlo)&(c<zhi); NN.append(a[k]); EE.append(b[k])
+N=np.concatenate(NN); E=np.concatenate(EE)
+print("pos n=%.2f e=%.2f h=%.2f hdg=%.1f t=%.2f  pts=%d  z=%.1f-%.1f"%(me["north"],me["east"],me["height"],me["heading_deg"],st["sim_time"],len(N),zlo,zhi))
+res=0.35
+n=nlo
+while n<nhi:
+    m=(N>n-res/2)&(N<n+res/2)
+    ee=np.sort(E[m])
+    iv=[]
+    if len(ee)==0: iv=[(elo,ehi)]
+    else:
+        # cluster with 0.5m tolerance
+        start=ee[0]; last=ee[0]
+        for v in ee[1:]:
+            if v-last>0.6:
+                iv.append((start,last)); start=v
+            last=v
+        iv.append((start,last))
+        free=[]; cur=elo
+        for a,b in iv:
+            if a-cur>0.8: free.append((cur,a))
+            cur=max(cur,b)
+        if ehi-cur>0.8: free.append((cur,ehi))
+        iv=free
+    print("n=%6.1f  free: "%n + "  ".join("[%+.1f,%+.1f]"%f for f in iv))
+    n+=1.0

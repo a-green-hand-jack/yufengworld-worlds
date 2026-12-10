@@ -1,0 +1,91 @@
+import urllib.request
+import json
+import os
+import time
+import math
+
+TOKEN = os.environ.get('HT_RESOURCE_TOKEN', '')
+BASE_URL = 'http://172.17.0.1:38937/r/airspace'
+HEADERS = {
+    'Authorization': f'Bearer {TOKEN}',
+    'Content-Type': 'application/json'
+}
+
+def get_status():
+    req = urllib.request.Request(f'{BASE_URL}/member/status', headers=HEADERS)
+    with urllib.request.urlopen(req) as resp:
+        return json.loads(resp.read())
+
+def send_command(body):
+    req = urllib.request.Request(f'{BASE_URL}/member/command', data=json.dumps(body).encode(), headers=HEADERS)
+    with urllib.request.urlopen(req) as resp:
+        return json.loads(resp.read())
+
+def step_sim(dt):
+    req = urllib.request.Request(f'{BASE_URL}/member/step', data=json.dumps({'seconds': dt}).encode(), headers=HEADERS)
+    with urllib.request.urlopen(req) as resp:
+        return json.loads(resp.read())
+
+def main():
+    st = get_status()
+    print("Initial status at sim_time:", st['sim_time'])
+    ac = st['aircraft'][0]
+    prev_goal = ac['goal']
+    prev_time = st['sim_time']
+    
+    dt = 0.05
+    for i in range(40):  # 2.0 seconds
+        st = get_status()
+        ac = st['aircraft'][0]
+        curr_time = st['sim_time']
+        curr_goal = ac['goal']
+        
+        # Estimate goal velocity
+        dt_actual = curr_time - prev_time if curr_time > prev_time else dt
+        vg_n = (curr_goal[0] - prev_goal[0]) / dt_actual if dt_actual > 0 else 0.0
+        vg_e = (curr_goal[1] - prev_goal[1]) / dt_actual if dt_actual > 0 else 0.0
+        prev_goal = curr_goal
+        prev_time = curr_time
+        
+        # Position error
+        err_n = curr_goal[0] - ac['north']
+        err_e = curr_goal[1] - ac['east']
+        dist = math.hypot(err_n, err_e)
+        
+        # Target height
+        target_h = 3.0
+        err_h = target_h - ac['height']
+        
+        # Guidance law: P-control on position + feedforward target velocity
+        kp = 1.2
+        cmd_vn = vg_n + kp * err_n
+        cmd_ve = vg_e + kp * err_e
+        
+        # Limit speed to 5.0 m/s
+        h_speed = math.hypot(cmd_vn, cmd_ve)
+        max_h_speed = 5.0
+        if h_speed > max_h_speed:
+            cmd_vn = cmd_vn / h_speed * max_h_speed
+            cmd_ve = cmd_ve / h_speed * max_h_speed
+            
+        cmd_vz = max(-1.0, min(1.0, 1.5 * err_h))
+        
+        body = {
+            'aircraft': 'A1',
+            'action': 'velocity',
+            'north': float(cmd_vn),
+            'east': float(cmd_ve),
+            'up': float(cmd_vz),
+            'seconds': 1.0
+        }
+        send_command(body)
+        step_sim(dt)
+        
+        if i % 10 == 0:
+            print(f"t={curr_time:.2f} pos=({ac['north']:.2f}, {ac['east']:.2f}, {ac['height']:.2f}) "
+                  f"goal=({curr_goal[0]:.2f}, {curr_goal[1]:.2f}) dist={dist:.2f} "
+                  f"vel=({ac['velocity_north']:.2f}, {ac['velocity_east']:.2f}, {ac['velocity_up']:.2f}) "
+                  f"vg=({vg_n:.2f}, {vg_e:.2f})")
+
+if __name__ == '__main__':
+    main()

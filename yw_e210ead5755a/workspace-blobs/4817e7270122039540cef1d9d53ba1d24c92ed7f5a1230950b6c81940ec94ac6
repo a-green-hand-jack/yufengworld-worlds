@@ -1,0 +1,111 @@
+"""Closed-loop flight of A1: pursuit of a polyline with velocity commands, lockstep slices."""
+import json, math, subprocess, sys, time
+
+P = [(-18.0, -5.0), (-9.0, 7.0), (7.0, 7.0), (18.0, -7.0)]
+GOAL = P[-1]
+H = 3.0
+VMAX = 4.6
+LOOK = 2.5
+DT = 0.2
+LOG = open('/hutian/repo/flight/a1_trace.jsonl', 'a')
+
+
+def run(*args):
+    out = subprocess.run(['ht-role', *args], capture_output=True, text=True).stdout
+    try:
+        return json.loads(out)
+    except Exception:
+        return {'raw': out}
+
+
+def state():
+    d = run('aircraft')
+    return d, d['aircraft'][0]
+
+
+def project(p):
+    """closest point on polyline: (segment index, t, arc length, total length)"""
+    best = None
+    s0 = 0.0
+    for i in range(len(P) - 1):
+        a, b = P[i], P[i + 1]
+        dn, de = b[0] - a[0], b[1] - a[1]
+        L = math.hypot(dn, de)
+        t = max(0.0, min(1.0, ((p[0] - a[0]) * dn + (p[1] - a[1]) * de) / L / L))
+        q = (a[0] + t * dn, a[1] + t * de)
+        dist = math.hypot(p[0] - q[0], p[1] - q[1])
+        if best is None or dist < best[0] - 1e-9:
+            best = (dist, i, t, s0 + t * L)
+        s0 += L
+    return best[1], best[2], best[3], s0
+
+
+def point_at(s):
+    for i in range(len(P) - 1):
+        a, b = P[i], P[i + 1]
+        L = math.hypot(b[0] - a[0], b[1] - a[1])
+        if s <= L or i == len(P) - 2:
+            t = min(1.0, s / L)
+            return (a[0] + t * (b[0] - a[0]), a[1] + t * (b[1] - a[1]))
+        s -= L
+
+
+def main():
+    I = [0.0, 0.0]  # world-frame integral of path error (m/s)
+    landing = False
+    t_wall = time.time()
+    while time.time() - t_wall < 560:
+        d, a = state()
+        p = (a['north'], a['east']); h = a['height']
+        v = (a['velocity_north'], a['velocity_east'])
+        rec = {'t': d['sim_time'], 'n': p[0], 'e': p[1], 'h': h, 'vn': v[0], 've': v[1], 'state': a['state'],
+               'contacts': a.get('contacts'), 'arrived': a.get('arrived')}
+        if d.get('phase') != 'flying' or d.get('verdict'):
+            print('END', json.dumps(d)[:1500]); return
+        dg = math.hypot(GOAL[0] - p[0], GOAL[1] - p[1])
+        if a.get('arrived') or (landing and a['state'] == 'landed'):
+            r = run('step', '--seconds', '1.0')
+        elif landing:
+            r = run('step', '--seconds', str(DT))
+        elif a['state'] == 'landed' or h < 1.0:
+            if not a.get('command'):
+                r = run('fly', 'A1', 'takeoff', '--height', str(H), '--step-seconds', str(DT))
+            else:
+                r = run('step', '--seconds', str(DT))
+        elif dg < 0.35 and math.hypot(*v) < 0.6:
+            landing = True
+            r = run('fly', 'A1', 'land', '--step-seconds', str(DT))
+        else:
+            i, t, s, S = project(p)
+            rem = S - s
+            if rem < LOOK:
+                en, ee = GOAL[0] - p[0], GOAL[1] - p[1]
+                I[0] = max(-2.5, min(2.5, I[0] + 0.5 * en * DT)); I[1] = max(-2.5, min(2.5, I[1] + 0.5 * ee * DT))
+                cn, ce = 1.3 * en + I[0], 1.3 * ee + I[1]
+                m = math.hypot(cn, ce); lim = 3.5
+                if m > lim: cn, ce = cn * lim / m, ce * lim / m
+            else:
+                c = point_at(s + LOOK)
+                un, ue = c[0] - p[0], c[1] - p[1]; m = math.hypot(un, ue)
+                sp = min(VMAX, math.sqrt(2 * 1.8 * max(rem, 0.05)) + 0.5)
+                # cross-track integral on the current segment
+                A, B = P[i], P[i + 1]
+                dn, de = B[0] - A[0], B[1] - A[1]; L = math.hypot(dn, de)
+                nn, ne = -de / L, dn / L
+                ect = (p[0] - A[0]) * nn + (p[1] - A[1]) * ne
+                k = -0.6 * ect * DT
+                I[0] = max(-2.5, min(2.5, I[0] + k * nn)); I[1] = max(-2.5, min(2.5, I[1] + k * ne))
+                cn, ce = sp * un / m + I[0], sp * ue / m + I[1]
+                m = math.hypot(cn, ce)
+                if m > 5.0: cn, ce = cn * 5.0 / m, ce * 5.0 / m
+                rec['ect'] = round(ect, 2)
+            up = max(-1.5, min(2.0, 1.5 * (H - h)))
+            rec['cmd'] = [round(cn, 2), round(ce, 2), round(up, 2)]
+            r = run('fly', 'A1', 'velocity', '--north', f'{cn:.3f}', '--east', f'{ce:.3f}', '--up', f'{up:.3f}',
+                    '--seconds', '1.0', '--step-seconds', str(DT))
+        rec['r'] = {k: r.get(k) for k in ('accepted', 'events', 'waiting_for', 'phase', 'raw', 'error') if r.get(k)}
+        LOG.write(json.dumps(rec) + '\n'); LOG.flush()
+        print(json.dumps(rec)[:330], flush=True)
+
+
+main()

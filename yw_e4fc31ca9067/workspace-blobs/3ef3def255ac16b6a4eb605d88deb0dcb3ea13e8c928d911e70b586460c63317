@@ -1,0 +1,68 @@
+"""Closed-loop pursuit and landing of A1 on the moving barge (lockstep)."""
+import json
+import subprocess
+import sys
+import numpy as np
+
+NAME = "A1"
+DT = 0.2
+VMAX = 4.6          # under the 5 m/s limit, including vertical
+CRUISE_H = 3.5
+LOG = open(sys.argv[1] if len(sys.argv) > 1 else "pursuit.log", "a")
+
+
+def state():
+    a = json.loads(subprocess.run(["ht-role", "aircraft"], capture_output=True, text=True).stdout)
+    return a, a["aircraft"][0]
+
+
+def fly(*args):
+    out = subprocess.run(["ht-role", "fly", NAME, *args, "--step-seconds", str(DT)],
+                         capture_output=True, text=True).stdout
+    return out
+
+
+hist = []
+while True:
+    a, x = state()
+    t = a["sim_time"]
+    if a.get("verdict") or x["arrived"] or a["phase"] != "flying":
+        print("END", t, json.dumps(a)[:800], file=LOG, flush=True)
+        break
+    p = np.array([x["north"], x["east"]])
+    g = np.array(x["goal"], dtype=float)
+    hist.append((t, g))
+    hist = [h for h in hist if t - h[0] <= 1.0 + 1e-6]
+    if len(hist) >= 2:
+        ts = np.array([h[0] for h in hist]); gs = np.array([h[1] for h in hist])
+        vg = np.polyfit(ts - t, gs, 1)[0] if len(hist) >= 3 else (gs[-1] - gs[0]) / (ts[-1] - ts[0])
+    else:
+        vg = np.zeros(2)
+    e = g - p
+    d = np.linalg.norm(e)
+    deck = x["goal_ground_m"]
+    hab = x["height"] - deck  # height above deck level
+    lead = min(d / 4.0, 3.0)
+    target = g + vg * lead
+    et = target - p
+    k = 1.2 if d > 3 else 1.5
+    vh = vg + k * et
+    if d < 1.0:
+        vz = -1.0 if hab > 1.0 else -0.6
+    elif d < 2.0:
+        vz = -0.5 if hab > 1.5 else 0.0
+    else:
+        vz = 1.2 * (CRUISE_H - hab)
+        vz = float(np.clip(vz, -1.0, 1.5))
+    sp = np.linalg.norm(vh)
+    vmax_h = np.sqrt(max(VMAX**2 - vz**2, 1.0))
+    if sp > vmax_h:
+        vh *= vmax_h / sp
+    print(f"t={t:.2f} p={p.round(2)} h={x['height']:.2f} agl={x['agl_m']} deck={deck} g={g.round(2)} "
+          f"vg={np.round(vg,2)} d={d:.2f} cmd=({vh[0]:.2f},{vh[1]:.2f},{vz:.2f}) "
+          f"v=({x['velocity_north']},{x['velocity_east']},{x['velocity_up']}) st={x['state']} c={x['contacts']}",
+          file=LOG, flush=True)
+    if t > 60:
+        break
+    fly("velocity", "--north", f"{vh[0]:.3f}", "--east", f"{vh[1]:.3f}", "--up", f"{vz:.3f}",
+        "--seconds", "1.0")

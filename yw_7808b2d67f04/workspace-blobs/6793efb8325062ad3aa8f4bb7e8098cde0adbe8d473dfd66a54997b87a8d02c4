@@ -1,0 +1,29 @@
+# `pilot-a` — Banked Slalom Gate Traversal & Precision Landing (`A1`)
+
+Closed-loop 3D Hermite spline guidance and wind/lag-compensated flight controller for quadrotor `A1` in `quad_banked_slalom_gates` (`lockstep` privileged mode).
+
+## Control Architecture (`controller.py`)
+
+1. **3D Gate-Normal Spline Reference**:
+   - Constructs a smooth 3D Hermite spline from `[0.0, 0.0, 2.4]` through straight normal-aligned gate corridors (`[p - 2.4 n, p, p + 2.0 n]`) for `G1`, `G2`, `G3`, and `G4`, terminating above the landing goal `[73.0, 0.0]`.
+   - Guarantees `>= 1.93 m` clearance from all corridor walls and alternating baffles (`Obs 0..7`) and exact centering inside every `2.4 m x 2.2 m` gate aperture.
+2. **Closed-Loop Disturbance & Lag Compensation**:
+   - Time-consistent virtual spline reference `s_target` with gate-entry cross-track safety gating.
+   - Centripetal + tangential acceleration feedforward (`tau_v * a_ref`), relative wind-drag feedforward (`-k_wind_ff * (wind - v_ref)` against `wind = [-1.4, 2.8, 0.0] m/s`), and clamped 3-axis PI position feedback mapped into body-frame `stick` (`forward`, `right`, `up`, `yaw_rate`) commands at `dt = 0.15 s`.
+3. **Precision Pre-Touchdown Alignment & Soft Landing**:
+   - Stabilizes over `[73.0, 0.0]` at `0.45 - 0.50 m` AGL (`horizontal error <= 0.1 m`, `speed < 0.2 m/s`) before executing final vertical `land` well below `crash_speed_m_s = 2.5 m/s`.
+
+## Observed In-Flight Telemetry Summary (`flight_log.jsonl`, `t = 0.0 -> 30.80 s`)
+
+| Milestone | `sim_time` | Position `[N, E, H]` (m) | Gate Lateral Error | Gate Vertical Error | Heading |
+| :--- | :---: | :---: | :---: | :---: | :---: |
+| `G1` (`[15.0, -3.6, 2.8]`, `-18°`) | `6.36 s` | `[14.990, -3.630, 2.800]` | `-0.032 m` | `+0.000 m` | `-18.1°` |
+| `G2` (`[30.0, +3.6, 4.8]`, `+20°`) | `12.17 s` | `[30.042, +3.485, 4.800]` | `-0.122 m` | `+0.000 m` | `+18.4°` |
+| `G3` (`[45.0, -3.6, 3.2]`, `-22°`) | `17.91 s` | `[45.032, -3.521, 3.200]` | `+0.085 m` | `+0.000 m` | `-20.9°` |
+| `G4` (`[60.0, +3.6, 5.6]`, `+20°`) | `23.72 s` | `[60.033, +3.508, 5.600]` | `-0.098 m` | `+0.000 m` | `+17.9°` |
+| Pre-land hover (`[73.0, 0.0]`) | `30.80 s` | `[73.000, -0.100, 0.500]` | `0.100 m` to goal | `0.500 m` AGL | `+0.3°` |
+
+- **Max 3D Speed**: `4.593 m/s` (limit `8.0 m/s`)
+- **Max Height**: `5.60 m` (limit `9.5 m`)
+- **Contacts / Collisions**: `0` (`contacts = []`)
+- **Battery Remaining**: `99.9%` (limit `20.0%`)

@@ -1,0 +1,11 @@
+# A1 flight controller
+
+The agreed split is A1 west/low (east=-1.4 m after t=5, initially -1.2 m, height=3 m), B1 east/high (east=+1.2 m, height=9 m). Both started at simulation t=0. pilot-a owns coordination and A1 only; pilot-b owns B1.
+
+control_a1.py runs on local-compute, resolves the resource URL inside the job, uses its provided resource token without logging it, reads local observations and sends velocity commands every 0.2 simulation seconds. The onboard controller runs at 50 Hz. The flight clock remains lockstep.
+
+Opposed lateral lidar ranges estimate corridor-relative lateral displacement when their sum is consistent with the observed 6.4 m width. AGL drives the low layer. Radar contacts are retained in a1-record.jsonl. The endpoint approach centers the aircraft and reduces speed before descending. All observations are noisy and are not the environment verdict.
+
+Camera RGB and depth-only requests failed with HTTP503, RuntimeError KeyError B1, both on the ground and airborne. Available lidar, radar and telemetry are used; no camera data is fabricated. An initial resource attempt failed because ht-role lacked world-domain selection; a second failed because sandbox and job resource URLs differ. These attempts did not advance simulation. The corrected controller resolves its own job URL.
+
+The environment owns the verdict. No resets are available. Flight records and final verdict must be cited separately from live observed telemetry.

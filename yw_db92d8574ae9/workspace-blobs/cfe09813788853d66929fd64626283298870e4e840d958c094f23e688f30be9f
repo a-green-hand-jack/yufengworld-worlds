@@ -1,0 +1,102 @@
+"""Sensor-only online maze pilot. No scene map or obstacle coordinates supplied."""
+import os,json,time,subprocess,urllib.request,math,traceback
+from pathlib import Path
+import numpy as np
+BASE=subprocess.check_output(['ht-resource','url','airspace'],text=True).strip()
+opener=urllib.request.build_opener(urllib.request.ProxyHandler({}))
+def api(route,body=None):
+ req=urllib.request.Request(BASE+route,data=None if body is None else json.dumps(body).encode(),headers={'Authorization':'Bearer '+os.environ.get('HT_RESOURCE_TOKEN',''),'Content-Type':'application/json'})
+ with opener.open(req,timeout=3) as r:return r.read(),dict(r.headers)
+def js(route,body=None):return json.loads(api(route,body)[0])
+def cmd(action,**kw):return js('/member/command',dict(aircraft='A1',action=action,**kw))
+def gimbal(yaw=0):return js('/member/gimbal',dict(aircraft='A1',pitch_deg=0,yaw_deg=yaw))
+log=open('flight.jsonl','a',buffering=1)
+def record(kind,**kw):log.write(json.dumps(dict(kind=kind,**kw))+'\n')
+def sense(a,yaw):
+ gimbal(yaw); raw,h=api('/member/camera/A1.depth'); d=np.frombuffer(raw,dtype='<f4').reshape(360,640)
+ # Median of a strip around the attitude-corrected horizon rejects stereo outliers.
+ us=np.arange(8,633,4); rows=180+320*np.tan(np.deg2rad(a['pitch_deg']))-(us-320)*np.tan(np.deg2rad(a['roll_deg']))
+ vals=[]
+ for u,v in zip(us,rows):
+  v=int(np.clip(v,25,330)); p=d[v-6:v+7,u-1:u+2]; p=p[(p>0.2)&(p<49.5)];vals.append(float(np.median(p)) if len(p) else np.nan)
+ z=np.array(vals); x=(us-320)/320; angle=np.deg2rad(a['heading_deg']+yaw)
+ dn=z*(np.cos(angle)-x*np.sin(angle)); de=z*(np.sin(angle)+x*np.cos(angle))
+ return a['north']+.25*np.cos(angle)+dn,a['east']+.25*np.sin(angle)+de, np.arctan(x)+angle,d
+
+def main():
+ st=js('/member/status');record('initial',status=st);a=st['aircraft'][0]
+ cmd('takeoff',height=3.0);last=time.monotonic();wall=None;gap=None;crossed=[];target=None;filtered=None;integ=np.zeros(2);scans=[];cycle=0;land=False
+ while True:
+  tic=time.monotonic();st=js('/member/status');a=st['aircraft'][0];record('status',status=st)
+  if st.get('verdict') or st.get('phase') in ('ended','episode_ended','finished'):
+   Path('verdict.json').write_text(json.dumps(st,indent=2));print('HUTIAN_WAKE: flight verdict '+json.dumps(st),flush=True);return
+  p=np.array([a['north'],a['east'],a['height']]);vel=np.array([a['velocity_north'],a['velocity_east'],a['velocity_up']]);dt=max(.03,min(.5,tic-last));last=tic
+  filtered=p if filtered is None else .55*p+.45*(filtered+vel*dt)
+  n,e,z=filtered
+  if a.get('arrived'):return
+  if a['agl_m']<1.7 and not land:
+   time.sleep(.08);continue
+  if wall is not None and n>wall+1.0:
+   crossed.append(dict(wall=wall,gap=gap,time=st['sim_time']));record('crossed',crossed=crossed);print('Crossed',crossed[-1],flush=True);wall=gap=target=None;scans=[]
+  if n>51 and len(crossed)>=4:
+   target=np.array([56.,-1.5,2.0])
+   if np.linalg.norm(filtered[:2]-target[:2])<.8 and np.linalg.norm(vel[:2])<1.0:
+    cmd('land');land=True
+   if land:time.sleep(.1);continue
+  elif wall is None or cycle%3==0:
+   # Sweep both sides until an opening is known; retain sensor returns only briefly.
+   yaw=([0,42,-42][cycle%3] if gap is None else 0)
+   ns,es,angs,dep=sense(a,yaw);scans.append((tic,ns,es,angs,a['north'],a['east']));scans=[q for q in scans if tic-q[0]<2.5]
+   if cycle%5==0:
+    np.save('depth_latest.npy',dep);Path('rgb_latest.jpg').write_bytes(api('/member/camera/A1.jpg')[0])
+   if wall is None:
+    pts=np.concatenate([q[1] for q in scans]);valid=pts[np.isfinite(pts)&(pts>n+2)&(pts<n+22)]
+    if len(valid):
+     hist,edges=np.histogram(valid,bins=np.arange(n+2,n+22.5,.4));ii=np.argmax(hist)
+     if hist[ii]>=18:
+      near=valid[(valid>=edges[ii]-.3)&(valid<edges[ii+1]+.3)];wall=float(np.median(near));record('wall',north=wall,hits=int(hist[ii]))
+   if wall is not None:
+    candidates=[]
+    for _,ns,es,angs,sn,se in scans:
+     hit=sn+(wall-sn) # ray intersection with the observed transverse wall
+     ee=se+(wall-sn)*np.tan(angs)
+     good=np.isfinite(ns)&(ns>wall+1.15)&(np.cos(angs)>.15)
+     # contiguous free rays, bounded by observed wall or sidewall returns
+     inds=np.flatnonzero(good)
+     for group in np.split(inds,np.flatnonzero(np.diff(inds)>1)+1):
+      if len(group)<3:continue
+      lo,hi=np.min(ee[group]),np.max(ee[group]);width=hi-lo
+      if width>1.15:candidates.append((width,(hi+lo)/2,lo,hi))
+    if candidates:
+     best=max(candidates);newgap=best[1]
+     if gap is None or abs(newgap-gap)<2.0:
+      gap=newgap if gap is None else .7*gap+.3*newgap
+      record('opening',wall=wall,east=gap,width=best[0]);target=np.array([wall+2.0,gap,3.0])
+  cycle+=1
+  if target is None:
+   targetnow=np.array([n+.25,e,3.0])
+  elif wall is not None:
+   # Align well before entering the aperture. Cross with low lateral speed.
+   err=gap-e;before=wall-n
+   aimn=wall+2 if abs(err)<.55 else wall-max(2.3,min(4.,abs(err)*.65))
+   targetnow=np.array([aimn,gap,3.0])
+  else:targetnow=target
+  err=targetnow-filtered
+  desired=np.clip(err*np.array([1.25,1.5,1.1]),[-3.1,-3.4,-1.3],[3.1,3.4,1.3])
+  if wall is not None and wall-n<2.3:desired[0]=np.clip(desired[0],-.8,1.55)
+  # Slow against close lidar returns in commanded direction; ignore ground.
+  for ob in a.get('obstacles',[]):
+   if ob.get('rises_to',0)<z-.5:continue
+   b=math.radians(ob['bearing_deg']);unit=np.array([math.cos(b),math.sin(b)]);closing=np.dot(desired[:2],unit)
+   if ob['distance']<1.05 and closing>0:desired[:2]-=unit*closing
+  integ=np.clip(integ+(desired[:2]-vel[:2])*dt*.23,-.8,.8)
+  desired[:2]+=integ
+  cmd('velocity',north=float(desired[0]),east=float(desired[1]),up=float(desired[2]),seconds=.45)
+  record('control',target=targetnow.tolist(),velocity=desired.tolist(),wall=wall,gap=gap,crossed=len(crossed))
+  time.sleep(max(0,.12-(time.monotonic()-tic)))
+try:main()
+except Exception:
+ record('exception',trace=traceback.format_exc());print(traceback.format_exc(),flush=True)
+ try:cmd('hover')
+ except Exception:pass
+ raise

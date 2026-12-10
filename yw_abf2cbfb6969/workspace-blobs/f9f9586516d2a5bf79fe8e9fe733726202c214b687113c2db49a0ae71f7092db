@@ -1,0 +1,165 @@
+"""Closed-loop gate flight for A1 (lockstep): velocity commands from depth-relative gate measurements."""
+import json, os, sys
+import numpy as np
+import ac
+from gate import measure
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+SF = os.path.join(HERE, 'state.json')
+DT = 0.2
+until = float(sys.argv[1]) if len(sys.argv) > 1 else 1e9
+S = json.load(open(SF)) if os.path.exists(SF) else {'phase': 'approach', 'gate': 1, 'est': None, 'ie': 0.0, 'hold': 0, 'passed': []}
+GOAL = (51.0, 0.0)
+
+
+def clip(v, lim):
+    return max(-lim, min(lim, v))
+
+
+def faces(d, pitch_deg):
+    """Inner side faces of the gate tunnel: lateral x of left/right face and far end (forward), camera frame."""
+    z = d[::2, ::2].astype(float)
+    v, u = np.mgrid[0:d.shape[0]:2, 0:d.shape[1]:2]
+    x = (u - 320.0) / 320.0 * z; y = (v - 180.0) / 320.0 * z
+    th = np.radians(pitch_deg)
+    fwd = z * np.cos(th) + y * np.sin(th); up = z * np.sin(th) - y * np.cos(th)
+    ok = (z > 0.3) & (fwd > 0.3) & (fwd < 4.5) & (np.abs(up) < 0.7) & (np.abs(x) < 3.0)
+    out = {}
+    for side, sel in (('l', ok & (x < -0.3)), ('r', ok & (x > 0.3))):
+        if sel.sum() < 150:
+            return None
+        hist, edges = np.histogram(x[sel], bins=np.arange(-3.0, 3.05, 0.05))
+        sm = hist[:-2] + hist[1:-1] + hist[2:]
+        j = int(np.argmax(sm))
+        if sm[j] < 120 or sm[j] < 0.25 * sel.sum():
+            return None
+        xc = edges[j] + 0.075
+        on = sel & (np.abs(x - xc) < 0.12)
+        out[side] = float(np.median(x[on])); out[side + 'end'] = float(np.percentile(fwd[on], 97))
+    w = out['r'] - out['l']
+    if not 1.6 <= w <= 3.6:
+        return None
+    out['c'] = 0.5 * (out['l'] + out['r']); out['w'] = w; out['end'] = max(out['lend'], out['rend'])
+    return out
+
+
+def save():
+    json.dump(S, open(SF, 'w'))
+
+
+while True:
+    a = ac.status()
+    t = a['sim_time']
+    if a['verdict'] or a['phase'] != 'flying':
+        print('END', a['phase'], a['verdict']); break
+    if t >= until:
+        print('pause at', t); break
+    n, e, hgt = a['north'], a['east'], a['height']
+    ve = a['velocity_east']
+    info = ''
+    if S['phase'] == 'approach':
+        est = S['est']
+        d = ac.depth()
+        exp = (est['n'] - n - 0.25) if est else None
+        m = measure(d, expect=exp) if (exp is None or exp > 0.9) else None
+        if m and est is None and m['d'] < 3.0:
+            m = None
+        good = bool(m and m['s'])
+        if good:
+            g = {'n': n + m['d'] + 0.25, 'e': e + m['s'][2], 'w': m['s'][1] - m['s'][0]}
+            if m['h'] and not (1.7 <= m['h'][1] - m['h'][0] <= 3.2 and abs(a['roll_deg']) < 9 and abs(m['s'][2]) < (4.5 if abs(a['roll_deg']) < 5 else 2.0)):
+                m['h'] = None
+            if m['h']:
+                g['h'] = hgt + m['h'][2]
+            if est is None:
+                est = g; est['k'] = 1
+            else:
+                for key in ('n', 'e', 'h', 'w'):
+                    if key in g:
+                        est[key] = g[key] if key not in est else 0.6 * est[key] + 0.4 * g[key]
+                est['k'] += 1
+            S['est'] = est
+        if est is None:
+            vn, vee, vu = 0.4, 0.0, clip(1.2 * (2.5 - hgt), 1.2)
+            info = 'no gate yet'
+        else:
+            dist = (m['d'] + 0.25) if good else est['n'] - n
+            ey = m['s'][2] if good else est['e'] - e
+            if good and m['h']:
+                ez = m['h'][2]
+            elif 'h' in est:
+                ez = est['h'] - hgt
+            else:
+                ez = None
+            fc = faces(d, a['pitch_deg']) if dist < 4.0 else None
+            if fc:
+                ey = fc['c']
+                est['e'] = 0.5 * est['e'] + 0.5 * (e + fc['c'])
+                est['end'] = max(est.get('end', 0.0), n + 0.25 + fc['end'])
+            aligned = ez is not None and abs(ey) < (0.3 if not S.get('al') else 0.45) and abs(ez) < 0.4 and abs(ve) < 0.9 and est['k'] >= 3
+            S['al'] = aligned
+            if aligned:
+                vn = 2.0
+            else:
+                vn = clip(0.9 * (dist - (2.8 if 'h' in est else 5.0)), 2.5)
+                vn = max(vn, -0.8)
+            S['ie'] = clip(S['ie'] + (0.3 * ey * DT if abs(ey) < 0.6 else 0.0), 0.6)
+            vee = clip(1.2 * ey, 1.8) + S['ie']
+            vu = clip(1.3 * ez, 1.5) if ez is not None else clip(1.2 * (2.5 - hgt), 1.2)
+            if dist < 1.3 and aligned:
+                S['phase'] = 'pass'
+            S['hold'] = S['hold'] + 1 if (dist < 3.2 and not aligned) else 0
+            info = ('F ' if fc else '') + 'G%d dist=%.2f ey=%.2f ez=%s al=%d good=%d h=%s w=%.1f' % (
+                S['gate'], dist, ey, None if ez is None else round(ez, 2), aligned, good, m and m.get('h') and [round(q, 2) for q in m['h']], est.get('w', 0))
+            if S['hold'] > 40:
+                print('holding too long; pausing for inspection'); ac.cmd('hover', step=0.0) ; save(); break
+    elif S['phase'] == 'pass':
+        est = S['est']
+        d = ac.depth()
+        fc = faces(d, a['pitch_deg'])
+        if fc:
+            ey = fc['c']
+            est['e'] = 0.5 * est['e'] + 0.5 * (e + fc['c'])
+            est['end'] = max(est.get('end', 0.0), n + 0.25 + fc['end'])
+        else:
+            ey = est['e'] - e
+        ez = est['h'] - hgt
+        vn = 2.0
+        S['ie'] = clip(S['ie'] + (0.3 * ey * DT if abs(ey) < 0.6 else 0.0), 0.6)
+        vee = clip(1.3 * ey, 1.5) + S['ie']
+        vu = clip(1.3 * ez, 1.0)
+        end = max(est.get('end', 0.0), est['n'] + 1.5)
+        info = 'PASS G%d dn=%.2f end=%.2f ey=%.2f ez=%.2f faces=%s' % (S['gate'], est['n'] - n, end - n, ey, ez, fc and (round(fc['l'], 2), round(fc['r'], 2)))
+        if n > end + 1.0:
+            S['passed'].append(dict(est, t=t))
+            S['gate'] += 1; S['est'] = None; S['hold'] = 0; S['al'] = False
+            S['phase'] = 'approach' if S['gate'] <= 3 else 'goal'
+    elif S['phase'] == 'goal':
+        dn_, de_ = GOAL[0] - n, GOAL[1] - e
+        r = float(np.hypot(dn_, de_))
+        sp = min(3.0, 1.0 * r)
+        vn, vee = (sp * dn_ / r, sp * de_ / r) if r > 1e-3 else (0.0, 0.0)
+        vee += S['ie'] if r > 1.0 else 0.0
+        vu = clip(1.0 * (1.2 - hgt), 1.5)
+        info = 'GOAL r=%.2f' % r
+        hs = float(np.hypot(a['velocity_north'], a['velocity_east']))
+        if r < 0.5 and hs < 0.6:
+            S['phase'] = 'land'
+    if S['phase'] == 'land' and 'vn' not in dir():
+        pass
+    if S['phase'] != 'land':
+        vn = S.get('vn', 0.0) + clip(vn - S.get('vn', 0.0), 0.5)
+        S['vn'] = vn
+    if hgt > 8.0:
+        vu = min(vu, -0.3)
+    if S['phase'] == 'land':
+        r = ac.cmd('land', step=DT)
+        info = 'LAND state=%s h=%.2f r=%.2f' % (a['state'], hgt, a['distance_to_goal'])
+    else:
+        r = ac.cmd('velocity', step=DT, north=round(vn, 3), east=round(vee, 3), up=round(vu, 3), seconds=0.6)
+    print('t=%.1f n=%.2f e=%.2f h=%.2f v=(%.1f,%.1f,%.1f) %s | %s' % (
+        t, n, e, hgt, a['velocity_north'], a['velocity_east'], a['velocity_up'], S['phase'], info), flush=True)
+    save()
+    if isinstance(r, dict) and (r.get('verdict') or r.get('error')):
+        print('answer', json.dumps(r)[:600])
+save()

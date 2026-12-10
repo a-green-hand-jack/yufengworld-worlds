@@ -1,0 +1,20 @@
+# A1 local flight observations
+
+Clock: lockstep; no resets. Limits: 56 s, 7.5 m height, 8 m/s. A1 owns first northbound throat slot; B1 advances concurrently and holds north-west, then traverses southbound. pilot-a coordinates shared horizons by pilot-a issue #3, each pilot controls its own aircraft.
+
+Observed locally through noisy telemetry:
+- t1.4 A1 airborne, N-18.79 E0.06 H1.92. B1 also launched (pilot-b report).
+- t4.08 A1 N-13.69 E-0.11 H3.95. Front lidar8.1m, bearing30 11m, bearing3308.3m; east-offset opening inferred.
+- t6 A1 N-10.21 E2.88 H4.0. Front11.3m, diagonal shoulders6.3/6.7m.
+- t7.82 A1 N-6.83 E3.51 H3.94. Front35.9m, east3.9m west5.1m; enter E3.5.
+- t9.82 A1 N-1.90 E3.36 H4.0; front lidar31.1m, east3.9m west2.7m; B1 radarN10.2 E-1.9, distance13.4m.
+- t9.82 stereo RGB+Z-depth saved. Central Z30.27m, leftmost Z2.71m, rightmost Z3.93m. Intrinsics fx320,cx320. With forward heading~0, projected west surface E0.65 and east surfaceE7.28. Offset axial blocker identified west of track.
+- t11.82 A1 N5.03 E3.26 H4.20 vN3.44; B1 local contactN10 E-1.9, distance7.6m. Continue north toN13 before B1 release.
+
+Sensor issue: gimbal-setting requests return HTTP503 KeyError B1 but apply changes. Capture without angle parameters succeeds. Initial takeoff command also returned KeyError after partial advancement. Available data were used; no invented map coordinates or unobserved flight outcome.
+
+Additional observations:
+- t13.82 A1 N12.08 E3.16 H4.04 vN2.92; B1 contact N10.3 E-1.9, separation5.5m. Throat cleared. Explicit release to B1 in coordination issue3 comment28; A1 continues north onE3.5 before turning toward goal.
+- Stereo from B1, supplied by its pilot: north shoulderN~6 E<=-1.7; inner west blocker north faceN~2.2 reachesE~0.5; east wallE~7.25. This corroborates A1 local stereo, not an observation I made from B1.
+
+This document records observations, not a flight verdict. The environment supplies final record/verdict.

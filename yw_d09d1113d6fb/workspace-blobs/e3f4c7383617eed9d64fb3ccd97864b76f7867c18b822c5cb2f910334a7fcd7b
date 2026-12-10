@@ -1,0 +1,146 @@
+import argparse
+import json
+import os
+import subprocess
+from pathlib import Path
+
+import numpy as np
+
+
+LOG = Path(__file__).with_name('flight-telemetry.jsonl')
+STEP_DT = 0.02
+DECK_HISTORY = [(0.0, (26.0, 3.0)), (0.6, (26.3, 2.938)), (1.38, (26.69, 2.678))]
+
+
+def record(kind, payload):
+    entry = {'kind': kind, **payload}
+    with LOG.open('a', encoding='utf-8') as stream:
+        stream.write(json.dumps(entry, ensure_ascii=False) + '\n')
+        stream.flush()
+        os.fsync(stream.fileno())
+
+
+def role(*args):
+    output = subprocess.check_output(['ht-role', *args], text=True, timeout=40)
+    return json.loads(output)
+
+
+def sense():
+    state = role('aircraft')
+    aircraft = next(item for item in state['aircraft'] if item['aircraft'] == 'A1')
+    time = state['step'] * STEP_DT
+    record('observation', {
+        'time': time, 'step': state['step'], 'phase': state['phase'],
+        'verdict': state['verdict'], 'aircraft': aircraft,
+    })
+    return state, aircraft, time
+
+
+def deck_motion(time):
+    history = dict(DECK_HISTORY)
+    for line in LOG.read_text(encoding='utf-8').splitlines():
+        entry = json.loads(line)
+        if entry['kind'] == 'observation':
+            history[entry['time']] = entry['aircraft']['goal']
+    ordered = sorted(history.items())
+    recent = [sample for sample in ordered if time - sample[0] <= 1.8]
+    if len(recent) < 4:
+        recent = ordered[-4:]
+    offsets = np.array([stamp - time for stamp, _ in recent])
+    positions = np.array([goal for _, goal in recent])
+    basis = np.column_stack((offsets, 0.5 * offsets ** 2))
+    weights = np.exp(offsets / 3.5)
+    velocity, acceleration = np.linalg.lstsq(
+        basis * weights[:, None], (positions - positions[-1]) * weights[:, None], rcond=None,
+    )[0]
+    return velocity, acceleration
+
+
+def geometry(aircraft):
+    position = np.array([aircraft['north'], aircraft['east']])
+    velocity = np.array([aircraft['velocity_north'], aircraft['velocity_east']])
+    error = np.array(aircraft['goal']) - position
+    height = aircraft['height'] - aircraft['goal_ground_m']
+    return error, velocity, height
+
+
+def norm(vector):
+    return float(np.linalg.norm(vector))
+
+
+def gate(aircraft, deck_velocity, deck_acceleration):
+    error, velocity, height = geometry(aircraft)
+    fixed_position_miss = max(
+        norm(error + horizon * deck_velocity + 0.5 * horizon ** 2 * deck_acceleration)
+        for horizon in np.linspace(0.0, 1.5, 16)
+    )
+    return (
+        norm(error) <= 0.70 and 0.72 <= height <= 1.20
+        and norm(velocity) <= 1.05 and abs(aircraft['velocity_up']) <= 0.30
+        and norm(velocity - deck_velocity) <= 0.65
+        and abs(deck_velocity[0]) <= 0.75 and abs(deck_velocity[1]) <= 0.45
+        and np.dot(deck_velocity[1:], deck_acceleration[1:]) <= 0.03
+        and fixed_position_miss <= 1.45
+        and max(abs(aircraft['roll_deg']), abs(aircraft['pitch_deg'])) <= 10
+    ), fixed_position_miss
+
+
+def track(aircraft, deck_velocity, deck_acceleration):
+    error, velocity, height = geometry(aircraft)
+    distance = norm(error)
+    target_height = 2.00 if distance > 13 else 1.35
+    if distance < 1.8 and norm(velocity - deck_velocity) < 1.2:
+        target_height = 0.94
+    lookahead = 0.30
+    feedforward = deck_velocity + lookahead * deck_acceleration
+    horizontal = feedforward + 0.95 * (
+        error + lookahead * (deck_velocity - velocity) + 0.5 * lookahead ** 2 * deck_acceleration
+    )
+    horizontal *= min(1.0, 5.55 / max(norm(horizontal), 0.01))
+    vertical = float(np.clip(1.1 * (target_height - height), -0.60, 0.65))
+    return (*horizontal.tolist(), vertical)
+
+
+def status(aircraft, time, deck_velocity, deck_acceleration, ready, miss):
+    error, velocity, height = geometry(aircraft)
+    print(
+        f'{time:5.2f} s deck={aircraft["goal"]} '
+        f'A1=({aircraft["north"]},{aircraft["east"]},{height:.2f}) '
+        f'v=({velocity[0]:.2f},{velocity[1]:.2f},{aircraft["velocity_up"]:.2f}) '
+        f'deck_v={deck_velocity.round(3).tolist()} deck_a={deck_acceleration.round(3).tolist()} '
+        f'miss={norm(error):.2f} pred={miss:.2f} ready={ready}', flush=True,
+    )
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument('--updates', type=int, default=1)
+    parser.add_argument('--step', type=float, default=0.4, choices=[0.2, 0.3, 0.4, 0.5, 0.6])
+    args = parser.parse_args()
+    for update in range(args.updates + 1):
+        state, aircraft, time = sense()
+        if state['phase'] != 'flying' or aircraft['state'] != 'flying':
+            print(json.dumps(state, ensure_ascii=False), flush=True)
+            return
+        deck_velocity, deck_acceleration = deck_motion(time)
+        ready, miss = gate(aircraft, deck_velocity, deck_acceleration)
+        status(aircraft, time, deck_velocity, deck_acceleration, ready, miss)
+        if ready or update == args.updates:
+            return
+        _, velocity, height = geometry(aircraft)
+        if not 0.63 < height < 3.5 or norm([*velocity, aircraft['velocity_up']]) > 6.5 or time >= 90:
+            raise SystemExit('Tracking guard stopped lockstep advancement')
+        north, east, up = track(aircraft, deck_velocity, deck_acceleration)
+        command = {'time': time, 'action': 'velocity', 'north': north, 'east': east, 'up': up,
+                   'step_seconds': args.step}
+        record('command', command)
+        result = role('fly', 'A1', 'velocity', '--north', f'{north:.4f}', '--east', f'{east:.4f}',
+                      '--up', f'{up:.4f}', '--seconds', '1.0', '--step-seconds', str(args.step))
+        record('response', result)
+        if not result['accepted'] or result.get('phase') != 'flying':
+            print(json.dumps(result, ensure_ascii=False), flush=True)
+            return
+
+
+if __name__ == '__main__':
+    main()

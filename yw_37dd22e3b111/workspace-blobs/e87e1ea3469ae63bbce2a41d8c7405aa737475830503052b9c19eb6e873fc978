@@ -1,0 +1,431 @@
+#!/usr/bin/env python3
+"""Closed-loop perception-driven flight controller for quadrotor A1 (lockstep)."""
+
+import json
+import math
+import subprocess
+from pathlib import Path
+import numpy as np
+
+REPO = Path("/hutian/repo")
+CAP_DIR = REPO / "captures"
+LOG_FILE = REPO / "flight_log.jsonl"
+STATE_FILE = REPO / "estimator_state.json"
+
+CAP_DIR.mkdir(parents=True, exist_ok=True)
+
+
+def run_json(cmd):
+    p = subprocess.run(cmd, capture_output=True, text=True, check=True)
+    out = p.stdout.strip()
+    return json.loads(out) if out else {}
+
+
+def get_aircraft():
+    data = run_json(["ht-role", "aircraft"])
+    ac = data["aircraft"][0]
+    ac["_sim_time"] = data["sim_time"]
+    ac["_step"] = data["step"]
+    ac["_phase"] = data["phase"]
+    ac["_verdict"] = data["verdict"]
+    return ac
+
+
+def fly_velocity(vn, ve, vu, duration=1.5, step_seconds=0.2):
+    cmd = [
+        "ht-role", "fly", "A1", "velocity",
+        "--north", f"{vn:.3f}",
+        "--east", f"{ve:.3f}",
+        "--up", f"{vu:.3f}",
+        "--seconds", f"{duration:.2f}",
+        "--step-seconds", f"{step_seconds:.2f}",
+    ]
+    return run_json(cmd)
+
+
+def fly_land(step_seconds=0.2):
+    cmd = [
+        "ht-role", "fly", "A1", "land",
+        "--step-seconds", f"{step_seconds:.2f}",
+    ]
+    return run_json(cmd)
+
+
+def step_sim(seconds=0.2):
+    return run_json(["ht-role", "step", "--seconds", f"{seconds:.2f}"])
+
+
+def capture_camera(yaw_deg=0.0, pitch_deg=0.0, tag="cap", save_rgb=False):
+    npy_path = CAP_DIR / f"{tag}_y{int(yaw_deg)}.npy"
+    cmd = [
+        "ht-role", "camera", "A1",
+        "--pitch", f"{pitch_deg:.1f}",
+        "--yaw", f"{yaw_deg:.1f}",
+        "--depth", str(npy_path),
+    ]
+    if save_rgb:
+        jpg_path = CAP_DIR / f"{tag}_y{int(yaw_deg)}.jpg"
+        cmd.extend(["--output", str(jpg_path)])
+    res = run_json(cmd)
+    depth = np.load(npy_path)
+    return depth, res
+
+
+def R_wb(roll_deg, pitch_deg, hdg_deg):
+    phi = math.radians(roll_deg)
+    th = math.radians(pitch_deg)
+    psi = math.radians(hdg_deg)
+    x_h = np.array([math.cos(psi), math.sin(psi), 0.0])
+    y_h = np.array([-math.sin(psi), math.cos(psi), 0.0])
+    z_h = np.array([0.0, 0.0, 1.0])
+    x_p = math.cos(th) * x_h + math.sin(th) * z_h
+    y_p = y_h
+    z_p = -math.sin(th) * x_h + math.cos(th) * z_h
+    x_b = x_p
+    y_b = math.cos(phi) * y_p - math.sin(phi) * z_p
+    z_b = math.sin(phi) * y_p + math.cos(phi) * z_p
+    return np.column_stack([x_b, y_b, z_b])
+
+
+def R_bc(cam_yaw_deg, cam_pitch_deg):
+    cy = math.radians(cam_yaw_deg)
+    cp = math.radians(cam_pitch_deg)
+    fwd0 = np.array([math.cos(cy), math.sin(cy), 0.0])
+    rgt0 = np.array([-math.sin(cy), math.cos(cy), 0.0])
+    up0 = np.array([0.0, 0.0, 1.0])
+    z_c_b = math.cos(cp) * fwd0 + math.sin(cp) * up0
+    x_c_b = rgt0
+    y_c_b = -(-math.sin(cp) * fwd0 + math.cos(cp) * up0)
+    return np.column_stack([x_c_b, y_c_b, z_c_b])
+
+
+def project_depth_3d_walls(depth, pos_n, pos_e, pos_u, roll_deg, pitch_deg, heading_deg, cam_yaw_deg, cam_pitch_deg=0.0, stride=4):
+    """Project depth map to 3D world (N, E, U) and filter to vertical wall band U in [1.2, 7.5]."""
+    fx, fy, cx, cy = 320.0, 320.0, 320.0, 180.0
+    Rwb = R_wb(roll_deg, pitch_deg, heading_deg)
+    Rbc = R_bc(cam_yaw_deg, cam_pitch_deg)
+    cam_w = np.array([pos_n, pos_e, pos_u]) + Rwb @ np.array([0.25, 0.0, -0.05])
+    vs, us = np.mgrid[0:depth.shape[0]:stride, 0:depth.shape[1]:stride]
+    zs = depth[vs, us]
+    ok = (zs > 0.6) & (zs < 49.0)
+    zs, us, vs = zs[ok], us[ok], vs[ok]
+    xc = zs * (us - cx) / fx
+    yc = zs * (vs - cy) / fy
+    pts_c = np.vstack([xc, yc, zs])
+    pts_w = cam_w[:, None] + Rwb @ (Rbc @ pts_c)
+    N, E, U = pts_w[0], pts_w[1], pts_w[2]
+    wall = (U > 1.2) & (U < 7.5)
+    return N[wall], E[wall], U[wall]
+
+
+def load_est_state():
+    if STATE_FILE.exists():
+        return json.loads(STATE_FILE.read_text())
+    return {
+        "b_n": 0.14,
+        "b_e": -0.10,
+        "b_h": 0.05,
+        "d_n": 0.0,
+        "d_e": 0.0,
+        "d_u": 0.0,
+        "v_cmd_prev": [0.0, 0.0, 0.0],
+        "v_est_prev": [0.0, 0.0, 0.0],
+        "n_est": None,
+        "e_est": None,
+        "h_est": None,
+    }
+
+
+def save_est_state(st):
+    STATE_FILE.write_text(json.dumps(st, indent=2))
+
+
+def log_step(entry):
+    with open(LOG_FILE, "a") as f:
+        f.write(json.dumps(entry) + "\n")
+
+
+def obstacle_repulsion(obstacles, d_safe=2.5, k_rep=1.0):
+    """Compute repulsive (vn, ve) from 12-sector obstacles (bearings clockwise from North)."""
+    rn, re = 0.0, 0.0
+    min_d = 999.0
+    for ob in obstacles or []:
+        d = ob["distance"]
+        if d < min_d:
+            min_d = d
+        if d < d_safe:
+            b = math.radians(ob["bearing_deg"])
+            mag = k_rep * (d_safe - d) / max(d, 0.5)
+            rn -= mag * math.cos(b)
+            re -= mag * math.sin(b)
+    return rn, re, min_d
+
+
+def fly_waypoints(
+    waypoints,
+    target_h=3.2,
+    v_cruise=3.6,
+    v_max=4.4,
+    dt=0.2,
+    stop_at_end=False,
+    end_tol=0.8,
+    max_steps=80,
+    wall_e_bounds=(-11.0, 11.0),
+    wall_margin=2.2,
+    use_wall_e_obs=True,
+    stop_when_n_ge=None,
+    stop_when_e_le=None,
+    stop_when_e_ge=None,
+):
+    """
+    Fly through a list of (N, E, v_pass) waypoints using closed-loop
+    path-following + cross-track PD/I + velocity disturbance observer.
+    """
+    st = load_est_state()
+    ac = get_aircraft()
+
+    if st["n_est"] is None:
+        st["n_est"] = ac["north"] - st["b_n"]
+        st["e_est"] = ac["east"] - st["b_e"]
+        st["h_est"] = ac["agl_m"]
+        st["v_est_prev"] = [ac["velocity_north"], ac["velocity_east"], ac["velocity_up"]]
+
+    n_est = st["n_est"]
+    e_est = st["e_est"]
+    h_est = ac["agl_m"]
+    vn_est = ac["velocity_north"]
+    ve_est = ac["velocity_east"]
+    vu_est = ac["velocity_up"]
+
+    d_n, d_e, d_u = st["d_n"], st["d_e"], st["d_u"]
+    v_cmd_prev = list(st["v_cmd_prev"])
+    i_ct_n, i_ct_e = 0.0, 0.0
+
+    seg_start = (n_est, e_est)
+    wp_idx = 0
+
+    tau = 0.35
+    dob_alpha = 0.25
+
+    for k in range(max_steps):
+        sim_t = ac["_sim_time"]
+        if ac["_verdict"] is not None or ac["arrived"] or ac["_phase"] != "flying":
+            print(f"[STOP] phase={ac['_phase']} verdict={ac['_verdict']} arrived={ac['arrived']} t={sim_t:.2f}")
+            break
+        if ac["contacts"]:
+            print(f"[WARN] contacts={ac['contacts']} at t={sim_t:.2f}")
+
+        vn_m, ve_m, vu_m = ac["velocity_north"], ac["velocity_east"], ac["velocity_up"]
+        vn_prev, ve_prev, vu_prev = st["v_est_prev"]
+        vn_est = 0.35 * vn_prev + 0.65 * vn_m
+        ve_est = 0.35 * ve_prev + 0.65 * ve_m
+        vu_est = 0.35 * vu_prev + 0.65 * vu_m
+
+        if k > 0 or any(abs(x) > 1e-3 for x in v_cmd_prev):
+            dn_inst = tau * (vn_est - vn_prev) / dt + vn_est - v_cmd_prev[0]
+            de_inst = tau * (ve_est - ve_prev) / dt + ve_est - v_cmd_prev[1]
+            du_inst = tau * (vu_est - vu_prev) / dt + vu_est - v_cmd_prev[2]
+            d_n = (1 - dob_alpha) * d_n + dob_alpha * max(-2.5, min(2.5, dn_inst))
+            d_e = (1 - dob_alpha) * d_e + dob_alpha * max(-2.5, min(2.5, de_inst))
+            d_u = (1 - dob_alpha) * d_u + dob_alpha * max(-1.5, min(1.5, du_inst))
+
+        obs = ac.get("obstacles") or []
+        obs_by_b = {int(round(o["bearing_deg"])) % 360: o["distance"] for o in obs}
+        e_wall_est = None
+        if use_wall_e_obs and 90 in obs_by_b and 270 in obs_by_b:
+            d_east = obs_by_b[90]
+            d_west = obs_by_b[270]
+            if abs((d_east + d_west) - (wall_e_bounds[1] - wall_e_bounds[0])) < 1.0:
+                e_wall_est = 0.5 * ((wall_e_bounds[0] + d_west) + (wall_e_bounds[1] - d_east))
+                b_e_obs = ac["east"] - e_wall_est
+                st["b_e"] = 0.85 * st["b_e"] + 0.15 * b_e_obs
+
+        n_pred = n_est + vn_est * dt
+        e_pred = e_est + ve_est * dt
+        n_meas = ac["north"] - st["b_n"]
+        e_meas = ac["east"] - st["b_e"]
+        n_est = 0.45 * n_pred + 0.55 * n_meas
+        e_est = 0.45 * e_pred + 0.55 * e_meas
+        if e_wall_est is not None:
+            e_est = 0.70 * e_est + 0.30 * e_wall_est
+        h_est = ac["agl_m"]
+
+        if stop_when_n_ge is not None and n_est >= stop_when_n_ge:
+            print(f"[REACHED N>={stop_when_n_ge}] t={sim_t:.2f} pos=({n_est:.2f},{e_est:.2f},h={h_est:.2f}) v=({vn_est:.2f},{ve_est:.2f})")
+            break
+        if stop_when_e_le is not None and e_est <= stop_when_e_le:
+            print(f"[REACHED E<={stop_when_e_le}] t={sim_t:.2f} pos=({n_est:.2f},{e_est:.2f},h={h_est:.2f}) v=({vn_est:.2f},{ve_est:.2f})")
+            break
+        if stop_when_e_ge is not None and e_est >= stop_when_e_ge:
+            print(f"[REACHED E>={stop_when_e_ge}] t={sim_t:.2f} pos=({n_est:.2f},{e_est:.2f},h={h_est:.2f}) v=({vn_est:.2f},{ve_est:.2f})")
+            break
+
+        wp_n, wp_e, wp_vpass = waypoints[wp_idx]
+        dist_wp = math.hypot(wp_n - n_est, wp_e - e_est)
+
+        if wp_idx < len(waypoints) - 1:
+            if dist_wp < 1.3:
+                seg_start = (wp_n, wp_e)
+                wp_idx += 1
+                i_ct_n, i_ct_e = 0.0, 0.0
+                wp_n, wp_e, wp_vpass = waypoints[wp_idx]
+                dist_wp = math.hypot(wp_n - n_est, wp_e - e_est)
+        else:
+            if stop_at_end:
+                spd = math.hypot(vn_est, ve_est)
+                if dist_wp < end_tol and spd < 0.35:
+                    print(f"[ARRIVED WP] t={sim_t:.2f} pos=({n_est:.2f},{e_est:.2f},h={h_est:.2f}) dist={dist_wp:.2f} spd={spd:.2f}")
+                    break
+            else:
+                if dist_wp < end_tol:
+                    print(f"[PASSED WP] t={sim_t:.2f} pos=({n_est:.2f},{e_est:.2f},h={h_est:.2f}) dist={dist_wp:.2f}")
+                    break
+
+        an, ae = seg_start
+        seg_dn, seg_de = wp_n - an, wp_e - ae
+        seg_len = math.hypot(seg_dn, seg_de)
+
+        if seg_len > 0.5 and dist_wp > 0.8:
+            tn, te = seg_dn / seg_len, seg_de / seg_len
+            s = (n_est - an) * tn + (e_est - ae) * te
+            s_clamped = max(0.0, min(seg_len, s))
+            proj_n = an + s_clamped * tn
+            proj_e = ae + s_clamped * te
+            ct_n = n_est - proj_n
+            ct_e = e_est - proj_e
+            v_along_cur = vn_est * tn + ve_est * te
+            v_ct_n = vn_est - v_along_cur * tn
+            v_ct_e = ve_est - v_along_cur * te
+
+            s_rem = max(0.0, seg_len - s_clamped)
+            a_brake = 1.6
+            v_brake = math.sqrt(wp_vpass * wp_vpass + 2.0 * a_brake * s_rem)
+            v_along_des = min(v_cruise, v_brake)
+
+            i_ct_n = max(-0.8, min(0.8, i_ct_n + ct_n * dt))
+            i_ct_e = max(-0.8, min(0.8, i_ct_e + ct_e * dt))
+
+            k_ct = 1.15
+            k_ct_d = 0.25
+            k_ct_i = 0.35
+
+            vn_des = v_along_des * tn - k_ct * ct_n - k_ct_d * v_ct_n - k_ct_i * i_ct_n
+            ve_des = v_along_des * te - k_ct * ct_e - k_ct_d * v_ct_e - k_ct_i * i_ct_e
+        else:
+            err_n = wp_n - n_est
+            err_e = wp_e - e_est
+            kp = 1.25
+            kd = 0.30
+            vn_des = kp * err_n - kd * vn_est
+            ve_des = kp * err_e - kd * ve_est
+
+        v_des_mag = math.hypot(vn_des, ve_des)
+        if v_des_mag > v_cruise:
+            scale = v_cruise / v_des_mag
+            vn_des *= scale
+            ve_des *= scale
+
+        rn, re, min_obs = obstacle_repulsion(obs, d_safe=2.5, k_rep=1.0)
+        vn_des += rn
+        ve_des += re
+
+        if e_est > wall_e_bounds[1] - wall_margin and ve_des > 0:
+            ve_des = min(ve_des, -0.5 * (e_est - (wall_e_bounds[1] - wall_margin)))
+        if e_est < wall_e_bounds[0] + wall_margin and ve_des < 0:
+            ve_des = max(ve_des, -0.5 * (e_est - (wall_e_bounds[0] + wall_margin)))
+
+        vu_des = max(-1.2, min(1.8, 1.3 * (target_h - h_est) - 0.25 * vu_est))
+        if h_est > 8.5 and vu_des > 0:
+            vu_des = -0.5
+
+        vn_cmd = vn_des - 0.85 * d_n
+        ve_cmd = ve_des - 0.85 * d_e
+        vu_cmd = vu_des - 0.70 * d_u
+
+        cur_spd = math.hypot(vn_est, ve_est)
+        if cur_spd > 5.8:
+            vn_cmd -= 0.5 * (cur_spd - 5.8) * (vn_est / cur_spd)
+            ve_cmd -= 0.5 * (cur_spd - 5.8) * (ve_est / cur_spd)
+
+        v_cmd_mag = math.hypot(vn_cmd, ve_cmd)
+        if v_cmd_mag > v_max:
+            sc = v_max / v_cmd_mag
+            vn_cmd *= sc
+            ve_cmd *= sc
+        vu_cmd = max(-1.8, min(2.2, vu_cmd))
+
+        max_dv = 4.5 * dt
+        dv_n = max(-max_dv, min(max_dv, vn_cmd - v_cmd_prev[0]))
+        dv_e = max(-max_dv, min(max_dv, ve_cmd - v_cmd_prev[1]))
+        dv_u = max(-3.0 * dt, min(3.0 * dt, vu_cmd - v_cmd_prev[2]))
+        vn_cmd = v_cmd_prev[0] + dv_n
+        ve_cmd = v_cmd_prev[1] + dv_e
+        vu_cmd = v_cmd_prev[2] + dv_u
+
+        res = fly_velocity(vn_cmd, ve_cmd, vu_cmd, duration=1.5, step_seconds=dt)
+
+        log_entry = {
+            "t": sim_t,
+            "wp_idx": wp_idx,
+            "pos_meas": [ac["north"], ac["east"], ac["height"], ac["agl_m"]],
+            "pos_est": [round(n_est, 3), round(e_est, 3), round(h_est, 3)],
+            "bias": [round(st["b_n"], 3), round(st["b_e"], 3)],
+            "v_est": [round(vn_est, 3), round(ve_est, 3), round(vu_est, 3)],
+            "d_hat": [round(d_n, 3), round(d_e, 3), round(d_u, 3)],
+            "v_des": [round(vn_des, 3), round(ve_des, 3), round(vu_des, 3)],
+            "v_cmd": [round(vn_cmd, 3), round(ve_cmd, 3), round(vu_cmd, 3)],
+            "min_obs": round(min_obs, 2),
+            "roll": ac["roll_deg"],
+            "pitch": ac["pitch_deg"],
+            "hdg": ac["heading_deg"],
+            "contacts": ac["contacts"],
+            "events": res.get("events", []),
+        }
+        log_step(log_entry)
+
+        if k % 3 == 0 or min_obs < 3.0 or res.get("events"):
+            print(
+                f"t={sim_t:5.2f} est=({n_est:5.2f},{e_est:5.2f},h={h_est:4.2f}) "
+                f"v=({vn_est:5.2f},{ve_est:5.2f},{vu_est:4.2f}) "
+                f"cmd=({vn_cmd:5.2f},{ve_cmd:5.2f},{vu_cmd:4.2f}) "
+                f"d=({d_n:4.2f},{d_e:4.2f}) min_obs={min_obs:4.1f} r={ac['roll_deg']:5.1f} p={ac['pitch_deg']:5.1f}"
+            )
+
+        v_cmd_prev = [vn_cmd, ve_cmd, vu_cmd]
+        st["v_est_prev"] = [vn_est, ve_est, vu_est]
+        st["v_cmd_prev"] = v_cmd_prev
+        st["d_n"], st["d_e"], st["d_u"] = d_n, d_e, d_u
+        st["n_est"], st["e_est"], st["h_est"] = n_est, e_est, h_est
+        save_est_state(st)
+
+        ac = get_aircraft()
+
+    st["n_est"], st["e_est"], st["h_est"] = n_est, e_est, h_est
+    st["d_n"], st["d_e"], st["d_u"] = d_n, d_e, d_u
+    st["v_cmd_prev"] = v_cmd_prev
+    save_est_state(st)
+    return ac, st
+
+
+def scan_3d_map(tag="scan", yaws=(-90, -45, 0, 45, 90), pos_override=None):
+    ac = get_aircraft()
+    st = load_est_state()
+    if pos_override is not None:
+        pn, pe = pos_override
+    else:
+        pn = st["n_est"] if st["n_est"] is not None else ac["north"] - st["b_n"]
+        pe = st["e_est"] if st["e_est"] is not None else ac["east"] - st["b_e"]
+    pu = ac["agl_m"]
+    all_n, all_e = [], []
+    for y in yaws:
+        d, _ = capture_camera(yaw_deg=y, pitch_deg=0.0, tag=tag, save_rgb=False)
+        N, E, U = project_depth_3d_walls(
+            d, pn, pe, pu,
+            ac["roll_deg"], ac["pitch_deg"], ac["heading_deg"],
+            y, 0.0, stride=4
+        )
+        all_n.append(N)
+        all_e.append(E)
+    N = np.concatenate(all_n) if all_n else np.array([])
+    E = np.concatenate(all_e) if all_e else np.array([])
+    return N, E, ac, st

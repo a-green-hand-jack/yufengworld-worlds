@@ -1,0 +1,182 @@
+import sys
+import os
+import json
+import math
+import time
+import yufengworld.role_cli as rc
+
+def get_status():
+    data, _ = rc._ask('/member/status')
+    return json.loads(data)
+
+def send_command(body):
+    data, _ = rc._ask('/member/command', body)
+    return json.loads(data)
+
+def step_sim(seconds=0.2):
+    data, _ = rc._ask('/member/step', {'seconds': seconds})
+    return json.loads(data)
+
+def save_camera(filename):
+    try:
+        data, kind = rc._ask('/member/camera/A1.jpg')
+        if kind == 'image/jpeg':
+            with open(filename, 'wb') as f:
+                f.write(data)
+            print(f"[CAMERA] Saved image to {filename} ({len(data)} bytes)")
+    except Exception as e:
+        print(f"[CAMERA] Failed to capture: {e}")
+
+def main():
+    print("=== Starting Autonomous Obstacle Avoidance Flight ===")
+    status = get_status()
+    sim_time = status.get('sim_time', 0.0)
+    a1 = status['aircraft'][0]
+    print(f"Initial State: sim_time={sim_time:.2f}s, pos=({a1['north']:.2f}, {a1['east']:.2f}, {a1['height']:.2f}), state={a1['state']}")
+
+    # Waypoints: (north, east, height, speed, description)
+    # Total corridor: north [-10, 70], east [-12.5, 12.5]
+    # Pillar 1: north [11.5, 24.5], east [-10.5, 2.5] -> bypass via East gap (center east=7.5)
+    # Pillar 2: north [35.5, 48.5], east [-2.5, 10.5] -> bypass via West gap (center east=-7.5)
+    # Goal: north 60.0, east 0.0 (goal_radius = 3.0m)
+    waypoints = [
+        (8.5,  7.5, 2.0, 3.5, "WP1: Approach East bypass before Pillar 1"),
+        (27.5, 7.5, 2.0, 3.5, "WP2: Clear Pillar 1 via East corridor"),
+        (30.0, 0.0, 2.0, 3.0, "WP3: Midpoint transition between Pillar 1 & 2"),
+        (32.5, -7.5, 2.0, 3.0, "WP4: Approach West bypass before Pillar 2"),
+        (50.5, -7.5, 2.0, 3.5, "WP5: Clear Pillar 2 via West corridor"),
+        (60.0, 0.0, 2.0, 3.0, "WP6: Arrive directly above Goal Pad"),
+    ]
+
+    telemetry = []
+
+    for wp_idx, (wn, we, wh, wspeed, desc) in enumerate(waypoints, start=1):
+        print(f"\n--- Navigating to {desc} ---")
+        print(f"Target: north={wn:.2f}, east={we:.2f}, height={wh:.2f}, speed={wspeed:.1f} m/s")
+        
+        cmd_resp = send_command({
+            'aircraft': 'A1',
+            'action': 'goto',
+            'north': wn,
+            'east': we,
+            'height': wh,
+            'speed': wspeed
+        })
+        print(f"Command sent: {cmd_resp}")
+
+        # Step simulation until arrival at waypoint
+        while True:
+            step_resp = step_sim(0.2)
+            sim_time = step_resp.get('sim_time', 0.0)
+            events = step_resp.get('events', [])
+            
+            curr_status = get_status()
+            a1 = curr_status['aircraft'][0]
+            
+            pn, pe, ph = a1['north'], a1['east'], a1['height']
+            vn, ve, vu = a1['velocity_north'], a1['velocity_east'], a1['velocity_up']
+            speed = math.sqrt(vn**2 + ve**2 + vu**2)
+            
+            # Distance to current waypoint
+            dist_wp = math.sqrt((pn - wn)**2 + (pe - we)**2 + (ph - wh)**2)
+            
+            # Lidar minimum obstacle distance
+            obs_list = a1.get('obstacles', [])
+            min_obs_dist = min([o['distance'] for o in obs_list]) if obs_list else 999.0
+            
+            telemetry.append({
+                'sim_time': sim_time,
+                'north': pn, 'east': pe, 'height': ph,
+                'speed': speed, 'min_obs_dist': min_obs_dist,
+                'waypoint': wp_idx
+            })
+
+            # Check for crash or failure
+            if curr_status.get('phase') != 'flying':
+                print(f"[FATAL] Phase changed to {curr_status.get('phase')}, verdict: {curr_status.get('verdict')}")
+                sys.exit(1)
+            if a1.get('contacts'):
+                print(f"[FATAL] Contacts detected: {a1['contacts']}")
+                sys.exit(1)
+
+            # Check command status
+            cmd_info = a1.get('command', {})
+            cmd_done = cmd_info.get('status') == 'done'
+            event_done = any(ev.get('kind') == 'command' and 'finished goto' in ev.get('text', '') for ev in events)
+
+            if sim_time % 1.0 < 0.25: # print every ~1 sim second
+                print(f"  t={sim_time:5.2f}s | pos=({pn:5.2f}, {pe:5.2f}, {ph:4.2f}) | spd={speed:4.2f}m/s | min_obs={min_obs_dist:4.2f}m | dist_wp={dist_wp:4.2f}m")
+
+            if cmd_done or event_done or (dist_wp < 0.25 and speed < 0.4):
+                print(f"Reached WP {wp_idx} at t={sim_time:.2f}s! Final pos=({pn:.2f}, {pe:.2f}, {ph:.2f}), min_obs={min_obs_dist:.2f}m")
+                save_camera(f"wp{wp_idx}_view.jpg")
+                break
+
+    # Reached destination WP above goal pad
+    print("\n=== Reached Destination Waypoint above Goal! Preparing to Land ===")
+    curr_status = get_status()
+    a1 = curr_status['aircraft'][0]
+    pn, pe = a1['north'], a1['east']
+    goal_dist = math.sqrt((pn - 60.0)**2 + (pe - 0.0)**2)
+    print(f"Position before landing: north={pn:.2f}, east={pe:.2f}, height={a1['height']:.2f}, distance_to_goal={goal_dist:.2f}m (limit=3.0m)")
+    assert goal_dist <= 3.0, f"Error: goal_dist={goal_dist} exceeds 3.0m!"
+
+    print("Sending land command...")
+    cmd_resp = send_command({
+        'aircraft': 'A1',
+        'action': 'land'
+    })
+    print(f"Land command response: {cmd_resp}")
+
+    while True:
+        step_resp = step_sim(0.2)
+        sim_time = step_resp.get('sim_time', 0.0)
+        curr_status = get_status()
+        a1 = curr_status['aircraft'][0]
+        state = a1.get('state')
+        arrived = a1.get('arrived')
+        verdict = curr_status.get('verdict')
+        phase = curr_status.get('phase')
+        
+        print(f"  Landing: t={sim_time:5.2f}s | height={a1['height']:4.2f}m | agl={a1['agl_m']:4.2f}m | state={state} | arrived={arrived} | verdict={verdict}")
+        
+        if state == 'landed' and arrived:
+            print(f"\n*** SUCCESSFUL LANDING! ***")
+            print(f"Arrival confirmed at t={sim_time:.2f}s! Final pos=({a1['north']:.2f}, {a1['east']:.2f}, {a1['height']:.2f}), arrived={arrived}")
+            save_camera("goal_landed_view.jpg")
+            break
+        
+        if phase != 'flying' and phase != 'landed':
+            print(f"Phase changed to {phase}, verdict: {verdict}")
+            break
+
+    # Check if finish-flight is needed or already finished
+    final_status = get_status()
+    print("\n=== Final Status ===")
+    print(json.dumps(final_status, indent=2))
+    
+    if final_status.get('verdict') is None:
+        print("Calling finish-flight to submit final verdict...")
+        try:
+            fin = rc._ask('/member/finish', {})
+            print("Finish response:", fin[0].decode('utf-8'))
+        except Exception as e:
+            print("Finish call note:", e)
+
+    # Re-check status
+    final_status = get_status()
+    print("\nVerdict after finish-flight:")
+    print(f"Phase: {final_status.get('phase')}, Verdict: {final_status.get('verdict')}")
+
+    # Summary statistics
+    max_speed = max([t['speed'] for t in telemetry])
+    min_clearance = min([t['min_obs_dist'] for t in telemetry])
+    print(f"\nFlight Summary:")
+    print(f"- Total sim time: {sim_time:.2f} s (limit: 82.0 s)")
+    print(f"- Max speed recorded: {max_speed:.2f} m/s (limit: 9.0 m/s)")
+    print(f"- Minimum obstacle clearance: {min_clearance:.2f} m")
+    print(f"- Final goal offset: {math.sqrt((a1['north']-60.0)**2 + (a1['east']-0.0)**2):.2f} m (limit: 3.0 m)")
+    print(f"- Verdict: {final_status.get('verdict')}")
+
+if __name__ == '__main__':
+    main()

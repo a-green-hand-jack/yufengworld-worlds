@@ -1,0 +1,39 @@
+import json
+import math
+import subprocess
+
+
+def role(*args):
+    result = subprocess.run(["ht-role", *map(str, args)], check=True, text=True, capture_output=True)
+    return json.loads(result.stdout)
+
+
+phase = "north_throat"
+while True:
+    state = role("aircraft")
+    aircraft = state["aircraft"][0]
+    fields = {k: aircraft[k] for k in ("north", "east", "height", "velocity_north", "velocity_east", "velocity_up", "state", "command")}
+    print(json.dumps({"time": state["sim_time"], "route_phase": phase, **fields}), flush=True)
+    if state["phase"] != "flying" or state["sim_time"] >= 30:
+        print("HUTIAN_WAKE: Route stopped for environment phase or time bound", flush=True)
+        break
+    if not 6.8 <= aircraft["height"] <= 9.5:
+        role("fly", "A2", "hover")
+        print("HUTIAN_WAKE: Assigned altitude deviation; holding for pilot", flush=True)
+        break
+    if phase == "north_throat":
+        if 6 <= aircraft["north"] <= 16 and not -1.5 <= aircraft["east"] <= 2.5:
+            role("fly", "A2", "hover")
+            print("HUTIAN_WAKE: Throat lateral deviation; holding for pilot", flush=True)
+            break
+        if aircraft["command"]["status"] == "done":
+            role("fly", "A2", "goto", "--north", 0, "--east", 10, "--height", 8, "--speed", 4)
+            phase = "east_bay"
+            print("A2 north throat clear; commanded east bay", flush=True)
+    elif phase == "east_bay":
+        speed = math.hypot(aircraft["velocity_north"], aircraft["velocity_east"])
+        distance = math.hypot(aircraft["north"], aircraft["east"] - 10)
+        if distance < 0.5 and speed <= 0.4 and abs(aircraft["height"] - 8) < 0.4:
+            print("HUTIAN_WAKE: A2 east bay stable; awaiting tower release", flush=True)
+            break
+    role("step", "--seconds", 1)

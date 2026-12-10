@@ -1,0 +1,84 @@
+#!/usr/bin/env python3
+"""Telemetry, wall-clearance checker, and lockstep flight helper for pilot-b (A2)."""
+
+import json
+import math
+import subprocess
+import sys
+
+OBSTACLES = [
+    ("west_wall", -10.0, 10.0, -44.0, -8.7, 0.0, 18.0),
+    ("east_wall", -10.0, 10.0, 8.7, 44.0, 0.0, 18.0),
+    ("nw_baffle", 2.7, 10.0, -8.7, 3.3, 0.0, 18.0),
+    ("se_baffle", -10.0, -2.7, -3.3, 8.7, 0.0, 18.0),
+]
+
+GOAL = (-20.0, 3.0)
+HEIGHT_LIMIT = 11.0
+SPEED_LIMIT = 7.5
+
+
+def box_distance_3d(n, e, h, n0, n1, e0, e1, h0, h1):
+    dn = max(n0 - n, 0.0, n - n1)
+    de = max(e0 - e, 0.0, e - e1)
+    dh = max(h0 - h, 0.0, h - h1)
+    return math.sqrt(dn * dn + de * de + dh * dh)
+
+
+def get_aircraft_data():
+    out = subprocess.check_output(["ht-role", "aircraft"], text=True)
+    return json.loads(out)
+
+
+def print_status(data=None):
+    if data is None:
+        data = get_aircraft_data()
+    t = data.get("sim_time", 0.0)
+    step = data.get("step", 0)
+    phase = data.get("phase")
+    verdict = data.get("verdict")
+    a2 = data["aircraft"][0]
+    n, e, h = a2["north"], a2["east"], a2["height"]
+    vn, ve, vu = a2["velocity_north"], a2["velocity_east"], a2["velocity_up"]
+    spd = math.sqrt(vn * vn + ve * ve + vu * vu)
+    dgoal = math.hypot(n - GOAL[0], e - GOAL[1])
+    dists = [
+        (name, box_distance_3d(n, e, h, n0, n1, e0, e1, h0, h1))
+        for name, n0, n1, e0, e1, h0, h1 in OBSTACLES
+    ]
+    min_name, min_dist = min(dists, key=lambda x: x[1])
+    print(
+        f"t={t:5.2f}s step={step:4d} phase={phase} state={a2['state']} "
+        f"pos=({n:6.2f}, {e:6.2f}, {h:5.2f}) vel=({vn:5.2f}, {ve:5.2f}, {vu:5.2f}) "
+        f"|v|={spd:4.2f}m/s d_goal={dgoal:5.2f}m clear={min_dist:4.2f}m({min_name}) "
+        f"batt={a2.get('battery_percent')}% contacts={a2.get('contacts')} arrived={a2.get('arrived')}"
+    )
+    if verdict is not None:
+        print(f"VERDICT: {verdict}")
+    for k in ("others", "other_aircraft", "tracks", "aircraft_in_view"):
+        if k in a2 and a2[k]:
+            print(f"  {k}: {a2[k]}")
+    if len(data["aircraft"]) > 1:
+        print(f"  extra aircraft: {data['aircraft'][1:]}")
+    return data
+
+
+def fly_and_step(args, step_s=None):
+    cmd = ["ht-role", "fly", "A2"] + args
+    if step_s is not None:
+        cmd += ["--step-seconds", str(step_s)]
+    out = subprocess.check_output(cmd, text=True)
+    print(f"CMD: {' '.join(cmd)} -> {out.strip()}")
+    return print_status()
+
+
+if __name__ == "__main__":
+    if len(sys.argv) == 1 or sys.argv[1] == "status":
+        print_status()
+    elif sys.argv[1] == "step":
+        s = sys.argv[2] if len(sys.argv) > 2 else "1.0"
+        out = subprocess.check_output(["ht-role", "step", "--seconds", s], text=True)
+        print(out.strip())
+        print_status()
+    else:
+        print("Usage: flight_nav.py [status | step SECONDS]")

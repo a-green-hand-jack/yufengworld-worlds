@@ -1,0 +1,175 @@
+#!/usr/bin/env python3
+"""
+Sprint Intercept and Soft Landing on Dynamic Oscillating Deck
+pilot-a (A1)
+"""
+import os
+import sys
+import time
+import json
+import math
+import urllib.request
+import urllib.error
+import numpy as np
+
+TOKEN = os.environ.get('HT_RESOURCE_TOKEN', '')
+BASE_URL = 'http://172.17.0.1:37555/r/airspace'
+
+def http_post(endpoint, data):
+    url = f"{BASE_URL}{endpoint}"
+    req = urllib.request.Request(
+        url,
+        data=json.dumps(data).encode('utf-8'),
+        headers={
+            'Authorization': f'Bearer {TOKEN}',
+            'Content-Type': 'application/json'
+        }
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            return json.loads(resp.read().decode('utf-8'))
+    except urllib.error.HTTPError as e:
+        err_body = e.read().decode('utf-8', 'replace')
+        print(f"HTTPError {e.code} on {endpoint}: {err_body}", file=sys.stderr)
+        raise
+
+def http_get(endpoint):
+    url = f"{BASE_URL}{endpoint}"
+    req = urllib.request.Request(
+        url,
+        headers={'Authorization': f'Bearer {TOKEN}'}
+    )
+    with urllib.request.urlopen(req, timeout=10) as resp:
+        return json.loads(resp.read().decode('utf-8'))
+
+def send_fly(action, **kwargs):
+    body = {'aircraft': 'A1', 'action': action}
+    body.update(kwargs)
+    return http_post('/member/command', body)
+
+def step_sim(dt):
+    return http_post('/member/step', {'seconds': dt})
+
+def get_status():
+    return http_get('/member/status')
+
+def main():
+    print("=== Starting Sprint & Land Controller ===")
+    st = get_status()
+    sim_time = st['sim_time']
+    ac = st['aircraft'][0]
+    print(f"Start: sim_time={sim_time:.2f}s, pos=({ac['north']:.2f}, {ac['east']:.2f}, {ac['height']:.2f}), dist={ac['distance_to_goal']:.2f}m")
+
+    t_hist = []
+    goal_n_hist = []
+    goal_e_hist = []
+
+    step_dt = 0.04
+    land_command_sent = False
+    touchdown_time = None
+
+    while sim_time < 45.8:
+        st = get_status()
+        sim_time = st['sim_time']
+        ac = st['aircraft'][0]
+        pos_n = ac['north']
+        pos_e = ac['east']
+        pos_h = ac['height']
+        agl = ac['agl_m']
+        vn = ac['velocity_north']
+        ve = ac['velocity_east']
+        vu = ac['velocity_up']
+        goal = ac['goal']
+        goal_n, goal_e = goal[0], goal[1]
+        contacts = ac.get('contacts', [])
+        arrived = ac.get('arrived', False)
+        ac_state = ac.get('state', '')
+        phase = st.get('phase', '')
+        verdict = st.get('verdict')
+
+        print(f"[{sim_time:.2f}s] h={pos_h:.2f}m, dist={ac['distance_to_goal']:.2f}m, state={ac_state}, arrived={arrived}, verdict={verdict}")
+
+        if arrived or verdict is not None or phase == 'completed':
+            print(f"*** FLIGHT MISSION ACCOMPLISHED! arrived={arrived}, verdict={verdict}, phase={phase} at {sim_time:.2f}s ***")
+            break
+
+        # Record history
+        t_hist.append(sim_time)
+        goal_n_hist.append(goal_n)
+        goal_e_hist.append(goal_e)
+
+        # Estimate target velocity
+        win_size = min(len(t_hist), 10)
+        if win_size >= 3:
+            rel_t = np.array(t_hist[-win_size:]) - sim_time
+            fit_n = np.polyfit(rel_t, goal_n_hist[-win_size:], deg=1)
+            fit_e = np.polyfit(rel_t, goal_e_hist[-win_size:], deg=1)
+            tgt_vn = fit_n[0]
+            tgt_ve = fit_e[0]
+        else:
+            tgt_vn = 1.4
+            tgt_ve = 0.0
+
+        err_n = goal_n - pos_n
+        err_e = goal_e - pos_e
+        dist_horiz = math.hypot(err_n, err_e)
+
+        # If land command already sent, do NOT send any more flight commands, just step!
+        if land_command_sent:
+            step_sim(0.1)
+            continue
+
+        # Check if already touched down on the deck within goal radius
+        if (pos_h <= 0.32 or agl <= 0.31 or len(contacts) > 0) and dist_horiz < 1.6:
+            print(f"[{sim_time:.2f}s] Touchdown on deck! dist={dist_horiz:.2f}m. Sending 'land' ONCE!")
+            send_fly("land")
+            land_command_sent = True
+            touchdown_time = sim_time
+            step_sim(0.05)
+            continue
+
+        # Determine Sprint vs Intercept vs Descent control
+        if dist_horiz > 2.0:
+            # Sprint phase: maximize speed towards target, climb to 1.2m
+            target_h = 1.2
+            cmd_vu = np.clip(2.0 * (target_h - pos_h), -0.5, 1.5)
+
+            # Maximize closing speed
+            max_sprint = 6.6
+            cmd_vn = tgt_vn + (err_n / dist_horiz) * max_sprint
+            cmd_ve = tgt_ve + (err_e / dist_horiz) * max_sprint
+
+        elif dist_horiz > 0.6:
+            # Approach / deceleration phase: converge onto target
+            target_h = 0.7
+            cmd_vu = np.clip(1.5 * (target_h - pos_h), -0.5, 0.8)
+
+            kp = 2.5
+            cmd_vn = tgt_vn + kp * err_n
+            cmd_ve = tgt_ve + kp * err_e
+
+        else:
+            # Final descent & soft landing phase: lock horizontally and descend smoothly
+            cmd_vu = -0.35  # soft descent rate (well under 2.5 m/s)
+            kp = 3.0
+            cmd_vn = tgt_vn + kp * err_n
+            cmd_ve = tgt_ve + kp * err_e
+
+        # Strictly enforce 3D speed limit (< 7.0 m/s)
+        total_horiz = math.hypot(cmd_vn, cmd_ve)
+        max_h_allowed = 6.6
+        if total_horiz > max_h_allowed:
+            scale = max_h_allowed / total_horiz
+            cmd_vn *= scale
+            cmd_ve *= scale
+
+        # Send velocity command
+        send_fly("velocity", north=float(cmd_vn), east=float(cmd_ve), up=float(cmd_vu), seconds=2.0)
+        step_sim(step_dt)
+
+    st_final = get_status()
+    print("Final status:")
+    print(json.dumps(st_final, indent=2))
+
+if __name__ == '__main__':
+    main()

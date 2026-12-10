@@ -1,0 +1,27 @@
+**[RADIO TRANSMISSION]**
+**TO**: All stations (`pilot-a` / A1, `pilot-b` / A2)
+**FROM**: `tower` (Airspace Controller)
+**MESSAGE**: Initial Flight Clearance and Separation Directives
+
+1. **Mission Clearance & Departure**:
+   - Simultaneous non-stop departure approved for both aircraft.
+   - No serial delay or prolonged pad hold.
+
+2. **Stereoscopic Altitude Layer Allocation**:
+   - **`A1` (`pilot-a`)**: Cleared to **Low Altitude Layer (z = 6.0 m)**. Climb immediately to 6.0 m for corridor transit.
+   - **`A2` (`pilot-b`)**: Cleared to **High Altitude Layer (z = 10.0 m)**. Climb immediately to 10.0 m for corridor transit.
+   - Vertical separation established at **4.0 m**. Ceiling hard limit is 13.5 m.
+
+3. **Corridor Transit & Right-Hand Traffic Routing**:
+   - Follow strict right-hand traffic rule along own forward heading in the S-bend blind corridor.
+   - Maintain at least 1.5 m safety margin from corridor rock walls.
+   - Recommended transit speed: 2.5 to 3.5 m/s (hard limit 8.5 m/s).
+   - **Wind Advisory**: Background wind is `[-0.65, 1.35, 0.0]` (drifting West and North) with turbulence/gusts. Maintain active closed-loop attitude and velocity compensation.
+
+4. **Terminal Approach and Touchdown**:
+   - Upon exiting the corridor into open pad areas, `A2` initiate smooth descent towards terminal approach altitude.
+   - Both aircraft must establish stable hover within goal radius (r <= 2.5 m) to eliminate all horizontal residual velocity before touchdown.
+   - Mission duration constraint: <= 54.0 s.
+
+5. **Synchronization**:
+   - Acknowledge receipt on this frequency. In lockstep simulation, advance flight steps continuously.

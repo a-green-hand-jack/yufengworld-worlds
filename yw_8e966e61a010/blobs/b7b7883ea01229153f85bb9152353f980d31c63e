@@ -1,0 +1,90 @@
+#!/usr/bin/env python3
+"""Lockstep outer position loop over the onboard velocity controller.
+Every feedback sample is followed by at most 0.2 s of physical evolution.
+Published map is used only in the objective's privileged mode.
+"""
+import argparse, json, math, pathlib, subprocess, os, urllib.request
+import numpy as np
+import urllib.error
+P=pathlib.Path(__file__).resolve().parent
+BASE=subprocess.run(['ht-resource','url','airspace'],text=True,capture_output=True,check=True).stdout.strip()
+OPENER=urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+def request(path,body=None,raw=False):
+    req=urllib.request.Request(BASE+path,data=None if body is None else json.dumps(body).encode(),headers={
+        'Authorization':'Bearer '+os.environ.get('HT_RESOURCE_TOKEN',''), 'Content-Type':'application/json'})
+    try:
+        opened=OPENER.open(req,timeout=90)
+    except urllib.error.HTTPError as exc:
+        raise RuntimeError(f'{path}: HTTP {exc.code}: {exc.read().decode()}') from None
+    with opened as resp:
+        data=resp.read()
+        return (data,resp.headers) if raw else json.loads(data)
+
+def cli(*args):
+    if args[0]=='aircraft': return request('/member/status')
+    values={str(args[i])[2:].replace('-','_'):args[i+1] for i in range(2 if args[0]=='camera' else 3,len(args),2)}
+    if args[0]=='fly':
+        return request('/member/command',{'aircraft':args[1],'action':args[2],**values})
+    if args[0]=='camera':
+        request('/member/gimbal',{'aircraft':args[1],'pitch_deg':values['pitch'],'yaw_deg':values['yaw']})
+        rgb,_=request('/member/camera/'+args[1]+'.jpg',raw=True)
+        pathlib.Path(values['output']).write_bytes(rgb)
+        depth,headers=request('/member/camera/'+args[1]+'.depth',raw=True)
+        shape=(int(headers['X-Depth-Height']),int(headers['X-Depth-Width']))
+        np.save(values['depth'],np.frombuffer(depth,dtype='<f4').reshape(shape))
+        return {'saved':str(values['output'])}
+    raise ValueError(args[0])
+
+def snapshot(): return cli('aircraft')
+def length(v): return math.sqrt(sum(x*x for x in v))
+def clamp(v,limit):
+    norm=length(v)
+    return [x*min(1,limit/max(norm,1e-9)) for x in v]
+
+def main():
+    parser=argparse.ArgumentParser()
+    parser.add_argument('--start',type=int,default=0)
+    parser.add_argument('--end',type=int,default=9)
+    opts=parser.parse_args()
+    route=[(5,4,3),(11.2,4,3),(12.8,-4,3),(19.2,-4,3),(20.8,4,3),(27.2,4,3),(28.8,-4,3),(35,-4,3),(40,0,3)]
+    log=(P/'telemetry.jsonl').open('a',buffering=1)
+    for index in range(opts.start,opts.end):
+        target=route[index]
+        print(json.dumps({'stage':index,'target':target}),flush=True)
+        integral=[0.,0.,0.]
+        settled=0
+        for cycle in range(150):
+            state=snapshot(); a=state['aircraft'][0]
+            pos=[a['north'],a['east'],a['height']]
+            vel=[a['velocity_north'],a['velocity_east'],a['velocity_up']]
+            err=[target[i]-pos[i] for i in range(3)]
+            log.write(json.dumps({'stage':index,'target':target,'observation':state})+'\n')
+            (P/'latest-state.json').write_text(json.dumps(state,indent=2)+'\n')
+            if state.get('verdict') or state['phase']!='flying':
+                print(json.dumps({'terminal':state}),flush=True); return
+            if a.get('contacts') or a['height']>6 or length(vel)>5.0:
+                raise RuntimeError('Safety guard: contact/height/speed; stopped advancing time')
+            if state['sim_time']>=98:
+                raise RuntimeError('Time guard: stopped at 98 seconds before landing reserve')
+            tolerance=.22 if index==8 else .32
+            speed_tol=.2 if index==8 else .65
+            if length(err[:2])<tolerance and abs(err[2])<.22 and length(vel[:2])<speed_tol:
+                settled+=1
+            else: settled=0
+            if settled>= (4 if index==8 else 2):
+                print(json.dumps({'reached':index,'time':state['sim_time'],'position':pos,'velocity':vel}),flush=True)
+                break
+            for i in range(3): integral[i]=max(-1.,min(1.,integral[i]+err[i]*.2))
+            # Damping helps prevent corner overshoot. Integral trims steady wind bias.
+            command=[1.15*err[i]-.22*vel[i]+.13*integral[i] for i in range(3)]
+            command[:2]=clamp(command[:2],2.6)
+            command[2]=max(-1.0,min(1.0,command[2]))
+            response=cli('fly','A1','velocity','--north',command[0],'--east',command[1],'--up',command[2],'--seconds',.6,'--step-seconds',.2)
+            log.write(json.dumps({'stage':index,'command':command,'response':response})+'\n')
+        else: raise RuntimeError('Target failed to converge; clock stopped')
+        if index in (0,2,4,6,8):
+            cli('camera','A1','--pitch',0,'--yaw',0,'--output',P/f'view-{index}.jpg','--depth',P/f'depth-{index}.npy')
+    print('Completed requested stages; simulation clock paused.',flush=True)
+
+if __name__=='__main__': main()

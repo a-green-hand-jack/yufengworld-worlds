@@ -1,0 +1,79 @@
+{
+  "mapper": {
+    "bias_n": 0.4419,
+    "bias_e": -0.1655,
+    "bias_h": 0.0517,
+    "body_stabilized_gimbal": false,
+    "gimbal_mode_calibrated": true,
+    "known_ew_walls": [
+      10.0,
+      14.5,
+      23.75,
+      28.25
+    ],
+    "assessments": {
+      "1": {
+        "barrier_index": 1,
+        "barrier_front_n": 10.0,
+        "left_penetration_n": 13.5,
+        "right_penetration_n": 25.0,
+        "left_backwall_n": 14.0,
+        "right_backwall_n": null,
+        "left_backwall_hits": 685,
+        "right_backwall_hits": 5,
+        "chosen_side": "right",
+        "opening_center_e": 8.25,
+        "confidence": 1.0
+      },
+      "2": {
+        "barrier_index": 2,
+        "barrier_front_n": 24.0,
+        "left_penetration_n": 29.0,
+        "right_penetration_n": 27.0,
+        "left_backwall_n": null,
+        "right_backwall_n": 27.5,
+        "left_backwall_hits": 27,
+        "right_backwall_hits": 3618,
+        "chosen_side": "left",
+        "opening_center_e": -8.25,
+        "confidence": 1.0
+      }
+    }
+  },
+  "controller": {
+    "filt_n": 15.532236201363718,
+    "filt_e": 8.321140791098896,
+    "filt_h": 2.416006419328,
+    "filt_vn": 3.814662589226929,
+    "filt_ve": 0.21803341529534753,
+    "filt_vu": -0.08707399252504111,
+    "prev_sim_time": 7.1,
+    "wind_comp_n": 0.127348085194571,
+    "wind_comp_e": 0.1675898829845958,
+    "prev_cmd_vn": 0.24416670823094022,
+    "prev_cmd_ve": -0.18761410240755608
+  },
+  "mission": {
+    "stage": "PASS_B1",
+    "barrier_fronts": {
+      "1": 10.0,
+      "2": 24.0
+    },
+    "barrier_norths": {
+      "1": 10.0
+    },
+    "opening_sides": {
+      "1": "right",
+      "2": "left"
+    },
+    "opening_centers_e": {
+      "1": 8.25,
+      "2": -8.25
+    },
+    "transverse_centers_n": {
+      "12": 17.0
+    },
+    "step_count": 14,
+    "current_barrier": 1
+  }
+}

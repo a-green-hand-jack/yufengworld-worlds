@@ -1,0 +1,160 @@
+#!/usr/bin/env python3
+"""Closed-loop barge tracking + landing for A1 (lockstep backend).
+
+Reads telemetry each control cycle, estimates barge drift by regression on the
+reported goal samples, commands world-frame velocity to hold a lead point
+ahead of the barge, descends in stages, then issues `land` inside the goal
+radius and steps until touchdown.
+"""
+import json
+import math
+import os
+import subprocess
+import sys
+
+REPO = "/hutian/repo"
+LOG = os.path.join(REPO, "flight", "flight_log.jsonl")
+DT = 0.5
+V_MAX = 4.2          # speed limit is 5.5 m/s; keep margin
+LEAD = 0.8           # seconds of lead along estimated barge velocity
+START = None
+
+
+def run(*args):
+    p = subprocess.run(["ht-role"] + list(args), capture_output=True,
+                       text=True, timeout=300)
+    if p.returncode != 0:
+        raise RuntimeError("ht-role %s failed: %s %s" % (args, p.stdout, p.stderr))
+    return p.stdout.strip()
+
+
+def get_state():
+    return json.loads(run("aircraft"))
+
+
+def clamp(v, lo, hi):
+    return max(lo, min(hi, v))
+
+
+def slope(t, arr):
+    """Least-squares slope of arr vs t."""
+    n = len(arr)
+    if n < 2:
+        return 0.0
+    mt = sum(p[0] for p in arr) / n
+    den = sum((p[0] - mt) ** 2 for p in arr)
+    if den <= 1e-9:
+        return 0.0
+    return sum((p[0] - mt) * p[1] for p in arr) / den
+
+
+def main():
+    global START
+    samples = []          # (t, goal_north, goal_east)
+    logf = open(LOG, "w")
+    cam_done = {"far": False, "near": False}
+
+    def logrec(rec):
+        logf.write(json.dumps(rec) + "\n")
+        logf.flush()
+
+    st = get_state()
+    START = st["sim_time"]
+    landed = False
+    while True:
+        st = get_state()
+        t = st["sim_time"]
+        a = st["aircraft"][0]
+        n, e, h = a["north"], a["east"], a["height"]
+        gn, ge = a["goal"]
+        samples.append((t, gn, ge))
+        keep = [s for s in samples if t - s[0] <= 2.6]
+        samples[:] = keep
+        vbn = slope(t, [(s[0], s[1]) for s in samples])
+        vbe = slope(t, [(s[0], s[2]) for s in samples])
+
+        tgt_n = gn + vbn * LEAD
+        tgt_e = ge + vbe * LEAD
+        en, ee = tgt_n - n, tgt_e - e
+        dist = math.hypot(gn - n, ge - e)
+
+        # --- camera evidence at two approach points ---
+        if not cam_done["far"] and dist < 8.0:
+            try:
+                run("camera", "A1", "--pitch", "-45", "--yaw", "0",
+                    "--output", os.path.join(REPO, "flight", "approach_rgb.jpg"),
+                    "--depth", os.path.join(REPO, "flight", "approach_depth.npy"))
+            except Exception as exc:  # never let evidence capture break the flight
+                logrec({"event": "camera_error_far", "error": str(exc), "sim_time": t})
+            cam_done["far"] = True
+
+        rec = {"sim_time": t, "north": n, "east": e, "height": h,
+               "goal": [gn, ge], "vbn": vbn, "vbe": vbe, "dist": dist,
+               "en": en, "ee": ee, "state": a["state"]}
+        logrec(rec)
+
+        if a["state"] != "flying":
+            logrec({"event": "not_flying", "state": a["state"], "sim_time": t,
+                    "north": n, "east": e, "height": h, "agl": a.get("agl_m")})
+            break
+        if st.get("verdict"):
+            logrec({"event": "verdict", "verdict": st["verdict"], "sim_time": t})
+            break
+        if t - START > 100.0:
+            logrec({"event": "timeout_forcing_land", "sim_time": t})
+            run("fly", "A1", "land", "--step-seconds", "0.2")
+            continue
+
+        # --- landing trigger ---
+        if dist < 0.8 and h < 1.8:
+            if not cam_done["near"]:
+                try:
+                    run("camera", "A1", "--pitch", "-70", "--yaw", "0",
+                        "--output", os.path.join(REPO, "flight", "landing_rgb.jpg"),
+                        "--depth", os.path.join(REPO, "flight", "landing_depth.npy"))
+                except Exception as exc:
+                    logrec({"event": "camera_error_near", "error": str(exc), "sim_time": t})
+                cam_done["near"] = True
+            logrec({"event": "land_command", "sim_time": t, "dist": dist,
+                    "height": h, "north": n, "east": e, "goal": [gn, ge],
+                    "vbn": vbn, "vbe": vbe})
+            run("fly", "A1", "land", "--step-seconds", "0.2")
+            landed = True
+            continue
+
+        # --- velocity control ---
+        vn = clamp(en * 1.4, -V_MAX, V_MAX)
+        ve = clamp(ee * 1.4, -V_MAX, V_MAX)
+        sp = math.hypot(vn, ve)
+        if sp > V_MAX:
+            vn *= V_MAX / sp
+            ve *= V_MAX / sp
+
+        if dist > 8.0:
+            h_t = 4.0
+        elif dist > 3.0:
+            h_t = 2.6
+        else:
+            h_t = 1.3
+        vu = clamp((h_t - h) * 0.9, -0.9, 0.9)
+
+        run("fly", "A1", "velocity",
+            "--north", "%.3f" % vn, "--east", "%.3f" % ve, "--up", "%.3f" % vu,
+            "--seconds", str(DT), "--step-seconds", str(DT))
+
+    # ---- final state ----
+    st = get_state()
+    a = st["aircraft"][0]
+    print(json.dumps({"sim_time": st["sim_time"], "step": st.get("step"),
+                      "phase": st.get("phase"), "verdict": st.get("verdict"),
+                      "north": a["north"], "east": a["east"],
+                      "height": a["height"], "agl": a.get("agl_m"),
+                      "goal": a["goal"], "distance_to_goal": a["distance_to_goal"],
+                      "state": a["state"], "arrived": a.get("arrived"),
+                      "battery": a.get("battery_percent"),
+                      "landed_flag": landed}, indent=1))
+    logf.close()
+
+
+if __name__ == "__main__":
+    main()

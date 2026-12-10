@@ -1,0 +1,239 @@
+#!/usr/bin/env python3
+"""Closed-loop lockstep flight controller for B1 (pilot-b) - wind-clean & wake-safe."""
+
+import json
+import math
+import subprocess
+from pathlib import Path
+
+STEP_S = 0.5
+GOAL_N = -19.0
+GOAL_E = 0.0
+PRELAND_N = -19.05
+PRELAND_E = -0.10
+LOG_PATH = Path("/tmp/b1_flight_log_v2.jsonl")
+
+
+def run_json(cmd):
+    res = subprocess.run(cmd, capture_output=True, text=True)
+    out = res.stdout.strip()
+    if out:
+        try:
+            return json.loads(out)
+        except Exception:
+            pass
+    return {"raw_stdout": out, "raw_stderr": res.stderr.strip(), "returncode": res.returncode}
+
+
+def get_status():
+    return run_json(["ht-role", "aircraft"])
+
+
+def fly_and_step(args, step_s=STEP_S):
+    cmd = ["ht-role", "fly", "B1"] + [str(a) for a in args] + ["--step-seconds", f"{step_s:.2f}"]
+    return run_json(cmd)
+
+
+def step_only(step_s=STEP_S):
+    return run_json(["ht-role", "step", "--seconds", f"{step_s:.2f}"])
+
+
+def clamp(val, lo, hi):
+    return max(lo, min(hi, val))
+
+
+def infer_initial_phase(sim_time, b1):
+    n = float(b1["north"])
+    e = float(b1["east"])
+    h = float(b1["height"])
+    if b1.get("arrived"):
+        return "DONE"
+    if b1.get("state") == "landed" and n > 10.0:
+        return "TAKEOFF"
+    if n > 7.5:
+        if sim_time >= 9.2 and e > 4.55:
+            return "THROAT_ALIGN"
+        if sim_time >= 9.2 and e <= 4.55:
+            return "THROAT_TRANSIT"
+        return "HOLD_BAY"
+    if n > -7.8:
+        return "THROAT_TRANSIT"
+    if math.hypot(n - GOAL_N, e - GOAL_E) > 2.2:
+        return "SOUTH_APPROACH"
+    return "DESCEND_ALIGN"
+
+
+def main():
+    st0 = get_status()
+    sim_time = float(st0.get("sim_time", 0.0))
+    ac0 = (st0.get("aircraft") or [None])[0]
+    if ac0 is None:
+        print(f"[B1] Initial status has no aircraft: {json.dumps(st0)}", flush=True)
+        return
+
+    phase = infer_initial_phase(sim_time, ac0)
+    print(f"[B1] Resuming closed-loop controller at sim_time={sim_time:.2f}s in phase={phase}", flush=True)
+
+    last_sim_time = sim_time
+    last_cmd_phase = None
+    last_cmd_target = None
+    last_cmd_time = -999.0
+    bias_n = 0.0
+    bias_e = 0.0
+    land_sent = False
+
+    with LOG_PATH.open("a", encoding="utf-8") as logf:
+        for iter_idx in range(10000):
+            st = get_status() if iter_idx > 0 else st0
+            sim_time = float(st.get("sim_time", 0.0))
+            dt = max(0.0, sim_time - last_sim_time)
+            last_sim_time = sim_time
+
+            world_phase = st.get("phase")
+            verdict = st.get("verdict")
+            logf.write(json.dumps({"iter": iter_idx, "status": st}) + "\n")
+            logf.flush()
+
+            if verdict is not None or (world_phase is not None and world_phase != "flying"):
+                print(f"[B1] Flight finished! sim_time={sim_time:.2f}s phase={world_phase} verdict={json.dumps(verdict)}", flush=True)
+                break
+
+            ac_list = st.get("aircraft") or []
+            if not ac_list:
+                step_only(STEP_S)
+                continue
+
+            b1 = ac_list[0]
+            n = float(b1["north"])
+            e = float(b1["east"])
+            h = float(b1["height"])
+            vn = float(b1.get("velocity_north", 0.0))
+            ve = float(b1.get("velocity_east", 0.0))
+            vu = float(b1.get("velocity_up", 0.0))
+            v_horiz = math.hypot(vn, ve)
+            v3 = math.hypot(v_horiz, vu)
+            dist_goal = math.hypot(n - GOAL_N, e - GOAL_E)
+            arrived = bool(b1.get("arrived", False))
+            ac_state = b1.get("state", "")
+            contacts = b1.get("contacts") or []
+
+            if arrived:
+                phase = "DONE"
+
+            desired_cmd = None
+            desired_target = None
+            note = ""
+
+            if phase == "DONE":
+                note = "arrived=True, stepping lockstep barrier until verdict"
+
+            elif phase == "THROAT_ALIGN":
+                # Wait until aligned in east in [2.8, 4.55] and westward speed moderated
+                if 2.8 <= e <= 4.55 and abs(ve) <= 2.3 and n <= 9.6:
+                    phase = "THROAT_TRANSIT"
+                else:
+                    desired_target = (8.60, 4.00, 3.40, 4.80)
+                    note = f"aligning to (8.6, 4.0, 3.4) ve={ve:.2f}"
+
+            if phase == "THROAT_TRANSIT":
+                if n <= -7.8:
+                    phase = "SOUTH_APPROACH"
+                else:
+                    # Corridor is [0.8, 7.4] -> center 4.10m (3.30m clearance both sides)
+                    cmd_e = clamp(4.05 - 0.35 * (e - 4.10), 3.60, 4.45)
+                    spd = 4.50 if v3 > 6.2 else 5.20
+                    desired_target = (-8.80, round(cmd_e, 2), 3.20, spd)
+                    note = f"throat transit center e={e:.2f} -> cmd_e={cmd_e:.2f}"
+
+            if phase == "SOUTH_APPROACH":
+                if dist_goal <= 2.20:
+                    phase = "DESCEND_ALIGN"
+                else:
+                    spd = 4.40 if v3 > 6.2 else 5.00
+                    tgt_h = 2.00 if dist_goal < 4.5 else 2.80
+                    desired_target = (PRELAND_N, PRELAND_E, tgt_h, spd)
+                    note = f"south approach dist_goal={dist_goal:.2f}"
+
+            if phase == "DESCEND_ALIGN":
+                # Time-scaled bounded integral trim (max +-0.45m)
+                if dt > 0:
+                    bias_n = clamp(bias_n + dt * 0.25 * (PRELAND_N - n), -0.45, 0.45)
+                    bias_e = clamp(bias_e + dt * 0.25 * (PRELAND_E - e), -0.45, 0.45)
+
+                ready_tight = (dist_goal <= 0.65 and h <= 1.05 and v3 <= 0.45)
+                ready_med = (sim_time >= 36.0 and dist_goal <= 0.95 and h <= 1.20 and v3 <= 0.80)
+                ready_urgent = (sim_time >= 46.0 and dist_goal <= 1.60)
+
+                if ready_tight or ready_med or ready_urgent:
+                    phase = "LAND"
+                else:
+                    cmd_n = round(PRELAND_N + bias_n, 2)
+                    cmd_e = round(PRELAND_E + bias_e, 2)
+                    desired_target = (cmd_n, cmd_e, 0.85, 1.40)
+                    note = f"descend align dist_goal={dist_goal:.2f} h={h:.2f} v={v3:.2f}"
+
+            if phase == "LAND":
+                if dist_goal > 1.65 and h > 0.65 and sim_time < 46.0:
+                    phase = "DESCEND_ALIGN"
+                    land_sent = False
+                    desired_target = (round(PRELAND_N + bias_n, 2), round(PRELAND_E + bias_e, 2), 0.90, 1.40)
+                    note = f"re-centering dist_goal={dist_goal:.2f}"
+                else:
+                    cmd_info = b1.get("command")
+                    already_landing = land_sent or ac_state in ("landing", "landed") or (isinstance(cmd_info, dict) and cmd_info.get("action") == "land")
+                    if not already_landing:
+                        desired_cmd = ["land"]
+                        land_sent = True
+                        note = f"sending land dist_goal={dist_goal:.2f} h={h:.2f} v={v3:.2f}"
+                    else:
+                        note = f"landing h={h:.2f} dist_goal={dist_goal:.2f} v={v3:.2f}"
+
+            # Decide whether to send a new goto command or keep current one running
+            if desired_target is not None and desired_cmd is None:
+                need_send = False
+                if phase != last_cmd_phase or last_cmd_target is None:
+                    need_send = True
+                elif (sim_time - last_cmd_time) >= 0.95:
+                    if (
+                        abs(desired_target[0] - last_cmd_target[0]) >= 0.12
+                        or abs(desired_target[1] - last_cmd_target[1]) >= 0.12
+                        or abs(desired_target[2] - last_cmd_target[2]) >= 0.15
+                        or abs(desired_target[3] - last_cmd_target[3]) >= 0.35
+                    ):
+                        need_send = True
+                if need_send:
+                    desired_cmd = [
+                        "goto",
+                        "--north", f"{desired_target[0]:.2f}",
+                        "--east", f"{desired_target[1]:.2f}",
+                        "--height", f"{desired_target[2]:.2f}",
+                        "--speed", f"{desired_target[3]:.2f}",
+                    ]
+                    last_cmd_phase = phase
+                    last_cmd_target = desired_target
+                    last_cmd_time = sim_time
+
+            if desired_cmd is not None or iter_idx % 2 == 0:
+                print(
+                    f"[t={sim_time:5.2f}s] phase={phase:14s} pos=({n:6.2f},{e:6.2f},{h:4.2f}) "
+                    f"v={v3:4.2f} dist_goal={dist_goal:5.2f} arrived={arrived} contacts={len(contacts)} "
+                    f"| cmd={desired_cmd} | {note}",
+                    flush=True,
+                )
+
+            if desired_cmd is not None:
+                resp = fly_and_step(desired_cmd, STEP_S)
+            else:
+                resp = step_only(STEP_S)
+
+            if isinstance(resp, dict) and (resp.get("verdict") is not None or resp.get("phase") not in (None, "flying")):
+                final_st = get_status()
+                logf.write(json.dumps({"iter": iter_idx + 1, "final_step_resp": resp, "final_status": final_st}) + "\n")
+                logf.flush()
+                print(f"[B1] Flight terminated on step response: {json.dumps(resp)}", flush=True)
+                print(f"[B1] Final status: {json.dumps(final_st)}", flush=True)
+                break
+
+
+if __name__ == "__main__":
+    main()

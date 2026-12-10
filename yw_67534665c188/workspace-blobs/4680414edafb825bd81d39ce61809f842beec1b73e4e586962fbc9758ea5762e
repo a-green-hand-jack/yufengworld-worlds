@@ -1,0 +1,65 @@
+# B1 closed loop: pocket hold -> release on A1 clear -> throat centreline south -> goal -> land.
+import sys, os, time; sys.path.insert(0, '/hutian/repo')
+from flylib import *
+SF = '/hutian/repo/phase.json'
+HOLD = (5.9, 14.5); H = 1.5; EC = 7.1; GOAL = (-18.0, 2.0); V = 4.5
+S = json.load(open(SF)) if os.path.exists(SF) else {'ph': 'to_pocket', 'ec': EC, 'a1': None, 'cmd': None}
+WALL = float(sys.argv[1]) if len(sys.argv) > 1 else 240
+t0 = time.time()
+def save(): json.dump(S, open(SF, 'w'))
+def cmd(key, *a):
+    if S['cmd'] != key:
+        r = fly(*a); S['cmd'] = key; print('CMD', key, a, r, flush=True)
+def goto(key, n, e, v=V): cmd(key, 'goto', '--north', round(n, 2), '--east', round(e, 2), '--height', H, '--speed', v)
+a = state()
+while time.time() - t0 < WALL:
+    n, e, o, t = a['north'], a['east'], obs(a), a['sim_time']
+    sp = math.hypot(a['velocity_north'], a['velocity_east'])
+    for c in a['contacts']:
+        if c.get('seen_seconds_ago', 0) < 0.5: S['a1'] = {'n': c['north'], 'e': c['east'], 'vn': c['velocity'][0], 've': c['velocity'][1], 't': t}
+    ph = S['ph']
+    if ph == 'to_pocket':
+        goto('pocket', *HOLD, 4.0)
+        if math.hypot(n - HOLD[0], e - HOLD[1]) < 0.8 and sp < 0.8: S['ph'] = 'hold'
+    elif ph == 'hold':
+        if o.get(180, 9) < 1.4 or math.hypot(n - HOLD[0], e - HOLD[1]) > 1.3:
+            S['cmd'] = None; goto('pocket', *HOLD, 2.0)
+        else: cmd('turn', 'turn', '--heading', 262, '--yaw-rate', 90)
+        c = S['a1']
+        if c and t - c['t'] < 0.5 and c['n'] >= 7.0 and (c['e'] <= 6.0 or c['n'] >= 10.0) and c['vn'] > -0.3 \
+           and math.hypot(c['n'] - n, c['e'] - e) > 6.0:
+            S['ph'] = 'legA'; print('RELEASE on A1', c, flush=True)
+        elif t > 24.0: print('NO RELEASE BY t=24, returning to pilot', flush=True); save(); break
+    if S['ph'] == 'legA':
+        goto('legA', 6.5, 9.8)
+        if math.hypot(n - 6.5, e - 9.8) < 1.6: S['ph'] = 'legB'
+    if S['ph'] == 'legB':
+        goto('legB', 2.5, S['ec'])
+        if n < 3.6: S['ph'] = 'legC'
+    if S['ph'] == 'legC':
+        dE, dW = o.get(90), o.get(270)
+        if dE and dW and dE + dW < 8.0 and -3.5 < n < 3.6:
+            d = (dW - dE) / 2.0
+            if abs(d) > 0.25:
+                S['ec'] = max(EC - 1.2, min(EC + 1.2, S['ec'] - 0.4 * d)); S['cmd'] = None
+        goto('legC', -6.0, S['ec'])
+        if n < -4.6: S['ph'] = 'legD'
+    if S['ph'] == 'legD':
+        brg = math.degrees(math.atan2(GOAL[1] - e, GOAL[0] - n)) % 360
+        near = min(o.get(int(round(brg / 30.0)) * 30 % 360, 99), 99)
+        dg = math.hypot(n - GOAL[0], e - GOAL[1])
+        if near < min(3.0, dg - 0.5) and dg > 4:
+            cmd('hoverD', 'hover'); print('OBSTACLE AHEAD', near, brg, flush=True); save(); break
+        goto('legD', *GOAL)
+        if dg < 0.7 and sp < 0.8: S['ph'] = 'land'
+    if S['ph'] == 'land':
+        cmd('land', 'land')
+        if a['state'] == 'landed' or a.get('arrived'): S['ph'] = 'done'
+    save()
+    r = step(0.2 if S['ph'] != 'done' else 0.5)
+    if r.get('events'): print('EV', json.dumps(r['events'])[:500], flush=True)
+    if 'raw' in r or 'error' in r: print('STEP?', r, flush=True)
+    a = state(); log(a, S['ph'])
+    if a['verdict'] or a['phase'] != 'flying' or r.get('phase') not in (None, 'flying'):
+        print('END', json.dumps(r)[:1500], a['verdict'], flush=True); break
+print('exit', S, flush=True)

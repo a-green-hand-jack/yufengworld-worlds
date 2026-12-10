@@ -1,0 +1,27 @@
+"""Ground-plane calibration: removes the attitude bias that smears far heights."""
+import numpy as np
+
+
+def fit_ground(P, iters=6, thresh=0.35):
+    """Fit z = a*north + b*east + c over ground-like points. P: Nx3 world."""
+    if len(P) < 100:
+        return None
+    n, e, h = P[:, 0], P[:, 1], P[:, 2]
+    # start from the lowest 30% of heights (ground is the lowest surface)
+    sel = h < np.percentile(h, 30)
+    a = b = c = 0.0
+    for _ in range(iters):
+        if sel.sum() < 50:
+            return None
+        A = np.stack([n[sel], e[sel], np.ones(sel.sum())], 1)
+        a, b, c = np.linalg.lstsq(A, h[sel], rcond=None)[0]
+        res = h - (a * n + b * e + c)
+        sel = np.abs(res) < thresh
+    return a, b, c, float(np.std(res[sel]))
+
+
+def rectify(P, fit):
+    a, b, c = fit[0], fit[1], fit[2]
+    Q = P.copy()
+    Q[:, 2] = Q[:, 2] - (a * Q[:, 0] + b * Q[:, 1] + c)
+    return Q

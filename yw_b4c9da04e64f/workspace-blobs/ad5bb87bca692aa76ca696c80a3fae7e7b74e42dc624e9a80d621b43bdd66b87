@@ -1,0 +1,96 @@
+import numpy as np, json, subprocess, math, sys, time
+sys.path.insert(0,'work')
+from an2 import analyze, points, fit_ground
+
+def sh(*a):
+    r=subprocess.run(['ht-role',*a],capture_output=True,text=True)
+    return r
+def ac():
+    return json.loads(sh('aircraft').stdout)
+def capture(pitch=-25,yaw=0):
+    sh('camera','A1','--pitch',str(pitch),'--yaw',str(yaw),'--depth','work/live.npy')
+    return np.load('work/live.npy')
+
+ALT=2.5
+def choose_lateral(iv, cur_y=0.0):
+    # intervals (y0,y1,w). prefer free interval containing 0, else widest within |c|<=3
+    cand=[]
+    for y0,y1,w in iv:
+        c=(y0+y1)/2
+        if w<0.8: continue
+        cand.append((w,c))
+    if not cand: return 0.0, 0.0
+    # score: width, prefer containing current lateral, penalise far centre
+    best=None
+    for w,c in cand:
+        contains = (c-w/2) <= cur_y <= (c+w/2)
+        score = w - 0.8*abs(c) + (1.0 if contains else 0.0)
+        if best is None or score>best[0]: best=(score,c,w)
+    return best[1], best[2]
+
+def run(cycles, vmax=2.0, dt=0.6, pitch=-25):
+    for k in range(cycles):
+        a=ac(); x=a['aircraft'][0]
+        if x['state']=='landed' and k>0:
+            print('LANDED'); return
+        if a.get('verdict'): print('VERDICT',a['verdict']); return
+        sim=a['sim_time']
+        agl=x['agl_m'] or 0
+        # capture depth at current state
+        d=capture(pitch,0)
+        # horizon for gap: use points and self-fitted ground
+        xb,yb,zb=points(d,pitch)
+        fix,var,cur=analyze(d,pitch)
+        # absolute lateral: body right ~ east if heading ~0
+        hdg=math.radians(x['heading_deg'])
+        # current lateral in body frame is 0 (we are the origin)
+        tgt,width=choose_lateral(fix,0.0)
+        # distance to goal
+        gn,ge=x['goal']; dn=gn-x['north']; de=ge-x['east']
+        dist=math.hypot(dn,de)
+        # world direction to goal
+        gb=math.degrees(math.atan2(de,dn))-x['heading_deg']
+        gb=(gb+180)%360-180
+        # lateral velocity: body right speed
+        vr=float(np.clip(1.1*tgt,-1.5,1.5))
+        # forward speed: reduce near target lateral, near goal, and if front blocked
+        front=10.0
+        if len(var[0]):
+            front=float(np.min(var[0])) if len(var[0]) else 10.0
+        vf=vmax
+        if abs(tgt)>1.5: vf=min(vf,1.2)
+        if dist<8: vf=min(vf,1.0+0.15*dist)
+        if front<4: vf=min(vf,0.8*(front-1.2))
+        vf=max(0.0,min(vmax,vf))
+        # convert body (vf forward, vr right) to world using heading
+        c,s=math.cos(hdg),math.sin(hdg)
+        vn=vf*c - vr*s
+        ve=vf*s + vr*c
+        # altitude hold via up velocity
+        vz=1.2*(ALT-(x['height'] if x['height'] is not None else agl))
+        vz=float(np.clip(vz,-0.8,0.8))
+        # execute
+        r=sh('fly','A1','velocity','--north',f'{vn:.2f}','--east',f'{ve:.2f}','--up',f'{vz:.2f}',
+             '--seconds',str(dt),'--step-seconds',str(dt))
+        try:
+            e=json.loads(r.stdout)
+        except Exception:
+            print('FLYERR',r.stdout[:200],r.stderr[:200]); return
+        for ev in e.get('events',[]):
+            if ev.get('text','').lower().find('crash')>=0: print('EVENT',ev)
+        a2=ac(); y=a2['aircraft'][0]
+        print(f"k{k} sim{a2['sim_time']:.1f} N{y['north']:.2f} E{y['east']:.2f} h{y['height']:.2f} hdg{y['heading_deg']:.0f} "
+              f"tgt{tgt:.2f} w{width:.2f} front{front:.1f} vf{vf:.2f} vr{vr:.2f} dist{dist:.1f} state{y['state']} contacts{len(y.get('contacts',[]))}",flush=True)
+        if dist<3.2 and y['state']!='landed':
+            print('REACHED goal radius; landing')
+            sh('fly','A1','land','--step-seconds','4')
+            a3=ac(); z=a3['aircraft'][0]
+            print('after land',z['state'],z['north'],z['east'],z['height'],z['distance_to_goal'],'verdict',a3.get('verdict'))
+            return
+        if y['state']=='landed' or y.get('state')=='crashed':
+            return
+
+if __name__=='__main__':
+    n=int(sys.argv[1]) if len(sys.argv)>1 else 5
+    vm=float(sys.argv[2]) if len(sys.argv)>2 else 2.0
+    run(n,vmax=vm)

@@ -1,0 +1,48 @@
+import sys, json, numpy as np
+from lib import *
+VN=0.52
+def load():
+    T=[];E=[]
+    for l in open('/hutian/repo/flight/log.jsonl'):
+        d=json.loads(l)
+        if d.get('goal'):
+            T.append((d['goal'][0]-28.0)/VN);E.append(d['goal'][1])
+    return np.array(T),np.array(E)
+def fit(T,E):
+    best=None
+    for w in np.linspace(0.15,1.0,341):
+        M=np.c_[np.ones_like(T),np.cos(w*T),np.sin(w*T)]
+        p=np.linalg.lstsq(M,E,rcond=None)[0]
+        r=np.sqrt(np.mean((M@p-E)**2))
+        if best is None or r<best[0]: best=(r,w,p)
+    return best
+def ve_at(f,t):
+    r,w,p=f
+    return w*(-p[1]*np.sin(w*t)+p[2]*np.cos(w*t))
+maxsteps=int(sys.argv[1]); stop_dist=float(sys.argv[2]); allow_land=sys.argv[3]=='land'
+s=state()
+for i in range(maxsteps):
+    T,E=load(); f=fit(T,E)
+    t=(s['goal'][0]-28.0)/VN
+    ve=ve_at(f,t+0.15)
+    dn=s['goal'][0]-s['north']; de=s['goal'][1]-s['east']
+    d=np.hypot(dn,de)
+    rvn=s['velocity_north']-VN; rve=s['velocity_east']-ve
+    k=1.1
+    cn=k*(dn+0.25); ce=k*de   # lead a little north
+    c=np.hypot(cn,ce); cap=5.2
+    if c>cap: cn*=cap/c; ce*=cap/c
+    cn+=VN; ce+=ve
+    htgt=4.0 if d>7 else (2.0 if d>2.5 else 0.6)
+    up=float(np.clip(1.5*(htgt-s['agl_m']),-1.8,1.5))
+    print(f"t={t:.2f} pos=({s['north']},{s['east']},{s['height']}) agl={s['agl_m']} cd={s['clearance_down_m']} v=({s['velocity_north']},{s['velocity_east']},{s['velocity_up']}) goal={s['goal']} d={d:.2f} fit=(r={f[0]:.3f},w={f[1]:.3f},p={np.round(f[2],2)}) ve={ve:.2f} cmd=({cn:.2f},{ce:.2f},{up:.2f}) st={s['state']} v={s['verdict']}")
+    if s['verdict'] or s['phase']!='flying' or s['state']!='flying': break
+    if allow_land and d<0.7 and s['agl_m']<1.0 and np.hypot(rvn,rve)<0.8:
+        print('LAND', fly('land')); 
+        for j in range(20):
+            step(0.25); s=state(); print(s)
+            if s['verdict'] or s['state']!='flying' or s['phase']!='flying': break
+        break
+    if d<stop_dist: break
+    fly('velocity','--north',round(cn,2),'--east',round(ce,2),'--up',round(up,2),'--seconds',1.0)
+    step(0.25); s=state()

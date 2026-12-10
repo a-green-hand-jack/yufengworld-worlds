@@ -1,0 +1,259 @@
+import urllib.request
+import json
+import os
+import time
+import numpy as np
+
+URL = 'http://172.17.0.1:37161/r/airspace'
+TOKEN = os.environ.get('HT_RESOURCE_TOKEN', '')
+
+def post(endpoint, data):
+    req = urllib.request.Request(
+        URL + endpoint,
+        data=json.dumps(data).encode(),
+        headers={'Authorization': 'Bearer ' + TOKEN, 'Content-Type': 'application/json'}
+    )
+    with urllib.request.urlopen(req) as resp:
+        return json.loads(resp.read().decode())
+
+def get(endpoint):
+    req = urllib.request.Request(
+        URL + endpoint,
+        headers={'Authorization': 'Bearer ' + TOKEN}
+    )
+    with urllib.request.urlopen(req) as resp:
+        return json.loads(resp.read().decode())
+
+def get_depth():
+    req = urllib.request.Request(
+        URL + '/member/camera/A1.depth',
+        headers={'Authorization': 'Bearer ' + TOKEN}
+    )
+    with urllib.request.urlopen(req) as resp:
+        w = int(resp.headers.get('x-depth-width', 640))
+        h = int(resp.headers.get('x-depth-height', 360))
+        raw = resp.read()
+        return np.frombuffer(raw, dtype=np.float32).reshape((h, w))
+
+def step_sim(dt=0.2):
+    return post('/member/step', {'seconds': dt})
+
+def detect_next_baffle(d, drone_n, drone_e, drone_h, heading_deg):
+    H, W = d.shape
+    fx, fy = 320.0, 320.0
+    cx, cy = 320.0, 180.0
+
+    u = np.arange(W)
+    v = np.arange(H)
+    uu, vv = np.meshgrid(u, v)
+
+    heading = heading_deg * np.pi / 180.0
+
+    mask = (d > 0.5) & (d < 35.0)
+    Z = d[mask]
+    X = (uu[mask] - cx) * Z / fx
+    Y = (vv[mask] - cy) * Z / fy
+
+    pts_n = drone_n + Z * np.cos(heading) - X * np.sin(heading)
+    pts_e = drone_e + Z * np.sin(heading) + X * np.cos(heading)
+    pts_h = drone_h - Y
+
+    level_mask = (pts_h >= 0.8) & (pts_h <= 3.2) & (pts_n > drone_n + 1.5) & (pts_n < drone_n + 16.0)
+    pn = pts_n[level_mask]
+    pe = pts_e[level_mask]
+
+    n_bins = np.arange(drone_n + 1.5, drone_n + 16.0, 0.5)
+    
+    found_n = None
+    for i in range(len(n_bins)-1):
+        in_slice = (pn >= n_bins[i]) & (pn < n_bins[i+1])
+        slice_e = pe[in_slice]
+        if len(slice_e) > 500:
+            e_span = slice_e.max() - slice_e.min()
+            num_bins_occ = len(np.unique((slice_e * 2).astype(int)))
+            if e_span >= 3.0 and num_bins_occ >= 5:
+                found_n = (n_bins[i] + n_bins[i+1]) / 2.0
+                break
+                
+    if found_n is None:
+        return None
+        
+    n_baffle = found_n
+    b_pts = pe[(pn >= n_baffle - 0.6) & (pn <= n_baffle + 0.6)]
+    
+    e_grid = np.arange(-5.5, 5.5, 0.2)
+    e_occ = np.zeros(len(e_grid)-1, dtype=bool)
+    for i in range(len(e_grid)-1):
+        if np.sum((b_pts >= e_grid[i]) & (b_pts < e_grid[i+1])) > 15:
+            e_occ[i] = True
+            
+    gaps = []
+    in_gap = False
+    gap_start = None
+    for i in range(len(e_occ)):
+        if not e_occ[i]:
+            if not in_gap:
+                in_gap = True
+                gap_start = e_grid[i]
+        else:
+            if in_gap:
+                in_gap = False
+                gap_end = e_grid[i]
+                gaps.append((gap_start, gap_end, gap_end - gap_start))
+    if in_gap:
+        gaps.append((gap_start, e_grid[-1], e_grid[-1] - gap_start))
+        
+    valid_gaps = [g for g in gaps if g[2] >= 1.4]
+    if not valid_gaps:
+        valid_gaps = sorted(gaps, key=lambda g: g[2], reverse=True)
+    best_gap = max(valid_gaps, key=lambda g: g[2])
+    center_e = (best_gap[0] + best_gap[1]) / 2.0
+    center_e = float(np.clip(center_e, -4.0, 4.0))
+    return n_baffle, center_e, best_gap
+
+def main():
+    with open('/hutian/repo/flight_log.csv', 'w') as f:
+        f.write('sim_time,north,east,height,velocity_north,velocity_east,velocity_up,roll,pitch,heading,battery\n')
+
+    def log_state(a, sim_time):
+        with open('/hutian/repo/flight_log.csv', 'a') as f:
+            f.write(f"{sim_time:.2f},{a['north']:.3f},{a['east']:.3f},{a['height']:.3f},"
+                    f"{a['velocity_north']:.3f},{a['velocity_east']:.3f},{a['velocity_up']:.3f},"
+                    f"{a['roll_deg']:.2f},{a['pitch_deg']:.2f},{a['heading_deg']:.2f},{a['battery_percent']:.1f}\n")
+
+    status = get('/member/status')
+    a = status['aircraft'][0]
+    log_state(a, status['sim_time'])
+    print(f"Starting navigation from t={status['sim_time']:.2f}s | N={a['north']:.2f}, E={a['east']:.2f}, H={a['height']:.2f}")
+
+    baffles_cleared = 1 # Baffle 1 already cleared
+    
+    while baffles_cleared < 4:
+        status = get('/member/status')
+        a = status['aircraft'][0]
+        if a['north'] >= 36.0:
+            print("Passed North=36m, all baffles cleared!")
+            break
+
+        # Capture depth
+        d = get_depth()
+        res = detect_next_baffle(d, a['north'], a['east'], a['height'], a['heading_deg'])
+        if res is None:
+            print(f"No baffle detected ahead from N={a['north']:.2f}m! Advancing slowly.")
+            if a['north'] >= 35.0:
+                break
+            target_n = a['north'] + 2.5
+            target_e = float(np.clip(a['east'], -3.0, 3.0))
+            post('/member/command', {'aircraft': 'A1', 'action': 'goto', 'north': target_n, 'east': target_e, 'height': 2.0, 'speed': 1.8, 'heading_deg': 0.0})
+            for _ in range(5):
+                step_sim(0.2)
+                status = get('/member/status')
+                a = status['aircraft'][0]
+                log_state(a, status['sim_time'])
+            continue
+            
+        n_baffle, e_target, gap = res
+        baffle_num = baffles_cleared + 1
+        print(f"\n=== Detected Baffle {baffle_num} at N={n_baffle:.2f}m, Gap: [{gap[0]:.2f}, {gap[1]:.2f}] (width={gap[2]:.2f}m), Target East={e_target:.2f}m ===")
+        
+        # 1. Approach and align with opening (WP1)
+        wp1_n = max(a['north'] + 0.5, n_baffle - 2.5)
+        wp1_e = e_target
+        print(f"Aligning to WP1: (N={wp1_n:.2f}, E={wp1_e:.2f})")
+        post('/member/command', {'aircraft': 'A1', 'action': 'goto', 'north': wp1_n, 'east': wp1_e, 'height': 2.0, 'speed': 2.0, 'heading_deg': 0.0})
+        
+        steps = 0
+        while steps < 40:
+            step_sim(0.2)
+            steps += 1
+            status = get('/member/status')
+            a = status['aircraft'][0]
+            log_state(a, status['sim_time'])
+            print(f"  [Aligning] t={status['sim_time']:.2f}s | N={a['north']:.2f}, E={a['east']:.2f}, H={a['height']:.2f} | Vn={a['velocity_north']:.2f}, Ve={a['velocity_east']:.2f}")
+            if a['north'] >= wp1_n - 0.4 and abs(a['east'] - wp1_e) < 0.6:
+                print(f"Aligned at t={status['sim_time']:.2f}s | N={a['north']:.2f}, E={a['east']:.2f}")
+                break
+            # If North is reached but East still aligning, hold North
+            if a['north'] >= wp1_n and abs(a['east'] - wp1_e) >= 0.6:
+                post('/member/command', {'aircraft': 'A1', 'action': 'goto', 'north': wp1_n, 'east': wp1_e, 'height': 2.0, 'speed': 1.0, 'heading_deg': 0.0})
+            if status['sim_time'] > 58.0 or a.get('contacts') or status.get('verdict'):
+                break
+
+        # 2. Pass straight through opening (WP2)
+        wp2_n = n_baffle + 2.5
+        wp2_e = e_target
+        print(f"Traversing Baffle {baffle_num} to WP2: (N={wp2_n:.2f}, E={wp2_e:.2f})")
+        post('/member/command', {'aircraft': 'A1', 'action': 'goto', 'north': wp2_n, 'east': wp2_e, 'height': 2.0, 'speed': 2.0, 'heading_deg': 0.0})
+        
+        steps = 0
+        while steps < 40:
+            step_sim(0.2)
+            steps += 1
+            status = get('/member/status')
+            a = status['aircraft'][0]
+            log_state(a, status['sim_time'])
+            print(f"  [Traversing] t={status['sim_time']:.2f}s | N={a['north']:.2f}, E={a['east']:.2f}, H={a['height']:.2f} | Vn={a['velocity_north']:.2f}, Ve={a['velocity_east']:.2f}")
+            if a['north'] >= n_baffle + 2.0:
+                print(f"--> Cleared Baffle {baffle_num} at t={status['sim_time']:.2f}s | N={a['north']:.2f}, E={a['east']:.2f}")
+                baffles_cleared += 1
+                break
+            if status['sim_time'] > 58.0 or a.get('contacts') or status.get('verdict'):
+                break
+
+    print(f"\nAll baffles cleared (total={baffles_cleared})! Proceeding to Goal (44.0, 0.0)...")
+    
+    # 3. Final Approach to Goal (44.0, 0.0)
+    post('/member/command', {'aircraft': 'A1', 'action': 'goto', 'north': 44.0, 'east': 0.0, 'height': 2.0, 'speed': 2.0, 'heading_deg': 0.0})
+    
+    steps = 0
+    while steps < 50:
+        step_sim(0.2)
+        steps += 1
+        status = get('/member/status')
+        a = status['aircraft'][0]
+        log_state(a, status['sim_time'])
+        dist_to_goal = np.sqrt((a['north'] - 44.0)**2 + (a['east'] - 0.0)**2)
+        print(f"  [Goal Approach] t={status['sim_time']:.2f}s | N={a['north']:.2f}, E={a['east']:.2f}, Dist={dist_to_goal:.2f}m")
+        if dist_to_goal < 0.8:
+            print(f"Reached goal area at t={status['sim_time']:.2f}s | N={a['north']:.2f}, E={a['east']:.2f}, Dist={dist_to_goal:.2f}m")
+            break
+        if status['sim_time'] > 58.0 or a.get('contacts') or status.get('verdict'):
+            break
+
+    # 4. Stabilize and Hover over landing zone
+    print("Stabilizing hover over landing zone...")
+    post('/member/command', {'aircraft': 'A1', 'action': 'hover'})
+    for _ in range(15):
+        step_sim(0.2)
+        status = get('/member/status')
+        a = status['aircraft'][0]
+        log_state(a, status['sim_time'])
+        v_horiz = np.sqrt(a['velocity_north']**2 + a['velocity_east']**2)
+        dist_to_goal = np.sqrt((a['north'] - 44.0)**2 + (a['east'] - 0.0)**2)
+        print(f"  [Hovering] t={status['sim_time']:.2f}s | N={a['north']:.2f}, E={a['east']:.2f}, H={a['height']:.2f}, V_horiz={v_horiz:.2f}m/s, Dist={dist_to_goal:.2f}m")
+        if v_horiz < 0.25 and dist_to_goal < 1.5:
+            print("Hover stabilized within goal radius!")
+            break
+
+    # 5. Land
+    print("Executing LAND command...")
+    post('/member/command', {'aircraft': 'A1', 'action': 'land'})
+    
+    for _ in range(40):
+        step_sim(0.2)
+        status = get('/member/status')
+        a = status['aircraft'][0]
+        log_state(a, status['sim_time'])
+        print(f"  [Landing] t={status['sim_time']:.2f}s | state={a['state']}, H={a['height']:.2f}, agl={a['agl_m']:.2f}, V_up={a['velocity_up']:.2f}, arrived={a['arrived']}")
+        if a['state'] == 'landed' or a['arrived'] or status.get('verdict') is not None:
+            print(f"Touchdown confirmed! Arrived: {a['arrived']}, Verdict: {status.get('verdict')}")
+            break
+        if status['sim_time'] > 63.0:
+            break
+
+    print("\nFinal Flight Status:")
+    final_status = get('/member/status')
+    print(json.dumps(final_status, indent=2))
+
+if __name__ == '__main__':
+    main()

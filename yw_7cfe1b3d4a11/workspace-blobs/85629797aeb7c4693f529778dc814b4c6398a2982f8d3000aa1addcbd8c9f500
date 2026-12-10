@@ -1,0 +1,59 @@
+#!/opt/hutian/venv/bin/python
+"""Remove horizontal motion above the goal before issuing the native land action."""
+import json,math,sys,subprocess
+from pathlib import Path
+from fly_closed_loop import state, command,api
+
+def save_report(snap):
+    rows=[json.loads(l) for l in Path('telemetry.jsonl').read_text().splitlines()]
+    states=[r['snapshot']['aircraft'][0] for r in rows if 'snapshot' in r]
+    states.append(snap['aircraft'][0])
+    spec=json.loads(Path('flight.json').read_text())
+    def clearance(a,o):
+        dn=max(o['north'][0]-a['north'],0,a['north']-o['north'][1])
+        de=max(o['east'][0]-a['east'],0,a['east']-o['east'][1])
+        return math.hypot(dn,de)
+    summary=dict(sim_time=snap['sim_time'],phase=snap['phase'],verdict=snap.get('verdict'),final_aircraft=snap['aircraft'][0],
+       max_observed_speed_m_s=max(math.sqrt(a['velocity_north']**2+a['velocity_east']**2+a['velocity_up']**2) for a in states),
+       max_observed_height_m=max(a['height'] for a in states),
+       min_observed_center_wall_distance_m=min(clearance(a,o) for a in states for o in spec['obstacles']),
+       observed_contact_count=sum(bool(a.get('contacts')) for a in states))
+    Path('flight-summary.json').write_text(json.dumps(summary,ensure_ascii=False,indent=2)+'\n')
+    Path('final-state.json').write_text(json.dumps(snap,ensure_ascii=False,indent=2)+'\n')
+    return summary
+
+def run(land=False):
+    log=Path('telemetry.jsonl').open('a',buffering=1)
+    stable=0
+    while True:
+        snap=state(); a=snap['aircraft'][0]
+        log.write(json.dumps(dict(kind='stabilize',snapshot=snap))+'\n')
+        if snap.get('verdict') is not None or snap['phase']!='flying':
+            print(json.dumps(save_report(snap)),flush=True); return
+        speed=math.hypot(a['velocity_north'],a['velocity_east'])
+        dist=math.hypot(44-a['north'],a['east'])
+        stable=stable+1 if dist<.35 and speed<=.15 and abs(a['velocity_up'])<=.1 else 0
+        if stable>=8: break
+        v=[.9*(44-a['north'])-.6*a['velocity_north'],-.9*a['east']-.6*a['velocity_east'],1.2*(3-a['height'])-.4*a['velocity_up']]
+        result=command('velocity',north=v[0],east=v[1],up=v[2],seconds=1.,step_seconds=.1)
+        log.write(json.dumps(dict(kind='stabilize-command',result=result,velocity=v))+'\n')
+        if snap['sim_time']>50: raise RuntimeError('Stabilization reserve reached')
+    print('Stable over landing zone: '+json.dumps(a),flush=True)
+    save_report(snap)
+    if not land:return
+    result=command('land')
+    log.write(json.dumps(dict(kind='land-command',result=result))+'\n')
+    while True:
+        result=api('step',dict(seconds=.1))
+        log.write(json.dumps(dict(kind='landing-step',result=result))+'\n')
+        snap=state()
+        log.write(json.dumps(dict(kind='landing-state',snapshot=snap))+'\n')
+        save_report(snap)
+        if snap.get('verdict') is not None or snap['phase']!='flying' or snap['aircraft'][0]['arrived']:
+            print(json.dumps(snap),flush=True)
+            subprocess.run(['git','add','.'],check=True)
+            subprocess.run(['git','commit','-m','Record environment flight verdict and landing telemetry'],check=True)
+            subprocess.run(['git','push','origin','main'],check=True)
+            return
+
+if __name__=='__main__':run('--land' in sys.argv)

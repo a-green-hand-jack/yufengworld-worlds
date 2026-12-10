@@ -1,0 +1,276 @@
+#!/usr/bin/env python3
+"""Closed-loop lockstep flight controller for pilot-a (A1) in s5-twin-lane-pillar-swap."""
+
+import json
+import math
+import subprocess
+from pathlib import Path
+
+LOG_PATH = Path("/tmp/a1_flight_log.jsonl")
+
+# Obstacle AABBs from `ht-role flight`
+OBSTACLES = [
+    {"name": "west_wall", "north": (-40.0, 40.0), "east": (-41.5, -15.5), "z": (0.0, 16.0)},
+    {"name": "east_wall", "north": (-40.0, 40.0), "east": (15.5, 41.5), "z": (0.0, 16.0)},
+    {"name": "south_wall", "north": (-40.0, -32.0), "east": (-42.0, 42.0), "z": (0.0, 16.0)},
+    {"name": "north_wall", "north": (32.0, 40.0), "east": (-42.0, 42.0), "z": (0.0, 16.0)},
+    {"name": "center_pillar", "north": (-11.0, 11.0), "east": (-7.0, 7.0), "z": (0.0, 16.0)},
+]
+
+GOAL_N = 23.0
+GOAL_E = 0.0
+WAYPOINTS = [
+    (-14.5, 11.25, 7.0),
+    (14.5, 11.25, 7.0),
+    (23.0, 0.0, 2.5),
+]
+
+
+def run_json(cmd):
+    proc = subprocess.run(cmd, capture_output=True, text=True)
+    out = proc.stdout.strip()
+    if proc.returncode != 0:
+        raise RuntimeError(
+            f"Command failed ({proc.returncode}): {' '.join(cmd)}\nstdout: {out}\nstderr: {proc.stderr.strip()}"
+        )
+    return json.loads(out)
+
+
+def box_distance(n, e, z, obs):
+    dn = max(obs["north"][0] - n, 0.0, n - obs["north"][1])
+    de = max(obs["east"][0] - e, 0.0, e - obs["east"][1])
+    dz = max(obs["z"][0] - z, 0.0, z - obs["z"][1])
+    return math.sqrt(dn * dn + de * de + dz * dz)
+
+
+def min_obstacle_clearance(n, e, z):
+    best_name = None
+    best_dist = 1e9
+    for obs in OBSTACLES:
+        d = box_distance(n, e, z, obs)
+        if d < best_dist:
+            best_dist = d
+            best_name = obs["name"]
+    return best_name, best_dist
+
+
+def send_path(points, speed, step_seconds=None):
+    cmd = ["ht-role", "fly", "A1", "path"]
+    for pn, pe, ph in points:
+        cmd += ["--point", f"{pn:.2f}", f"{pe:.2f}", f"{ph:.2f}"]
+    cmd += ["--speed", f"{speed:.2f}"]
+    if step_seconds is not None:
+        cmd += ["--step-seconds", f"{step_seconds:.2f}"]
+    return run_json(cmd)
+
+
+def send_goto(n, e, h, speed, step_seconds=None):
+    cmd = [
+        "ht-role", "fly", "A1", "goto",
+        "--north", f"{n:.2f}",
+        "--east", f"{e:.2f}",
+        "--height", f"{h:.2f}",
+        "--speed", f"{speed:.2f}",
+    ]
+    if step_seconds is not None:
+        cmd += ["--step-seconds", f"{step_seconds:.2f}"]
+    return run_json(cmd)
+
+
+def send_land(step_seconds=None):
+    cmd = ["ht-role", "fly", "A1", "land"]
+    if step_seconds is not None:
+        cmd += ["--step-seconds", f"{step_seconds:.2f}"]
+    return run_json(cmd)
+
+
+def step_sim(seconds):
+    return run_json(["ht-role", "step", "--seconds", f"{seconds:.2f}"])
+
+
+def get_aircraft_state():
+    data = run_json(["ht-role", "aircraft"])
+    ac = data["aircraft"][0]
+    return data, ac
+
+
+def remaining_waypoints(n, e):
+    """Return remaining waypoints based on current north/east progress."""
+    if n < -13.0 and e < 9.5:
+        return WAYPOINTS[0:]
+    if n < 13.0:
+        return WAYPOINTS[1:]
+    return WAYPOINTS[2:]
+
+
+def main():
+    LOG_PATH.parent.mkdir(parents=True, exist_ok=True)
+    current_speed = 5.0
+    landing_started = False
+    centering_started = False
+    max_v3d = 0.0
+    max_vh = 0.0
+    min_clr = 1e9
+    step_dt = 0.5
+
+    print("Starting closed-loop controller for A1...", flush=True)
+    with LOG_PATH.open("a") as logf:
+        for _ in range(200):
+            data, ac = get_aircraft_state()
+            phase = data.get("phase")
+            sim_time = data.get("sim_time", 0.0)
+            verdict = data.get("verdict")
+
+            n = ac["north"]
+            e = ac["east"]
+            h = ac["height"]
+            agl = ac["agl_m"]
+            vn = ac["velocity_north"]
+            ve = ac["velocity_east"]
+            vu = ac["velocity_up"]
+            vh = math.hypot(vn, ve)
+            v3d = math.sqrt(vn * vn + ve * ve + vu * vu)
+            d_goal = math.hypot(n - GOAL_N, e - GOAL_E)
+            obs_name, obs_dist = min_obstacle_clearance(n, e, h)
+            max_v3d = max(max_v3d, v3d)
+            max_vh = max(max_vh, vh)
+            min_clr = min(min_clr, obs_dist)
+            cmd_info = ac.get("command") or {}
+            cmd_action = cmd_info.get("action")
+            cmd_status = cmd_info.get("status")
+            contacts = ac.get("contacts") or []
+            arrived = ac.get("arrived", False)
+            state = ac.get("state")
+
+            rec = {
+                "t": sim_time,
+                "phase": phase,
+                "state": state,
+                "arrived": arrived,
+                "n": n,
+                "e": e,
+                "h": h,
+                "agl": agl,
+                "vn": vn,
+                "ve": ve,
+                "vu": vu,
+                "vh": round(vh, 3),
+                "v3d": round(v3d, 3),
+                "d_goal": round(d_goal, 3),
+                "min_obs": obs_name,
+                "min_obs_m": round(obs_dist, 3),
+                "cmd": cmd_action,
+                "cmd_status": cmd_status,
+                "contacts": contacts,
+                "verdict": verdict,
+            }
+            logf.write(json.dumps(rec) + "\n")
+            logf.flush()
+
+            print(
+                f"[t={sim_time:5.2f}s] state={state:7s} arr={arrived} pos=({n:6.2f},{e:6.2f},{h:4.2f}) "
+                f"v=({vn:5.2f},{ve:5.2f},{vu:5.2f}) |v3d|={v3d:4.2f} d_goal={d_goal:5.2f} "
+                f"clr={obs_dist:4.2f}m({obs_name}) cmd={cmd_action}:{cmd_status} contacts={len(contacts)}",
+                flush=True,
+            )
+
+            if phase != "flying" or verdict is not None:
+                print(f"Flight ended! phase={phase}, verdict={verdict}", flush=True)
+                print(f"Summary: max_vh={max_vh:.2f} m/s, max_v3d={max_v3d:.2f} m/s, min_clr={min_clr:.2f} m", flush=True)
+                return
+
+            if arrived:
+                print(f"A1 arrived at t={sim_time:.2f}s! Advancing lockstep for B1...", flush=True)
+                res = step_sim(1.0)
+                print(f"  post-arrival step: {res}", flush=True)
+                continue
+
+            if landing_started:
+                res = step_sim(0.5)
+                if res.get("events"):
+                    print(f"  events: {res['events']}", flush=True)
+                continue
+
+            # Ready to land cleanly within goal radius
+            if d_goal <= 0.75 and vh <= 0.9 and h <= 4.0:
+                print(
+                    f"Initiating soft LAND at pos=({n:.2f},{e:.2f},{h:.2f}), d_goal={d_goal:.2f}m, vh={vh:.2f}",
+                    flush=True,
+                )
+                landing_started = True
+                res = send_land(step_seconds=0.5)
+                if res.get("events"):
+                    print(f"  events: {res['events']}", flush=True)
+                continue
+
+            # Center over goal if path completed or very close to goal with residual speed
+            if (d_goal <= 2.5 and n >= 20.0) or (n >= 16.0 and cmd_status != "running"):
+                if not centering_started and d_goal <= 2.5 and h <= 4.0 and vh > 1.2:
+                    centering_started = True
+                    print("Slowing & centering over goal (23.0, 0.0, 2.0) at speed 2.5", flush=True)
+                    res = send_goto(GOAL_N, GOAL_E, 2.0, 2.5, step_seconds=0.5)
+                    if res.get("events"):
+                        print(f"  events: {res['events']}", flush=True)
+                    continue
+                if cmd_status != "running":
+                    centering_started = True
+                    target_spd = 2.0 if d_goal < 2.5 else 4.0
+                    print(
+                        f"Path finished at d_goal={d_goal:.2f}m, centering to (23.0, 0.0, 2.0) speed={target_spd}",
+                        flush=True,
+                    )
+                    res = send_goto(GOAL_N, GOAL_E, 2.0, target_spd, step_seconds=0.5)
+                    if res.get("events"):
+                        print(f"  events: {res['events']}", flush=True)
+                    continue
+
+            # Transit speed & corridor protection
+            need_reissue = False
+            new_speed = current_speed
+
+            if v3d > 7.2 and current_speed > 4.2:
+                new_speed = max(4.2, current_speed - 0.6)
+                need_reissue = True
+                print(
+                    f"Speed guard triggered (v3d={v3d:.2f} m/s): lowering path speed {current_speed:.2f} -> {new_speed:.2f}",
+                    flush=True,
+                )
+            elif (
+                -11.0 <= n <= 10.0
+                and h >= 6.4
+                and abs(vu) < 0.6
+                and v3d < 5.2
+                and current_speed < 5.8
+                and obs_dist > 3.2
+            ):
+                new_speed = min(5.8, current_speed + 0.4)
+                need_reissue = True
+                print(
+                    f"Straight corridor cruise tune (v3d={v3d:.2f}): adjusting path speed {current_speed:.2f} -> {new_speed:.2f}",
+                    flush=True,
+                )
+
+            # Check corridor lateral drift while alongside central pillar
+            if -11.5 <= n <= 11.5 and (e < 9.2 or e > 13.3):
+                print(f"Corridor centering correction at ({n:.2f}, {e:.2f})!", flush=True)
+                rem = [(min(n + 6.0, 14.5), 11.25, 7.0), (14.5, 11.25, 7.0), (23.0, 0.0, 2.5)]
+                current_speed = min(current_speed, 4.8)
+                res = send_path(rem, current_speed, step_seconds=step_dt)
+                if res.get("events"):
+                    print(f"  events: {res['events']}", flush=True)
+                continue
+
+            if need_reissue:
+                current_speed = new_speed
+                rem = remaining_waypoints(n, e)
+                res = send_path(rem, current_speed, step_seconds=step_dt)
+                if res.get("events"):
+                    print(f"  events: {res['events']}", flush=True)
+            else:
+                res = step_sim(step_dt)
+                if res.get("events"):
+                    print(f"  events: {res['events']}", flush=True)
+
+
+if __name__ == "__main__":
+    main()

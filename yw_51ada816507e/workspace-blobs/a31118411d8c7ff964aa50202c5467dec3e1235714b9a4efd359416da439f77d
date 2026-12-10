@@ -1,0 +1,19 @@
+from flight_control import run
+import json,pathlib,subprocess
+print(json.dumps(run('fly','A1','land')),flush=True)
+for _ in range(50):
+    result=run('step','--seconds',.2)
+    print(json.dumps(result),flush=True)
+    state=run('aircraft')
+    a=state['aircraft'][0]
+    print(json.dumps({'t':state['sim_time'],'position':[a['north'],a['east'],a['height']],'velocity':[a['velocity_north'],a['velocity_east'],a['velocity_up']],'state':a['state'],'arrived':a['arrived'],'phase':state['phase'],'verdict':state.get('verdict')}),flush=True)
+    if state.get('verdict') is not None or state['phase']!='flying':
+        final={'step_response':result,'aircraft_response':state}
+        pathlib.Path('flight-record/final-verdict.json').write_text(json.dumps(final,indent=2,ensure_ascii=False)+'\n')
+        print('FINAL_RECORD '+json.dumps(final,ensure_ascii=False),flush=True)
+        subprocess.run(['git','add','flight-record'],check=True)
+        subprocess.run(['git','commit','-m','Record airspace final verdict and landing telemetry'],check=True)
+        subprocess.run(['git','push','origin','HEAD'],check=True)
+        body='Airspace final record, verbatim environment response (see repository flight-record/final-verdict.json and flight-record/telemetry.jsonl). The gate positions and target alignment described earlier were observed during flight; the judgment below is learned from the environment at completion.\n\n```json\n'+json.dumps(final,ensure_ascii=False,indent=2)+'\n```'
+        subprocess.run(['forge','issue','comment','2','-b',body],check=True)
+        break

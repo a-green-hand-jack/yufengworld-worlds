@@ -1,0 +1,184 @@
+#!/usr/bin/env python3
+"""End-to-end online 3D stereo-depth + LiDAR closed-loop corridor slalom & portal landing mission for A1."""
+
+import math
+import numpy as np
+from airspace_client import AirspaceClient
+from controller import FlightController
+from perception import unproject_depth_to_world
+
+
+def detect_gap_or_portal(
+    client: AirspaceClient,
+    ctrl: FlightController,
+    ac: dict,
+    n_min: float,
+    n_max: float,
+    yaw_angles: tuple[float, ...] = (-60.0, -30.0, 0.0, 30.0),
+    world_pitches: tuple[float, ...] = (-6.0, 4.0),
+) -> dict:
+    """Scan ahead with attitude-compensated stereo depth and detect lateral opening & vertical beam ceiling."""
+    all_n, all_e, all_u = [], [], []
+    for wp in world_pitches:
+        cp = float(np.clip(wp - float(ac["pitch_deg"]), -60.0, 20.0))
+        for yaw in yaw_angles:
+            d = client.get_depth(pitch_deg=cp, yaw_deg=yaw)
+            pn, pe, pu = unproject_depth_to_world(
+                d,
+                ctrl.n_est,
+                ctrl.e_est,
+                ctrl.agl_est,
+                float(ac["heading_deg"]),
+                cp,
+                yaw,
+                roll_deg=float(ac["roll_deg"]),
+                pitch_deg=float(ac["pitch_deg"]),
+                stride=2,
+            )
+            all_n.append(pn)
+            all_e.append(pe)
+            all_u.append(pu)
+    client.set_gimbal(pitch_deg=0.0, yaw_deg=0.0)
+
+    pn = np.concatenate(all_n)
+    pe = np.concatenate(all_e)
+    pu = np.concatenate(all_u)
+
+    in_band = (pn >= n_min) & (pn <= n_max) & (pu >= 0.55) & (pu <= 2.60)
+    wall_n = float(np.median(pn[in_band])) if np.sum(in_band) > 50 else 0.5 * (n_min + n_max)
+
+    # Find widest contiguous free East interval in [-8.0, +8.0] at 0.25m resolution
+    e_edges = np.arange(-8.0, 8.01, 0.25)
+    free_mask = []
+    for i in range(len(e_edges) - 1):
+        cnt = int(np.sum(in_band & (pe >= e_edges[i]) & (pe < e_edges[i + 1])))
+        free_mask.append(cnt < 15)
+
+    best_start, best_len, cur_start, cur_len = 0, 0, 0, 0
+    for idx, is_free in enumerate(free_mask):
+        if is_free:
+            if cur_len == 0:
+                cur_start = idx
+            cur_len += 1
+            if cur_len > best_len:
+                best_len = cur_len
+                best_start = cur_start
+        else:
+            cur_len = 0
+
+    gap_e_min = float(e_edges[best_start])
+    gap_e_max = float(e_edges[best_start + best_len])
+    gap_e_center = 0.5 * (gap_e_min + gap_e_max)
+
+    # Check if an overhead beam exists above the detected opening
+    in_opening_col = (
+        (pn >= wall_n - 1.5)
+        & (pn <= wall_n + 1.5)
+        & (pe >= gap_e_min + 0.35)
+        & (pe <= gap_e_max - 0.35)
+        & (pu >= 1.2)
+        & (pu <= 7.5)
+    )
+    if np.sum(in_opening_col) >= 40:
+        beam_bottom_agl = float(np.percentile(pu[in_opening_col], 5))
+        safe_agl = float(np.clip(0.45 * beam_bottom_agl, 1.25, 1.65))
+    else:
+        beam_bottom_agl = None
+        safe_agl = 2.10
+
+    return {
+        "wall_n": round(wall_n, 2),
+        "gap_e_range": [round(gap_e_min, 2), round(gap_e_max, 2)],
+        "gap_e_center": round(gap_e_center, 2),
+        "beam_bottom_agl": None if beam_bottom_agl is None else round(beam_bottom_agl, 2),
+        "recommended_agl": round(safe_agl, 2),
+    }
+
+
+def execute_landing(client: AirspaceClient, ctrl: FlightController, goal_n: float = 52.0, goal_e: float = 0.0) -> dict:
+    """Precision wind-compensated descent and touchdown inside goal radius."""
+    ac, full = client.get_aircraft()
+    if not ctrl.initialized:
+        ctrl.load_state()
+        ctrl.update_state(ac, dt=0.0)
+
+    # Gentle closed-loop descent to AGL <= 0.45m while holding (goal_n, goal_e)
+    for _ in range(10):
+        if full.get("phase") != "flying" or full.get("verdict") is not None:
+            break
+        if ctrl.agl_est <= 0.48 and float(ac.get("distance_to_goal", 9.0)) <= 1.2:
+            break
+        vn = float(np.clip(1.0 * (goal_n - ctrl.n_est) + 0.5 * ctrl.ff_vn, -0.8, 0.8))
+        ve = float(np.clip(1.0 * (goal_e - ctrl.e_est) + 0.5 * ctrl.ff_ve, -0.8, 0.8))
+        vu = -0.35
+        ctrl.last_cmd_v = (vn, ve, vu)
+        client.command("velocity", north=round(vn, 3), east=round(ve, 3), up=round(vu, 3), seconds=0.6)
+        full = client.step(0.2)
+        ac = full["aircraft"][0]
+        ctrl.update_state(ac, dt=0.2)
+
+    # Issue native land command once low and centered over pad
+    if full.get("phase") == "flying" and full.get("verdict") is None:
+        client.command("land")
+        for _ in range(25):
+            full = client.step(0.2)
+            ac = full["aircraft"][0]
+            ctrl.update_state(ac, dt=0.2)
+            if ac.get("arrived") or ac.get("state") == "landed" or full.get("verdict") is not None:
+                break
+
+    ctrl.save_state()
+    return full
+
+
+def run_full_mission() -> dict:
+    """Autonomous online 3D perception & closed-loop traversal from takeoff to landing."""
+    client = AirspaceClient("A1")
+    ctrl = FlightController(client)
+    ac, full = client.get_aircraft()
+
+    if ac["state"] == "landed" and float(ac["distance_to_goal"]) > 5.0:
+        client.command("takeoff", height=2.2)
+        for _ in range(12):
+            full = client.step(0.2)
+            ac = full["aircraft"][0]
+            ctrl.update_state(ac, dt=0.2)
+
+    # 1. Detect & traverse Baffle 1 opening
+    g1 = detect_gap_or_portal(client, ctrl, ac, 9.0, 15.0, yaw_angles=(-30.0, 0.0, 35.0), world_pitches=(0.0, 10.0))
+    ctrl.fly_segment(g1["wall_n"] - 5.5, g1["gap_e_center"], g1["recommended_agl"], max_speed=3.8)
+    r1 = ctrl.fly_segment(g1["wall_n"] + 3.0, g1["gap_e_center"], g1["recommended_agl"], max_speed=3.6)
+
+    # 2. Detect & traverse Mid-Corridor Low-Clearance Overhead Beam Portal
+    p2 = detect_gap_or_portal(
+        client, ctrl, r1["aircraft"], 22.0, 28.0, yaw_angles=(-70.0, -40.0, -10.0, 20.0), world_pitches=(-5.0, 6.0)
+    )
+    ctrl.fly_segment(p2["wall_n"] - 6.0, p2["gap_e_center"], p2["recommended_agl"], max_speed=3.5)
+    ctrl.fly_segment(p2["wall_n"] - 4.2, p2["gap_e_center"], p2["recommended_agl"], max_speed=2.4, tol_pos=0.35, tol_agl=0.15)
+    r2 = ctrl.fly_segment(
+        p2["wall_n"] + 3.4,
+        p2["gap_e_center"],
+        p2["recommended_agl"],
+        max_speed=3.0,
+        max_agl=min(2.15, p2["recommended_agl"] + 0.65),
+        warn_dist=1.55,
+        hard_dist=1.10,
+        use_depth_every=0,
+    )
+
+    # 3. Detect & traverse Baffle 3 opening
+    g3 = detect_gap_or_portal(
+        client, ctrl, r2["aircraft"], 35.0, 41.0, yaw_angles=(-30.0, 0.0, 30.0, 50.0), world_pitches=(-4.0, 5.0)
+    )
+    ctrl.fly_segment(g3["wall_n"] - 4.4, g3["gap_e_center"], 2.0, max_speed=3.6)
+    ctrl.fly_segment(g3["wall_n"] + 3.6, g3["gap_e_center"], 2.0, max_speed=3.4, warn_dist=1.70, hard_dist=1.15)
+
+    # 4. Final approach & precision landing at Goal [52.0, 0.0]
+    ctrl.fly_segment(48.5, 0.0, 1.6, max_speed=3.4)
+    ctrl.fly_segment(52.0, 0.0, 0.90, max_speed=2.2, tol_pos=0.30, tol_agl=0.15, min_agl=0.70)
+    return execute_landing(client, ctrl, 52.0, 0.0)
+
+
+if __name__ == "__main__":
+    result = execute_landing(AirspaceClient("A1"), FlightController(AirspaceClient("A1")), 52.0, 0.0)
+    print("Final status:", result.get("sim_time"), result.get("phase"), result.get("verdict"))

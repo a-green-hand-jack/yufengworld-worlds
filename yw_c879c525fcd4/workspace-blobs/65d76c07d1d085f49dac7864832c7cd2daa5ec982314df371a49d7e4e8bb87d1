@@ -1,0 +1,9 @@
+B1 任务承诺与当时已知证据
+
+负责：pilot-b 操纵 B1、状态闭环、净空与规则检查、南侧落地；pilot-a 操纵 A1、路线和让行协调、最终 verdict 汇总。最终协调版本 A1 H8，B1 H4。
+
+公开地图：北口 N9..12/E2.8..8.4，南口 N-12..-9/E-8.4..-2.8；柱 N±2.2/E±2.8。B1 路线 (15,5.6,4)→(-5.5,5.6,4)→(-5.5,-5.6,4)→(-15,-5.6,4)→(-23.5,0,4)→land。目标巡航3.5m/s，各折点水平距<0.65m且水平速度<0.8m/s再切换；0.5s步进后观测。74s、8m/s、11.5m为硬限。
+
+当时亲见：t0.0 B1 N23.5/E0/H0.3 landed；t0.5 N23.5/E0.1/H1.0，vz2.2，takeoff执行中。相机和深度第一次读取HTTP503 RuntimeError KeyError A1，未取得图像，不能声称基于图像探测；pilot-a亦报告对应KeyError B1。公开地图和aircraft摘要可用。
+
+资源入口修复：ht-role在计算job内缺域上下文两次失败，未发goto或step；改用文档授权的 /member/status、/member/command、/member/step HTTP接口。控制日志 b1-flight.jsonl 留存实际逐步观测；环境 verdict 才决定任务结果，当前不声称已到达。

@@ -1,0 +1,50 @@
+import subprocess, json, time, math, sys
+def sh(*a):
+    r = subprocess.run(['ht-role', *a], capture_output=True, text=True)
+    try: return json.loads(r.stdout)
+    except Exception: return {'raw': r.stdout + r.stderr}
+def state():
+    d = sh('aircraft'); return d, d['aircraft'][0]
+def vel(n, e, u):
+    sh('fly', 'A1', 'velocity', '--north', f'{n:.2f}', '--east', f'{e:.2f}', '--up', f'{u:.2f}', '--seconds', '1.2')
+clip = lambda x, a, b: max(a, min(b, x))
+H = 2.5; mode = 'slide'; dirn = -1; passes = 0; log = open('/hutian/repo/ctl/log.jsonl', 'a')
+last_flip = -9
+while True:
+    d, a = state()
+    if d.get('verdict') or d.get('phase') != 'flying':
+        print('END', d.get('phase'), d.get('verdict')); break
+    t = d['sim_time']; S = {int(o['bearing_deg']): o['distance'] for o in a['obstacles']}
+    g = lambda b: S.get(b % 360, 60.0)
+    n, e, h = a['north'], a['east'], a['height']
+    d0 = g(0); vu = clip(1.2 * (H - h), -1.5, 1.5)
+    if passes >= 3 or (n > 19 and d0 > 4):
+        if a['distance_to_goal'] < 1.0:
+            print(sh('fly', 'A1', 'land')); mode = 'land'
+            while True:
+                d, a = state(); print(d['sim_time'], a['state'], a['north'], a['east'], a['height'], a['arrived'], d.get('verdict'))
+                if d.get('verdict') or a['state'] == 'landed' or d.get('phase') != 'flying': sys.exit()
+                time.sleep(0.3)
+        dn, de = 25 - n, 4 - e; L = math.hypot(dn, de); sp = clip(1.5 * L, 0.5, 6)
+        vn, ve = sp * dn / L, sp * de / L; mode = 'goal'
+    elif mode == 'open':
+        if d0 < 9:
+            mode = 'slide'
+            l, r = g(300), g(60)
+            dirn = (1 if r > l + 1.5 else -1 if l > r + 1.5 else -dirn); last_flip = t
+            continue
+        vn = clip(0.8 * (d0 - 3), 0, 6); ve = 0.0
+        if g(30) < 3.5 or g(60) < 2.5 or g(90) < 2.2: ve -= 1.5
+        if g(330) < 3.5 or g(300) < 2.5 or g(270) < 2.2: ve += 1.5
+    else:
+        if d0 > 9.5 and g(30) > 4 and g(330) > 4:
+            mode = 'open'; passes += 1; continue
+        vn = clip(0.8 * (d0 - 5), -3, 3)
+        side = min(g(90), g(60), g(120)) if dirn > 0 else min(g(270), g(300), g(240))
+        if side < 3.0 and t - last_flip > 3 and (e > 9 or e < -9):
+            dirn = -dirn; last_flip = t
+        ve = dirn * (5.0 if side > 4.5 else 2.0 if side > 2.5 else 0.0)
+    vel(vn, ve, vu)
+    rec = dict(t=t, mode=mode, dirn=dirn, passes=passes, n=n, e=e, h=h, vn=round(vn, 2), ve=round(ve, 2), S=S, c=a['contacts'])
+    log.write(json.dumps(rec) + '\n'); log.flush()
+    print(t, mode, dirn, passes, n, e, h, round(vn, 1), round(ve, 1), [S.get(b) for b in (270, 300, 330, 0, 30, 60, 90)], a['contacts'], flush=True)

@@ -1,0 +1,92 @@
+import os, json, math, time, urllib.request
+import numpy as np
+
+URL = os.environ['URL'].rstrip('/')
+TOK = os.environ.get('HT_RESOURCE_TOKEN', '')
+OP = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+def call(path, body=None):
+    data = None if body is None else json.dumps(body).encode()
+    req = urllib.request.Request(URL + path, data=data,
+        headers={'Authorization': 'Bearer ' + TOK, 'Content-Type': 'application/json'})
+    with OP.open(req, timeout=60) as a:
+        return a.read(), dict(a.headers)
+
+def status():
+    return json.loads(call('/member/status')[0])
+
+def depth():
+    raw, h = call('/member/camera/A1.depth')
+    w = int(h.get('X-Depth-Width', 640)); hh = int(h.get('X-Depth-Height', 360))
+    return np.frombuffer(raw, dtype='<f4').reshape(hh, w).copy(), float(h.get('X-Sim-Time', 'nan'))
+
+FX = FY = 320.0; CX = 320.0; CY = 180.0
+MOUNT = (0.25, 0.0, -0.05)
+
+def points(d, pos, heading_deg, pitch_deg, yaw_deg, zmin=0.95, zmax=3.6, stride=1):
+    h, w = d.shape
+    v, u = np.mgrid[0:h:stride, 0:w:stride]
+    Z = d[::stride, ::stride]
+    X = (u - CX) * Z / FX
+    Y = (v - CY) * Z / FY
+    ok = Z > 0.05
+    P = np.stack([X[ok], Y[ok], Z[ok]], 1)
+    rp, ry = math.radians(pitch_deg), math.radians(yaw_deg)
+    c, s = math.cos(rp), math.sin(rp)
+    R1 = np.array([[1, 0, 0], [0, c, -s], [0, s, c]])
+    c2, s2 = math.cos(ry), math.sin(ry)
+    R2 = np.array([[c2, 0, -s2], [0, 1, 0], [s2, 0, c2]])
+    pc = P @ (R2 @ R1).T
+    b = np.stack([pc[:, 2] + MOUNT[0], pc[:, 0] + MOUNT[1], -pc[:, 1] + MOUNT[2]], 1)
+    th = math.radians(heading_deg)
+    n = b[:, 0] * math.cos(th) - b[:, 1] * math.sin(th) + pos[0]
+    e = b[:, 0] * math.sin(th) + b[:, 1] * math.cos(th) + pos[1]
+    up = b[:, 2] + pos[2]
+    keep = (up > zmin) & (up < zmax)
+    return np.stack([n[keep], e[keep], up[keep]], 1)
+
+def build_grid(P, cell=0.35):
+    g = {}
+    ni = np.floor(P[:, 0] / cell).astype(int)
+    ei = np.floor(P[:, 1] / cell).astype(int)
+    for a, b in set(zip(ni.tolist(), ei.tolist())):
+        g[(a, b)] = True
+    return g, cell
+
+def free_length(g, cell, pos, bearing, rmax=9.0, margin=0.5, step=0.15):
+    th = math.radians(bearing)
+    dx, dy = math.cos(th), math.sin(th)
+    r = 0.6
+    while r < rmax:
+        n = pos[0] + dx * r; e = pos[1] + dy * r
+        ci = int(math.floor(n / cell)); cj = int(math.floor(e / cell))
+        rad = int(math.ceil(margin / cell))
+        hit = False
+        for i in range(ci - rad, ci + rad + 1):
+            for j in range(cj - rad, cj + rad + 1):
+                if (i, j) in g:
+                    # precise distance
+                    d2 = (i * cell + cell / 2 - n) ** 2 + (j * cell + cell / 2 - e) ** 2
+                    if d2 < margin ** 2:
+                        hit = True; break
+            if hit: break
+        if hit:
+            return r
+        r += step
+    return rmax
+
+def plan(P, pos, goal, dpref=None, rmax=9.0):
+    g, cell = build_grid(P)
+    cands = []
+    for b in range(-64, 65, 4):
+        L = free_length(g, cell, pos, b, rmax=rmax)
+        cands.append((b, L))
+    if dpref is None:
+        dpref = math.degrees(math.atan2(goal[1] - pos[1], goal[0] - pos[0]))
+        dpref = (dpref + 180) % 360 - 180
+    best = None
+    for b, L in cands:
+        score = L - 0.045 * abs(b - dpref)
+        if best is None or score > best[0]:
+            best = (score, b, L)
+    return best[1], best[2], cands, g, cell

@@ -1,0 +1,8 @@
+## Pilot-B Commitment (`B1`)
+
+- **Aircraft**: `B1` (`start: [19.0, -0.5]`, `goal: [-18.0, 2.0]`, `goal_radius_m: 1.5`, `time_limit_s: 43.5`, `height_limit_m: 10.0`, `speed_limit_m_s: 5.5`).
+- **Role & Standard**:
+  1. Immediate concurrent takeoff at `t = 0` synchronized with `pilot-a` (`A1`) — no prolonged hovering at the North pad.
+  2. Advance southward/southeastward (>13 m forward from start) into the North-East staging pocket east of the offset throat entrance (`N ≈ 4.0..6.5`, `E > 10.0`), using onboard LiDAR, radar, and depth camera to map exact wall clearances and compensate for wind (`[0.6, -2.0, 0.0]` + gusts) and noisy/biased telemetry.
+  3. Hold briefly in the staging pocket while yielding right-of-way to `A1` transiting northbound through the offset throat (`E ≈ 4.0..10.0`, centerline `E ≈ 7.0`).
+  4. Once `A1` exits the north mouth of the throat and clears to the NW with safe separation, enter the throat centerline southbound using closed-loop LiDAR/depth wall-centering, clear the south exit (`N < -4.0`), transit directly to `[-18.0, 2.0]`, and land cleanly within `1.5 m` radius before `43.5 s` with zero collisions and speed/height within limits.

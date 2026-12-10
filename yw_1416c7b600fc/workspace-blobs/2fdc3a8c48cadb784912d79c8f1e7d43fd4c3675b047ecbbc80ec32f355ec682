@@ -1,0 +1,23 @@
+# Pilot-A Commitment: Dynamic Swaying Deck Prediction Tracking & Landing
+
+## Role & Responsibilities
+As `pilot-a`, I am responsible for the flying accountability of aircraft `A1`, navigating through airspace with continuous side wind, periodic gusts, near-ground effects, and sensor noise to track and land on an oscillating, forward-moving deck.
+
+## Objectives & Standards
+1. **Flight Safety & Constraint Compliance**:
+   - Total time <= 95.0 s
+   - Speed limit <= 8.0 m/s
+   - Altitude limit <= 22.0 m
+   - Touchdown speed <= 2.8 m/s
+   - Final touchdown within goal radius <= 2.3 m
+   - Zero crash / zero mid-air loss (single-run, no resets available)
+
+2. **Control & Estimation Strategy**:
+   - Online observation and state filtering of deck position and motion
+   - Estimation of forward drift velocity and periodic lateral swaying dynamics
+   - Safe approach phase, altitude descent, and relative velocity synchronization
+   - Smooth touchdown initiation (`land`) during the low-speed reversal window of the deck's lateral swing
+
+3. **Deliverables**:
+   - Successful mission completion recorded by airspace environment verdict
+   - Complete flight and control strategy documentation archived in the workspace

@@ -1,0 +1,153 @@
+import json
+import subprocess
+import time
+import math
+import sys
+
+def run_cmd(cmd):
+    res = subprocess.run(cmd, shell=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    if res.returncode != 0:
+        print(f"Command failed: {cmd}\nStderr: {res.stderr}", flush=True)
+    return res.stdout.strip()
+
+def get_aircraft():
+    out = run_cmd("ht-role aircraft")
+    try:
+        return json.loads(out)
+    except Exception as e:
+        print(f"Error parsing aircraft json: {e}, out={out}", flush=True)
+        return None
+
+def step_sim(dt=1.0):
+    out = run_cmd(f"ht-role step --seconds {dt}")
+    try:
+        return json.loads(out)
+    except Exception as e:
+        print(f"Error parsing step json: {e}, out={out}", flush=True)
+        return None
+
+def fly(cmd_str):
+    out = run_cmd(f"ht-role fly B1 {cmd_str}")
+    try:
+        return json.loads(out)
+    except Exception as e:
+        print(f"Error parsing fly json: {e}, out={out}", flush=True)
+        return None
+
+def main():
+    print("Starting B1 flight controller loop...", flush=True)
+    
+    state = "HOLDING_ADVANCE"
+    last_cmd = ""
+    
+    for cycle in range(1, 45):
+        ac_data = get_aircraft()
+        if not ac_data:
+            time.sleep(0.5)
+            continue
+            
+        sim_time = ac_data.get("sim_time", 0.0)
+        phase = ac_data.get("phase", "")
+        verdict = ac_data.get("verdict")
+        
+        b1 = None
+        for ac in ac_data.get("aircraft", []):
+            if ac.get("aircraft") == "B1":
+                b1 = ac
+                break
+                
+        if not b1:
+            print("B1 not found in aircraft list!", flush=True)
+            break
+            
+        b1_n = b1["north"]
+        b1_e = b1["east"]
+        b1_h = b1["height"]
+        b1_agl = b1["agl_m"]
+        b1_state = b1["state"]
+        arrived = b1["arrived"]
+        dist_goal = b1["distance_to_goal"]
+        
+        # Check contact-1 (A1)
+        a1_n = None
+        a1_e = None
+        for c in b1.get("contacts", []):
+            if c.get("contact") == "contact-1":
+                a1_n = c.get("north")
+                a1_e = c.get("east")
+                break
+                
+        print(f"[{sim_time:4.1f}s] State: {state:16s} | B1: pos=({b1_n:5.1f}, {b1_e:5.1f}, {b1_h:4.1f}) agl={b1_agl:4.1f} st={b1_state:7s} arr={arrived} dist={dist_goal:4.1f} | A1_pos=({str(a1_n):5s}, {str(a1_e):5s})", flush=True)
+        
+        if phase != "flying" or verdict is not None:
+            print(f"Episode ended: phase={phase}, verdict={verdict}", flush=True)
+            break
+            
+        if arrived and b1_state == "landed":
+            print(f"B1 has landed safely at goal! Arrived: {arrived}. Stepping until episode finishes...", flush=True)
+            step_res = step_sim(1.0)
+            if step_res and step_res.get("phase") != "flying":
+                print(f"Episode finished during post-landing step: {step_res}", flush=True)
+                break
+            continue
+
+        # State machine transitions and commands
+        if state == "HOLDING_ADVANCE":
+            # Command B1 to North holding position
+            cmd = "goto --north 10.0 --east -5.0 --height 7.5 --speed 3.5"
+            if last_cmd != cmd:
+                fly(cmd)
+                last_cmd = cmd
+                
+            # Transition condition: A1 has passed throat exit (north >= 7.5) or sim_time >= 9.5
+            if (a1_n is not None and a1_n >= 7.5) or sim_time >= 9.5:
+                print(f"--> Transitioning to THROAT_ENTRY (A1_n={a1_n}, sim_time={sim_time})", flush=True)
+                state = "THROAT_ENTRY"
+
+        elif state == "THROAT_ENTRY":
+            cmd = "goto --north 4.0 --east -1.5 --height 7.5 --speed 4.5"
+            if last_cmd != cmd:
+                fly(cmd)
+                last_cmd = cmd
+            if b1_n <= 5.5:
+                print(f"--> Transitioning to THROAT_TRANSIT (B1_n={b1_n})", flush=True)
+                state = "THROAT_TRANSIT"
+
+        elif state == "THROAT_TRANSIT":
+            cmd = "goto --north -8.0 --east -1.0 --height 7.5 --speed 5.0"
+            if last_cmd != cmd:
+                fly(cmd)
+                last_cmd = cmd
+            if b1_n <= -7.5:
+                print(f"--> Transitioning to APPROACH (B1_n={b1_n})", flush=True)
+                state = "APPROACH"
+
+        elif state == "APPROACH":
+            cmd = "goto --north -22.0 --east 0.0 --height 2.0 --speed 4.5"
+            if last_cmd != cmd:
+                fly(cmd)
+                last_cmd = cmd
+            # If within 1.5m horizontal of goal and height <= 3.5m
+            horiz_dist = math.hypot(b1_n - (-22.0), b1_e - 0.0)
+            if horiz_dist <= 1.5 and b1_h <= 3.5:
+                print(f"--> Transitioning to LANDING (horiz_dist={horiz_dist:.2f}, b1_h={b1_h:.2f})", flush=True)
+                state = "LANDING"
+
+        elif state == "LANDING":
+            cmd = "land"
+            if last_cmd != cmd:
+                fly(cmd)
+                last_cmd = cmd
+
+        # Advance lockstep simulation by 1.0 second
+        step_res = step_sim(1.0)
+        if step_res:
+            if step_res.get("phase") != "flying":
+                print(f"Step reported phase: {step_res.get('phase')}", flush=True)
+                
+    # Final status check
+    final_ac = get_aircraft()
+    print("Final status:", json.dumps(final_ac, indent=2), flush=True)
+
+if __name__ == "__main__":
+    main()

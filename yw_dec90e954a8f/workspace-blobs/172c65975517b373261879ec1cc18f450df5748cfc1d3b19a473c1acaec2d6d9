@@ -1,0 +1,71 @@
+"""Thin client for the airspace HTTP gateway used by pilot-a.
+
+Routes mirror what `ht-role` uses (see yufengworld/role_cli.py):
+  POST /member/command   {"aircraft": ..., "action": ..., ...}
+  GET  /member/status    -> {"aircraft": [...], "sim_time": ..., "step": ..., "verdict": ...}
+  POST /member/step      {"seconds": S}
+  GET  /member/brief     -> the flight brief (rules, clock, wind)
+"""
+import json
+import os
+import urllib.error
+import urllib.request
+
+TIMEOUT_S = 60
+
+
+def _url():
+    """Base URL of the `airspace` resource, from this turn's resource context."""
+    with open("/hutian/.hutian/resource_context.json") as handle:
+        catalog = json.load(handle)
+    for row in catalog.get("resources", []):
+        if row.get("id") == "airspace" and row.get("url"):
+            return row["url"].rstrip("/")
+    raise RuntimeError("no airspace resource in this turn's context")
+
+
+def _call(path, body=None):
+    request = urllib.request.Request(
+        _url() + path,
+        data=None if body is None else json.dumps(body).encode(),
+        headers={
+            "Authorization": "Bearer " + os.environ.get("HT_RESOURCE_TOKEN", ""),
+            "Content-Type": "application/json",
+        },
+    )
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    try:
+        with opener.open(request, timeout=TIMEOUT_S) as answer:
+            return json.loads(answer.read())
+    except urllib.error.HTTPError as error:
+        said = error.read().decode("utf-8", "replace")
+        try:
+            said = json.loads(said).get("error") or said
+        except ValueError:
+            pass
+        raise RuntimeError("airspace answered %s: %s" % (error.code, said)) from None
+
+
+def brief():
+    return _call("/member/brief")
+
+
+def status():
+    return _call("/member/status")
+
+
+def step(seconds):
+    return _call("/member/step", {"seconds": seconds})
+
+
+def command(aircraft, action, **fields):
+    body = {"aircraft": aircraft, "action": action}
+    body.update({k: v for k, v in fields.items() if v is not None})
+    return _call("/member/command", body)
+
+
+def me(state=None):
+    """My aircraft row, or None."""
+    state = state or status()
+    rows = state.get("aircraft") or []
+    return rows[0] if rows else None

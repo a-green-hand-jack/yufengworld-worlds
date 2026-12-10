@@ -1,0 +1,19 @@
+import json,time,pathlib,subprocess,os
+p=pathlib.Path('/hutian/repo')
+def save():
+ rows=[]
+ for line in (p/'records/telemetry.jsonl').read_text().splitlines():
+  try:rows.append(json.loads(line))
+  except ValueError:pass
+ if not rows:return False
+ st=rows[-1];aa=[r['aircraft'][0] for r in rows];a=aa[-1]
+ verdict=st.get('verdict');total=len(rows)
+ text=f'''# A1 飞行与抗风记录\n\n任务：封闭、限高、强侧风折线走廊，目标 (64, 0)，目标半径3米。\n\n## 当时观测与控制\n\n起点前视 RGB 与双目深度观测到前方约10米障碍及右侧缺口。飞行程序持续读取带噪位置、速度、姿态和雷达障碍摘要，以前视深度中部的有效测距生成世界坐标障碍网格；仅使用传感器观测，不读取隐藏地图。A* 在0.5米网格上重规划，障碍膨胀2米，目标高度4米、名义速度上限3.3米/秒。速度误差比例和积分反馈补偿持续侧风及阵风，垂直速度反馈保持高度。RGB与深度帧留存于 records/。\n\n## 记录所证实的结果\n\n最新环境时间 {st['sim_time']} 秒；记录 {total} 个遥测样本。位置北 {a['north']}、东 {a['east']}、高度 {a['height']} 米，距目标 {a['distance_to_goal']} 米，状态 {a['state']}，arrived={a['arrived']}。\n\n环境裁决：{json.dumps(verdict,ensure_ascii=False) if verdict else '截至本次保存尚未报告；不能据此声称成功。'}\n\n飞行期间记录最高高度 {max(x['height'] for x in aa):.2f} 米，最高水平测量速度 {max((x['velocity_north']**2+x['velocity_east']**2)**.5 for x in aa):.2f} 米/秒。这些是含噪机载观测，不是环境真实轨迹判定。\n\n## 抗风总结与局限\n\n速度反馈与有界积分用于抑制东向风造成的漂移，转弯前按局部路径减速；深度中值筛选降低测距噪声。初始接口确认和控制准备消耗了已经运行的仿真时间，使95秒时限明显紧张。测量网格存在姿态误差及遮挡，不能把规划净空当作实测最小净空。\n\n证据：records/telemetry.jsonl 是原始传感器与环境状态响应；records/verdict.json 若生成则保存环境最终状态与裁决。fly.py 是实际执行的导航程序。没有使用重置。\n'''
+ (p/'FLIGHT_REPORT.md').write_text(text)
+ subprocess.run(['git','add','fly.py','record.py','FLIGHT_REPORT.md','records','start.jpg','start.npy'],cwd=p,stdout=subprocess.DEVNULL)
+ subprocess.run(['git','commit','-m',f'Record observed A1 flight at {st["sim_time"]} seconds'],cwd=p,stdout=subprocess.DEVNULL)
+ subprocess.run(['git','push','origin','main'],cwd=p,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+ return bool(verdict)
+for i in range(40):
+ if save():break
+ time.sleep(2)

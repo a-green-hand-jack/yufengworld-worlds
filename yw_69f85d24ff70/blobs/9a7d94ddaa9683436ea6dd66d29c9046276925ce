@@ -1,0 +1,41 @@
+"""Decode a down-looking metric depth frame into a world height map.
+
+Usage: python3 depthmap.py frame.npy OUT.csv NORTH EAST HEIGHT HEADING
+Writes x,y,z samples (north, east, ground_height) every few pixels.
+"""
+import sys
+import numpy as np
+
+W, H = 640, 360
+CX, CY, F = 320.0, 180.0, 320.0
+
+
+def decode(path, north, east, height, heading_deg, step=8):
+    d = np.fromfile(path, dtype='<f4').reshape(H, W)
+    th = np.deg2rad(heading_deg)
+    rows = []
+    for v in range(0, H, step):
+        for u in range(0, W, step):
+            z = float(d[v, u])
+            if not (0.05 < z < 49.9):
+                continue
+            px = (u - CX) / F * z      # camera x (right)
+            py = (v - CY) / F * z      # camera y (down in image = body forward)
+            body_x = py                # forward
+            body_y = px                # right
+            body_z = -z                # up
+            dn = body_x * np.cos(th) - body_y * np.sin(th)
+            de = body_x * np.sin(th) + body_y * np.cos(th)
+            rows.append((north + dn, east + de, height + body_z))
+    return np.array(rows)
+
+
+if __name__ == '__main__':
+    path, out = sys.argv[1], sys.argv[2]
+    north, east, height, heading = map(float, sys.argv[3:7])
+    step = int(sys.argv[7]) if len(sys.argv) > 7 else 8
+    arr = decode(path, north, east, height, heading, step)
+    np.savetxt(out, arr, fmt='%.3f', delimiter=',')
+    print(len(arr), 'points', 'north range', arr[:, 0].min(), arr[:, 0].max(),
+          'east range', arr[:, 1].min(), arr[:, 1].max(),
+          'z range', arr[:, 2].min(), arr[:, 2].max())

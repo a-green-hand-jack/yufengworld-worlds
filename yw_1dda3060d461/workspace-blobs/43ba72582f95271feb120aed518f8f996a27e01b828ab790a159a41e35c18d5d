@@ -1,0 +1,19 @@
+import json, subprocess, math, sys
+import scan as S
+def sh(*a): return subprocess.run(a, capture_output=True, text=True).stdout
+def show(tag=''):
+    st = S.state(); a = st['aircraft'][0]
+    ob = {o['bearing_deg']: o['distance'] for o in a['obstacles']}
+    print('%s t=%.1f N=%.2f E=%.2f H=%.2f agl=%.2f v=(%.1f,%.1f,%.1f) dgoal=%.2f F=%s L=%s R=%s state=%s arrived=%s cmd=%s' % (tag, st['sim_time'], a['north'], a['east'], a['height'], a['agl_m'], a['velocity_north'], a['velocity_east'], a['velocity_up'], a['distance_to_goal'], ob.get(0.0), ob.get(270.0), ob.get(90.0), a['state'], a['arrived'], (a.get('command') or {}).get('status')))
+    return st, a
+for i in range(8):
+    sh('ht-role', 'step', '--seconds', '0.4'); st, a = show('settle')
+    if a['distance_to_goal'] < 0.6 and math.hypot(a['velocity_north'], a['velocity_east']) < 0.3: break
+if a['distance_to_goal'] > 1.0:
+    print('NOT CLOSE ENOUGH, no land'); sys.exit()
+print(sh('ht-role', 'fly', 'A1', 'land')[:200])
+for i in range(40):
+    r = json.loads(sh('ht-role', 'step', '--seconds', '0.5')); st, a = show('land')
+    if r.get('events'): print(r['events'])
+    if st.get('verdict') or st.get('phase') != 'flying' or a['state'] == 'landed':
+        print('PHASE', st.get('phase'), json.dumps(st.get('verdict'))); break

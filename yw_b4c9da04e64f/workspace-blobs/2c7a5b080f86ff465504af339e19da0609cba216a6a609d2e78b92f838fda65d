@@ -1,0 +1,45 @@
+import numpy as np, json, subprocess, math, sys
+
+def depth_to_points(d, pitch_deg, agl, cx=320.,cy=180.,fx=320.,fy=320.):
+    h,w=d.shape
+    u,v=np.meshgrid(np.arange(w),np.arange(h))
+    p=math.radians(pitch_deg)
+    z=d
+    xb=z*math.cos(p)+z*(v-cy)/fy*math.sin(p)
+    yb=z*(u-cx)/fx
+    zb=z*math.sin(p)-z*(v-cy)/fy*math.cos(p)
+    hgt=zb+agl   # height above ground (camera approx at agl)
+    return xb,yb,zb,hgt
+
+def gap_analysis(d, pitch_deg, agl):
+    xb,yb,zb,hgt=depth_to_points(d,pitch_deg,agl)
+    # obstacles: above ground > 0.25 m, within forward 1..10 m, lateral +-6
+    m=(hgt>0.25)&(xb>1.0)&(xb<10.0)&(np.abs(yb)<6)
+    ox=xb[m]; oy=yb[m]; oh=hgt[m]
+    # lateral bins 0.25m
+    bins=np.arange(-6,6.01,0.25)
+    occ=np.zeros(len(bins)-1,bool)
+    for i in range(len(bins)-1):
+        sel=(oy>=bins[i])&(oy<bins[i+1])
+        occ[i]=np.any(sel)
+    # free intervals (in units of bins)
+    free=~occ
+    intervals=[]
+    i=0
+    while i<len(free):
+        if free[i]:
+            j=i
+            while j<len(free) and free[j]: j+=1
+            intervals.append((bins[i],bins[j],bins[j]-bins[i]))
+            i=j
+        else: i+=1
+    intervals.sort(key=lambda t:-t[2])
+    return intervals, (ox,oy,oh), m.sum()
+
+if __name__=='__main__':
+    d=np.load(sys.argv[1]); pitch=float(sys.argv[2]); agl=float(sys.argv[3])
+    iv,(ox,oy,oh),n=gap_analysis(d,pitch,agl)
+    print('obstacle pts',n)
+    print('top intervals (y0,y1,width):',[(round(a,2),round(b,2),round(c,2)) for a,b,c in iv[:6]])
+    print('forward range',round(float(ox.min()),2) if len(ox) else None, round(float(ox.max()),2) if len(ox) else None)
+    print('lateral range',round(float(oy.min()),2) if len(oy) else None, round(float(oy.max()),2) if len(oy) else None)

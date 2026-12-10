@@ -1,0 +1,22 @@
+import json, subprocess, sys
+LOG = open('/hutian/repo/flight/log.jsonl', 'a')
+def sh(*a):
+    r = subprocess.run(['ht-role', *map(str, a)], capture_output=True, text=True)
+    try:
+        return json.loads(r.stdout)
+    except Exception:
+        return {'raw': r.stdout, 'err': r.stderr}
+def state():
+    s = sh('aircraft')
+    a = s['aircraft'][0]
+    rec = {k: a.get(k) for k in ('north','east','height','agl_m','velocity_north','velocity_east','velocity_up','goal','distance_to_goal','state','command','goal_ground_m','clearance_down_m','clearance_up_m','heading_deg','arrived')}
+    rec['t'] = s['sim_time']; rec['verdict'] = s.get('verdict'); rec['phase'] = s.get('phase')
+    LOG.write(json.dumps(rec) + '\n'); LOG.flush()
+    return rec
+def fly(*a):
+    r = sh('fly', 'A1', *a)
+    LOG.write(json.dumps({'cmd': a, 'res': r}) + '\n'); LOG.flush()
+    return r
+def step(s):
+    r = sh('step', '--seconds', s)
+    return r

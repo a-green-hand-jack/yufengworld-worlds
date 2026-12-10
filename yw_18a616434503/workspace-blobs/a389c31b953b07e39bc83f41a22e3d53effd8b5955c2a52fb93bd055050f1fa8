@@ -1,0 +1,55 @@
+#!/usr/bin/env python3
+"""Back-project A1 depth captures into a world-frame point cloud.
+
+Depth files are raw little-endian float32, 360x640 (Z in metres), as returned by
+`GET <airspace>/member/camera/A1.depth`. Camera intrinsics fx=fy=320, cx=320, cy=180.
+Gimbal pitch/yaw are encoded in the capture filename as `p<P>_y<Y>`.
+A1 is assumed at (north -18.0, east -5.0, up 0.47) when the sweep is taken.
+
+Usage: python3 rebuild_cloud.py CAPDIR OUT.npy
+"""
+import glob
+import os
+import re
+import sys
+
+import numpy as np
+
+H, W = 360, 640
+FX = FY = 320.0
+CX, CY = 320.0, 180.0
+NORTH0, EAST0, UP0 = -18.0, -5.0, 0.47
+
+u, v = np.meshgrid(np.arange(W), np.arange(H))
+X = (u - CX) / FX
+Y = (v - CY) / FY
+
+
+def back_project(path):
+    m = re.search(r"p(-?\d+)_y(-?\d+)", os.path.basename(path))
+    p_deg, y_deg = (float(m.group(1)), float(m.group(2))) if m else (0.0, 0.0)
+    z = np.fromfile(path, dtype="<f4").reshape(H, W)
+    valid = (z > 0.05) & (z < 60.0)
+    p, y = np.deg2rad(p_deg), np.deg2rad(y_deg)
+    # camera basis in body (forward, right, up)
+    z0 = np.array([np.cos(y), np.sin(y), 0.0])
+    x0 = np.array([-np.sin(y), np.cos(y), 0.0])
+    zc = np.cos(p) * z0 + np.sin(p) * np.array([0.0, 0.0, 1.0])
+    yc = np.cross(x0, zc)
+    bf = (x0[0] * X + yc[0] * Y + zc[0]) * z + 0.25
+    br = (x0[1] * X + yc[1] * Y + zc[1]) * z
+    bu = (x0[2] * X + yc[2] * Y + zc[2]) * z - 0.05 + UP0
+    n, e = NORTH0 + bf, EAST0 + br
+    return np.stack([n[valid], e[valid], bu[valid]], axis=1)
+
+
+def main():
+    capdir, out = sys.argv[1], sys.argv[2]
+    pts = [back_project(f) for f in sorted(glob.glob(os.path.join(capdir, "*.bin")))]
+    cloud = np.concatenate(pts, axis=0)
+    np.save(out, cloud)
+    print("wrote %s: %d points" % (out, len(cloud)))
+
+
+if __name__ == "__main__":
+    main()

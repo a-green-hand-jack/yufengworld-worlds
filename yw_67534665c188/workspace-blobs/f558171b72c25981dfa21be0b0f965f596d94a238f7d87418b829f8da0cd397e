@@ -1,0 +1,19 @@
+import json, math, sys
+import numpy as np
+P=[]
+for l in open('/hutian/repo/flight_log.jsonl'):
+    a=json.loads(l)
+    if a['height']<1.2: continue
+    for o in a['obstacles']:
+        b=math.radians(o['bearing_deg']); d=o['distance']
+        P.append((a['north']+d*math.cos(b), a['east']+d*math.sin(b), o['rises_to']))
+P=np.array(P)
+nmin,nmax,emin,emax=-26,26,-18,24
+s=0.5
+g=np.zeros((int((nmax-nmin)/s)+1,int((emax-emin)/s)+1),int)
+for n,e,h in P:
+    if nmin<=n<=nmax and emin<=e<=emax: g[int(round((n-nmin)/s)),int(round((e-emin)/s))]+=1
+print('      '+''.join(('%d'%(abs(emin+j*s)%10)) if (emin+j*s)==int(emin+j*s) else ' ' for j in range(g.shape[1])))
+for i in range(g.shape[0]-1,-1,-1):
+    if g[i].sum()==0 and (nmin+i*s)!=int(nmin+i*s): continue
+    print('%5.1f '%(nmin+i*s)+''.join('#' if c>=2 else ('+' if c else ' ') for c in g[i]))

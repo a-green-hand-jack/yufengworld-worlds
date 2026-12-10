@@ -1,0 +1,36 @@
+import subprocess,json,time,numpy as np
+from pathlib import Path
+log=open('/hutian/repo/flight.jsonl','a',buffering=1)
+def cli(*a):
+ p=subprocess.run(['ht-role',*map(str,a)],capture_output=True,text=True)
+ try:return json.loads(p.stdout)
+ except:return {'error':p.stderr,'stdout':p.stdout}
+while True:
+ s=cli('aircraft');log.write(json.dumps(s)+'\n')
+ if s.get('verdict') or s.get('phase') not in ('flying',None):break
+ a=s.get('aircraft',[{}])[0]
+ if not a:break
+ n,e,h=a['north'],a['east'],a['agl_m']
+ if n>49:
+  cli('fly','A1','goto','--north',52,'--east',0,'--height',0.8,'--speed',2)
+  if abs(e)<1.4 and n>50:cli('fly','A1','land')
+ else:
+  cli('camera','A1','--pitch',0,'--yaw',0,'--depth','/hutian/repo/live.npy')
+  d=np.load('/hutian/repo/live.npy')
+  # Stereo depth gives free distance along forward rays; use a body-width window.
+  cols=np.arange(50,591,10);scores=[]
+  for x in cols:
+   z=np.percentile(d[130:195,max(0,x-24):min(640,x+25)],20)
+   angle=(x-320)/320
+   scores.append(min(z,13)-2.2*abs(angle))
+  x=float(cols[np.argmax(scores)]);z=float(np.median(d[135:185,int(x)-20:int(x)+20]))
+  ang=(x-320)/320
+  vn=min(4.3,max(0.3,(z-1.6)*0.65))/np.sqrt(1+ang*ang)
+  ve=vn*ang
+  # Ground-relative height avoids telemetry altitude bias and keeps beneath beams.
+  up=float(np.clip((1.45-h)*1.6,-1.2,1.4))
+  cmd=cli('fly','A1','velocity','--north',vn,'--east',ve,'--up',up,'--seconds',1.2)
+  log.write(json.dumps({'t':s.get('sim_time'),'ray':x,'depth':z,'velocity':[vn,ve,up],'command':cmd})+'\n')
+ time.sleep(.08)
+Path('/hutian/repo/summary.md').write_text('Flight record: flight.jsonl. Final environment response: '+json.dumps(s)+'\nController used online stereo free-space rays and ground-relative altitude feedback. Full verdict is the environment response above; success must not be inferred from commanded motion.\n')
+print('HUTIAN_WAKE: flight controller ended '+json.dumps(s),flush=True)

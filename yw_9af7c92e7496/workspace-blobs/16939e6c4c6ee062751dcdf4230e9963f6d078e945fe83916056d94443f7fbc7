@@ -1,0 +1,4 @@
+# A1 flight record
+
+Controller: flight.py; raw observed telemetry and commands: flight.jsonl.
+Online rolling linear regression estimates deck velocity, combined with proportional position feedback and bounded velocity. Approach at 2 m, then descend to 0.7 m while tracking. Issue land only near the deck during a low-speed window. Final environment verdict is recorded separately when available; no success is inferred from commands.

@@ -1,0 +1,21 @@
+from lib import *
+import sys
+def scan(a, yaws=(0,), pitch=0.0):
+    N=[];E=[];H=[]
+    for y in yaws:
+        g = gimbal(pitch, y)
+        d = depth()
+        n,e,h = points(a, d, g.get('camera_pitch_deg', pitch), g.get('camera_yaw_deg', y))
+        N.append(n);E.append(e);H.append(h)
+    gimbal(0, 0)
+    return np.concatenate(N), np.concatenate(E), np.concatenate(H)
+if __name__ == '__main__':
+    a = status(); print(brief(a))
+    n,e,h = scan(a)
+    np.savez('/tmp/f/scan_%.1f.npz' % a['sim_time'], n=n, e=e, h=h)
+    hl, hh = a['height']-0.8, a['height']+0.8
+    n0 = float(sys.argv[1]); n1 = float(sys.argv[2])
+    G = grid(n,e,h,hl,hh,n0,n1); G = G[:max(np.nonzero(G.sum(1))[0].max()+2, 4)]; show(G, n0, mark=(a["north"], a["east"]))
+    # vertical extent of stuff ahead
+    m = (n > a['north']+3)
+    print('height pct of points ahead', np.percentile(h[m], [0,5,50,95,100]).round(1))

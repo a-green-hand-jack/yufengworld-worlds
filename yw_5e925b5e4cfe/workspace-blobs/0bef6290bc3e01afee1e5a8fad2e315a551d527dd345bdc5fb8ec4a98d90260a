@@ -1,0 +1,216 @@
+import json
+import math
+import subprocess
+import time
+import numpy as np
+from pathlib import Path
+
+DATA_DIR = Path("/hutian/repo/data")
+DATA_DIR.mkdir(parents=True, exist_ok=True)
+LOG_FILE = DATA_DIR / "flight_log.jsonl"
+
+
+def run_json(cmd):
+    res = subprocess.run(cmd, capture_output=True, text=True, check=True)
+    return json.loads(res.stdout)
+
+
+def get_aircraft():
+    data = run_json(["ht-role", "aircraft"])
+    return data, data["aircraft"][0]
+
+
+def capture_camera(tag, pitch=0.0, yaw=0.0):
+    rgb_path = str(DATA_DIR / f"cam_{tag}.jpg")
+    depth_path = str(DATA_DIR / f"depth_{tag}.npy")
+    info = run_json([
+        "ht-role", "camera", "A1",
+        "--pitch", str(pitch),
+        "--yaw", str(yaw),
+        "--output", rgb_path,
+        "--depth", depth_path,
+    ])
+    return info, rgb_path, depth_path
+
+
+def send_velocity(vn, ve, vu, step_s=0.25, hold_s=1.5):
+    return run_json([
+        "ht-role", "fly", "A1", "velocity",
+        "--north", f"{vn:.3f}",
+        "--east", f"{ve:.3f}",
+        "--up", f"{vu:.3f}",
+        "--seconds", f"{hold_s:.2f}",
+        "--step-seconds", f"{step_s:.2f}",
+    ])
+
+
+def send_land(step_s=0.5):
+    return run_json([
+        "ht-role", "fly", "A1", "land",
+        "--step-seconds", f"{step_s:.2f}",
+    ])
+
+
+def step_sim(step_s=0.5):
+    return run_json(["ht-role", "step", "--seconds", f"{step_s:.2f}"])
+
+
+def log_state(phase_name, data, ac, cmd=None):
+    rec = {
+        "phase": phase_name,
+        "sim_time": data["sim_time"],
+        "step": data["step"],
+        "verdict": data.get("verdict"),
+        "north": ac["north"],
+        "east": ac["east"],
+        "height": ac["height"],
+        "agl_m": ac["agl_m"],
+        "vn": ac["velocity_north"],
+        "ve": ac["velocity_east"],
+        "vu": ac["velocity_up"],
+        "roll": ac["roll_deg"],
+        "pitch": ac["pitch_deg"],
+        "heading": ac["heading_deg"],
+        "battery": ac["battery_percent"],
+        "state": ac["state"],
+        "arrived": ac["arrived"],
+        "contacts": ac["contacts"],
+        "cmd": cmd,
+    }
+    with open(LOG_FILE, "a") as f:
+        f.write(json.dumps(rec) + "\n")
+    return rec
+
+
+def obs_dist(ac, bearing_target):
+    for o in ac.get("obstacles", []):
+        if abs(o["bearing_deg"] - bearing_target) < 1.0:
+            return o["distance"]
+    return None
+
+
+def fly_waypoints(
+    phase_name,
+    waypoints,
+    max_speed=4.6,
+    max_vz=2.2,
+    kp_xy=1.35,
+    kp_z=1.5,
+    ki_xy=0.25,
+    step_s=0.25,
+    max_steps=60,
+    stop_at_end=False,
+    e_min=-6.2,
+    e_max=6.2,
+    wall_margin=1.6,
+):
+    """
+    waypoints: list of dicts: {"n": float, "e": float, "h": float, "tol": float, "speed": optional float}
+    Closed-loop velocity controller with wall safety and integral crosswind compensation.
+    """
+    int_n, int_e, int_z = 0.0, 0.0, 0.0
+    wp_idx = 0
+
+    for k in range(max_steps):
+        data, ac = get_aircraft()
+        if data.get("verdict") is not None or data.get("phase") != "flying":
+            print(f"[{phase_name}] Flight ended: phase={data.get('phase')} verdict={data.get('verdict')}")
+            log_state(phase_name, data, ac, None)
+            return data, ac
+
+        n, e, h = ac["north"], ac["east"], ac["height"]
+        vn_cur, ve_cur, vu_cur = ac["velocity_north"], ac["velocity_east"], ac["velocity_up"]
+        spd = math.sqrt(vn_cur**2 + ve_cur**2 + vu_cur**2)
+
+        wp = waypoints[wp_idx]
+        en = wp["n"] - n
+        ee = wp["e"] - e
+        eh = wp["h"] - h
+        dist_xy = math.hypot(en, ee)
+        dist_3d = math.sqrt(en**2 + ee**2 + eh**2)
+        tol = wp.get("tol", 0.7)
+
+        # Advance waypoint if within tolerance (or if intermediate and passed N-plane safely)
+        if dist_xy < tol and abs(eh) < wp.get("htol", 1.2):
+            if wp_idx < len(waypoints) - 1:
+                wp_idx += 1
+                wp = waypoints[wp_idx]
+                en = wp["n"] - n
+                ee = wp["e"] - e
+                eh = wp["h"] - h
+                dist_xy = math.hypot(en, ee)
+                print(f"[{phase_name}] -> WP {wp_idx}: ({wp['n']:.2f}, {wp['e']:+.2f}, {wp['h']:.2f}) at t={data['sim_time']:.2f}")
+            else:
+                if not stop_at_end or spd < 0.6:
+                    print(f"[{phase_name}] Reached final WP at t={data['sim_time']:.2f}: N={n:.2f} E={e:+.2f} H={h:.2f} spd={spd:.2f}")
+                    log_state(phase_name, data, ac, None)
+                    return data, ac
+
+        is_last = (wp_idx == len(waypoints) - 1)
+        wp_spd = wp.get("speed", max_speed)
+
+        # Integral wind/bias rejection (clamped)
+        int_n = max(-1.2, min(1.2, int_n + en * step_s * 0.4))
+        int_e = max(-1.5, min(1.5, int_e + ee * step_s * 0.6))
+        int_z = max(-0.8, min(0.8, int_z + eh * step_s * 0.5))
+
+        if not is_last and dist_xy > 0.1:
+            # Cruise smoothly toward intermediate waypoint without decelerating prematurely
+            dir_n = en / dist_xy
+            dir_e = ee / dist_xy
+            vn_cmd = dir_n * wp_spd + ki_xy * int_n
+            ve_cmd = dir_e * wp_spd + ki_xy * int_e
+        else:
+            vn_cmd = kp_xy * en + ki_xy * int_n
+            ve_cmd = kp_xy * ee + ki_xy * int_e
+
+        vu_cmd = kp_z * eh + 0.3 * int_z
+        vu_cmd = max(-1.4, min(max_vz, vu_cmd))
+
+        # Soft wall protection using LiDAR obstacles at 90 (East) and 270 (West)
+        d_east = obs_dist(ac, 90.0)
+        d_west = obs_dist(ac, 270.0)
+        if d_east is not None and d_east < wall_margin and ve_cmd > 0:
+            ve_cmd = min(ve_cmd, -0.8 * (wall_margin - d_east))
+        if d_west is not None and d_west < wall_margin and ve_cmd < 0:
+            ve_cmd = max(ve_cmd, 0.8 * (wall_margin - d_west))
+        if e > e_max and ve_cmd > 0:
+            ve_cmd = -0.5
+        if e < e_min and ve_cmd < 0:
+            ve_cmd = 0.5
+
+        # Height envelope safety
+        if h > 8.5 and vu_cmd > 0:
+            vu_cmd = -0.5
+
+        # Clamp horizontal & 3D speed strictly below speed limit
+        vh = math.hypot(vn_cmd, ve_cmd)
+        if vh > wp_spd:
+            scale = wp_spd / vh
+            vn_cmd *= scale
+            ve_cmd *= scale
+        v3 = math.sqrt(vn_cmd**2 + ve_cmd**2 + vu_cmd**2)
+        if v3 > 5.3:
+            scale = 5.3 / v3
+            vn_cmd *= scale
+            ve_cmd *= scale
+            vu_cmd *= scale
+
+        cmd = {"vn": round(vn_cmd, 2), "ve": round(ve_cmd, 2), "vu": round(vu_cmd, 2), "wp": wp_idx}
+        log_state(phase_name, data, ac, cmd)
+
+        res = send_velocity(vn_cmd, ve_cmd, vu_cmd, step_s=step_s)
+        if k % 2 == 0 or is_last:
+            print(
+                f"t={data['sim_time']:5.2f} wp={wp_idx} pos=({n:5.2f},{e:+5.2f},{h:4.2f}) "
+                f"vel=({vn_cur:+4.2f},{ve_cur:+4.2f},{vu_cur:+4.2f}) spd={spd:4.2f} "
+                f"cmd=({vn_cmd:+4.2f},{ve_cmd:+4.2f},{vu_cmd:+4.2f}) hdg={ac['heading_deg']:5.1f} "
+                f"dE={d_east} dW={d_west}"
+            )
+        if res.get("phase") != "flying":
+            print(f"[{phase_name}] Step returned phase={res.get('phase')} events={res.get('events')}")
+            break
+
+    data, ac = get_aircraft()
+    log_state(phase_name, data, ac, None)
+    return data, ac

@@ -1,0 +1,12 @@
+import json, subprocess, sys
+def status():
+    d = json.loads(subprocess.check_output(["ht-role", "aircraft"]))
+    a = d["aircraft"][0]
+    rec = {"t": d["sim_time"], "verdict": d["verdict"], "phase": d["phase"]}
+    rec.update({k: a.get(k) for k in ["north", "east", "height", "velocity_north", "velocity_east", "velocity_up", "state", "arrived", "distance_to_goal", "heading_deg", "clearance_up_m", "clearance_down_m"]})
+    rec["command"] = a.get("command")
+    with open("/hutian/repo/flight/log.jsonl", "a") as f:
+        f.write(json.dumps(rec) + "\n")
+    return rec
+if __name__ == "__main__":
+    print(status())

@@ -1,0 +1,16 @@
+# pilot-a
+
+YuFengWorld `A1` 特权锁步飞行。控制器只从任务简报读取起点、终点、传感器参数和飞行规则，不使用障碍或豁口真值。
+
+`pilot.py` 将前、左、右的米制深度投影到 4 m 航高，累计占据栅格，对障碍加 2.75 m 膨胀。前视 RGB 与深度断边一致时，扩大该断边附近的深度取样范围。A* 在已观测的自由单元内寻找目标或可达前沿；机载雷达扇区测距限制短步速度指令，每推进 0.8 s 重新感知和规划。
+
+在同一任务的起始状态下，可先起飞并爬升到巡航高度，再分批运行控制器。需要 YuFengWorld 命令行、Python 3 和 NumPy（本次为 `2.4.6`）。
+
+```sh
+ht-role fly A1 takeoff --step-seconds 3
+ht-role fly A1 goto --north 0 --east 0 --height 4 --speed 1 --step-seconds 3
+python3 pilot.py --observe
+python3 pilot.py --cycles 8
+```
+
+每次使用同一 `--record` 目录续接占据栅格（默认 `/tmp/a1-flight`；新飞行使用新目录）。目录中还保存前视帧和控制器观测日志。收到 `ready_to_land` 后，核对位置、速度和净空，再通过 `ht-role fly A1 land --step-seconds 4` 执行降落；以空域返回的飞行记录和裁决为准。

@@ -1,0 +1,34 @@
+"""Capture depth + state, project obstacle points to world N/E, print nearest obstacle north per east bin."""
+import json, subprocess, sys, math
+import numpy as np
+
+def state():
+    d = json.loads(subprocess.run(['ht-role', 'aircraft'], capture_output=True, text=True).stdout)
+    return d, d['aircraft'][0]
+
+def scan(tag='d'):
+    subprocess.run(['ht-role', 'camera', 'A1', '--pitch', '0', '--yaw', '0', '--depth', f'/tmp/{tag}.npy'], capture_output=True)
+    d, a = state()
+    z = np.load(f'/tmp/{tag}.npy')
+    v, u = np.mgrid[0:360, 0:640]
+    ok = z > 0.3
+    fwd = z; right = z * (u - 320) / 320.0; up = -z * (v - 180) / 320.0
+    ok &= (up > -1.0) & (up < 3.0)
+    h = math.radians(a['heading_deg'])
+    n = a['north'] + fwd * math.cos(h) - right * math.sin(h)
+    e = a['east'] + fwd * math.sin(h) + right * math.cos(h)
+    return d, a, n[ok], e[ok]
+
+if __name__ == '__main__':
+    d, a, n, e = scan()
+    print('t', d['sim_time'], d['verdict'], a['state'], 'N', a['north'], 'E', a['east'], 'H', a['height'], 'hdg', a['heading_deg'],
+          'v', a['velocity_north'], a['velocity_east'], a['velocity_up'], 'up', a['clearance_up_m'], a['command'])
+    print([(o['bearing_deg'], o['distance']) for o in a['obstacles']])
+    for lo in range(-16, 16):
+        m = (e >= lo) & (e < lo + 1)
+        if m.sum() < 30:
+            print(lo, '-'); continue
+        nn = n[m]
+        hist, edges = np.histogram(nn, bins=np.arange(-2, 62, 1.0))
+        walls = [(int(edges[i]), int(hist[i])) for i in np.argsort(-hist)[:3] if hist[i] > 40]
+        print(lo, 'min%.1f p10 %.1f' % (nn.min(), np.percentile(nn, 10)), 'peaks', sorted(walls))

@@ -1,0 +1,22 @@
+import sys,os,json,math,time
+from pathlib import Path
+import numpy as np
+sys.path.append('/opt/hutian/venv/lib/python3.12/site-packages')
+from yufengworld.role_cli import _ask,_ask_raw
+OUT=Path('flight_record');OUT.mkdir(exist_ok=True)
+def ask(path,body=None):
+ r=json.loads(_ask(path,body)[0]);
+ with (OUT/'events.jsonl').open('a') as f:f.write(json.dumps({'path':path,'body':body,'response':r})+'\n')
+ return r
+def state():return ask('/member/status')
+def command(action,**kw):return ask('/member/command',dict(aircraft='A1',action=action,**kw))
+def snapshot(tag,yaw=0,pitch=0):
+ ask('/member/gimbal',dict(aircraft='A1',yaw_deg=yaw,pitch_deg=pitch))
+ # CLI uses camera_yaw keys? actual capture below
+ s=state();a=s['aircraft'][0]
+ raw,_,headers=_ask_raw('/member/camera/A1.depth');d=np.frombuffer(raw,dtype='<f4').reshape(int(headers['x-depth-height']),int(headers['x-depth-width'])).copy()
+ np.save(OUT/f'{tag}.npy',d)
+ (OUT/f'{tag}.jpg').write_bytes(_ask('/member/camera/A1.jpg')[0]);(OUT/f'{tag}.json').write_text(json.dumps(s))
+ return s,d
+if __name__=='__main__':
+ print(state())

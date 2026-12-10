@@ -1,0 +1,65 @@
+import json, subprocess, time, math, heapq
+import numpy as np
+from pathlib import Path
+log=open('/hutian/repo/flight.jsonl','a',buffering=1)
+def cli(*args):
+ p=subprocess.run(['ht-role',*map(str,args)],capture_output=True,text=True)
+ if p.returncode: raise RuntimeError(p.stdout+p.stderr)
+ return json.loads(p.stdout)
+R=.5; n0=-8.; e0=-36.; shape=(165,145); occ=np.zeros(shape,bool)
+def cell(n,e): return (int(round((n-n0)/R)),int(round((e-e0)/R)))
+def pos(c): return np.array([n0+c[0]*R,e0+c[1]*R])
+def plan(start,goal):
+ blocked=occ.copy()
+ for di in range(-3,4):
+  for dj in range(-3,4):
+   if di*di+dj*dj<=10:
+    a=max(0,di);b=min(shape[0],shape[0]+di); c=max(0,dj);d=min(shape[1],shape[1]+dj)
+    blocked[a:b,c:d]|=occ[a-di:b-di,c-dj:d-dj]
+ blocked[start]=False
+ q=[(0.,0.,start)]; ds={start:0.}; prev={}; end=start
+ while q:
+  _,g,u=heapq.heappop(q)
+  if g!=ds[u]:continue
+  if u==goal:end=u;break
+  for di,dj in ((1,0),(-1,0),(0,1),(0,-1),(1,1),(1,-1),(-1,1),(-1,-1)):
+   v=(u[0]+di,u[1]+dj)
+   if not(0<=v[0]<shape[0] and 0<=v[1]<shape[1]) or blocked[v]:continue
+   ng=g+math.hypot(di,dj)
+   if ng<ds.get(v,1e9):
+    ds[v]=ng;prev[v]=u;heapq.heappush(q,(ng+math.dist(v,goal),ng,v))
+ if end==start:return [pos(start)]
+ path=[end]
+ while path[-1]!=start:path.append(prev[path[-1]])
+ return [pos(p) for p in path[::-1]]
+last=0
+for it in range(200):
+ try:
+  s=cli('aircraft'); log.write(json.dumps({'status':s})+'\n')
+  if s.get('verdict') or s.get('phase') not in ('flying',None):print(json.dumps(s),flush=True);break
+  a=s['aircraft'][0]; n,e,h=a['north'],a['east'],a['height']; print(round(s['sim_time'],2),round(n,2),round(e,2),round(h,2),flush=True)
+  if a.get('arrived'):break
+  if math.hypot(n-60,e)<1.5:
+   cli('fly','A1','land'); print('Landing',flush=True)
+   continue
+  cli('camera','A1','--pitch',0,'--yaw',0,'--depth','/hutian/repo/live.npy')
+  z=np.load('/hutian/repo/live.npy'); vv,uu=np.mgrid[50:260:5,0:640:3]; dep=z[vv,uu]
+  xf=dep; yr=(uu-320)/320*dep; zu=-(vv-180)/320*dep
+  pit=math.radians(a.get('pitch_deg',0)); roll=math.radians(a.get('roll_deg',0)); yaw=math.radians(a['heading_deg'])
+  # body pitch nose up; world altitude rejects floor pixels
+  xb=xf*np.cos(pit)-zu*np.sin(pit); zb=xf*np.sin(pit)+zu*np.cos(pit)
+  wh=h-.05+zb
+  good=(dep>.5)&(dep<49)&(wh>1)&(wh<10)
+  ns=n+.25*math.cos(yaw)+xb*np.cos(yaw)-yr*np.sin(yaw)
+  es=e+.25*math.sin(yaw)+xb*np.sin(yaw)+yr*np.cos(yaw)
+  ni=np.rint((ns[good]-n0)/R).astype(int);ei=np.rint((es[good]-e0)/R).astype(int)
+  good2=(ni>=0)&(ni<shape[0])&(ei>=0)&(ei<shape[1]);occ[ni[good2],ei[good2]]=True
+  np.save('/hutian/repo/occupancy.npy',occ)
+  route=plan(cell(n,e),cell(60,0));look=route[-1]
+  for p in route:
+   look=p
+   if np.linalg.norm(p-[n,e])>=4:break
+  log.write(json.dumps({'time':s['sim_time'],'target':look.tolist(),'route':[p.tolist() for p in route]})+'\n')
+  cli('fly','A1','goto','--north',look[0],'--east',look[1],'--height',3.5,'--speed',5)
+ except Exception as ex:
+  print('ERROR',str(ex),flush=True);break

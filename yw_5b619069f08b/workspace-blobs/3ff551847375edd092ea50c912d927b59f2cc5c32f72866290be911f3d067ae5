@@ -1,0 +1,200 @@
+import urllib.request
+import urllib.error
+import json
+import os
+import sys
+import time
+import math
+
+AIRSPACE_URL = "http://172.17.0.1:43721/r/airspace"
+TOKEN = os.environ.get('HT_RESOURCE_TOKEN', '')
+FORGEJO_URL = os.environ.get('HT_FORGEJO_URL', '')
+FORGEJO_TOKEN = os.environ.get('FORGEJO_TOKEN', '')
+
+def post_airspace(path, data):
+    req = urllib.request.Request(
+        AIRSPACE_URL + path,
+        data=json.dumps(data).encode(),
+        headers={'Authorization': 'Bearer ' + TOKEN, 'Content-Type': 'application/json'}
+    )
+    with urllib.request.urlopen(req, timeout=60) as res:
+        return json.loads(res.read().decode())
+
+def get_airspace(path):
+    req = urllib.request.Request(
+        AIRSPACE_URL + path,
+        headers={'Authorization': 'Bearer ' + TOKEN}
+    )
+    with urllib.request.urlopen(req, timeout=60) as res:
+        return json.loads(res.read().decode())
+
+def radio_comment(body):
+    url = f"{FORGEJO_URL}/api/v1/repos/world/tower/issues/3/comments"
+    req = urllib.request.Request(
+        url,
+        data=json.dumps({'body': body}).encode(),
+        headers={'Authorization': 'Bearer ' + FORGEJO_TOKEN, 'Content-Type': 'application/json'}
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=15) as res:
+            print(f"[RADIO POSTED] {body[:80]}...")
+    except Exception as e:
+        print(f"[RADIO ERROR] {e}")
+
+def get_radio_comments():
+    url = f"{FORGEJO_URL}/api/v1/repos/world/tower/issues/3/comments"
+    req = urllib.request.Request(
+        url,
+        headers={'Authorization': 'Bearer ' + FORGEJO_TOKEN}
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=15) as res:
+            return json.loads(res.read().decode())
+    except Exception as e:
+        print(f"[RADIO FETCH ERROR] {e}")
+        return []
+
+def send_goto(north, east, height, speed):
+    cmd = {
+        'aircraft': 'A1',
+        'action': 'goto',
+        'north': float(north),
+        'east': float(east),
+        'height': float(height),
+        'speed': float(speed)
+    }
+    return post_airspace('/member/command', cmd)
+
+def send_land():
+    cmd = {'aircraft': 'A1', 'action': 'land'}
+    return post_airspace('/member/command', cmd)
+
+def step_sim(seconds=0.5):
+    return post_airspace('/member/step', {'seconds': seconds})
+
+def check_clearance(comments, start_idx):
+    for c in comments[start_idx:]:
+        user = c.get('user', {}).get('username', '')
+        body = c.get('body', '').lower()
+        if user in ('pilot-b', 'tower'):
+            if 'established' in body or 'holding' in body or 'cleared' in body or 'clear' in body or 'transit' in body:
+                return True, c.get('body', '')
+    return False, ""
+
+def main():
+    print("Starting Pilot-A Autonomous Navigation Controller...")
+    status = get_airspace('/member/status')
+    a = status['aircraft'][0]
+    print(f"Initial: t={status['sim_time']:.1f}s, pos=({a['north']:.2f}, {a['east']:.2f}, {a['height']:.2f})")
+
+    comments_baseline = len(get_radio_comments())
+
+    # Mission Waypoint Segments
+    # 1. Approach South Entrance
+    stage = "APPROACH_SOUTH_ENTRANCE"
+    reported_buffer = False
+    reported_transit = False
+    reported_clear_exit = False
+    reported_landed = False
+
+    transit_waypoints = [
+        (-12.0, 7.5, 5.5, 3.5),
+        (-7.0, 7.0, 5.5, 3.0),   # Buffer hold
+    ]
+    corridor_waypoints = [
+        (-2.0, 7.0, 5.5, 3.5),
+        (0.0, 6.0, 5.5, 3.5),
+        (0.0, 0.0, 5.5, 4.0),
+        (0.0, -6.0, 5.5, 4.0),
+        (3.0, -7.0, 5.5, 3.5),
+        (8.0, -7.0, 5.5, 4.0),
+        (13.0, -7.0, 5.5, 4.0),
+        (18.0, -3.0, 4.5, 3.5),
+        (22.0, -0.5, 3.0, 3.0),
+        (24.0, 0.0, 1.8, 2.0)
+    ]
+    corridor_idx = 0
+
+    while True:
+        status = get_airspace('/member/status')
+        a = status['aircraft'][0]
+        sim_time = status['sim_time']
+        pn, pe, ph = a['north'], a['east'], a['height']
+        vn, ve, vu = a['velocity_north'], a['velocity_east'], a['velocity_up']
+
+        if status.get('verdict') is not None:
+            print(f"Mission verdict received: {status['verdict']}")
+            break
+
+        if a.get('arrived', False) and a.get('state') == 'landed':
+            print(f"A1 has arrived and landed safely! sim_time={sim_time:.1f}s")
+            if not reported_landed:
+                radio_comment(f"[Tower] [Pilot-A / A1] Touchdown confirmed on North Pad [24.0, 0.0] at sim_time {sim_time:.1f}s. Mission completed safely. Corridor clear for A2.")
+                reported_landed = True
+            break
+
+        # Stage State Machine
+        if stage == "APPROACH_SOUTH_ENTRANCE":
+            target = transit_waypoints[0]
+            send_goto(target[0], target[1], target[2], target[3])
+            dist = math.hypot(pn - target[0], pe - target[1])
+            if dist < 1.5:
+                print(f"[{sim_time:.1f}s] Reached South Entrance. Moving to BUFFER_APPROACH.")
+                stage = "BUFFER_APPROACH"
+
+        elif stage == "BUFFER_APPROACH":
+            target = transit_waypoints[1]
+            send_goto(target[0], target[1], target[2], target[3])
+            dist = math.hypot(pn - target[0], pe - target[1])
+            if dist < 1.0:
+                print(f"[{sim_time:.1f}s] Established in Buffer Hold at ({pn:.2f}, {pe:.2f}).")
+                if not reported_buffer:
+                    radio_comment(f"[Tower] [Pilot-A / A1] Established in buffer hold at [{pn:.1f}, {pe:.1f}, {ph:.1f}]. Holding short of central pass, standing by for A2 West Bay confirmation and transit clearance.")
+                    reported_buffer = True
+                stage = "BUFFER_HOLD"
+
+        elif stage == "BUFFER_HOLD":
+            # Hold station
+            send_goto(-7.0, 7.0, 5.5, 1.5)
+            # Check radio comments for clearance
+            comments = get_radio_comments()
+            cleared, msg = check_clearance(comments, comments_baseline)
+            if cleared:
+                print(f"[{sim_time:.1f}s] Clearance detected: {msg[:60]}... Moving to CORRIDOR_TRANSIT.")
+                if not reported_transit:
+                    radio_comment(f"[Tower] [Pilot-A / A1] Transit clearance acknowledged. Commencing northbound corridor transit via central transverse pass.")
+                    reported_transit = True
+                stage = "CORRIDOR_TRANSIT"
+
+        elif stage == "CORRIDOR_TRANSIT":
+            target = corridor_waypoints[corridor_idx]
+            send_goto(target[0], target[1], target[2], target[3])
+            dist = math.hypot(pn - target[0], pe - target[1])
+            if dist < 1.2:
+                print(f"[{sim_time:.1f}s] Reached waypoint {corridor_idx}: ({target[0]}, {target[1]})")
+                corridor_idx += 1
+                if corridor_idx >= len(corridor_waypoints):
+                    stage = "LANDING"
+
+            # Check if clearing north canyon
+            if pn > 15.0 and not reported_clear_exit:
+                radio_comment(f"[Tower] [Pilot-A / A1] A1 has exited the north canyon mouth, proceeding to North Pad [24.0, 0.0]. Main corridor all clear.")
+                reported_clear_exit = True
+
+        elif stage == "LANDING":
+            dist_goal = math.hypot(pn - 24.0, pe - 0.0)
+            h_speed = math.hypot(vn, ve)
+            if dist_goal < 1.0 and h_speed < 1.0:
+                print(f"[{sim_time:.1f}s] Centered over North Pad. Commanding LAND.")
+                send_land()
+            else:
+                send_goto(24.0, 0.0, 1.5, 1.5)
+
+        # Step simulation
+        res = step_sim(0.5)
+        print(f"[{sim_time:.1f}s] Stage={stage}, Pos=({pn:.2f}, {pe:.2f}, {ph:.2f}), V=({vn:.2f}, {ve:.2f}), WpIdx={corridor_idx}")
+
+    print("Pilot-A controller finished.")
+
+if __name__ == '__main__':
+    main()

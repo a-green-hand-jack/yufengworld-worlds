@@ -1,0 +1,56 @@
+"""Accumulate depth-camera points into a world-frame cloud and print a top-down grid."""
+import json, subprocess, sys, os
+import numpy as np
+
+PTS = '/tmp/pts.npy'
+
+def state():
+    d = json.loads(subprocess.check_output(['ht-role', 'aircraft']))
+    return d, d['aircraft'][0]
+
+def capture(yaws, pitch=0.0):
+    out = []
+    for yaw in yaws:
+        # aiming answers 503 (KeyError 'A1') in this flight but takes effect: aim, then capture
+        subprocess.run(['ht-role', 'camera', 'A2', '--pitch', str(pitch), '--yaw', str(yaw)], capture_output=True)
+        r = subprocess.run(['ht-role', 'camera', 'A2', '--depth', '/tmp/d.npy'], capture_output=True, text=True)
+        if 'depth_file' not in r.stdout:
+            print('camera failed', r.stdout[:200]); continue
+        _, a = state()
+        pitch, yaw = a['camera_pitch_deg'], a['camera_yaw_deg']
+        d = np.load('/tmp/d.npy')[::4, ::4]
+        v, u = np.mgrid[0:360:4, 0:640:4]
+        ok = (d > 0.3) & (d < 45)
+        Z = d[ok]; X = (u[ok] - 320) / 320.0 * Z; Y = (v[ok] - 180) / 320.0 * Z
+        p = np.radians(pitch); psi = np.radians(a['heading_deg'] + yaw)
+        fwd = Z * np.cos(p) + Y * np.sin(p) + 0.25
+        up = Z * np.sin(p) - Y * np.cos(p)
+        N = a['north'] + fwd * np.cos(psi) - X * np.sin(psi)
+        E = a['east'] + fwd * np.sin(psi) + X * np.cos(psi)
+        H = a['height'] + up
+        out.append(np.stack([N, E, H], 1))
+    if out:
+        new = np.concatenate(out)
+        if os.path.exists(PTS):
+            new = np.concatenate([np.load(PTS), new])
+        np.save(PTS, new)
+
+def grid(hmin, hmax, n0=37, n1=-37, e0=-27, e1=27):
+    P = np.load(PTS)
+    P = P[(P[:, 2] > hmin) & (P[:, 2] < hmax)]
+    _, a = state()
+    print('     ' + ''.join(str(abs(e) // 10) if e % 10 == 0 else ' ' for e in range(e0, e1)))
+    for n in range(n0, n1, -1):
+        row = ''
+        for e in range(e0, e1):
+            c = np.sum((np.abs(P[:, 0] - n) < 0.5) & (np.abs(P[:, 1] - e) < 0.5))
+            ch = '#' if c >= 6 else ('+' if c >= 2 else '.')
+            if abs(a['north'] - n) < 0.5 and abs(a['east'] - e) < 0.5: ch = 'A'
+            if abs(e) < 0.5 and abs(n + 24) < 0.5: ch = 'G'
+            row += ch
+        print('%4d %s' % (n, row))
+
+if __name__ == '__main__':
+    if sys.argv[1] == 'cap':
+        capture([float(x) for x in sys.argv[5:]], float(sys.argv[4]))
+    grid(float(sys.argv[2]), float(sys.argv[3]))

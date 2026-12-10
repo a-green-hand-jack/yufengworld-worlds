@@ -1,0 +1,15 @@
+import json,math
+from pathlib import Path
+rows=[json.loads(x) for x in Path('/hutian/repo/flight-a1.jsonl').read_text().splitlines()]
+obs=[x for x in rows if x['type']=='observation']
+seen={x['sim_time']:x for x in obs}
+obs=list(seen.values())
+contact=[]
+for s in obs:
+    for a in s['aircraft']:
+        for c in a.get('contacts',[]):
+            if c.get('seen_seconds_ago',0)==0:
+                contact.append({'sim_time':s['sim_time'],'distance':c['distance'],'vertical':abs(a['height']-c['height']),'lateral':abs(a['east']-c['east']),'longitudinal':abs(a['north']-c['north'])})
+ac=[s['aircraft'][0] for s in obs]
+summary={'source':'flight-a1.jsonl: own online sensor observations; rounded readings, not environment verdict metrics','time_range':[min(seen),max(seen)],'max_height':max(a['height'] for a in ac),'max_speed':max(math.sqrt(sum(a[k]**2 for k in ['velocity_north','velocity_east','velocity_up'])) for a in ac),'min_map_sidewall_clearance':min(3.2-abs(a['east']) for a in ac),'closest_observed_contact':min(contact,key=lambda c:c['distance']) if contact else None,'last_observation':obs[-1]}
+print(json.dumps(summary,indent=2))

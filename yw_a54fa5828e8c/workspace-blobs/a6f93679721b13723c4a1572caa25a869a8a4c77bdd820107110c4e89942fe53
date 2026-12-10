@@ -1,0 +1,22 @@
+import json, math, pathlib
+root=pathlib.Path(__file__).resolve().parent
+records=[json.loads(x) for x in (root/'flight-record.jsonl').read_text().splitlines()]
+states=[]; events=[]
+for r in records:
+ try: d=json.loads(r['output'])
+ except (ValueError,KeyError): continue
+ if 'aircraft' in d: states.append(d)
+ events.extend(d.get('events',[]))
+last=states[-1]; a=last['aircraft'][0]
+lines=['# A1 flight control and obstacle-avoidance record','',
+'Flight: `s7-px4-crosswind-chicane`; PX4, 25 Hz control, lockstep; no resets.',
+'Inputs: privileged obstacle geometry from `ht-role flight`, and live position, velocity, altitude, and onboard obstacle-range feedback from `ht-role aircraft`. The published wind was north +0.5 m/s, east -2.6 m/s. I used the existing onboard position controller without parameter changes.','',
+'Control: take off to 4 m, command 2.5 m/s waypoints through the alternating openings, then reduce to 1.5 m/s on the final approach. Position feedback was checked at each command completion before selecting the next leg. The turning points stayed beyond each wall before traversing the corridor laterally.','',
+'Route (north, east, height), metres: start (0,0), takeoff to 4 m; (7,4,4), (14.5,4,4), (17.5,-4,4), (25.5,-4,4), (28.5,4,4), (36.5,4,4), (44,0,4). Planned opening centre offsets were +4, -4, +4 m, about 3 m from either side of each opening.','',
+'What I observed during flight: all three wall crossings completed with the aircraft near the planned lateral offsets; the sampled cruising heights were 3.9–4.0 m. At the recorded waypoint completions the greatest absolute lateral offset was 4.4 m. The controller corrected the crosswind without manual tuning. These are sampled observations, not claims about continuous extrema. The detailed command responses, event times, and sensor snapshots are in `flight-record.jsonl`; `flight-config.json` contains the environment configuration.','',
+'## Recorded command completion events','']
+for e in events: lines.append(f"- {e.get('sim_time')} s: {e.get('text',e.get('kind'))}")
+lines+=['','## Latest environment record','',f"Simulation time: {last.get('sim_time')} s; phase: `{last.get('phase')}`; verdict: `{json.dumps(last.get('verdict'),ensure_ascii=False)}`.",f"A1 state: `{a['state']}`; arrived: `{a['arrived']}`; position: north {a['north']} m, east {a['east']} m, height {a['height']} m; horizontal target error from the reported position: {math.hypot(a['north']-44,a['east']):.2f} m."]
+if last.get('verdict') is None: lines += ['','The verdict is pending. Landing success has not yet been established.']
+else: lines += ['','The outcome above is the environment verdict, learned from its final record.']
+(root/'flight-summary.md').write_text('\n'.join(lines)+'\n')

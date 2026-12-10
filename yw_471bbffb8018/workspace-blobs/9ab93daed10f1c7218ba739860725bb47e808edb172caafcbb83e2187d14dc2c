@@ -1,0 +1,83 @@
+"""Feedback control of A1 using only ht-role observations and commands.
+Run on local-compute. Each observation follows a 0.1 s control advance.
+The simulator's onboard velocity controller runs at 50 Hz.
+"""
+import argparse, json, math, subprocess
+from pathlib import Path
+
+
+def role(*args):
+    p = subprocess.run(['ht-role', *map(str,args)], text=True, capture_output=True)
+    if p.returncode:
+        raise RuntimeError(p.stderr + p.stdout)
+    return json.loads(p.stdout)
+
+
+def clamp(x, lo, hi):
+    return max(lo,min(hi,x))
+
+
+def main():
+    ap=argparse.ArgumentParser()
+    ap.add_argument('--until', type=float, required=True)
+    ap.add_argument('--mode', choices=['approach','align','descend'],default='approach')
+    args=ap.parse_args()
+    history=[]
+    path=Path('records/control.jsonl')
+    if path.exists():
+        for line in path.read_text().splitlines():
+            record=json.loads(line)
+            if 'observation' in record:
+                o=record['observation']; a=o['aircraft'][0]
+                history.append((o['sim_time'],a['goal']))
+    last_print=-1
+    with path.open('a', buffering=1) as log:
+        while True:
+            o=role('aircraft'); a=o['aircraft'][0]; t=o['sim_time']
+            log.write(json.dumps({'observation':o})+'\n')
+            if o.get('verdict') or a['arrived'] or o['phase']!='flying':
+                print('HUTIAN_WAKE: flight outcome '+json.dumps(o),flush=True)
+                return
+            if t >= args.until-0.0001:
+                print('HUTIAN_WAKE: segment complete '+json.dumps(o),flush=True)
+                return
+            g=a['goal']; history.append((t,g)); history=history[-12:]
+            older=next(((tt,gg) for tt,gg in reversed(history) if t-tt>=.39),None)
+            if older:
+                dt=t-older[0]; gv=[(g[j]-older[1][j])/dt for j in range(2)]
+            else:
+                gv=[.5,-.264]
+            err=[g[0]-a['north'],g[1]-a['east']]
+            dist=math.hypot(*err)
+            vn=gv[0]+1.1*err[0]
+            ve=gv[1]+1.1*err[1]
+            mag=math.hypot(vn,ve)
+            if mag>3.8:
+                vn*=3.8/mag; ve*=3.8/mag
+            target_h=2.2 if dist>6 else 0.9 + 1.3*clamp((dist-2)/4,0,1)
+            if args.mode=='align': target_h=.8
+            vu=clamp(1.4*(target_h-a['height']),-.55,.55)
+            if args.mode=='descend' and dist<.6:
+                vu=-.25 if a['height']<.7 else -.4
+            # Abort further advance for manual inspection if measured margins shrink.
+            speed=math.sqrt(sum(a[k]**2 for k in ['velocity_north','velocity_east','velocity_up']))
+            if speed>4.35 or a['height']>5 or t>39:
+                print('HUTIAN_WAKE: control margin review '+json.dumps(o),flush=True)
+                return
+            cmd=['fly','A1','velocity','--north',vn,'--east',ve,'--up',vu,
+                 '--seconds',1,'--step-seconds',min(.1,args.until-t)]
+            log.write(json.dumps({'sim_time':t,'goal_velocity_estimate':gv,'command':cmd})+'\n')
+            result=role(*cmd)
+            log.write(json.dumps({'command_result':result})+'\n')
+            if int(t)>last_print:
+                last_print=int(t)
+                print(json.dumps({'t':t,'distance':dist,'height':a['height'],'speed':speed,'goal':g,'command_velocity':[vn,ve,vu]}),flush=True)
+            if result.get('phase')!='flying':
+                print('HUTIAN_WAKE: environment event '+json.dumps(result),flush=True)
+                # Fetch one final observation, without advancing simulation.
+                final=role('aircraft')
+                log.write(json.dumps({'observation':final})+'\n')
+                print(json.dumps(final),flush=True)
+                return
+
+if __name__=='__main__': main()

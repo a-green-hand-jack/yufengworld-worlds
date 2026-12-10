@@ -1,0 +1,19 @@
+# A1 flight record
+
+Objective: repository issue #1; commitment: issue #2.
+
+The current flight is privileged and lockstep. `config.json` is the environment's preflight configuration: exposed obstacle geometry, 8 m altitude limit, 7 m/s speed limit, 110 s time limit, 2.5 m landing radius, no resets. The actual reported wind is north -1.4 / east +2.6 m/s; gust amplitude is zero, mass scale 1, motor lag 0.02 s. These configuration facts are distinct from the stronger generic disturbance description in the objective.
+
+## Plan and real-time observations
+
+The corridor lies between east -6.6 and +6.6 m. Four baffles occupy north 7.2–8.8, 15.2–16.8, 23.2–24.8, and 31.2–32.8 m. Their openings alternate east, west, east, west. The planned flight stays at height 3 m and uses east ±4 m through openings, nominally 2.6 m from both the baffle tip and side wall. Cross-corridor moves occur at north 12, 20, and 28 m, halfway between baffles, rather than diagonally cutting corners.
+
+Takeoff started at sim time 0 and completed at 1.38 s; reported height afterward was 2.1 m with a 3 m target. A supervised goto to (north 4.5, east 4, height 3) completed at 5.54 s, reporting position (4.5, 4.1, 3.0), horizontal velocity (0.2, 0.1) m/s and no contacts. The first baffle was passed on its east side, reaching (12.0, 4.0, 3.0) at 10.9 s with horizontal velocity (0.2, 0.0) m/s and no contacts.
+
+`initial.json` records the initial onboard state and sensor obstacle returns. `first-gap.jpg` and `first-gap-depth.npy` were captured at the first approach point without advancing simulation time. The RGB view showed the nearby baffle edge and open space to its right. The metric depth image has shape 360×640; 73.39% of pixels are positive and the centre Z depth is 5.739 m. Invalid depth pixels are zero and were not interpreted as free-space distances. The route geometry was taken from the explicitly exposed map; no unseen geometry was inferred from incomplete sensor returns.
+
+`fly_route.py` supervises the onboard goto controller, advancing at most 0.8 s before reading state, recording all commands, checking contacts and phase, and requiring position error <0.4 m and horizontal speed <0.4 m/s before proceeding to the next segment. Route speed is 1.7 m/s. `telemetry.jsonl` is the contemporaneous command/state record, including command completion events. Status is sensed only after explicit simulation advances; it is not a postflight reconstruction.
+
+## Outcome
+
+Flight in progress. No final verdict has yet been observed. The authoritative outcome will be the environment's verdict, with the final status and recorded landing command appended here.

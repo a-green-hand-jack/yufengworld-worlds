@@ -1,0 +1,25 @@
+"""Phase 1: go to the holding point and hold until `TOWER CLEAR A2` (or MAXT sim seconds)."""
+import sys, math
+from lib import *
+HOLD = (23.0, 12.0, 7.5)
+maxt = float(sys.argv[1]) if len(sys.argv) > 1 else 12.0
+x = state()
+if (x['command'] or {}).get('action') != 'hover':
+    print(fly('goto', north=HOLD[0], east=HOLD[1], height=HOLD[2], speed=3.8))
+turned = False
+while True:
+    x = state()
+    print(brief(x), flush=True)
+    if x['verdict'] or x['phase'] != 'flying':
+        print('PHASE', x['phase'], x['verdict']); break
+    c, last = cleared()
+    if c == 'clear':
+        print('CLEARED:', last); break
+    d = math.hypot(x['north'] - HOLD[0], x['east'] - HOLD[1])
+    if d < 1.0 and not turned and (x['command'] or {}).get('status') != 'running':
+        print(fly('turn', heading=225, yaw_rate=90)); turned = True
+    if x['sim_time'] >= maxt:
+        print('MAXT; last tower:', last); break
+    r = step(0.5)
+    if r.get('events'):
+        print('EVENTS', r['events'], flush=True)

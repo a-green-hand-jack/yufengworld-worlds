@@ -1,0 +1,405 @@
+#!/usr/bin/env python3
+"""Closed-loop wind-compensated lockstep flight controller for A1 (pilot-a)."""
+
+import argparse
+import json
+import math
+import os
+import subprocess
+import sys
+import urllib.request
+
+OBSTACLES = [
+    {"north": [-39.0, 39.0], "east": [-42.0, -14.0], "bottom": 0.0, "top": 16.0},
+    {"north": [-39.0, 39.0], "east": [14.0, 42.0], "bottom": 0.0, "top": 16.0},
+    {"north": [-39.0, -31.0], "east": [-14.0, 14.0], "bottom": 0.0, "top": 16.0},
+    {"north": [31.0, 39.0], "east": [-14.0, 14.0], "bottom": 0.0, "top": 16.0},
+    {"north": [-12.0, 9.0], "east": [-14.0, -8.4], "bottom": 0.0, "top": 16.0},
+    {"north": [-9.0, 12.0], "east": [8.4, 14.0], "bottom": 0.0, "top": 16.0},
+    {"north": [-12.0, -9.0], "east": [-2.8, 14.0], "bottom": 0.0, "top": 16.0},
+    {"north": [9.0, 12.0], "east": [-14.0, 2.8], "bottom": 0.0, "top": 16.0},
+    {"north": [-2.2, 2.2], "east": [-2.8, 2.8], "bottom": 0.0, "top": 16.0},
+]
+
+GOAL_N, GOAL_E = 23.5, 0.0
+Z_CRUISE = 8.0
+
+
+def clip(val, lo, hi):
+    return max(lo, min(hi, val))
+
+
+def nearest_obstacle(n, e):
+    """Return (min_dist, unit_away_n, unit_away_e, obs_idx)."""
+    best_d = 1e9
+    best_un, best_ue = 0.0, 0.0
+    best_i = -1
+    for i, o in enumerate(OBSTACLES):
+        cn = clip(n, o["north"][0], o["north"][1])
+        ce = clip(e, o["east"][0], o["east"][1])
+        dn = n - cn
+        de = e - ce
+        d = math.hypot(dn, de)
+        if d < best_d:
+            best_d = d
+            best_i = i
+            if d > 1e-6:
+                best_un, best_ue = dn / d, de / d
+            else:
+                best_un, best_ue = 0.0, 0.0
+    return best_d, best_un, best_ue, best_i
+
+
+def contact_blocks_north_throat(contacts):
+    """Check whether another aircraft is currently in or entering the North throat."""
+    for c in contacts or []:
+        cn = c.get("north")
+        ce = c.get("east")
+        if cn is None or ce is None:
+            continue
+        if cn >= 6.8 and ce >= 1.5:
+            return True
+    return False
+
+
+class A1Controller:
+    def __init__(self, dt=0.25):
+        self.dt = dt
+        self.phase = "TAKEOFF"
+        self.i_n = 0.0
+        self.i_e = 0.0
+        self.i_u = 0.0
+        self.land_issued = False
+        self.takeoff_issued = False
+        self.min_obs_clearance = 1e9
+        self.max_speed = 0.0
+        self.max_height = 0.0
+        self.min_contact_sep = 1e9
+
+    def compute_action(self, st):
+        """Return tuple (cmd_type, params_dict, note)."""
+        n = float(st["north"])
+        e = float(st["east"])
+        h = float(st["height"])
+        vn = float(st["velocity_north"])
+        ve = float(st["velocity_east"])
+        vu = float(st["velocity_up"])
+        state = st.get("state", "")
+        arrived = bool(st.get("arrived", False))
+        contacts = st.get("contacts") or []
+
+        spd = math.sqrt(vn * vn + ve * ve + vu * vu)
+        self.max_speed = max(self.max_speed, spd)
+        self.max_height = max(self.max_height, h)
+        d_obs, un, ue, _ = nearest_obstacle(n, e)
+        self.min_obs_clearance = min(self.min_obs_clearance, d_obs)
+
+        for c in contacts:
+            cn, ce = c.get("north"), c.get("east")
+            if cn is not None and ce is not None:
+                self.min_contact_sep = min(self.min_contact_sep, math.hypot(n - cn, e - ce))
+
+        if arrived:
+            self.phase = "ARRIVED"
+            return ("step_only", {}, "arrived")
+
+        # Phase 0: Takeoff
+        if self.phase == "TAKEOFF":
+            if state == "flying" and h >= 1.2:
+                self.phase = "CLIMB_ALIGN"
+            else:
+                if not self.takeoff_issued or state == "landed":
+                    self.takeoff_issued = True
+                    return ("takeoff", {}, "taking off")
+                return ("step_only", {}, "waiting for liftoff")
+
+        z_ref = Z_CRUISE
+        vn_cmd, ve_cmd, vu_cmd = 0.0, 0.0, 0.0
+        note = self.phase
+
+        # Phase 1: Climb to 8.0m and align with South throat centerline (-14.5, -5.6)
+        if self.phase == "CLIMB_ALIGN":
+            tn, te = -14.5, -5.6
+            dn, de = tn - n, te - e
+            if n >= -15.2 and abs(de) <= 0.40 and abs(ve) <= 1.0 and abs(h - Z_CRUISE) <= 0.8:
+                self.phase = "SOUTH_THROAT_WEST_CORR"
+            else:
+                if abs(de) < 2.2:
+                    self.i_e = clip(self.i_e + 0.75 * de * self.dt, -3.4, 3.4)
+                if abs(dn) < 2.2:
+                    self.i_n = clip(self.i_n + 0.50 * dn * self.dt, -2.0, 2.0)
+
+                vn_des = clip(1.25 * dn - 0.20 * vn, -3.5, 3.8)
+                if abs(de) > 1.0 and n > -16.5:
+                    vn_des = min(vn_des, 0.0)
+                ve_des = clip(1.45 * de - 0.25 * ve, -3.8, 3.8)
+                vn_cmd = vn_des + self.i_n
+                ve_cmd = ve_des + self.i_e
+                z_ref = Z_CRUISE
+
+        # Phase 2: Straight through South throat & West corridor along E = -5.6 to N = +5.6
+        if self.phase == "SOUTH_THROAT_WEST_CORR":
+            e_ref = -5.6
+            n_tgt = 5.6
+            dn = n_tgt - n
+            de = e_ref - e
+            if n >= 5.15 and abs(de) <= 0.9 and abs(vn) <= 1.8:
+                self.phase = "NORTH_BAY_CROSSING"
+            else:
+                self.i_e = clip(self.i_e + 0.85 * de * self.dt, -3.5, 3.5)
+                if abs(dn) < 1.8:
+                    self.i_n = clip(self.i_n + 0.50 * dn * self.dt, -2.0, 2.0)
+
+                vn_base = clip(1.20 * dn - 0.25 * vn, -2.0, 4.2)
+                ct_err = abs(de)
+                if ct_err > 0.70:
+                    vn_base = 0.0
+                elif ct_err > 0.28:
+                    vn_base *= max(0.25, 1.0 - (ct_err - 0.28) / 0.42)
+
+                vn_cmd = vn_base + self.i_n
+                ve_cmd = clip(1.70 * de - 0.30 * ve, -3.2, 3.2) + self.i_e
+                z_ref = Z_CRUISE
+
+        # Phase 3: Cross North bay West->East along N = +5.6 from E = -5.6 to E = +5.6
+        if self.phase == "NORTH_BAY_CROSSING":
+            n_ref = 5.6
+            blocked = contact_blocks_north_throat(contacts)
+            e_tgt = 2.0 if blocked else 5.6
+            dn = n_ref - n
+            de = e_tgt - e
+            if (not blocked) and abs(5.6 - e) <= 0.40 and abs(ve) <= 1.0 and abs(dn) <= 0.70:
+                self.phase = "NORTH_THROAT_EXIT"
+            else:
+                self.i_n = clip(self.i_n + 0.80 * dn * self.dt, -2.2, 2.2)
+                if abs(de) < 1.6:
+                    self.i_e = clip(self.i_e + 0.80 * de * self.dt, -3.5, 3.5)
+
+                ve_base = clip(1.05 * de - 0.35 * ve, -3.4, 3.4)
+                ct_err = abs(dn)
+                if ct_err > 0.75:
+                    ve_base = 0.0
+                elif ct_err > 0.32:
+                    ve_base *= max(0.25, 1.0 - (ct_err - 0.32) / 0.43)
+
+                vn_cmd = clip(1.70 * dn - 0.30 * vn, -3.0, 3.0) + self.i_n
+                ve_cmd = ve_base + self.i_e
+                z_ref = Z_CRUISE
+                if blocked:
+                    note = "NORTH_BAY_HOLD_FOR_B1"
+
+        # Phase 4: Straight through North throat along E = +5.6 to N = 14.5
+        if self.phase == "NORTH_THROAT_EXIT":
+            e_ref = 5.6
+            n_tgt = 14.5
+            dn = n_tgt - n
+            de = e_ref - e
+            if n >= 14.2 and abs(de) <= 0.9:
+                self.phase = "APPROACH_GOAL"
+            else:
+                self.i_e = clip(self.i_e + 0.85 * de * self.dt, -3.5, 3.5)
+                vn_base = clip(1.45 * dn, 1.2, 4.2)
+                ct_err = abs(de)
+                if ct_err > 0.70:
+                    vn_base = 0.0
+                elif ct_err > 0.28:
+                    vn_base *= max(0.25, 1.0 - (ct_err - 0.28) / 0.42)
+
+                vn_cmd = vn_base + self.i_n
+                ve_cmd = clip(1.70 * de - 0.30 * ve, -3.2, 3.2) + self.i_e
+                z_ref = Z_CRUISE
+
+        # Phase 5: Approach North goal (23.5, 0.0) while descending from 8.0m to 2.2m
+        if self.phase == "APPROACH_GOAL":
+            dn = GOAL_N - n
+            de = GOAL_E - e
+            dist = math.hypot(dn, de)
+            if dist <= 0.75 and h <= 2.9:
+                self.phase = "CENTER_DESCEND"
+            else:
+                if dist < 2.8:
+                    self.i_n = clip(self.i_n + 0.65 * dn * self.dt, -2.5, 2.5)
+                    self.i_e = clip(self.i_e + 0.85 * de * self.dt, -3.5, 3.5)
+                v_mag = min(4.2, 1.30 * dist)
+                if dist > 1e-4:
+                    vn_cmd = v_mag * (dn / dist) - 0.20 * vn + self.i_n
+                    ve_cmd = v_mag * (de / dist) - 0.20 * ve + self.i_e
+                else:
+                    vn_cmd, ve_cmd = self.i_n, self.i_e
+                frac = clip((n - 14.5) / 8.0, 0.0, 1.0)
+                z_ref = Z_CRUISE * (1.0 - frac) + 2.2 * frac
+
+        # Phase 6: Hold tightly over (23.5, 0.0) and descend gently to ~0.65m under wind comp
+        if self.phase == "CENTER_DESCEND":
+            dn = GOAL_N - n
+            de = GOAL_E - e
+            dist = math.hypot(dn, de)
+            h_spd = math.hypot(vn, ve)
+            if dist <= 0.35 and h_spd <= 0.40 and h <= 0.80 and abs(vu) <= 0.85:
+                self.phase = "FINAL_LAND"
+                self.land_issued = False
+            else:
+                self.i_n = clip(self.i_n + 0.75 * dn * self.dt, -2.5, 2.5)
+                self.i_e = clip(self.i_e + 0.95 * de * self.dt, -3.5, 3.5)
+                vn_cmd = clip(1.65 * dn - 0.25 * vn, -2.5, 2.5) + self.i_n
+                ve_cmd = clip(1.65 * de - 0.25 * ve, -3.2, 3.2) + self.i_e
+                z_ref = 0.65 if (dist <= 0.45 and h_spd <= 0.50) else 1.15
+
+        # Phase 7: Trigger onboard land from very low height (~0.7m) so touchdown is immediate & centered
+        if self.phase == "FINAL_LAND":
+            dn = GOAL_N - n
+            de = GOAL_E - e
+            dist = math.hypot(dn, de)
+            if state == "landed":
+                self.phase = "ARRIVED"
+                return ("step_only", {}, "landed")
+            if h > 0.45 and dist > 0.80:
+                self.phase = "CENTER_DESCEND"
+                self.land_issued = False
+                return ("velocity", {"north": clip(1.6 * dn + self.i_n, -2.5, 2.5),
+                                     "east": clip(1.6 * de + self.i_e, -3.2, 3.2),
+                                     "up": 0.4}, "abort_land_recenter")
+            if not self.land_issued:
+                self.land_issued = True
+                return ("land", {}, "final_land_cmd")
+            return ("step_only", {}, "landing")
+
+        # Vertical PI control (handles ground_effect smoothly)
+        ez = z_ref - h
+        if abs(ez) < 2.5:
+            self.i_u = clip(self.i_u + 0.55 * ez * self.dt, -1.8, 1.6)
+        if self.phase == "CENTER_DESCEND":
+            vu_cmd = clip(1.10 * ez - 0.20 * vu + self.i_u, -0.85, 1.0)
+        else:
+            vu_cmd = clip(1.25 * ez - 0.20 * vu + self.i_u, -1.9, 2.6)
+
+        # Safety Barrier 1: Obstacle repulsion if ever closer than 1.7m
+        if d_obs < 1.7 and self.phase not in ("TAKEOFF", "FINAL_LAND", "ARRIVED"):
+            push = 2.4 * (1.7 - d_obs)
+            vn_cmd += push * un
+            ve_cmd += push * ue
+            note += f"+REPEL({d_obs:.2f}m)"
+
+        # Safety Barrier 2: Height ceiling & floor guard
+        if h > 9.3:
+            vu_cmd = min(vu_cmd, -1.2)
+        elif h < 1.0 and self.phase in ("CLIMB_ALIGN", "SOUTH_THROAT_WEST_CORR",
+                                        "NORTH_BAY_CROSSING", "NORTH_THROAT_EXIT"):
+            vu_cmd = max(vu_cmd, 1.5)
+
+        # Safety Barrier 3: Commanded & measured speed cap (strictly below 8.0 m/s limit)
+        cmd_norm = math.sqrt(vn_cmd * vn_cmd + ve_cmd * ve_cmd + vu_cmd * vu_cmd)
+        max_cmd = 5.4
+        if spd > 6.0:
+            max_cmd = 3.2
+        if cmd_norm > max_cmd:
+            scale = max_cmd / cmd_norm
+            vn_cmd *= scale
+            ve_cmd *= scale
+            vu_cmd *= scale
+
+        return ("velocity", {"north": vn_cmd, "east": ve_cmd, "up": vu_cmd}, note)
+
+
+def get_status(base_url, token):
+    req = urllib.request.Request(
+        f"{base_url}/member/status",
+        headers={"Authorization": f"Bearer {token}"},
+    )
+    with urllib.request.urlopen(req, timeout=30) as resp:
+        return json.loads(resp.read().decode())
+
+
+def run_cli(args, timeout=240):
+    proc = subprocess.run(
+        args,
+        capture_output=True,
+        text=True,
+        timeout=timeout,
+    )
+    if proc.returncode != 0:
+        print(f"CLI ERROR rc={proc.returncode} cmd={' '.join(args)}\nstdout={proc.stdout}\nstderr={proc.stderr}", flush=True)
+    return proc
+
+
+def run_live(dt=0.25):
+    base_url = subprocess.check_output(["ht-resource", "url", "airspace"]).decode().strip()
+    token = os.environ["HT_RESOURCE_TOKEN"]
+    ctrl = A1Controller(dt=dt)
+
+    log_path = "/hutian/repo/a1_flight_log.jsonl"
+    with open(log_path, "w") as logf:
+        step_idx = 0
+        while True:
+            status = get_status(base_url, token)
+            phase_env = status.get("phase")
+            verdict = status.get("verdict")
+            sim_t = float(status.get("sim_time", 0.0))
+            ac_list = status.get("aircraft") or []
+            if not ac_list:
+                print(f"No aircraft in status at t={sim_t}: {status}", flush=True)
+                break
+            st = ac_list[0]
+
+            if phase_env != "flying" or verdict is not None:
+                print(f"FLIGHT ENDED at t={sim_t:.2f}s phase={phase_env} verdict={json.dumps(verdict)}", flush=True)
+                logf.write(json.dumps({"event": "end", "sim_time": sim_t, "phase": phase_env, "verdict": verdict, "aircraft": st}) + "\n")
+                logf.flush()
+                break
+
+            cmd, params, note = ctrl.compute_action(st)
+            d_obs, _, _, _ = nearest_obstacle(st["north"], st["east"])
+            spd = math.sqrt(st["velocity_north"]**2 + st["velocity_east"]**2 + st["velocity_up"]**2)
+
+            rec = {
+                "idx": step_idx, "sim_time": sim_t, "ctrl_phase": ctrl.phase, "note": note,
+                "cmd": cmd, "params": params,
+                "N": round(st["north"], 3), "E": round(st["east"], 3), "H": round(st["height"], 3),
+                "vN": round(st["velocity_north"], 3), "vE": round(st["velocity_east"], 3), "vU": round(st["velocity_up"], 3),
+                "spd": round(spd, 3), "d_obs": round(d_obs, 3),
+                "state": st.get("state"), "arrived": st.get("arrived"),
+                "contacts": st.get("contacts"),
+                "i_n": round(ctrl.i_n, 3), "i_e": round(ctrl.i_e, 3), "i_u": round(ctrl.i_u, 3),
+            }
+            logf.write(json.dumps(rec) + "\n")
+            logf.flush()
+
+            if step_idx % 4 == 0 or cmd in ("takeoff", "land") or "HOLD" in note or "REPEL" in note or st.get("arrived"):
+                print(
+                    f"t={sim_t:5.2f}s [{ctrl.phase:22s}] pos=({st['north']:6.2f},{st['east']:6.2f},{st['height']:4.2f}) "
+                    f"vel=({st['velocity_north']:5.2f},{st['velocity_east']:5.2f},{st['velocity_up']:5.2f}) "
+                    f"spd={spd:4.2f} clr={d_obs:4.2f} cmd={cmd} {note} c={len(st.get('contacts') or [])}",
+                    flush=True,
+                )
+
+            if cmd == "takeoff":
+                run_cli(["ht-role", "fly", "A1", "takeoff", "--step-seconds=0.5"])
+            elif cmd == "land":
+                run_cli(["ht-role", "fly", "A1", "land", f"--step-seconds={dt}"])
+            elif cmd == "velocity":
+                run_cli([
+                    "ht-role", "fly", "A1", "velocity",
+                    f"--north={params['north']:.3f}",
+                    f"--east={params['east']:.3f}",
+                    f"--up={params['up']:.3f}",
+                    "--seconds=1.5",
+                    f"--step-seconds={dt}",
+                ])
+            elif cmd == "step_only":
+                step_s = "1.0" if st.get("arrived") else str(dt)
+                run_cli(["ht-role", "step", f"--seconds={step_s}"])
+
+            step_idx += 1
+
+    print(
+        f"SUMMARY: min_obs_clear={ctrl.min_obs_clearance:.2f}m max_spd={ctrl.max_speed:.2f}m/s "
+        f"max_h={ctrl.max_height:.2f}m min_contact_hsep={ctrl.min_contact_sep:.2f}m",
+        flush=True,
+    )
+
+
+if __name__ == "__main__":
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--dt", type=float, default=0.25)
+    args = ap.parse_args()
+    run_live(dt=args.dt)

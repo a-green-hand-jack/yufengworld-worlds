@@ -1,0 +1,115 @@
+#!/usr/bin/env python3
+"""Closed-loop flight of A1 through the two-pier corridor (lockstep clock).
+
+Follows a waypoint path through the west gap of pier 1 and the east gap of
+pier 2, advancing the simulation in short steps. After every step the onboard
+obstacle readout (lidar sectors) is checked: if the nearest return is closer
+than HOLD_M the aircraft hovers and the script stops for inspection.
+Every step is appended to flight_log.jsonl.
+"""
+import json
+import subprocess
+import sys
+
+NAME = "A1"
+HEIGHT = 5.0
+SPEED = 4.0
+STEP_S = 0.5
+HOLD_M = 2.0
+GOAL = (52.0, 0.0)
+# north, east: west gap of pier 1 (east -13.5..-4.5), east gap of pier 2 (4.5..13.5)
+WAYPOINTS = [(9.0, -9.0), (24.0, -9.0), (28.5, 9.0), (41.0, 9.0), GOAL]
+LOG = "flight_log.jsonl"
+
+
+def run(*args):
+    out = subprocess.run(["ht-role", *args], capture_output=True, text=True)
+    if out.returncode != 0:
+        raise RuntimeError(f"ht-role {' '.join(args)}: {out.stdout} {out.stderr}")
+    return json.loads(out.stdout)
+
+
+def state():
+    s = run("aircraft")
+    return s, s["aircraft"][0]
+
+
+def record(log, s, a, events=()):
+    near = min((o["distance"] for o in a["obstacles"]), default=None)
+    row = {
+        "sim_time": s["sim_time"], "north": a["north"], "east": a["east"],
+        "height": a["height"], "vn": a["velocity_north"], "ve": a["velocity_east"],
+        "vu": a["velocity_up"], "state": a["state"], "nearest_m": near,
+        "contacts": a["contacts"], "goal_m": a["distance_to_goal"],
+        "command": a["command"], "events": list(events), "verdict": s["verdict"],
+    }
+    log.write(json.dumps(row) + "\n")
+    log.flush()
+    print(f"t={row['sim_time']:6.2f} N={row['north']:6.2f} E={row['east']:6.2f} "
+          f"H={row['height']:5.2f} near={near} goal={row['goal_m']:5.2f} "
+          f"{row['state']} {[e['text'] for e in events]}")
+    return near
+
+
+def advance(log, seconds=STEP_S):
+    r = run("step", "--seconds", str(seconds))
+    s, a = state()
+    near = record(log, s, a, r.get("events", []))
+    return s, a, near, r.get("events", [])
+
+
+def main():
+    with open(LOG, "a") as log:
+        s, a = state()
+        record(log, s, a)
+        if a["state"] == "landed":
+            run("fly", NAME, "takeoff")
+            while True:
+                s, a, near, ev = advance(log)
+                if a["command"] and a["command"].get("status") == "done":
+                    break
+
+        points = []
+        for n, e in WAYPOINTS:
+            points += ["--point", str(n), str(e), str(HEIGHT)]
+        run("fly", NAME, "path", *points, "--speed", str(SPEED))
+        while True:
+            s, a, near, ev = advance(log)
+            if s["verdict"] is not None or a["contacts"]:
+                print("stopped:", s["verdict"], a["contacts"])
+                return 1
+            if near is not None and near < HOLD_M:
+                run("fly", NAME, "hover")
+                advance(log)
+                print(f"hold: nearest obstacle {near} m < {HOLD_M} m")
+                return 2
+            if a["command"] and a["command"].get("status") == "done":
+                break
+            if s["sim_time"] > 90.0:
+                run("fly", NAME, "hover")
+                print("hold: path not finished by 90 s")
+                return 3
+
+        # settle over the goal before descending
+        run("fly", NAME, "goto", "--north", str(GOAL[0]), "--east", str(GOAL[1]),
+            "--height", "3.0", "--speed", "2.0")
+        while True:
+            s, a, near, ev = advance(log)
+            if a["command"] and a["command"].get("status") == "done":
+                break
+            if s["verdict"] is not None or s["sim_time"] > 100.0:
+                break
+        run("fly", NAME, "land")
+        while s["verdict"] is None and s["sim_time"] < 119.0:
+            s, a, near, ev = advance(log)
+            if a["state"] == "landed" and not ev:
+                s, a, near, ev = advance(log)
+                break
+        print("final:", json.dumps({"verdict": s["verdict"], "arrived": a["arrived"],
+                                    "north": a["north"], "east": a["east"],
+                                    "sim_time": s["sim_time"]}))
+        return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

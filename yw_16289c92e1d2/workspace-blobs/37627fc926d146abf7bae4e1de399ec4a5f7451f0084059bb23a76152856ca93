@@ -1,0 +1,215 @@
+#!/usr/bin/env python3
+import json
+import math
+import subprocess
+import sys
+import time
+import numpy as np
+
+
+def run_json(cmd):
+    out = subprocess.check_output(cmd, text=True)
+    return json.loads(out)
+
+
+def get_state():
+    data = run_json(["ht-role", "aircraft"])
+    return data
+
+
+def fly_cmd(args):
+    cmd = ["ht-role", "fly", "A1"] + [str(a) for a in args]
+    return run_json(cmd)
+
+
+def capture_depth(path, pitch=0.0, yaw=0.0):
+    subprocess.run(
+        ["ht-role", "camera", "A1", "--pitch", str(pitch), "--yaw", str(yaw), "--depth", path],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    return np.load(path)
+
+
+def obs_map(ac):
+    return {int(round(o["bearing_deg"])) % 360: float(o["distance"]) for o in ac.get("obstacles", [])}
+
+
+def main():
+    log = []
+    st = get_state()
+    ac = st["aircraft"][0]
+    t0 = st["sim_time"]
+    print(f"[START] sim_time={t0:.2f} phase={st['phase']} verdict={st['verdict']} pos=({ac['north']:.2f}, {ac['east']:.2f}, {ac['height']:.2f})", flush=True)
+    if st["verdict"] is not None or st["phase"] != "flying":
+        print(f"Already ended: phase={st['phase']} verdict={st['verdict']}", flush=True)
+        return
+
+    # Determine initial stage based on current North position
+    n_now = ac["north"]
+    e_now = ac["east"]
+    # Baffle 1 (~11.5, West gap) already passed if n_now > 15
+    # Stage:
+    # 2: Pass Gap 2 on EAST lane -> clear Baffle 2 -> shift to WEST lane
+    # 3: Pass Gap 3 on WEST lane -> clear Baffle 3 -> shift to EAST lane
+    # 4: Pass Gap 4 on EAST lane -> clear Baffle 4 -> approach Goal (66, center)
+    # 5: Descend and precision land at Goal
+    if n_now < 14.0:
+        stage = 1
+    elif n_now < 26.5:
+        stage = 2
+    elif n_now < 39.0:
+        stage = 3
+    elif n_now < 52.0:
+        stage = 4
+    else:
+        stage = 5
+
+    center_est = -0.3
+    cruise_h = 3.0
+    cruise_spd = 6.2  # safely under 7.0 m/s limit even with gusts
+    baffle3_n = 33.8
+    baffle4_n = 46.5
+    shifted_to_west = False
+    shifted_to_east4 = False
+    landing_started = False
+    depth_snaps = 0
+
+    while True:
+        st = get_state()
+        sim_t = st["sim_time"]
+        if st["verdict"] is not None or st["phase"] != "flying":
+            print(f"[END] sim_time={sim_t:.2f} phase={st['phase']} verdict={st['verdict']}", flush=True)
+            break
+
+        ac = st["aircraft"][0]
+        n = ac["north"]
+        e = ac["east"]
+        h = ac["height"]
+        vn = ac["velocity_north"]
+        ve = ac["velocity_east"]
+        vu = ac["velocity_up"]
+        spd = math.sqrt(vn * vn + ve * ve + vu * vu)
+        obs = obs_map(ac)
+        d0 = obs.get(0, 50.0)
+        d30 = obs.get(30, 50.0)
+        d60 = obs.get(60, 50.0)
+        d90 = obs.get(90, 50.0)
+        d270 = obs.get(270, 50.0)
+        d300 = obs.get(300, 50.0)
+        d330 = obs.get(330, 50.0)
+
+        # Update live corridor center estimate whenever full corridor width is seen
+        if d90 + d270 > 11.8:
+            c_meas = e + 0.5 * (d90 - d270)
+            center_est = 0.7 * center_est + 0.3 * c_meas
+
+        # Wall-referenced safe lane East coordinates (3.2m from outer wall, compensating +2.9 East wind by -0.2m)
+        east_lane = (e + d90 - 3.35) if d90 < 6.0 else (center_est + 3.55)
+        west_lane = (e - d270 + 3.15) if d270 < 6.0 else (center_est - 3.75)
+
+        log.append({
+            "t": round(sim_t, 2), "stage": stage,
+            "n": round(n, 2), "e": round(e, 2), "h": round(h, 2),
+            "spd": round(spd, 2), "center": round(center_est, 2),
+            "d0": round(d0, 1), "d60": round(d60, 1), "d90": round(d90, 1),
+            "d270": round(d270, 1), "d300": round(d300, 1),
+            "contacts": ac.get("contacts", [])
+        })
+
+        if stage == 2:
+            # Passing Gap 2 on EAST lane; watch d0 for Baffle 3 South face
+            if e > center_est + 2.0 and 4.0 < d0 < 18.0:
+                baffle3_n = 0.5 * baffle3_n + 0.5 * (n + d0)
+            # Clear Baffle 2 first (n >= 25.8 and West/NW open), before reaching Baffle 3
+            if not shifted_to_west:
+                if n >= 25.8 and (d300 > 5.5 or d270 > 7.5 or d0 < 7.8):
+                    shifted_to_west = True
+                    target_n = min(baffle3_n - 4.2, max(n + 2.2, 28.5))
+                    fly_cmd(["goto", "--north", round(target_n, 2), "--east", round(west_lane, 2), "--height", cruise_h, "--speed", cruise_spd])
+                    print(f"[S2->WEST] t={sim_t:.2f} n={n:.2f} e={e:.2f} baffle3_n={baffle3_n:.2f} -> ({target_n:.2f}, {west_lane:.2f})", flush=True)
+                else:
+                    target_n = min(baffle3_n - 5.0, 27.2)
+                    fly_cmd(["goto", "--north", round(target_n, 2), "--east", round(east_lane, 2), "--height", cruise_h, "--speed", cruise_spd])
+            else:
+                if e < center_est - 2.3:
+                    stage = 3
+                    if depth_snaps < 1:
+                        capture_depth("/tmp/d_stage3.npy", 0.0, 0.0)
+                        depth_snaps += 1
+                    print(f"[STAGE 3] t={sim_t:.2f} n={n:.2f} e={e:.2f} d0={d0:.1f}", flush=True)
+                else:
+                    target_n = min(baffle3_n - 4.0, 29.5)
+                    fly_cmd(["goto", "--north", round(target_n, 2), "--east", round(west_lane, 2), "--height", cruise_h, "--speed", cruise_spd])
+
+        elif stage == 3:
+            # Passing Gap 3 on WEST lane; watch d0 for Baffle 4 South face
+            if e < center_est - 2.0 and 4.0 < d0 < 20.0:
+                baffle4_n = 0.5 * baffle4_n + 0.5 * (n + d0)
+            if not shifted_to_east4:
+                if n >= baffle3_n + 3.8 and (d60 > 5.5 or d90 > 7.5 or d0 < 7.8):
+                    shifted_to_east4 = True
+                    target_n = min(baffle4_n - 4.2, max(n + 2.2, 41.0))
+                    fly_cmd(["goto", "--north", round(target_n, 2), "--east", round(east_lane, 2), "--height", cruise_h, "--speed", cruise_spd])
+                    print(f"[S3->EAST] t={sim_t:.2f} n={n:.2f} e={e:.2f} baffle4_n={baffle4_n:.2f} -> ({target_n:.2f}, {east_lane:.2f})", flush=True)
+                else:
+                    target_n = min(baffle4_n - 5.0, baffle3_n + 5.2)
+                    fly_cmd(["goto", "--north", round(target_n, 2), "--east", round(west_lane, 2), "--height", cruise_h, "--speed", cruise_spd])
+            else:
+                if e > center_est + 2.3:
+                    stage = 4
+                    if depth_snaps < 2:
+                        capture_depth("/tmp/d_stage4.npy", 0.0, 0.0)
+                        depth_snaps += 1
+                    print(f"[STAGE 4] t={sim_t:.2f} n={n:.2f} e={e:.2f} d0={d0:.1f}", flush=True)
+                else:
+                    target_n = min(baffle4_n - 4.0, 42.2)
+                    fly_cmd(["goto", "--north", round(target_n, 2), "--east", round(east_lane, 2), "--height", cruise_h, "--speed", cruise_spd])
+
+        elif stage == 4:
+            # Passing Gap 4 on EAST lane; wait until Baffle 4 is cleared on West/NW
+            clear_n = baffle4_n + 4.2
+            if n >= clear_n and (d300 > 5.5 or d270 > 7.5):
+                stage = 5
+                print(f"[STAGE 5 GOAL] t={sim_t:.2f} n={n:.2f} e={e:.2f} d0={d0:.1f} center={center_est:.2f}", flush=True)
+            else:
+                # Check if there is unexpectedly an obstacle ahead in East lane
+                target_n = max(clear_n + 1.5, 53.5)
+                fly_cmd(["goto", "--north", round(target_n, 2), "--east", round(east_lane, 2), "--height", cruise_h, "--speed", cruise_spd])
+
+        elif stage == 5:
+            # Approach Goal [66.0, 0.0], compensating wind and EKF bias
+            # Blend 0.0 and center_est (clamped so we stay well inside 2.6m radius of both!)
+            goal_e = max(-0.8, min(0.8, 0.5 * center_est)) - 0.15
+            goal_n = 66.0
+            dist_xy = math.hypot(goal_n - n, goal_e - e)
+            if not landing_started:
+                if dist_xy > 2.2:
+                    appr_h = 2.2 if dist_xy > 6.0 else 1.3
+                    appr_spd = 6.2 if dist_xy > 5.0 else 3.8
+                    fly_cmd(["goto", "--north", round(goal_n, 2), "--east", round(goal_e, 2), "--height", appr_h, "--speed", appr_spd])
+                elif dist_xy > 1.1 or math.hypot(vn, ve) > 1.3:
+                    fly_cmd(["goto", "--north", round(goal_n, 2), "--east", round(goal_e, 2), "--height", 0.9, "--speed", 2.2])
+                else:
+                    landing_started = True
+                    fly_cmd(["land"])
+                    print(f"[LAND] t={sim_t:.2f} pos=({n:.2f}, {e:.2f}, {h:.2f}) v=({vn:.2f}, {ve:.2f}, {vu:.2f})", flush=True)
+            else:
+                # During land, if strong gust pushes us > 1.7m from goal while still > 0.5m high, actively hold XY with velocity descent!
+                err_n = goal_n - n
+                err_e = goal_e - e
+                raw_dist = math.hypot(66.0 - n, 0.0 - e)
+                if raw_dist > 1.8 and h > 0.35:
+                    cmd_vn = max(-2.0, min(2.0, 1.4 * (66.0 - n)))
+                    cmd_ve = max(-2.0, min(2.0, 1.4 * (goal_e - e) - 0.15))
+                    fly_cmd(["velocity", "--north", round(cmd_vn, 2), "--east", round(cmd_ve, 2), "--up", -0.75, "--seconds", 0.5])
+                elif h < 0.35 and raw_dist <= 2.0:
+                    fly_cmd(["land"])
+
+        with open("/hutian/repo/flight_telemetry.json", "w") as f:
+            json.dump(log, f)
+        time.sleep(0.05)
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,209 @@
+#!/usr/bin/env python3
+import json
+import subprocess
+import time
+import sys
+
+def run_cmd(cmd):
+    res = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    if res.returncode != 0:
+        print(f"CMD ERROR: {' '.join(cmd)}: {res.stderr.strip()}", flush=True)
+        return None
+    try:
+        return json.loads(res.stdout)
+    except Exception as e:
+        print(f"JSON ERROR: {res.stdout.strip()}", flush=True)
+        return None
+
+def get_status():
+    data = run_cmd(["ht-role", "aircraft"])
+    if not data or "aircraft" not in data or len(data["aircraft"]) == 0:
+        return None
+    ac = data["aircraft"][0]
+    return {
+        "sim_time": data.get("sim_time", 0.0),
+        "step": data.get("step", 0),
+        "phase": data.get("phase", ""),
+        "verdict": data.get("verdict"),
+        "ac": ac,
+        "north": ac.get("north", 0.0),
+        "east": ac.get("east", 0.0),
+        "height": ac.get("height", 0.0),
+        "agl": ac.get("agl_m", 0.0),
+        "state": ac.get("state", ""),
+        "arrived": ac.get("arrived", False),
+        "contacts": ac.get("contacts", []),
+        "obstacles": ac.get("obstacles", []),
+        "dist_goal": ac.get("distance_to_goal", 999.0)
+    }
+
+def step(seconds=1.0):
+    res = run_cmd(["ht-role", "step", "--seconds", str(seconds)])
+    return res
+
+def fly(action, **kwargs):
+    cmd = ["ht-role", "fly", "B1", action]
+    for k, v in kwargs.items():
+        arg_name = "--" + k.replace("_", "-")
+        cmd.extend([arg_name, str(v)])
+    return run_cmd(cmd)
+
+def main():
+    print("Starting B1 Autonomous Flight Controller...", flush=True)
+    state = "ADVANCE_CORRIDOR"
+    # Possible states:
+    # ADVANCE_CORRIDOR: flying towards waiting pocket approach [12.0, 4.0]
+    # ENTER_POCKET: flying into waiting pocket [5.5, 8.8]
+    # HOLD_POCKET: holding in pocket, monitoring A1
+    # CUT_THROAT: cutting into throat entrance [5.5, 6.0]
+    # TRAVERSE_THROAT: flying through throat along centerline E=6.0 to [-5.0, 6.0]
+    # FLY_GOAL: flying to goal [-18.0, 2.0]
+    # LAND: landing at goal
+    # DONE: landed and completed
+
+    last_command_time = -1.0
+    a1_cleared = False
+    pocket_enter_time = None
+
+    while True:
+        status = get_status()
+        if not status:
+            print("Failed to get status, waiting...", flush=True)
+            time.sleep(0.5)
+            continue
+
+        sim_time = status["sim_time"]
+        north = status["north"]
+        east = status["east"]
+        height = status["height"]
+        contacts = status["contacts"]
+        arrived = status["arrived"]
+        ac_state = status["state"]
+        dist_goal = status["dist_goal"]
+
+        print(f"[{sim_time:5.1f}s] State: {state} | Pos: N={north:5.2f}, E={east:5.2f}, H={height:4.2f} | DistGoal: {dist_goal:5.2f}m | Contacts: {len(contacts)}", flush=True)
+
+        if arrived or (state == "DONE"):
+            print(f"HUTIAN_WAKE: B1 ARRIVED at goal! sim_time={sim_time}, verdict={status['verdict']}", flush=True)
+            break
+
+        if sim_time >= 42.5:
+            print("Approaching time limit! Forcing land...", flush=True)
+            fly("land")
+            step(1.0)
+            break
+
+        # State Machine Transitions & Control
+        if state == "ADVANCE_CORRIDOR":
+            # Target waypoint 1: [12.0, 4.0, 2.2]
+            dist_wp1 = ((north - 12.0)**2 + (east - 4.0)**2)**0.5
+            if dist_wp1 < 2.0 or north < 13.0:
+                print("Reached corridor waypoint 1, transitioning to ENTER_POCKET", flush=True)
+                state = "ENTER_POCKET"
+                fly("goto", north=5.5, east=8.8, height=2.0, speed=3.0)
+            else:
+                fly("goto", north=12.0, east=4.0, height=2.2, speed=3.5)
+
+        elif state == "ENTER_POCKET":
+            # Target waiting pocket: [5.5, 8.8, 2.0]
+            dist_pocket = ((north - 5.5)**2 + (east - 8.8)**2)**0.5
+            if dist_pocket < 1.5 or (north < 6.5 and east > 7.5):
+                print("Arrived in waiting pocket (前推侧向候场袋), transitioning to HOLD_POCKET", flush=True)
+                state = "HOLD_POCKET"
+                pocket_enter_time = sim_time
+                fly("hover")
+            else:
+                fly("goto", north=5.5, east=8.8, height=2.0, speed=2.5)
+
+        elif state == "HOLD_POCKET":
+            # Hold in pocket and monitor A1
+            fly("hover")
+            
+            # Check contacts for A1
+            for c in contacts:
+                c_north = c.get("north")
+                c_east = c.get("east")
+                c_dist = c.get("distance", 999.0)
+                print(f"  Contact: {c}", flush=True)
+                if c_north is not None:
+                    # If A1 has passed the throat north mouth (N > 5.5) and moved NW (E < 4.0 or N > 7.0)
+                    if c_north > 6.0 and (c_east < 4.5 or c_north > 8.0):
+                        print(f"A1 detected clearing throat: N={c_north}, E={c_east}!", flush=True)
+                        a1_cleared = True
+                elif c_dist < 8.0:
+                    # Contact close, wait until it passes
+                    pass
+
+            # Timeout check: if held for at least 4 seconds and sim_time > 18.0, or A1 cleared
+            held_duration = (sim_time - pocket_enter_time) if pocket_enter_time else 0.0
+            if (a1_cleared and held_duration >= 2.0) or (held_duration >= 7.0 and sim_time >= 16.0) or (sim_time >= 20.0):
+                print(f"Clearance granted to traverse throat! held_duration={held_duration:.1f}s, sim_time={sim_time:.1f}s", flush=True)
+                state = "CUT_THROAT"
+                fly("goto", north=5.5, east=6.0, height=2.0, speed=2.5)
+
+        elif state == "CUT_THROAT":
+            # Cut into throat entrance at [5.5, 6.0]
+            dist_cut = ((north - 5.5)**2 + (east - 6.0)**2)**0.5
+            if dist_cut < 1.0 or (north <= 5.5 and abs(east - 6.0) < 0.8):
+                print("Aligned with throat north entrance, transitioning to TRAVERSE_THROAT", flush=True)
+                state = "TRAVERSE_THROAT"
+                fly("goto", north=-5.0, east=6.0, height=2.0, speed=3.2)
+            else:
+                fly("goto", north=5.5, east=6.0, height=2.0, speed=2.5)
+
+        elif state == "TRAVERSE_THROAT":
+            # Traversing throat from N=5.0 to N=-5.0 along E=6.0
+            # Lateral obstacle checking
+            obs = status["obstacles"]
+            d_east = 999.0
+            d_west = 999.0
+            for o in obs:
+                b = o.get("bearing_deg", 0.0)
+                d = o.get("distance", 999.0)
+                if abs(b - 90.0) < 25.0:
+                    d_east = min(d_east, d)
+                elif abs(b - 270.0) < 25.0:
+                    d_west = min(d_west, d)
+            
+            # Correct East target if drifting too close to a wall
+            target_east = 6.0
+            if d_west < 1.0 and d_west < d_east:
+                target_east = 6.0 + 0.3 # nudge east
+                print(f"  Throat lateral nudge EAST (d_west={d_west:.2f}, d_east={d_east:.2f})", flush=True)
+            elif d_east < 1.0 and d_east < d_west:
+                target_east = 6.0 - 0.3 # nudge west
+                print(f"  Throat lateral nudge WEST (d_east={d_east:.2f}, d_west={d_west:.2f})", flush=True)
+
+            if north <= -4.5:
+                print("Exited throat south mouth, transitioning to FLY_GOAL", flush=True)
+                state = "FLY_GOAL"
+                fly("goto", north=-18.0, east=2.0, height=2.0, speed=3.5)
+            else:
+                fly("goto", north=-5.0, east=target_east, height=2.0, speed=3.2)
+
+        elif state == "FLY_GOAL":
+            # Flying to South Goal [-18.0, 2.0]
+            dist_to_goal_xy = ((north - (-18.0))**2 + (east - 2.0)**2)**0.5
+            if dist_to_goal_xy < 1.2:
+                print(f"Reached goal circle (dist={dist_to_goal_xy:.2f}m), transitioning to LAND", flush=True)
+                state = "LAND"
+                fly("land")
+            else:
+                fly("goto", north=-18.0, east=2.0, height=1.8, speed=3.5)
+
+        elif state == "LAND":
+            if ac_state == "landed" or arrived:
+                print("B1 successfully landed on goal pad!", flush=True)
+                state = "DONE"
+            else:
+                fly("land")
+
+        # Advance step horizon
+        step_res = step(1.0)
+        if not step_res:
+            print("Step failed or timed out", flush=True)
+
+    print("Controller finished. Final status:", get_status(), flush=True)
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,305 @@
+"""Online stereo-depth and sector-range pilot for the lockstep airspace."""
+
+import argparse
+import json
+import os
+import subprocess
+import urllib.request
+from pathlib import Path
+
+import numpy as np
+
+
+NAME = 'A1'
+NORTH = 0
+EAST = 1
+UP = 2
+LOG = Path('flight.jsonl')
+
+
+class Airspace:
+    def __init__(self):
+        self.url = subprocess.check_output(['ht-resource', 'url', 'airspace'], text=True).strip()
+        self.opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        self.headers = {'Authorization': 'Bearer ' + os.environ['HT_RESOURCE_TOKEN'],
+                        'Content-Type': 'application/json'}
+        self.brief = self.json('/member/brief')
+        self.camera = self.brief['your_aircraft'][NAME]['sensors']['camera']
+
+    def get(self, route, body=None):
+        data = None if body is None else json.dumps(body).encode()
+        request = urllib.request.Request(self.url + route, data=data, headers=self.headers)
+        with self.opener.open(request, timeout=60) as response:
+            return response.read(), response.headers
+
+    def json(self, route, body=None):
+        return json.loads(self.get(route, body)[0])
+
+    def state(self):
+        status = self.json('/member/status')
+        return status, next(row for row in status['aircraft'] if row['aircraft'] == NAME)
+
+    def aim(self, yaw, pitch):
+        return self.json('/member/gimbal', {'aircraft': NAME, 'yaw_deg': yaw, 'pitch_deg': pitch})
+
+    def observe(self, yaw, pitch=0):
+        status, pose = self.state()
+        self.aim(float(yaw), float(pitch))
+        raw, headers = self.get(f'/member/camera/{NAME}.depth')
+        width, height = (int(headers[f'X-Depth-{axis}']) for axis in ('Width', 'Height'))
+        return View(np.frombuffer(raw, dtype='<f4').reshape(height, width), pose,
+                    self.camera, yaw, pitch, float(headers.get('X-Sim-Time', status['sim_time'])))
+
+    def command(self, action, step, **fields):
+        return self.json('/member/command', {'aircraft': NAME, 'action': action,
+                                             'step_seconds': step, **fields})
+
+
+def get_position(pose):
+    return np.array([pose['north'], pose['east'], pose['agl_m']])
+
+
+def record(kind, **fields):
+    row = json.dumps({'kind': kind, **fields}, ensure_ascii=False)
+    with LOG.open('a', encoding='utf-8') as handle:
+        handle.write(row + '\n')
+    print(row, flush=True)
+
+
+def basis(yaw, pitch, roll):
+    yaw, pitch, roll = np.radians([yaw, pitch, roll])
+    forward = np.array([np.cos(yaw), np.sin(yaw), 0.0])
+    right = np.array([-np.sin(yaw), np.cos(yaw), 0.0])
+    up = np.array([0.0, 0.0, 1.0])
+    nose = np.cos(pitch) * forward + np.sin(pitch) * up
+    roof = -np.sin(pitch) * forward + np.cos(pitch) * up
+    return np.array([nose, np.cos(roll) * right - np.sin(roll) * roof,
+                     np.sin(roll) * right + np.cos(roll) * roof])
+
+
+class View:
+    def __init__(self, depth, pose, camera, yaw, pitch, stamp):
+        self.depth = depth
+        self.pose = pose
+        self.stamp = stamp
+        self.intrinsic = np.array(camera['intrinsic_cv'])
+        body = basis(pose['heading_deg'], pose['pitch_deg'], pose['roll_deg'])
+        self.origin = get_position(pose) + np.array(camera['mount_xyz']) @ body
+        self.axes = basis(pose['heading_deg'] + yaw, pose['pitch_deg'] + pitch, pose['roll_deg'])
+
+    def cloud(self):
+        rows, cols = np.indices(self.depth.shape)[:, 2::4, 2::4]
+        distance = self.depth[rows, cols]
+        valid = distance > 0.1
+        focal_n, focal_e = self.intrinsic[0, 0], self.intrinsic[1, 1]
+        center_x, center_y = self.intrinsic[0, 2], self.intrinsic[1, 2]
+        direction = np.stack([np.ones(np.count_nonzero(valid)),
+                              (cols[valid] - center_x) / focal_n,
+                              (center_y - rows[valid]) / focal_e], axis=-1)
+        return (direction @ self.axes) * distance[valid, None] + self.origin
+
+    def at_plane(self, points):
+        forward, right, above = np.moveaxis((points - self.origin) @ self.axes.T, -1, 0)
+        denom = np.maximum(forward, 0.01)
+        col = np.rint(self.intrinsic[0, 2] + self.intrinsic[0, 0] * right / denom).astype(int)
+        row = np.rint(self.intrinsic[1, 2] - self.intrinsic[1, 1] * above / denom).astype(int)
+        height, width = self.depth.shape
+        visible = (forward > 0.5) & (col >= 4) & (col < width - 4) & (row >= 4) & (row < height - 4)
+        col, row = np.clip(col, 4, width - 5), np.clip(row, 4, height - 5)
+        window = np.stack([self.depth[row + dr, col + dc] for dr in (-3, 0, 3) for dc in (-3, 0, 3)])
+        window.sort(axis=0)
+        seen = np.count_nonzero(window > 0.1, axis=0)
+        measured = np.take_along_axis(window, (9 - (seen + 1) // 2)[None].clip(max=8), axis=0)[0]
+        tolerance = 0.43 + 0.029 * forward
+        return np.select([visible & (seen >= 4) & (measured > forward + tolerance),
+                          visible & (seen >= 4) & (abs(measured - forward) <= tolerance),
+                          visible & (seen >= 4) & (measured < forward - tolerance)], [1, -1, -2], 0)
+
+
+def wall_candidates(views, east_bounds, start_north, finish_north):
+    cloud = np.concatenate([view.cloud() for view in views])
+    north, east, above = cloud.T
+    select = ((east > east_bounds[0] + 0.65) & (east < east_bounds[1] - 0.65)
+              & (above > 0.65) & (above < 6.5))
+    edges = np.arange(start_north, finish_north + 0.25, 0.25)
+    counts, _ = np.histogram(north[select], bins=edges)
+    smooth = np.convolve(counts, [1, 2, 3, 2, 1], mode='same')
+    peaks = np.flatnonzero((smooth >= np.roll(smooth, 1)) & (smooth > np.roll(smooth, -1))
+                           & (smooth > 370))
+    winners = []
+    for peak in sorted(peaks, key=lambda idx: smooth[idx], reverse=True):
+        position = float(edges[peak] + 0.125)
+        if not any(abs(position - other) < 1.4 for other, _ in winners):
+            winners.append((position, int(smooth[peak])))
+    return sorted(winners)
+
+
+def side_bounds(views, old=None):
+    cloud = np.concatenate([view.cloud() for view in views])
+    north, east, above = cloud.T
+    pose = views[0].pose
+    cloud_ok = ((north > pose['north'] + 0.5) & (north < pose['north'] + 16)
+                & (above > 0.65) & (above < 5.0))
+    choices = []
+    for direction, bearing in ((-1, 270), (1, 90)):
+        ranges = [obs['distance'] for obs in pose['obstacles'] if abs(obs['bearing_deg'] - bearing) < 1]
+        old_value = old[(direction + 1) // 2] if old else None
+        if old_value is None and not ranges:
+            raise ValueError('No side range for corridor initialization')
+        guess = old_value if old_value is not None else pose['east'] + direction * ranges[0]
+        edges = np.arange(guess - 1.5, guess + 1.56, 0.15)
+        hist, _ = np.histogram(east[cloud_ok], bins=edges)
+        peak = int(np.argmax(np.convolve(hist, [1, 2, 1], mode='same')))
+        estimate = float(edges[peak] + 0.075) if hist[peak] >= 25 else guess
+        choices.append(estimate)
+    return choices
+
+
+def plane_grid(views, north, bounds):
+    east = np.arange(bounds[0] + 0.10, bounds[1], 0.22)
+    above = np.arange(0.40, 7.65, 0.20)
+    across, high = np.meshgrid(east, above)
+    points = np.stack([np.full_like(across, north), across, high], axis=-1)
+    scans = np.stack([view.at_plane(points) for view in views])
+    free = np.sum(scans == 1, axis=0)
+    wall = np.sum(scans == -1, axis=0)
+    passed = (free > wall) & (free > 0)
+    blocked = (wall >= free) & (wall > 0)
+    return east, above, passed, blocked
+
+
+def corridors(east, height, free, wall):
+    options = []
+    band = (height >= 0.8) & (height <= 1.8)
+    clear = np.sum(free[band], axis=0) >= 3
+    for first, last in zip(*[iter(np.flatnonzero(np.diff(np.r_[False, clear, False])))] * 2):
+        if last - first < 8:
+            continue
+        center = (first + last - 1) // 2
+        sample = slice(max(first, center - 3), min(last, center + 4))
+        confirmed_wall = np.sum(wall[:, sample], axis=1) >= 4
+        blocked_rows = np.flatnonzero(confirmed_wall & (height >= 1.6))
+        ceiling = None
+        if len(blocked_rows) >= 3:
+            for slot in blocked_rows:
+                if np.count_nonzero(confirmed_wall[slot:slot + 5]) >= 3:
+                    ceiling = float(height[slot])
+                    break
+        options.append({'west': float(east[first] - 0.11), 'east': float(east[last - 1] + 0.11),
+                        'ceiling': ceiling, 'clear_above': float(np.max(height[np.any(free[:, sample], axis=1)]))})
+    return options
+
+
+def survey(api, yaws, bounds=None, face=None):
+    views = [api.observe(yaw) for yaw in yaws]
+    pose = views[0].pose
+    bounds = side_bounds(views, bounds)
+    forward = pose['north'] + 1.2
+    finish = min(pose['north'] + 20, pose['goal'][0] + 0.8)
+    planes = wall_candidates(views, bounds, forward, finish) if finish > forward + 0.25 else []
+    grids = [(plane, plane_grid(views, plane, bounds)) for plane in ([face] if face is not None else
+                                                                     [hit for hit, _ in planes])]
+    return views, bounds, planes, grids
+
+
+def show_survey(api, args):
+    views, bounds, planes, grids = survey(api, args.yaw, args.bounds, args.face)
+    record('survey', stamp=views[0].stamp, pose=get_position(views[0].pose).tolist(),
+           bounds=bounds, planes=planes,
+           openings=[{'north': plane, 'windows': corridors(*grid)} for plane, grid in grids])
+    for plane, (east, above, free, wall) in grids:
+        print(f'{plane:.2f} m: {east[0]:.1f} to {east[-1]:.1f} m east')
+        for level in reversed(range(above.size)):
+            marks = ''.join('.' if is_free else '#' if is_wall else ' '
+                            for is_free, is_wall in zip(free[level], wall[level]))
+            print(f'{above[level]:3.1f} |{marks}|')
+
+
+def velocity(pose):
+    return np.array([pose['velocity_north'], pose['velocity_east'], pose['velocity_up']])
+
+
+def ground_height(pose):
+    height = pose['agl_m']
+    range_down = pose['clearance_down_m']
+    if range_down is not None and abs(height - range_down) <= 0.5:
+        height = 0.65 * height + 0.35 * range_down
+    return height
+
+
+def fly_to(api, args):
+    api.aim(0, 0)
+    target = np.array(args.target)
+    started, _ = api.state()
+    wind_trim = np.zeros(3)
+    last_command = np.zeros(3)
+    while True:
+        status, pose = api.state()
+        if status['phase'] != 'flying':
+            record('environment', status=status)
+            return
+        when = status['sim_time']
+        position = get_position(pose)
+        position[UP] = ground_height(pose)
+        measured = velocity(pose)
+        delta = target - position
+        if (abs(delta[NORTH]) <= args.tolerance and abs(delta[EAST]) < 0.46 and abs(delta[UP]) < 0.34
+                and np.linalg.norm(measured) <= args.arrival_speed):
+            record('checkpoint', stamp=when, target=target.tolist(), position=position.tolist(),
+                   velocity=measured.tolist())
+            return
+        if when >= started['sim_time'] + args.budget - 0.015:
+            record('checkpoint_budget', stamp=when, target=target.tolist(), position=position.tolist())
+            return
+        lead = np.array([0.33, 0.28, 0.22])
+        command = np.array([1.3, 1.5, 1.6]) * (delta - lead * measured)
+        steady = (abs(command - last_command) < 0.38) & (abs(last_command) < 1.7)
+        wind_trim = np.where(steady, np.clip(0.88 * wind_trim + 0.12 * (last_command - measured),
+                                            -0.38, 0.38), wind_trim)
+        command += wind_trim
+        command = np.clip(command, [-1.6, -3.5, -1.6], [args.speed, 3.5, 1.6])
+        if args.window:
+            west, east, floor, ceiling = args.window
+            projected = position + 0.45 * measured
+            aligned = west <= projected[EAST] <= east and floor <= projected[UP] <= ceiling
+            if not aligned:
+                command[NORTH] = min(command[NORTH], 0.0)
+        norm = np.linalg.norm(command)
+        command *= min(1.0, args.speed / max(norm, 0.01))
+        step = min(args.step, started['sim_time'] + args.budget - when)
+        record('control', stamp=when, position=position.tolist(), measured=measured.tolist(),
+               setpoint=command.round(3).tolist(), target=target.tolist(),
+               clearance=[pose['clearance_down_m'], pose['clearance_up_m']])
+        result = api.command('velocity', max(0.04, step), north=float(command[NORTH]),
+                             east=float(command[EAST]), up=float(command[UP]), seconds=1.5)
+        if not result['accepted'] or result['phase'] != 'flying':
+            record('environment', result=result)
+            return
+        last_command = command
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    sub = parser.add_subparsers(dest='action', required=True)
+    look = sub.add_parser('survey')
+    look.add_argument('--yaw', nargs='+', type=float, default=[0, -38, 38])
+    look.add_argument('--bounds', nargs=2, type=float)
+    look.add_argument('--face', type=float)
+    fly = sub.add_parser('fly-to')
+    fly.add_argument('target', nargs=3, type=float, metavar='NEH')
+    fly.add_argument('--speed', type=float, default=4.0)
+    fly.add_argument('--budget', type=float, default=5.0)
+    fly.add_argument('--step', type=float, default=0.46)
+    fly.add_argument('--tolerance', type=float, default=0.55)
+    fly.add_argument('--arrival-speed', type=float, default=1.4)
+    fly.add_argument('--window', nargs=4, type=float, metavar=('WEST', 'EAST', 'FLOOR', 'CEILING'))
+    args = parser.parse_args()
+    api = Airspace()
+    if args.action == 'survey':
+        show_survey(api, args)
+    elif args.action == 'fly-to':
+        fly_to(api, args)
+
+
+if __name__ == '__main__':
+    main()

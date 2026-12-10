@@ -1,0 +1,283 @@
+#!/usr/bin/env python3
+"""Closed-loop flight of B1: takeoff, pocket hold, throat run south, landing.
+
+Lockstep clock: every tick sends one velocity command, advances 0.1 s and
+reads the state back. The state of the flight plan is kept in run/state.json so
+the script can stop (zero simulation time passes) and be started again.
+
+usage: fly_b1.py AIRSPACE_URL [WALL_BUDGET_S]
+"""
+import json
+import math
+import os
+import socket
+import sys
+import time
+import urllib.error
+import urllib.request
+
+URL = sys.argv[1].rstrip('/')
+WALL_BUDGET = float(sys.argv[2]) if len(sys.argv) > 2 else 540.0
+TOKEN = os.environ.get('HT_RESOURCE_TOKEN', '')
+HERE = os.path.dirname(os.path.abspath(__file__))
+RUN = os.path.join(HERE, 'run')
+STATE_FILE = os.path.join(RUN, 'state.json')
+LOG_FILE = os.path.join(RUN, 'log.jsonl')
+T0 = time.time()
+NAME = 'B1'
+DT = 0.1
+
+START = (19.0, -0.5)
+POCKET = (9.5, 15.0)
+CUT_IN = (8.5, 7.4)
+THROAT_S = (-5.5, 7.0)
+GOAL = (-18.0, 2.0)
+CRUISE_H = 5.0
+V_MAX = 4.6          # commanded speed ceiling, limit is 5.5
+K_CT = 1.5
+A_DEC = 2.0
+FALLBACK_RELEASE_T = 22.0
+
+# (from, to, speed, end_speed, height)
+LEGS_IN = [(START, POCKET, 3.8, 0.0, CRUISE_H)]
+LEGS_OUT = [
+    (POCKET, CUT_IN, 3.5, 1.8, CRUISE_H),
+    (CUT_IN, THROAT_S, 4.2, 4.0, CRUISE_H),
+    (THROAT_S, GOAL, 4.2, 0.0, 2.0),
+]
+
+# free space of the arena (walls from `ht-role flight`)
+WALLS = [((-28, -24), (-20, 25)), ((24, 28), (-20, 25)), ((-24, 24), (-20, -16)), ((-24, 24), (21, 25)),
+         ((-4, 4), (-36, 4)), ((-4, 4), (10, 36)), ((14.5, 16.5), (13.5, 21))]
+
+opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+
+class Stop(Exception):
+    pass
+
+
+def ask(path, body=None):
+    while True:
+        if time.time() - T0 > WALL_BUDGET:
+            raise Stop('wall budget of this run used')
+        request = urllib.request.Request(
+            URL + path, data=None if body is None else json.dumps(body).encode(),
+            headers={'Authorization': 'Bearer ' + TOKEN, 'Content-Type': 'application/json'})
+        try:
+            with opener.open(request, timeout=50) as answer:
+                return json.loads(answer.read())
+        except urllib.error.HTTPError as error:
+            said = error.read().decode('utf-8', 'replace')[:400]
+            raise Stop(f'HTTP {error.code} on {path} {body}: {said}')
+        except (urllib.error.URLError, TimeoutError, socket.timeout) as error:
+            print('retry', path, type(error).__name__, flush=True)
+            time.sleep(0.2)
+
+
+def status():
+    found = ask('/member/status')
+    mine = [row for row in found['aircraft'] if row['aircraft'] == NAME][0]
+    return found, mine
+
+
+def command(action, **fields):
+    return ask('/member/command', {'aircraft': NAME, 'action': action, **fields})
+
+
+def step(seconds=DT):
+    return ask('/member/step', {'seconds': seconds})
+
+
+def free(n, e):
+    if not (-24 < n < 24 and -16 < e < 21):
+        return False
+    return not any(w[0][0] <= n <= w[0][1] and w[1][0] <= e <= w[1][1] for w in WALLS)
+
+
+def clamp_vec(x, y, limit):
+    norm = math.hypot(x, y)
+    if norm > limit:
+        return x * limit / norm, y * limit / norm
+    return x, y
+
+
+def follow(pos, leg):
+    a, b, speed, end_speed, _ = leg
+    dn, de = b[0] - a[0], b[1] - a[1]
+    length = math.hypot(dn, de)
+    tn, te = dn / length, de / length
+    s = (pos[0] - a[0]) * tn + (pos[1] - a[1]) * te
+    cn, ce = (pos[0] - a[0]) - s * tn, (pos[1] - a[1]) - s * te
+    rem = length - s
+    v_al = min(speed, math.sqrt(end_speed ** 2 + 2 * A_DEC * max(rem, 0.0)))
+    xn, xe = clamp_vec(-K_CT * cn, -K_CT * ce, 2.5)
+    return (v_al * tn + xn, v_al * te + xe), rem, math.hypot(cn, ce)
+
+
+def hold(pos, point, state):
+    en, ee = point[0] - pos[0], point[1] - pos[1]
+    integ = state.setdefault('integ', [0.0, 0.0])
+    integ[0] = max(-1.5, min(1.5, integ[0] + 0.4 * en * DT))
+    integ[1] = max(-1.5, min(1.5, integ[1] + 0.4 * ee * DT))
+    vn, ve = clamp_vec(1.2 * en + integ[0], 1.2 * ee + integ[1], 2.5)
+    return (vn, ve), math.hypot(en, ee)
+
+
+def contact_positions(ac, contact, convention):
+    """Possible (north, east) of a contact; convention is 'abs' or 'rel' bearing."""
+    if 'north' in contact and 'east' in contact:
+        return [(contact['north'], contact['east'])]
+    bearing = contact.get('bearing_deg')
+    dist = contact.get('distance', contact.get('distance_m', contact.get('range_m')))
+    if bearing is None or dist is None:
+        return []
+    found = {}
+    for name, b in (('abs', bearing), ('rel', bearing + ac['heading_deg'])):
+        n = ac['north'] + dist * math.cos(math.radians(b))
+        e = ac['east'] + dist * math.sin(math.radians(b))
+        if free(n, e):
+            found[name] = (n, e)
+    if convention in found:
+        return [found[convention]]
+    return list(found.values())
+
+
+def main():
+    os.makedirs(RUN, exist_ok=True)
+    state = {'phase': 'start', 'leg': 0, 'contact_seen': False, 'clear_ticks': 0}
+    if os.path.exists(STATE_FILE):
+        with open(STATE_FILE) as handle:
+            state = json.load(handle)
+    log = open(LOG_FILE, 'a')
+    reason = 'done'
+    try:
+        while True:
+            world, ac = status()
+            t = world['sim_time']
+            pos = (ac['north'], ac['east'])
+            h = ac['height']
+            speed = math.sqrt(ac['velocity_north'] ** 2 + ac['velocity_east'] ** 2 + ac['velocity_up'] ** 2)
+            phase = state['phase']
+            log.write(json.dumps({'t': t, 'phase': phase, 'leg': state['leg'], 'n': pos[0], 'e': pos[1], 'h': h,
+                                  'v': round(speed, 2), 'state': ac['state'], 'contacts': ac.get('contacts'),
+                                  'hdg': ac['heading_deg'], 'world_phase': world.get('phase'),
+                                  'verdict': world.get('verdict')}) + '\n')
+            log.flush()
+            if world.get('verdict') is not None or world.get('phase') not in ('flying', None):
+                reason = f"world phase {world.get('phase')} verdict {world.get('verdict')}"
+                break
+            if ac.get('arrived'):
+                state['phase'] = phase = 'arrived'
+            if ac['state'] == 'crashed':
+                reason = 'crashed'
+                break
+
+            contacts = ac.get('contacts') or []
+            if contacts and not state['contact_seen']:
+                state['contact_seen'] = True
+                print('FIRST CONTACT', json.dumps({'t': t, 'me': pos, 'h': h, 'hdg': ac['heading_deg'],
+                                                   'contacts': contacts, 'obstacles': ac.get('obstacles')}))
+                if not state.get('convention'):
+                    reason = 'paused on first contact'
+                    break
+
+            vel = None
+            h_target = CRUISE_H
+            if phase == 'start':
+                print('takeoff ->', command('takeoff'), flush=True)
+                state['phase'] = 'takeoff'
+            elif phase == 'takeoff':
+                if ac['agl_m'] >= 1.0:
+                    state['phase'] = 'to_pocket'
+                    state['leg'] = 0
+            elif phase == 'to_pocket':
+                leg = LEGS_IN[0]
+                vel, rem, ct = follow(pos, leg)
+                if ct > 3.0:
+                    command('hover')
+                    reason = f'off track by {ct:.1f} m on the way to the pocket'
+                    break
+                if rem < 0.8:
+                    state['phase'] = 'hold'
+                    state['integ'] = [0.0, 0.0]
+                    print(f'pocket reached t={t:.1f}', flush=True)
+            elif phase == 'hold':
+                vel, err = hold(pos, POCKET, state)
+                seen = []
+                for contact in contacts:
+                    seen += contact_positions(ac, contact, state.get('convention'))
+                blocked = [p for p in seen if -6.0 <= p[0] <= 14.0 and 2.0 <= p[1] <= 12.5]
+                cleared = [p for p in seen if p[0] >= 6.0 and p[1] <= 4.0]
+                if seen:
+                    state['last_seen'] = [t, seen]
+                if cleared and not blocked:
+                    state['clear_ticks'] += 1
+                else:
+                    state['clear_ticks'] = 0
+                go = state['clear_ticks'] >= 2
+                if not go and t >= FALLBACK_RELEASE_T and not blocked:
+                    go = True
+                    print('fallback release', flush=True)
+                if go:
+                    print(f'release t={t:.1f} A1 at {seen}', flush=True)
+                    state['phase'] = 'run'
+                    state['leg'] = 0
+            elif phase == 'run':
+                leg = LEGS_OUT[state['leg']]
+                vel, rem, ct = follow(pos, leg)
+                h_target = leg[4]
+                if ct > 2.2:
+                    command('hover')
+                    reason = f'off track by {ct:.1f} m on leg {state["leg"]}'
+                    break
+                last = state['leg'] == len(LEGS_OUT) - 1
+                if rem < (0.5 if last else 0.7):
+                    if last:
+                        state['phase'] = 'descend'
+                        state['integ'] = [0.0, 0.0]
+                    else:
+                        state['leg'] += 1
+            elif phase == 'descend':
+                vel, err = hold(pos, GOAL, state)
+                h_target = 0.3
+                if h < 0.9 and err < 0.5:
+                    print(f'land t={t:.1f} err={err:.2f} ->', command('land'), flush=True)
+                    state['phase'] = 'landing'
+            elif phase == 'landing':
+                if ac['state'] == 'landed':
+                    state['phase'] = 'landed'
+                    print(f'landed t={t:.1f} at {pos} arrived={ac.get("arrived")}', flush=True)
+            elif phase in ('landed', 'arrived'):
+                if state.get('after', 0) > 20:
+                    reason = f'B1 {phase}, world still flying'
+                    break
+                state['after'] = state.get('after', 0) + 1
+
+            if vel is not None:
+                vz = max(-1.2, min(2.0, 1.5 * (h_target - h)))
+                if phase == 'descend':
+                    vz = max(vz, -1.0 if h > 1.5 else -0.6)
+                vn, ve = clamp_vec(vel[0], vel[1], math.sqrt(max(V_MAX ** 2 - vz ** 2, 1.0)))
+                if speed > 5.1:
+                    vn, ve = vn * 0.8, ve * 0.8
+                if h > 8.5:
+                    vz = -1.0
+                command('velocity', north=round(vn, 3), east=round(ve, 3), up=round(vz, 3), seconds=0.6)
+            with open(STATE_FILE, 'w') as handle:
+                json.dump(state, handle)
+            step(DT if phase not in ('landed', 'arrived') else 1.0)
+    except Stop as stop:
+        reason = str(stop)
+    with open(STATE_FILE, 'w') as handle:
+        json.dump(state, handle)
+    world, ac = status()
+    print('STOP:', reason)
+    print(json.dumps({'t': world['sim_time'], 'phase': state['phase'], 'leg': state['leg'], 'n': ac['north'],
+                      'e': ac['east'], 'h': ac['height'], 'state': ac['state'], 'arrived': ac.get('arrived'),
+                      'command': ac.get('command'), 'contacts': ac.get('contacts'),
+                      'world_phase': world.get('phase'), 'verdict': world.get('verdict')}))
+
+
+if __name__ == '__main__':
+    main()

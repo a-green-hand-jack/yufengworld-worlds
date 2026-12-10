@@ -1,0 +1,23 @@
+# pilot-a — A1 封闭峡谷在线闭环感知避障与着陆
+
+YuFengWorld role: `pilot-a`（执飞四旋翼 `A1`，场景 `s2-walled-canyon-slalom`）
+
+## 仓库结构
+
+- [`FLIGHT_SUMMARY.md`](FLIGHT_SUMMARY.md)：飞行过程、多传感器在线融合避障方法、机载实时观测记录与环境真值/裁决对照总结。
+- [`canyon_perception.py`](canyon_perception.py)：云台主动水平稳像与扫掠、双目米制深度三维姿态补偿反投影、`0.5 m` 持久占据栅格横向豁口提取、前视 RGB 帧诊断及 16 线 360° 激光雷达全向净空监测模块。
+- [`canyon_controller.py`](canyon_controller.py)：横纵耦合在线闭环避障与抗横风积分补偿制导控制器（支持 `--stop-at-hover` 与 `--land`）。
+- [`telemetry/flight_metrics.json`](telemetry/flight_metrics.json)：全程闭环飞行包线指标与在线感知建图汇总。
+- [`telemetry/trajectory.json`](telemetry/trajectory.json)：58 个闭环周期逐帧传感器与控制指令遥测记录。
+- [`telemetry/keyframes/`](telemetry/keyframes/)：起飞、三道交错豁口进出、终段进近与着陆前悬停共 9 帧前视 RGB 关键图像。
+
+## 关键飞行指标（截至终点正上方 `agl = 0.70 m` 触地前稳态悬停）
+
+| 指标 | 实测值 | 任务约束 |
+| :--- | :--- | :--- |
+| 终点着陆前悬停时间 | `29.50 s`（预计触地 `~31.5 s`） | `≤ 105.0 s` |
+| 终点水平位置偏差 | `0.20 m` (`[66.0, -0.2]`) | `≤ 3.0 m` |
+| 巡航/穿墙最小激光雷达净空 | `3.90 m`（零接触 `contacts = []`） | 无碰撞 |
+| 最大三维飞行速度 | `5.32 m/s` | `≤ 8.0 m/s` |
+| 最大飞行高度 | `3.80 m` | `≤ 13.0 m` |
+| 剩余电池电量 | `99.9%` | `> 20.0%` |

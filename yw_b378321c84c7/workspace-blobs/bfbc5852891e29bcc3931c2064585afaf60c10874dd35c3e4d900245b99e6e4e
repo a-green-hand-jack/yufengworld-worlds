@@ -1,0 +1,43 @@
+"""Minimal client for this flight's airspace HTTP gateway (lockstep)."""
+import json, os, urllib.request, urllib.error
+
+def _url():
+    ctx = json.load(open(os.environ['HT_RESOURCE_CONTEXT'])) if os.environ.get('HT_RESOURCE_CONTEXT') else None
+    if ctx:
+        for e in ctx.get('entries', []):
+            if e.get('id') == 'airspace':
+                return e['url'].rstrip('/')
+    raise RuntimeError('no airspace url')
+
+BASE = _url().rstrip('/')
+TOKEN = os.environ.get('HT_RESOURCE_TOKEN', '')
+_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+def _req(path, body=None, raw=False, timeout=120):
+    data = None if body is None else json.dumps(body).encode()
+    r = urllib.request.Request(BASE + path, data=data,
+                               headers={'Authorization': 'Bearer ' + TOKEN,
+                                        'Content-Type': 'application/json'})
+    with _OPENER.open(r, timeout=timeout) as a:
+        payload = a.read()
+        if raw:
+            return payload, dict((k.lower(), v) for k, v in a.headers.items())
+    return json.loads(payload)
+
+def status():  return _req('/member/status')
+def brief():   return _req('/member/brief')
+def step(seconds): return _req('/member/step', {'seconds': seconds})
+def command(aircraft, action, **kw):
+    body = {'aircraft': aircraft, 'action': action}
+    body.update({k: v for k, v in kw.items() if v is not None})
+    return _req('/member/command', body)
+def gimbal(aircraft, pitch=None, yaw=None):
+    body = {'aircraft': aircraft}
+    if pitch is not None: body['pitch_deg'] = pitch
+    if yaw is not None: body['yaw_deg'] = yaw
+    return _req('/member/gimbal', body)
+def depth(aircraft):
+    raw, h = _req('/member/camera/%s.depth' % aircraft, raw=True)
+    return raw, int(h.get('x-depth-width', 0)), int(h.get('x-depth-height', 0))
+def jpeg(aircraft):
+    return _req('/member/camera/%s.jpg' % aircraft, raw=True)[0]

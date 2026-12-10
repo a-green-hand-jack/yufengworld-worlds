@@ -1,0 +1,257 @@
+#!/usr/bin/env python3
+"""Closed-loop lockstep flight controller for pilot-b (B1) in s5-staggered-bay-crossing."""
+
+import json
+import math
+import subprocess
+import sys
+import time
+
+
+def run_json(cmd, allow_fail=False):
+    proc = subprocess.run(cmd, capture_output=True, text=True)
+    out = proc.stdout.strip()
+    err = proc.stderr.strip()
+    if proc.returncode != 0 and not allow_fail:
+        print(f"[ERROR] cmd={cmd} rc={proc.returncode} out={out} err={err}", flush=True)
+        raise RuntimeError(f"Command failed: {cmd}: {err or out}")
+    try:
+        return json.loads(out) if out else {"_rc": proc.returncode, "_err": err}
+    except json.JSONDecodeError:
+        return {"_raw": out, "_err": err, "_rc": proc.returncode}
+
+
+def get_state():
+    return run_json(["ht-role", "aircraft"], allow_fail=True)
+
+
+def send_goto(north, east, height, speed):
+    return run_json([
+        "ht-role", "fly", "B1", "goto",
+        "--north", f"{north:.2f}",
+        "--east", f"{east:.2f}",
+        "--height", f"{height:.2f}",
+        "--speed", f"{speed:.2f}",
+    ], allow_fail=True)
+
+
+def send_land():
+    return run_json(["ht-role", "fly", "B1", "land"], allow_fail=True)
+
+
+def step_sim(seconds=1.0):
+    return run_json(["ht-role", "step", "--seconds", f"{seconds:.2f}"], allow_fail=True)
+
+
+def extract_contact_pos(ac, c):
+    """Best-effort extraction of (north, east, height, dist_3d) for a radar/lidar contact."""
+    if "north" in c and "east" in c:
+        cn = float(c["north"])
+        ce = float(c["east"])
+        ch = float(c.get("height", ac["height"]))
+        d3 = math.sqrt((cn - ac["north"]) ** 2 + (ce - ac["east"]) ** 2 + (ch - ac["height"]) ** 2)
+        return cn, ce, ch, d3
+    if "bearing_deg" in c and "distance" in c:
+        brg = math.radians(float(c["bearing_deg"]))
+        dist = float(c["distance"])
+        ch = float(c.get("height", c.get("altitude", ac["height"])))
+        dz = ch - ac["height"]
+        horiz = math.sqrt(max(0.0, dist * dist - dz * dz)) if dist >= abs(dz) else dist
+        cn = ac["north"] + horiz * math.cos(brg)
+        ce = ac["east"] + horiz * math.sin(brg)
+        return cn, ce, ch, dist
+    return None
+
+
+def main():
+    log_path = "/hutian/repo/flight_log_b1.jsonl"
+    phase_mode = "STAGE"
+    captured_cam = False
+    last_cmd_tag = None
+
+    print("[B1] Starting closed-loop lockstep controller", flush=True)
+
+    with open(log_path, "w") as lf:
+        for tick in range(65):
+            st = get_state()
+            sim_phase = st.get("phase")
+            verdict = st.get("verdict")
+            sim_time = float(st.get("sim_time", -1.0))
+
+            ac_list = st.get("aircraft", [])
+            if not ac_list:
+                print(f"[B1] No aircraft in state: {st}", flush=True)
+                break
+            ac = ac_list[0]
+
+            n = float(ac["north"])
+            e = float(ac["east"])
+            h = float(ac["height"])
+            vn = float(ac["velocity_north"])
+            ve = float(ac["velocity_east"])
+            vu = float(ac["velocity_up"])
+            spd_xy = math.hypot(vn, ve)
+            spd_3d = math.sqrt(vn * vn + ve * ve + vu * vu)
+            arrived = bool(ac.get("arrived", False))
+            ac_state = ac.get("state")
+            contacts = ac.get("contacts", [])
+            cmd = ac.get("command")
+
+            # Parse contacts
+            peer_info = None
+            for c in contacts:
+                parsed = extract_contact_pos(ac, c)
+                if parsed is not None:
+                    peer_info = parsed
+                    break
+
+            rec = {
+                "tick": tick,
+                "sim_time": sim_time,
+                "sim_phase": sim_phase,
+                "phase_mode": phase_mode,
+                "north": round(n, 3),
+                "east": round(e, 3),
+                "height": round(h, 3),
+                "vn": round(vn, 3),
+                "ve": round(ve, 3),
+                "vu": round(vu, 3),
+                "spd_3d": round(spd_3d, 3),
+                "state": ac_state,
+                "arrived": arrived,
+                "contacts": contacts,
+                "peer_parsed": [round(x, 2) for x in peer_info] if peer_info else None,
+                "verdict": verdict,
+            }
+            lf.write(json.dumps(rec) + "\n")
+            lf.flush()
+
+            peer_str = (
+                f"peer=({peer_info[0]:.1f},{peer_info[1]:.1f},{peer_info[2]:.1f},d={peer_info[3]:.1f})"
+                if peer_info else f"contacts={len(contacts)}"
+            )
+            print(
+                f"[t={sim_time:5.1f}s] mode={phase_mode:11s} pos=({n:6.2f},{e:6.2f},{h:5.2f}) "
+                f"v=({vn:5.2f},{ve:5.2f},{vu:5.2f}) |v|={spd_3d:4.2f} st={ac_state} arr={arrived} {peer_str}",
+                flush=True,
+            )
+
+            if sim_phase != "flying" or verdict is not None:
+                print(f"[B1] Flight ended! phase={sim_phase} verdict={json.dumps(verdict)}", flush=True)
+                break
+
+            # Capture one RGB+depth frame while staging in the NW bay (0 sim time cost in lockstep)
+            if not captured_cam and sim_time >= 6.0 and phase_mode in ("STAGE", "ALIGN"):
+                cam_res = run_json([
+                    "ht-role", "camera", "B1",
+                    "--pitch", "-5", "--yaw", "0",
+                    "--output", "/hutian/repo/b1_staging_view.jpg",
+                    "--depth", "/hutian/repo/b1_staging_depth.npy",
+                ], allow_fail=True)
+                print(f"[B1] Captured staging camera+depth at t={sim_time:.1f}s: {cam_res}", flush=True)
+                captured_cam = True
+
+            # Decide command based on state machine
+            if arrived or ac_state == "landed" and n < -19.0:
+                phase_mode = "DONE_WAIT"
+            elif phase_mode == "STAGE":
+                # Immediately head to NW forward staging bay (N=10.0, E=-5.5, H=3.5)
+                # Transition to ALIGN once A1 clears north >= +2.5 (or backup t >= 10.0s, max hold 12.0s)
+                a1_clear = False
+                if peer_info is not None:
+                    a1_n, a1_e, a1_h, a1_d = peer_info
+                    if a1_n >= 2.5:
+                        a1_clear = True
+                    elif sim_time >= 12.0:
+                        a1_clear = True
+                else:
+                    if sim_time >= 10.0:
+                        a1_clear = True
+
+                # Only enter ALIGN once we have left launch pad and reached staging region (or t >= 10)
+                if a1_clear and (n <= 13.5 or sim_time >= 10.0):
+                    phase_mode = "ALIGN"
+                else:
+                    tag = "STAGE_BAY"
+                    if last_cmd_tag != tag:
+                        r = send_goto(10.0, -5.5, 3.5, 6.0)
+                        print(f"[B1] -> goto STAGE (10.0, -5.5, 3.5) @ 6.0: {r}", flush=True)
+                        last_cmd_tag = tag
+
+            if phase_mode == "ALIGN":
+                # Align dead-center on West channel (E=-3.0, H=3.5) north of pinch walls (N=8.5)
+                if -3.6 <= e <= -2.4 and n <= 9.8:
+                    phase_mode = "THROAT_IN"
+                else:
+                    tag = "ALIGN_WEST"
+                    if last_cmd_tag != tag:
+                        r = send_goto(8.5, -3.0, 3.5, 5.5)
+                        print(f"[B1] -> goto ALIGN (8.5, -3.0, 3.5) @ 5.5: {r}", flush=True)
+                        last_cmd_tag = tag
+
+            if phase_mode == "THROAT_IN":
+                # Fly straight through West channel (E=-3.0, H=3.5) to N=-8.5 (well past N=-6.0 pinch wall)
+                if n <= -7.2:
+                    phase_mode = "FINAL"
+                else:
+                    # Gentle cross-track bias against +0.75 m/s east wind if needed
+                    e_cmd = -3.0
+                    if e > -2.65:
+                        e_cmd = -3.25
+                    elif e < -3.35:
+                        e_cmd = -2.75
+                    # Speed protection (limit is 9.5 m/s)
+                    spd_cmd = 5.5 if spd_3d > 7.2 else 6.2
+                    # Update command if target changed or first entry
+                    tag = f"THROAT_{e_cmd:.2f}_{spd_cmd:.1f}"
+                    if last_cmd_tag != tag:
+                        r = send_goto(-8.5, e_cmd, 3.5, spd_cmd)
+                        print(f"[B1] -> goto THROAT (-8.5, {e_cmd:.2f}, 3.5) @ {spd_cmd:.1f}: {r}", flush=True)
+                        last_cmd_tag = tag
+
+            if phase_mode == "FINAL":
+                # Approach goal (-22.0, 0.0) descending gently to H=2.2m
+                dist_goal = math.hypot(n - (-22.0), e - 0.0)
+                if dist_goal <= 0.9 and spd_xy <= 1.2 and abs(h - 2.2) <= 0.8:
+                    phase_mode = "LANDING"
+                    r = send_land()
+                    print(f"[B1] -> LAND at pos=({n:.2f},{e:.2f},{h:.2f}) dist={dist_goal:.2f}: {r}", flush=True)
+                    last_cmd_tag = "LAND"
+                else:
+                    spd_cmd = 6.0 if dist_goal > 6.0 else 3.5
+                    tag = f"FINAL_{spd_cmd:.1f}"
+                    if last_cmd_tag != tag:
+                        r = send_goto(-22.0, -0.1, 2.2, spd_cmd)
+                        print(f"[B1] -> goto FINAL (-22.0, -0.1, 2.2) @ {spd_cmd:.1f}: {r}", flush=True)
+                        last_cmd_tag = tag
+
+            elif phase_mode == "LANDING":
+                # Already commanded land; monitor until landed/arrived
+                if arrived or ac_state == "landed":
+                    phase_mode = "DONE_WAIT"
+
+            # Advance simulation by 1.0 s (lockstep with pilot-a)
+            step_res = step_sim(1.0)
+            ev = step_res.get("events", [])
+            sp = step_res.get("phase")
+            if ev:
+                print(f"[B1] step events: {ev}", flush=True)
+            if sp is not None and sp != "flying":
+                print(f"[B1] step reported phase={sp}: {step_res}", flush=True)
+                # Read final aircraft state & verdict
+                final_st = get_state()
+                print(f"[B1] FINAL STATE: {json.dumps(final_st)}", flush=True)
+                lf.write(json.dumps({"final_state": final_st}) + "\n")
+                lf.flush()
+                break
+            if step_res.get("_rc", 0) != 0:
+                print(f"[B1] step returned non-zero: {step_res}", flush=True)
+                final_st = get_state()
+                print(f"[B1] STATE AFTER NON-ZERO STEP: {json.dumps(final_st)}", flush=True)
+                if final_st.get("phase") != "flying" or final_st.get("verdict") is not None:
+                    break
+                time.sleep(0.5)
+
+
+if __name__ == "__main__":
+    main()

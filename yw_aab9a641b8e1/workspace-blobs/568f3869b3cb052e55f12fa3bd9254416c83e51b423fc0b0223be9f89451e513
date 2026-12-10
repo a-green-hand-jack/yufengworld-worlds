@@ -1,0 +1,27 @@
+"""Settle and land; persist every environment response before the next request."""
+import json, os, subprocess, urllib.request
+from pathlib import Path
+from summarize import summarize
+P=Path(__file__).resolve().parent
+BASE=subprocess.check_output(['ht-resource','url','airspace'],text=True).strip()
+opener=urllib.request.build_opener(urllib.request.ProxyHandler({}))
+def ask(path,body=None):
+    req=urllib.request.Request(BASE+path,data=None if body is None else json.dumps(body).encode(),headers={
+        'Authorization':'Bearer '+os.environ.get('HT_RESOURCE_TOKEN',''),'Content-Type':'application/json'})
+    with opener.open(req,timeout=30) as r: return json.load(r)
+def sample(event):
+    (P/'last_environment_event.json').write_text(json.dumps(event,indent=2))
+    s=ask('/member/status')
+    with (P/'telemetry.jsonl').open('a') as f: f.write(json.dumps({'observation':s,'control':{'landing_event':event}})+'\n')
+    (P/'latest.json').write_text(json.dumps(s,indent=2))
+    if s.get('verdict') is not None: (P/'verdict.json').write_text(json.dumps(s,indent=2))
+    summarize()
+    return s
+ask('/member/command',{'aircraft':'A1','action':'hover'})
+s=sample(ask('/member/step',{'seconds':.8}))
+a=s['aircraft'][0]
+assert a['distance_to_goal']<1.5 and a['height']<4 and s['sim_time']<61,s
+ask('/member/command',{'aircraft':'A1','action':'land'})
+while s['phase']=='flying':
+    s=sample(ask('/member/step',{'seconds':.2}))
+print('HUTIAN_WAKE: landing result '+json.dumps(s),flush=True)

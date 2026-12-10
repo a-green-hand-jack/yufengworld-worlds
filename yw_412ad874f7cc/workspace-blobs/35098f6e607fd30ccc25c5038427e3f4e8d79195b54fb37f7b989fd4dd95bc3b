@@ -1,0 +1,407 @@
+#!/usr/bin/env python3
+import json
+import math
+import os
+import subprocess
+import sys
+import time
+import numpy as np
+
+DEPTH_PATH = "/tmp/b1_live_depth.npy"
+LOG_PATH = "/tmp/b1_flight_log.jsonl"
+
+
+def run_json(cmd, timeout=300, allow_fail=False):
+    res = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+    out = (res.stdout or "").strip()
+    if res.returncode != 0 and not allow_fail:
+        raise RuntimeError(f"Command {' '.join(cmd)} failed ({res.returncode}): {out} {res.stderr}")
+    if not out:
+        return {}
+    try:
+        return json.loads(out.splitlines()[-1])
+    except Exception:
+        return {"raw": out, "returncode": res.returncode}
+
+
+def get_status():
+    return run_json(["ht-role", "aircraft", "B1"], timeout=60)
+
+
+def set_gimbal(pitch_deg, yaw_deg):
+    # Upstream has a harmless KeyError: 'A1' response formatting bug after setting B1 gimbal
+    subprocess.run(
+        ["ht-role", "camera", "B1", "--pitch", f"{pitch_deg:.1f}", "--yaw", f"{yaw_deg:.1f}"],
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+
+
+def capture_depth():
+    res = subprocess.run(
+        ["ht-role", "camera", "B1", "--depth", DEPTH_PATH],
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    if res.returncode == 0 and os.path.exists(DEPTH_PATH):
+        return np.load(DEPTH_PATH)
+    return None
+
+
+def fly_takeoff():
+    return run_json(["ht-role", "fly", "B1", "takeoff"], timeout=60)
+
+
+def fly_land():
+    return run_json(["ht-role", "fly", "B1", "land"], timeout=60)
+
+
+def fly_goto(north, east, height, speed):
+    return run_json(
+        [
+            "ht-role",
+            "fly",
+            "B1",
+            "goto",
+            "--north",
+            f"{north:.2f}",
+            "--east",
+            f"{east:.2f}",
+            "--height",
+            f"{height:.2f}",
+            "--speed",
+            f"{speed:.2f}",
+        ],
+        timeout=60,
+    )
+
+
+def step_sim(dt=0.5):
+    return run_json(["ht-role", "step", "--seconds", f"{dt:.2f}"], timeout=360, allow_fail=True)
+
+
+def clip(val, lo, hi):
+    return max(lo, min(hi, val))
+
+
+def parse_contacts(contacts, n_est, e_est, h_est):
+    parsed = []
+    for c in contacts or []:
+        cn = c.get("north")
+        ce = c.get("east")
+        ch = c.get("height", h_est)
+        if cn is None or ce is None:
+            if "bearing_deg" in c and "distance" in c:
+                brg = math.radians(float(c["bearing_deg"]))
+                dist = float(c["distance"])
+                cn = n_est + dist * math.cos(brg)
+                ce = e_est + dist * math.sin(brg)
+        if cn is not None and ce is not None:
+            dist3d = math.sqrt((cn - n_est) ** 2 + (ce - e_est) ** 2 + (ch - h_est) ** 2)
+            parsed.append({"north": float(cn), "east": float(ce), "height": float(ch), "dist": dist3d, "raw": c})
+    return parsed
+
+
+def compute_depth_throat_nudge(ac):
+    depth = capture_depth()
+    if depth is None:
+        return 0.0, None
+    # Subsample 4x for fast vector math
+    z = depth[::4, ::4]
+    u, v = np.meshgrid(np.arange(0, 640, 4), np.arange(0, 360, 4))
+    valid = (z > 0.6) & (z < 7.5)
+    if not np.any(valid):
+        return 0.0, None
+    zv = z[valid]
+    x_c = (u[valid] - 320.0) / 320.0 * zv
+    y_c = (v[valid] - 180.0) / 320.0 * zv
+
+    alpha = math.radians(float(ac.get("camera_pitch_deg", 0.0)) + float(ac.get("pitch_deg", 0.0)))
+    beta = math.radians(float(ac.get("camera_yaw_deg", 0.0)))
+    psi = math.radians(float(ac.get("heading_deg", 180.0)))
+
+    fwd = zv * math.cos(alpha) + y_c * math.sin(alpha)
+    up = zv * math.sin(alpha) - y_c * math.cos(alpha)
+
+    fwd_b = fwd * math.cos(beta) - x_c * math.sin(beta)
+    right_b = fwd * math.sin(beta) + x_c * math.cos(beta)
+
+    dn = fwd_b * math.cos(psi) - right_b * math.sin(psi)
+    de = fwd_b * math.sin(psi) + right_b * math.cos(psi)
+    h_world = float(ac.get("height", 2.6)) - 0.05 + up
+
+    # Obstacles in flight altitude slab ahead (southward: dn in [-5.5, -0.8])
+    slab = (h_world > 1.0) & (h_world < 4.5) & (dn < -0.8) & (dn > -5.5)
+    if not np.any(slab):
+        return 0.0, None
+    de_slab = de[slab]
+    east_obs = de_slab[(de_slab > 0.35) & (de_slab < 4.5)]
+    west_obs = -de_slab[(de_slab < -0.35) & (de_slab > -4.5)]
+
+    dist_east = float(np.percentile(east_obs, 10)) if east_obs.size >= 8 else 9.9
+    dist_west = float(np.percentile(west_obs, 10)) if west_obs.size >= 8 else 9.9
+
+    nudge = 0.0
+    if dist_east < 1.75:
+        nudge -= 0.65 * (1.75 - dist_east)
+    if dist_west < 1.75:
+        nudge += 0.65 * (1.75 - dist_west)
+    nudge = clip(nudge, -0.9, 0.9)
+    return nudge, {"dist_east": round(dist_east, 2), "dist_west": round(dist_west, 2), "nudge": round(nudge, 2)}
+
+
+def main():
+    st = get_status()
+    ac = st["aircraft"][0]
+    t0 = float(st.get("sim_time", 0.0))
+
+    # Calibrate initial pad bias if starting on pad [19.0, 0.0]
+    if t0 < 0.1 and ac.get("state") == "landed":
+        bias_n = float(ac["north"]) - 19.0
+        bias_e = float(ac["east"]) - 0.0
+    else:
+        bias_n = 0.17
+        bias_e = -0.06
+
+    print(f"[INIT] t={t0:.2f} pos_meas=({ac['north']:.2f}, {ac['east']:.2f}, {ac['height']:.2f}) bias=({bias_n:.2f}, {bias_e:.2f})", flush=True)
+
+    stage = "APPROACH_GOAL" if t0 > 18.0 else "TAKEOFF"
+    takeoff_sent = False
+    land_sent = False
+    gimbal_mode = "INIT"
+    a1_seen_passed_north = False
+    a1_ever_seen = False
+    e_wind_trim = -0.25  # Initial slight upwind trim against +1.55 m/s East crossflow
+    last_depth_t = -10.0
+    depth_nudge = 0.0
+
+    THROAT_E = 3.75
+    CRUISE_H = 2.65
+    DT = 0.5
+
+    log_f = open(LOG_PATH, "w")
+
+    for iter_idx in range(400):
+        st = get_status()
+        phase = st.get("phase")
+        verdict = st.get("verdict")
+        sim_t = float(st.get("sim_time", 0.0))
+        ac = st["aircraft"][0]
+
+        if phase != "flying" or verdict is not None:
+            print(f"[DONE] t={sim_t:.2f} phase={phase} verdict={verdict}", flush=True)
+            break
+
+        n_meas = float(ac["north"])
+        e_meas = float(ac["east"])
+        h_meas = float(ac["height"])
+        agl = float(ac.get("agl_m") if ac.get("agl_m") is not None else h_meas)
+        vn = float(ac.get("velocity_north", 0.0))
+        ve = float(ac.get("velocity_east", 0.0))
+        vu = float(ac.get("velocity_up", 0.0))
+        spd_horiz = math.hypot(vn, ve)
+        spd_3d = math.sqrt(vn * vn + ve * ve + vu * vu)
+
+        n_est = n_meas - bias_n
+        e_est = e_meas - bias_e
+
+        contacts = parse_contacts(ac.get("contacts", []), n_est, e_est, h_meas)
+        if contacts:
+            a1_ever_seen = True
+        for c in contacts:
+            if c["north"] >= 9.3:
+                a1_seen_passed_north = True
+
+        a1_blocking_throat = any((-5.5 <= c["north"] < 9.3) and (c["east"] > -1.5) for c in contacts)
+
+        # Log snapshot
+        rec = {
+            "t": round(sim_t, 2),
+            "stage": stage,
+            "n_est": round(n_est, 2),
+            "e_est": round(e_est, 2),
+            "n_meas": round(n_meas, 2),
+            "e_meas": round(e_meas, 2),
+            "h": round(h_meas, 2),
+            "agl": round(agl, 2),
+            "vn": round(vn, 2),
+            "ve": round(ve, 2),
+            "vu": round(vu, 2),
+            "spd": round(spd_3d, 2),
+            "dist_goal": ac.get("distance_to_goal"),
+            "state": ac.get("state"),
+            "arrived": ac.get("arrived"),
+            "contacts": contacts,
+            "clearance_up": ac.get("clearance_up_m"),
+            "clearance_down": ac.get("clearance_down_m"),
+        }
+        log_f.write(json.dumps(rec) + "\n")
+        log_f.flush()
+
+        if iter_idx % 2 == 0 or contacts or stage in ("TAKEOFF", "LAND", "ARRIVED"):
+            c_str = f" contacts={[(round(c['north'],1), round(c['east'],1), round(c['dist'],1)) for c in contacts]}" if contacts else ""
+            print(
+                f"[t={sim_t:5.2f}] {stage:15s} pos=({n_est:6.2f},{e_est:6.2f},h={h_meas:4.2f}) v=({vn:5.2f},{ve:5.2f},{vu:5.2f}|s={spd_3d:4.2f}) d_goal={ac.get('distance_to_goal')} arrived={ac.get('arrived')}{c_str}",
+                flush=True,
+            )
+
+        # Check arrival
+        if ac.get("arrived"):
+            stage = "ARRIVED"
+
+        # Stage transitions & actuation
+        if stage == "ARRIVED":
+            # Keep advancing lockstep barrier until pilot-a also finishes and verdict is issued
+            step_sim(DT)
+            continue
+
+        if stage == "TAKEOFF":
+            if not takeoff_sent:
+                fly_takeoff()
+                takeoff_sent = True
+            if h_meas >= 1.85 or (sim_t >= 2.5 and ac.get("state") != "landed"):
+                stage = "STAGE_NW_BAY"
+
+        if stage == "STAGE_NW_BAY":
+            if gimbal_mode != "WATCH_THROAT" and n_est < 14.0:
+                set_gimbal(-5.0, -30.0)  # Look South-East toward throat exit
+                gimbal_mode = "WATCH_THROAT"
+
+            # Check release condition to enter throat after A1 exits north
+            ready_by_sensor = a1_seen_passed_north and (sim_t >= 10.0) and (not a1_blocking_throat)
+            ready_by_clock = (sim_t >= 15.0) and (not a1_blocking_throat)
+            ready_by_deadline = sim_t >= 23.0
+
+            if (n_est <= 13.0) and (ready_by_sensor or ready_by_clock or ready_by_deadline):
+                print(
+                    f"[TRANSITION] t={sim_t:.2f} STAGE_NW_BAY -> ALIGN_THROAT (sensor={ready_by_sensor}, clock={ready_by_clock}, seen={a1_ever_seen})",
+                    flush=True,
+                )
+                set_gimbal(-5.0, 0.0)
+                gimbal_mode = "FORWARD"
+                stage = "ALIGN_THROAT"
+            else:
+                # Fly / hold at North-West Forward Staging Bay (+10.5, -3.5, 2.75)
+                dist_bay = math.hypot(n_est - 10.5, e_est - (-3.5))
+                spd_cmd = 4.6 if dist_bay > 2.5 else 2.5
+                # Update wind trim when holding near bay
+                if dist_bay < 1.5 and abs(ve) < 0.8:
+                    e_wind_trim = clip(e_wind_trim - 0.20 * (e_est - (-3.5)) * DT, -1.3, 0.5)
+                fly_goto(10.5 + bias_n, -3.5 + bias_e + e_wind_trim, 2.75, spd_cmd)
+
+        if stage == "ALIGN_THROAT":
+            # Move East at N >= +8.3 until E_est >= +2.8 before entering throat!
+            if sim_t - last_depth_t >= 1.0 and e_est > 1.5:
+                dnudge, dinfo = compute_depth_throat_nudge(ac)
+                depth_nudge = dnudge
+                last_depth_t = sim_t
+                if dinfo:
+                    print(f"  [DEPTH] {dinfo}", flush=True)
+
+            if e_est >= 2.85 and n_est <= 9.6:
+                print(f"[TRANSITION] t={sim_t:.2f} ALIGN_THROAT -> THROAT at pos=({n_est:.2f}, {e_est:.2f})", flush=True)
+                stage = "THROAT"
+            else:
+                # Keep N safely >= 8.4 while sliding East across the barrier face (wall is at N=6.5, E<=-1.2)
+                target_n = 8.4 if e_est < 2.2 else 7.8
+                target_e = THROAT_E + depth_nudge
+                e_cmd = target_e - 0.35 * (e_est - target_e) + e_wind_trim
+                e_cmd = clip(e_cmd, 2.6, 4.8)
+                fly_goto(target_n + bias_n, e_cmd + bias_e, CRUISE_H, 4.5)
+
+        if stage == "THROAT":
+            if sim_t - last_depth_t >= 1.0:
+                dnudge, dinfo = compute_depth_throat_nudge(ac)
+                depth_nudge = dnudge
+                last_depth_t = sim_t
+                if dinfo:
+                    print(f"  [DEPTH] {dinfo}", flush=True)
+
+            if n_est <= -8.8:
+                print(f"[TRANSITION] t={sim_t:.2f} THROAT -> APPROACH_GOAL at pos=({n_est:.2f}, {e_est:.2f})", flush=True)
+                stage = "APPROACH_GOAL"
+            else:
+                target_e = clip(THROAT_E + depth_nudge, 2.8, 4.5)
+                # Update integral crosswind trim inside throat
+                if abs(e_est - target_e) < 2.0:
+                    e_wind_trim = clip(e_wind_trim - 0.18 * (e_est - target_e) * DT, -1.4, 0.5)
+                n_carrot = max(-9.5, n_est - 4.8)
+                e_carrot = clip(target_e - 0.60 * (e_est - target_e) + e_wind_trim, 2.4, 4.7)
+                spd_cmd = 4.4 if spd_3d < 6.0 else 3.5
+                fly_goto(n_carrot + bias_n, e_carrot + bias_e, CRUISE_H, spd_cmd)
+
+        if stage == "APPROACH_GOAL":
+            # Target goal is [-19.0, 0.0]; aim at halfway between telemetry (-19, 0) and bias-adjusted (-19, 0)
+            # Since bias is only (0.17, -0.06), aiming at telemetry (-19.0 + 0.5*bias_n, 0.0 + 0.5*bias_e) is within 0.1m of both!
+            goal_n_cmd = -19.0 + 0.5 * bias_n
+            goal_e_base = 0.0 + 0.5 * bias_e
+            err_n = n_meas - goal_n_cmd
+            err_e = e_meas - goal_e_base
+            dist_goal = math.hypot(err_n, err_e)
+
+            if dist_goal < 2.2 and abs(ve) < 1.2:
+                e_wind_trim = clip(e_wind_trim - 0.22 * err_e * DT, -1.4, 0.6)
+
+            if dist_goal < 1.05 and spd_horiz < 1.4:
+                print(f"[TRANSITION] t={sim_t:.2f} APPROACH_GOAL -> PRELAND (dist={dist_goal:.2f})", flush=True)
+                stage = "PRELAND"
+            elif sim_t >= 47.0 and dist_goal < 1.65:
+                print(f"[TRANSITION] t={sim_t:.2f} APPROACH_GOAL -> LAND (time guard, dist={dist_goal:.2f})", flush=True)
+                stage = "LAND"
+            else:
+                if dist_goal > 4.5:
+                    spd_cmd = 4.8 if spd_3d < 6.2 else 3.8
+                    h_cmd = 2.3
+                elif dist_goal > 2.0:
+                    spd_cmd = 2.8
+                    h_cmd = 1.6
+                else:
+                    spd_cmd = 1.6
+                    h_cmd = 1.15
+                e_cmd = goal_e_base - 0.45 * err_e + e_wind_trim
+                n_cmd = goal_n_cmd - 0.25 * err_n
+                fly_goto(n_cmd, e_cmd, h_cmd, spd_cmd)
+
+        if stage == "PRELAND":
+            goal_n_cmd = -19.0 + 0.5 * bias_n
+            goal_e_base = 0.0 + 0.5 * bias_e
+            err_n = n_meas - goal_n_cmd
+            err_e = e_meas - goal_e_base
+            dist_goal = math.hypot(err_n, err_e)
+            e_wind_trim = clip(e_wind_trim - 0.22 * err_e * DT, -1.4, 0.6)
+
+            if (dist_goal < 0.95 and h_meas <= 1.25 and spd_horiz < 0.85) or (sim_t >= 47.5 and dist_goal < 1.7):
+                print(f"[TRANSITION] t={sim_t:.2f} PRELAND -> LAND (dist={dist_goal:.2f}, h={h_meas:.2f})", flush=True)
+                stage = "LAND"
+            else:
+                fly_goto(goal_n_cmd - 0.3 * err_n, goal_e_base - 0.5 * err_e + e_wind_trim, 1.10, 1.4)
+
+        if stage == "LAND":
+            goal_n_cmd = -19.0 + 0.5 * bias_n
+            goal_e_base = 0.0 + 0.5 * bias_e
+            dist_goal = math.hypot(n_meas - goal_n_cmd, e_meas - goal_e_base)
+
+            # Recovery guard if landed slightly outside goal radius with spare time
+            if ac.get("state") == "landed" and not ac.get("arrived") and sim_t < 48.0:
+                print(f"[RECOVER] Landed at dist={ac.get('distance_to_goal')} without arrived=True; re-hopping!", flush=True)
+                land_sent = False
+                fly_takeoff()
+                stage = "APPROACH_GOAL"
+            elif not land_sent or (ac.get("command") is None and ac.get("state") != "landed"):
+                fly_land()
+                land_sent = True
+
+        step_res = step_sim(DT)
+        if isinstance(step_res, dict) and step_res.get("verdict") is not None:
+            print(f"[VERDICT_FROM_STEP] {step_res}", flush=True)
+            break
+
+    log_f.close()
+    final_st = get_status()
+    print("[FINAL_STATUS]", json.dumps(final_st), flush=True)
+
+
+if __name__ == "__main__":
+    main()

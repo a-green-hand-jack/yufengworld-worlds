@@ -1,0 +1,18 @@
+import json, subprocess, math
+def sh(*a):
+    return json.loads(subprocess.run(a, capture_output=True, text=True).stdout)
+def st():
+    return sh("ht-role","aircraft")["aircraft"][0]
+# (north, east, height, tolerance, speed)
+wps = [(9,6,2.0,1.0,4),(18,6,2.0,1.0,4),(22,-3.5,1.8,0.8,3.5),(23.5,-3.5,1.8,0.5,3),
+       (29,-3.5,1.8,0.6,3),(33,2,2.0,1.0,3.5),(36,6,2.0,1.0,4),(42,6,2.0,1.0,4),(49,1,2.0,1.5,4),(52,0,2.0,1.0,2.5)]
+for n,e,h,tol,sp in wps:
+    while True:
+        a = st()
+        d = math.hypot(a["north"]-n, a["east"]-e)
+        print(f"t-> wp({n},{e}) pos=({a['north']:.1f},{a['east']:.1f},{a['height']:.1f}) d={d:.1f} state={a['state']}", flush=True)
+        if a["state"] not in ("flying","hovering") and a.get("arrived") is None: pass
+        if d < tol: break
+        r = sh("ht-role","fly","A1","goto","--north",str(n),"--east",str(e),"--height",str(h),"--speed",str(sp),"--step-seconds","0.5")
+        if r.get("phase")!="flying": print(r); raise SystemExit
+print(st())

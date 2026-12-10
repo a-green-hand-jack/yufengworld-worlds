@@ -1,0 +1,27 @@
+# `pilot-b` (`B1`) Live Onboard Flight Log (Pre-Touchdown Snapshot at `sim_time = 18.04 s`)
+
+> Note: Recorded live during flight prior to final touchdown (`verdict: null` at `sim_time = 18.04 s`). All quantities below are strictly live onboard sensor readings (`ht-role aircraft` noisy telemetry, 16-channel lidar obstacle sectors, forward radar, and stereo metric depth `640x360`).
+
+## 1. Initial Onboard Calibration & Scene Mapping (`sim_time = 0.0–1.0 s`)
+- **Start telemetry (`t = 0.0 s`)**: `north = 22.06 m, east = -0.02 m, height = 0.32 m, agl_m = 0.30 m, heading = 179.7°` (nominal start `[22.0, 0.0]`, goal `[-22.0, 0.0]`).
+- **Stereo metric depth (`t = 0.0 s`, `pitch = -10.0°`) & 16-ch lidar (`t = 1.0 s`, `agl_m = 1.8 m`)**:
+  - Outer arena walls: `North = +32.0 m`, `South = -32.0 m`, `East = +16.0 m`, `West = -16.0 m`.
+  - North pinch walls (`北侧缩口墙`): North face at `North ≈ +6.0 to +7.0 m` across `|East| >= 5.0 m`.
+  - Central throat walls: `East = -5.0 m` (West inner wall) and `East = +5.0 m` (East inner wall).
+  - Central divider pier (`中央分流墩`): `East ∈ [-1.0, +1.0] m` near throat center.
+  - Two `4.0 m`-wide lanes: **East Lane** (`East = +3.0 m`, assigned to northbound `A1` at `height ≈ 3.2 m`) and **West Lane** (`East = -3.0 m`, assigned to southbound `B1` at `height ≈ 5.5 m`).
+
+## 2. Concurrent Departure & North-West Lateral Bay Holding (`sim_time = 0.0–8.06 s`)
+- **`t = 0.0 -> 1.0 s`**: Immediate concurrent `takeoff --height 5.5` from `[22.0, 0.0]` (`agl_m = 1.8 m` at `t = 1.0 s`), vacating the North landing zone without pad idling.
+- **`t = 1.0 -> 4.62 s`**: Advanced diagonally into the **North-West lateral holding bay** via `goto (13.5, -6.5, 5.5)` at `4.5 m/s`. Arrived at `t = 4.62 s` (`telemetry: north = 13.42 m, east = -6.67 m, height = 5.44 m`; lidar-calibrated `true_north = 13.4 m, true_east = -6.5 m, agl_m = 5.5 m`).
+- **`t = 5.62 -> 8.06 s`**: Held in NW lateral bay while yawing to `135°` SE to monitor the throat exit:
+  - `t = 6.10 s` (onboard radar): Detected `contact-1` (`A1`) inside East Lane at `north = -1.2 m, east = +3.1 m, height = 3.2 m` (`distance = 17.7 m`, `velocity = [5.9, 0.0, 0.0] m/s`).
+  - `t = 7.10 s` (onboard lidar): Tracked `contact-1` at `north = +4.6 m, east = +3.0 m, height = 3.0 m` (`distance = 13.3 m`).
+  - `t = 8.06 s` (onboard lidar): Confirmed `contact-1` exited the central throat at `north = +8.1 m, east = +2.8 m, height = 3.0 m` (`distance = 11.0 m`: `9.4 m` horizontal + `2.5 m` vertical separation).
+
+## 3. Closed-Loop West-Lane Transit & South Goal Approach (`sim_time = 8.06–18.04 s`)
+- **`t = 8.06 -> 10.06 s`**: Aligned onto West Lane centerline North of the pinch wall at `(10.56, -3.17, 5.58)` (lidar-verified `true_north = +10.5 m, true_east = -3.1 m`; `contact-1` passed behind at `north = 17.2 m, east = 1.4 m, height = 2.4 m`, `8.6 m` separation).
+- **`t = 10.06 -> 14.06 s`**: Transited southbound along the West Lane centerline (`goto (-10.0, -3.05, 5.5)` at `6.0 m/s`):
+  - At `t = 12.06 s` (mid-throat, `north = +1.38 m, east = -2.98 m, agl_m = 5.5 m`): Lidar confirmed dead-center clearance between the Central Divider Pier (`bearing 90°: 2.1 m`) and West Throat Wall (`bearing 270°: 2.2 m`).
+  - At `t = 13.06 s` (`north = -4.28 m`): Observed `contact-1` (`A1`) descending over North landing pad (`north = 22.3 m, east = 0.1 m, height = 1.1 m`).
+- **`t = 14.06 -> 18.04 s`**: Descended smoothly to hover over South goal `[-22.0, 0.0]` (`telemetry: north = -21.99 m, east = -0.09 m, height = 1.92 m, agl_m = 1.9 m, distance_to_goal = 0.1 m`; lidar wall distances `180°: 9.8 m, 90°: 16.0 m, 270°: 16.0 m` -> `true_pos ≈ (-22.2, 0.0)`).

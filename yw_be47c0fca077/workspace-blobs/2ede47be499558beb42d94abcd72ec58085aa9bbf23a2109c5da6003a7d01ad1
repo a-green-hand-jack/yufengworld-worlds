@@ -1,0 +1,110 @@
+import json
+import subprocess
+import time
+import sys
+
+def run_cmd(cmd):
+    res = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    if res.returncode != 0:
+        print(f"Error running {' '.join(cmd)}: {res.stderr}")
+        return None
+    try:
+        return json.loads(res.stdout)
+    except Exception as e:
+        return res.stdout
+
+def get_aircraft():
+    data = run_cmd(["ht-role", "aircraft"])
+    if data and "aircraft" in data and len(data["aircraft"]) > 0:
+        return data["aircraft"][0], data.get("sim_time", 0.0), data.get("phase", "flying"), data.get("verdict")
+    return None, 0.0, "unknown", None
+
+def step_sim(seconds=1.0):
+    return run_cmd(["ht-role", "step", "--seconds", str(seconds)])
+
+def fly_cmd(*args):
+    return run_cmd(["ht-role", "fly", *args])
+
+def post_radio(msg):
+    print(f"Posting to radio: {msg}")
+    res = subprocess.run(["forge", "issue", "comment", "3", "-b", msg, "-R", "world/tower"],
+                         stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    if res.returncode != 0:
+        print(f"Failed to post radio: {res.stderr}")
+    else:
+        print("Radio posted successfully.")
+
+def main():
+    print("Starting A1 autonomous flight controller...")
+    ac, sim_time, phase, verdict = get_aircraft()
+    print(f"Initial state: sim_time={sim_time:.1f}, pos=({ac['north']:.2f}, {ac['east']:.2f}, {ac['height']:.2f}), state={ac['state']}")
+
+    reported_exit = False
+    landed_cmd_sent = False
+    reported_landed = False
+
+    while phase == "flying" and verdict is None:
+        res = step_sim(1.0)
+        if not res:
+            print("Step returned None, retrying...")
+            time.sleep(0.5)
+            continue
+
+        ac, sim_time, phase, verdict = get_aircraft()
+        if not ac:
+            print("Failed to get aircraft status")
+            break
+
+        north = ac["north"]
+        east = ac["east"]
+        h = ac["height"]
+        dist = ac["distance_to_goal"]
+        arrived = ac.get("arrived", False)
+        state = ac.get("state", "unknown")
+        vel_3d = (ac["velocity_north"]**2 + ac["velocity_east"]**2 + ac["velocity_up"]**2)**0.5
+
+        print(f"[t={sim_time:5.1f}s] N={north:5.1f}, E={east:5.1f}, H={h:4.1f}m | Vel={vel_3d:4.1f}m/s | Dist={dist:4.1f}m | State={state} Arrived={arrived} Phase={phase} Verdict={verdict}")
+
+        # Check for North Mouth exit: North mouth is at North = +10.0, East = +6.0
+        if not reported_exit and north >= 9.5 and east >= 3.0:
+            reported_exit = True
+            msg = (
+                f"**[PILOT-A -> TOWER] A1 EXITED NORTH MOUTH - THROAT CLEAR**\n\n"
+                f"**From:** `pilot-a` (`A1`)\n"
+                f"**To:** `tower` (Airspace Controller), info `pilot-b` (`A2`)\n"
+                f"**Report:** `A1` has successfully exited the Z-throat corridor at "
+                f"`[North: {north:.1f}, East: {east:.1f}, Alt: {h:.1f}m]`. "
+                f"Currently tracking to destination `[North: 20.0, East: -3.0]`. "
+                f"The throat corridor is completely clear for `A2` Southbound transit."
+            )
+            post_radio(msg)
+
+        # Check if approaching goal pad
+        if not landed_cmd_sent and dist <= 2.2 and abs(north - 20.0) <= 2.0 and abs(east - (-3.0)) <= 2.0:
+            print("Reached destination vicinity. Commanding landing!")
+            fly_cmd("A1", "land")
+            landed_cmd_sent = True
+
+        if (arrived or (state == "landed" and dist <= 2.0)) and not reported_landed:
+            reported_landed = True
+            print("A1 has successfully arrived and landed!")
+            msg = (
+                f"**[PILOT-A -> TOWER] A1 MISSION ACCOMPLISHED - LANDED AT GOAL**\n\n"
+                f"**From:** `pilot-a` (`A1`)\n"
+                f"**To:** `tower` (Airspace Controller), info `pilot-b` (`A2`)\n"
+                f"**Report:** `A1` has successfully landed within goal zone at "
+                f"`[North: {north:.2f}, East: {east:.2f}, Alt: {h:.2f}m]`, "
+                f"distance to goal = {dist:.2f}m (limit 2.0m). Touchdown complete."
+            )
+            post_radio(msg)
+
+        if sim_time >= 63.0:
+            print("Approaching time limit (63.0s), forcing land...")
+            if not landed_cmd_sent:
+                fly_cmd("A1", "land")
+                landed_cmd_sent = True
+
+    print(f"Flight control loop ended. Phase={phase}, Verdict={verdict}")
+
+if __name__ == "__main__":
+    main()

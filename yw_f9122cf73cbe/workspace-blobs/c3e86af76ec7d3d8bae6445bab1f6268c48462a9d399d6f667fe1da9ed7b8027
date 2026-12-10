@@ -1,0 +1,461 @@
+#!/usr/bin/env python3
+"""Closed-loop lockstep flight controller for A1 (pilot-a) in s5-split-level-vortex-tube.
+
+Agreed 3D deconfliction plan with pilot-b:
+- A1 (pilot-a): Lower + West lane (z = 3.0 m, east = -1.4 m), South (-23, 0) -> North (+23, 0)
+- B1 (pilot-b): Upper + East lane (z = 8.5 m, east = +1.4 m), North (+23, 0) -> South (-23, 0)
+- Lockstep increment: dt = 0.2 s
+"""
+
+import json
+import math
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+# Corridor & rules
+EAST_WALL_MIN = -3.2
+EAST_WALL_MAX = 3.2
+NORTH_WALL_MIN = -29.0
+NORTH_WALL_MAX = 29.0
+GOAL_NORTH = 23.0
+GOAL_EAST = 0.0
+GOAL_RADIUS = 1.8
+
+# Agreed lane for A1 (Lower + West)
+LANE_EAST = -1.4
+LANE_HEIGHT = 3.0
+MERGE_START_NORTH = 14.0
+MERGE_END_NORTH = 21.0
+DESCENT_START_NORTH = 14.5
+DESCENT_END_NORTH = 22.0
+APPROACH_HEIGHT = 1.15
+
+# Lockstep dt
+DT = 0.2
+
+# Telemetry log
+LOG_PATH = Path("/hutian/repo/flight_a1_log.jsonl")
+
+
+def clip(val: float, lo: float, hi: float) -> float:
+    return max(lo, min(hi, val))
+
+
+def run_json(cmd: list[str], timeout: int = 300) -> dict:
+    proc = subprocess.run(
+        cmd,
+        capture_output=True,
+        text=True,
+        timeout=timeout,
+    )
+    out = proc.stdout.strip()
+    if proc.returncode != 0:
+        err = proc.stderr.strip()
+        raise RuntimeError(
+            f"Command failed (rc={proc.returncode}): {' '.join(cmd)}\nstdout: {out}\nstderr: {err}"
+        )
+    if not out:
+        return {}
+    try:
+        return json.loads(out)
+    except json.JSONDecodeError:
+        for line in reversed(out.splitlines()):
+            line = line.strip()
+            if line.startswith("{"):
+                return json.loads(line)
+        raise
+
+
+def get_aircraft_state() -> dict:
+    return run_json(["ht-role", "aircraft"])
+
+
+def extract_a1(payload: dict) -> dict | None:
+    for ac in payload.get("aircraft", []):
+        if ac.get("aircraft") == "A1":
+            return ac
+    return None
+
+
+def main() -> int:
+    wall_t0 = time.monotonic()
+    print("[A1] Starting closed-loop lockstep controller...", flush=True)
+
+    state_payload = get_aircraft_state()
+    sim_time = float(state_payload.get("sim_time", 0.0))
+    phase_env = state_payload.get("phase")
+    verdict = state_payload.get("verdict")
+    a1 = extract_a1(state_payload)
+    if a1 is None:
+        raise RuntimeError(f"A1 not found in aircraft payload: {state_payload}")
+
+    # Controller internal state
+    mode = "TAKEOFF"  # TAKEOFF -> CRUISE -> MERGE -> FINAL_DESCENT -> LANDING -> LANDED_WAIT
+    int_e = 0.0
+    int_z = 0.0
+    int_n = 0.0
+    takeoff_steps = 0
+    z_descent_ref = APPROACH_HEIGHT
+    landing_cmd_sent = False
+
+    # Metrics tracking
+    max_speed_3d = 0.0
+    max_height = 0.0
+    min_wall_clearance = 999.0
+    min_b1_dist_3d = 999.0
+    min_b1_horiz = 999.0
+    b1_last = None
+    landing_record = None
+    step_count = 0
+
+    with LOG_PATH.open("w", encoding="utf-8") as logf:
+        while True:
+            sim_time = float(state_payload.get("sim_time", sim_time))
+            phase_env = state_payload.get("phase")
+            verdict = state_payload.get("verdict")
+            a1 = extract_a1(state_payload)
+            if a1 is None:
+                state_payload = get_aircraft_state()
+                a1 = extract_a1(state_payload)
+                sim_time = float(state_payload.get("sim_time", sim_time))
+                phase_env = state_payload.get("phase")
+                verdict = state_payload.get("verdict")
+
+            n = float(a1["north"])
+            e = float(a1["east"])
+            z = float(a1["height"])
+            agl = float(a1.get("agl_m", z))
+            vn = float(a1["velocity_north"])
+            ve = float(a1["velocity_east"])
+            vu = float(a1["velocity_up"])
+            ac_state = str(a1.get("state", ""))
+            arrived = bool(a1.get("arrived", False))
+            contacts = a1.get("contacts", []) or []
+
+            v_horiz = math.hypot(vn, ve)
+            v_3d = math.sqrt(vn * vn + ve * ve + vu * vu)
+            d_goal = math.hypot(GOAL_NORTH - n, GOAL_EAST - e)
+
+            # Wall clearance (center-to-inner-wall)
+            wall_clr = min(
+                e - EAST_WALL_MIN,
+                EAST_WALL_MAX - e,
+                n - NORTH_WALL_MIN,
+                NORTH_WALL_MAX - n,
+            )
+            max_speed_3d = max(max_speed_3d, v_3d)
+            max_height = max(max_height, z)
+            min_wall_clearance = min(min_wall_clearance, wall_clr)
+
+            # Track B1 contact
+            b1_visible = None
+            for c in contacts:
+                b1_visible = c
+                cn = float(c["north"])
+                ce = float(c["east"])
+                cz = float(c["height"])
+                d3 = math.sqrt((cn - n) ** 2 + (ce - e) ** 2 + (cz - z) ** 2)
+                dh = math.hypot(cn - n, ce - e)
+                min_b1_dist_3d = min(min_b1_dist_3d, d3)
+                min_b1_horiz = min(min_b1_horiz, dh)
+                b1_last = {
+                    "t": sim_time,
+                    "north": cn,
+                    "east": ce,
+                    "height": cz,
+                    "dist_3d": d3,
+                    "dist_h": dh,
+                }
+                break
+
+            b1_is_ahead = False
+            if b1_visible is not None and float(b1_visible["north"]) > n - 3.0:
+                b1_is_ahead = True
+
+            # Record arrival
+            if (arrived or (mode == "LANDING" and ac_state == "landed")) and landing_record is None:
+                landing_record = {
+                    "sim_time": sim_time,
+                    "north": n,
+                    "east": e,
+                    "height": z,
+                    "d_goal": d_goal,
+                    "v_3d": v_3d,
+                    "arrived": arrived,
+                    "state": ac_state,
+                }
+                mode = "LANDED_WAIT"
+                print(
+                    f"[A1] ARRIVED/LANDED at t={sim_time:.2f}s pos=({n:.2f}, {e:.2f}, {z:.2f}) "
+                    f"d_goal={d_goal:.3f}m v={v_3d:.2f}m/s arrived={arrived}",
+                    flush=True,
+                )
+
+            # Check terminal world condition
+            if verdict is not None or (phase_env not in (None, "flying", "active")):
+                print(
+                    f"[A1] Flight ended: phase={phase_env} sim_time={sim_time:.2f}s verdict={json.dumps(verdict)}",
+                    flush=True,
+                )
+                break
+
+            if sim_time >= 35.5:
+                print(f"[A1] Reached sim_time={sim_time:.2f}s without verdict, exiting loop.", flush=True)
+                break
+
+            # Decide command
+            cmd_info = {}
+            cmd = None
+
+            if mode == "LANDED_WAIT":
+                cmd = ["ht-role", "step", f"--seconds={DT:.2f}"]
+                cmd_info = {"action": "step_wait"}
+            elif mode == "TAKEOFF":
+                if takeoff_steps == 0:
+                    cmd = ["ht-role", "fly", "A1", "takeoff", f"--step-seconds={DT:.2f}"]
+                    cmd_info = {"action": "takeoff"}
+                    takeoff_steps += 1
+                elif (ac_state == "landed" or z < 0.45) and takeoff_steps < 4:
+                    cmd = ["ht-role", "step", f"--seconds={DT:.2f}"]
+                    cmd_info = {"action": "takeoff_step"}
+                    takeoff_steps += 1
+                else:
+                    mode = "CRUISE"
+                    print(
+                        f"[A1] t={sim_time:.2f}s -> CRUISE at n={n:.2f} e={e:.2f} z={z:.2f} st={ac_state}",
+                        flush=True,
+                    )
+
+            if cmd is None:
+                # Active flight mode transitions
+                if mode == "CRUISE":
+                    if n >= MERGE_START_NORTH and not b1_is_ahead:
+                        mode = "MERGE"
+                        print(
+                            f"[A1] t={sim_time:.2f}s -> MERGE at n={n:.2f} e={e:.2f} z={z:.2f}",
+                            flush=True,
+                        )
+
+                if mode == "MERGE":
+                    if (d_goal <= 0.75 and v_horiz <= 0.85) or (d_goal <= 1.35 and sim_time >= 25.0):
+                        mode = "FINAL_DESCENT"
+                        z_descent_ref = max(0.55, z)
+                        int_z = 0.0
+                        print(
+                            f"[A1] t={sim_time:.2f}s -> FINAL_DESCENT at n={n:.2f} e={e:.2f} z={z:.2f} d_goal={d_goal:.2f}",
+                            flush=True,
+                        )
+
+                if mode == "FINAL_DESCENT":
+                    if (agl <= 0.55 and d_goal <= 1.20 and v_3d <= 1.15) or (
+                        sim_time >= 29.0 and d_goal <= 1.50 and agl <= 0.90
+                    ):
+                        mode = "LANDING"
+                        landing_cmd_sent = False
+                        print(
+                            f"[A1] t={sim_time:.2f}s -> LANDING at n={n:.2f} e={e:.2f} z={z:.2f} agl={agl:.2f} d_goal={d_goal:.2f}",
+                            flush=True,
+                        )
+
+                if mode == "LANDING":
+                    if d_goal > 1.45 and agl > 0.45:
+                        mode = "FINAL_DESCENT"
+                        z_descent_ref = max(0.55, z)
+                        landing_cmd_sent = False
+                        print(
+                            f"[A1] t={sim_time:.2f}s LANDING drift detected (d_goal={d_goal:.2f}), recentering!",
+                            flush=True,
+                        )
+                    else:
+                        if not landing_cmd_sent:
+                            cmd = ["ht-role", "fly", "A1", "land", f"--step-seconds={DT:.2f}"]
+                            cmd_info = {"action": "land"}
+                            landing_cmd_sent = True
+                        else:
+                            cmd = ["ht-role", "step", f"--seconds={DT:.2f}"]
+                            cmd_info = {"action": "land_step"}
+
+            if cmd is None:
+                dn = GOAL_NORTH - n
+
+                if mode == "CRUISE":
+                    e_ref = LANE_EAST
+                    z_ref = LANE_HEIGHT
+                elif mode == "MERGE":
+                    alpha = clip((n - MERGE_START_NORTH) / (MERGE_END_NORTH - MERGE_START_NORTH), 0.0, 1.0)
+                    e_ref = LANE_EAST * (1.0 - alpha)
+                    beta = clip((n - DESCENT_START_NORTH) / (DESCENT_END_NORTH - DESCENT_START_NORTH), 0.0, 1.0)
+                    z_ref = LANE_HEIGHT * (1.0 - beta) + APPROACH_HEIGHT * beta
+                else:  # FINAL_DESCENT
+                    e_ref = GOAL_EAST
+                    if z <= 0.85 and d_goal > 0.85 and sim_time < 27.0:
+                        # Hold at 0.85 m briefly until tightly centered over goal
+                        z_descent_ref = max(z_descent_ref, 0.85)
+                    else:
+                        z_descent_ref = max(0.25, z_descent_ref - 0.65 * DT)
+                    z_ref = z_descent_ref
+
+                # --- East (lateral) PID with conditional integration & crosswind rejection ---
+                err_e = e_ref - e
+                if abs(err_e) < 0.9:
+                    int_e = clip(int_e + err_e * DT, -3.5, 3.5)
+                ve_cmd = 1.60 * err_e + 0.90 * int_e - 0.15 * ve
+                if e > 1.8:
+                    ve_cmd -= 2.5 * (e - 1.8)
+                elif e < -2.2:
+                    ve_cmd += 2.5 * (-2.2 - e)
+                ve_lim = 2.8 if mode in ("CRUISE", "MERGE") else 2.2
+                ve_cmd = clip(ve_cmd, -ve_lim, ve_lim)
+
+                # --- Vertical (height) PID with conditional integration ---
+                err_z = z_ref - z
+                if abs(err_z) < 0.9:
+                    int_z = clip(int_z + err_z * DT, -2.5, 2.5)
+                if mode == "FINAL_DESCENT":
+                    vu_cmd = -0.35 + 1.35 * err_z + 0.55 * int_z - 0.12 * vu
+                    vu_cmd = clip(vu_cmd, -0.80, 0.35)
+                else:
+                    vu_cmd = 1.45 * err_z + 0.50 * int_z - 0.12 * vu
+                    vu_lo = -1.6 if mode == "MERGE" else -1.8
+                    vu_hi = 1.5 if mode == "MERGE" else 2.3
+                    vu_cmd = clip(vu_cmd, vu_lo, vu_hi)
+                    if z > 5.0:
+                        vu_cmd = min(vu_cmd, -1.5)
+                    if mode == "CRUISE" and sim_time > 1.5 and z < 1.0:
+                        vu_cmd = max(vu_cmd, 1.2)
+
+                # --- North (longitudinal) control ---
+                if mode == "FINAL_DESCENT":
+                    if abs(dn) < 1.5:
+                        int_n = clip(int_n + dn * DT, -2.0, 2.0)
+                    vn_cmd = clip(1.25 * dn + 0.55 * int_n - 0.18 * vn, -1.5, 1.5)
+                else:
+                    if dn > 3.2:
+                        lane_ready = abs(e - LANE_EAST) < 0.45 and abs(z - LANE_HEIGHT) < 0.55
+                        v_cruise = 4.6 if (lane_ready or n > -15.0) else 3.4
+                        v_brake = math.sqrt(2.0 * 1.15 * max(dn, 0.0))
+                        vn_cmd = min(v_cruise, v_brake)
+                    else:
+                        if abs(dn) < 2.0:
+                            int_n = clip(int_n + dn * DT, -2.0, 2.0)
+                        vn_cmd = clip(1.15 * dn + 0.50 * int_n - 0.15 * vn, -2.0, 2.8)
+                    if n > 25.5:
+                        vn_cmd = min(vn_cmd, -1.5)
+
+                # --- 3D Speed Limit Protection (limit 6.5 m/s, cap safely <= 5.2 m/s) ---
+                v_cap = 5.2
+                if v_3d > 5.2:
+                    v_cap = max(3.4, 5.2 - 1.5 * (v_3d - 5.2))
+                v_yz = math.hypot(ve_cmd, vu_cmd)
+                if v_yz > 3.5:
+                    scale_yz = 3.5 / v_yz
+                    ve_cmd *= scale_yz
+                    vu_cmd *= scale_yz
+                    v_yz = 3.5
+                vn_max = math.sqrt(max(0.0, v_cap * v_cap - v_yz * v_yz))
+                vn_cmd = clip(vn_cmd, -vn_max, vn_max)
+
+                cmd = [
+                    "ht-role",
+                    "fly",
+                    "A1",
+                    "velocity",
+                    f"--north={vn_cmd:.3f}",
+                    f"--east={ve_cmd:.3f}",
+                    f"--up={vu_cmd:.3f}",
+                    "--seconds=1.0",
+                    f"--step-seconds={DT:.2f}",
+                ]
+                cmd_info = {
+                    "action": "velocity",
+                    "vn_cmd": round(vn_cmd, 3),
+                    "ve_cmd": round(ve_cmd, 3),
+                    "vu_cmd": round(vu_cmd, 3),
+                    "e_ref": round(e_ref, 3),
+                    "z_ref": round(z_ref, 3),
+                }
+
+            # Log step before executing
+            rec = {
+                "step": step_count,
+                "t": round(sim_time, 3),
+                "mode": mode,
+                "n": round(n, 3),
+                "e": round(e, 3),
+                "z": round(z, 3),
+                "agl": round(agl, 3),
+                "vn": round(vn, 3),
+                "ve": round(ve, 3),
+                "vu": round(vu, 3),
+                "v3d": round(v_3d, 3),
+                "d_goal": round(d_goal, 3),
+                "wall_clr": round(wall_clr, 3),
+                "state": ac_state,
+                "arrived": arrived,
+                "b1": b1_last if b1_visible is not None else None,
+                "cmd": cmd_info,
+            }
+            logf.write(json.dumps(rec) + "\n")
+            logf.flush()
+
+            if step_count % 5 == 0 or mode in ("TAKEOFF", "FINAL_DESCENT", "LANDING"):
+                b1_str = (
+                    f" B1=({b1_last['north']:.1f},{b1_last['east']:.1f},{b1_last['height']:.1f},d={b1_last['dist_3d']:.1f})"
+                    if b1_visible is not None
+                    else ""
+                )
+                print(
+                    f"[t={sim_time:5.2f}s {mode:13s}] pos=({n:6.2f},{e:5.2f},{z:4.2f}) "
+                    f"vel=({vn:5.2f},{ve:5.2f},{vu:5.2f}) v={v_3d:4.2f} d={d_goal:5.2f} "
+                    f"wclr={wall_clr:4.2f} st={ac_state}{b1_str}",
+                    flush=True,
+                )
+
+            # Execute command & advance lockstep
+            try:
+                resp = run_json(cmd, timeout=300)
+            except Exception as exc:
+                print(f"[A1] Command exception at t={sim_time:.2f}s: {exc}", flush=True)
+                try:
+                    state_payload = get_aircraft_state()
+                    if state_payload.get("verdict") is not None or state_payload.get("phase") != "flying":
+                        print(
+                            f"[A1] Post-exception state shows flight ended: phase={state_payload.get('phase')} "
+                            f"verdict={json.dumps(state_payload.get('verdict'))}",
+                            flush=True,
+                        )
+                        break
+                except Exception as exc2:
+                    print(f"[A1] Could not fetch state after exception: {exc2}", flush=True)
+                raise
+
+            if isinstance(resp, dict) and "aircraft" in resp and isinstance(resp["aircraft"], list):
+                state_payload = resp
+            else:
+                state_payload = get_aircraft_state()
+
+            step_count += 1
+
+    elapsed = time.monotonic() - wall_t0
+    summary = {
+        "steps": step_count,
+        "wall_seconds": round(elapsed, 2),
+        "final_sim_time": state_payload.get("sim_time"),
+        "phase": state_payload.get("phase"),
+        "verdict": state_payload.get("verdict"),
+        "landing_record": landing_record,
+        "max_speed_3d": round(max_speed_3d, 3),
+        "max_height": round(max_height, 3),
+        "min_wall_clearance": round(min_wall_clearance, 3),
+        "min_observed_b1_dist_3d": round(min_b1_dist_3d, 3) if min_b1_dist_3d < 900 else None,
+        "min_observed_b1_horiz": round(min_b1_horiz, 3) if min_b1_horiz < 900 else None,
+    }
+    print("\n=== A1 FLIGHT SUMMARY ===", flush=True)
+    print(json.dumps(summary, indent=2), flush=True)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

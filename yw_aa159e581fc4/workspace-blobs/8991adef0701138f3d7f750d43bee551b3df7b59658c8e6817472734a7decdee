@@ -1,0 +1,19 @@
+import json, os, sys, urllib.request
+base=os.environ['AIRSPACE_BASE'].rstrip('/')
+headers={'Authorization':'Bearer '+os.environ['HT_RESOURCE_TOKEN'],'Content-Type':'application/json'}
+def call(route,data=None):
+    body=None if data is None else json.dumps(data).encode()
+    req=urllib.request.Request(base+'/member/'+route,data=body,headers=headers)
+    with urllib.request.urlopen(req,timeout=65) as r:return json.load(r)
+end=float(sys.argv[1])
+while True:
+    before=call('tracks')
+    print(json.dumps({'kind':'tracks',**before}),flush=True)
+    if before.get('verdict') is not None or before.get('phase')!='flying' or before['sim_time']>=end-0.001:break
+    result=call('step',{'seconds':min(1.0,end-before['sim_time'])})
+    print(json.dumps({'kind':'step',**result}),flush=True)
+    if result.get('verdict') is not None or result.get('phase')!='flying':break
+    if result.get('sim_time',before['sim_time'])<=before['sim_time']+0.001:
+        print('HUTIAN_WAKE: tower clock held; inspect reported barrier',flush=True)
+        break
+print('HUTIAN_WAKE: tower observation window ended',flush=True)

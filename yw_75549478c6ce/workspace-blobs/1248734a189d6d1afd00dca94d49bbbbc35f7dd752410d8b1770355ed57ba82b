@@ -1,0 +1,7 @@
+import numpy as np,subprocess,json,sys
+s=json.loads(subprocess.check_output(['ht-role','aircraft'],text=True));a=s['aircraft'][0]
+yaw,pitch,roll=np.deg2rad([a['heading_deg'],a['pitch_deg'],a['roll_deg']]);cy,sy,cp,sp,cr,sr=np.cos(yaw),np.sin(yaw),np.cos(pitch),np.sin(pitch),np.cos(roll),np.sin(roll)
+R=np.array([[cy*cp,-sy*cr+cy*sp*sr,-cy*sp*cr-sy*sr],[sy*cp,cy*cr+sy*sp*sr,-sy*sp*cr+cy*sr],[sp,-cp*sr,cp*cr]])
+d=np.load(sys.argv[1]);pos=np.array([a['north'],a['east'],a['height']]);print('pose',pos,'angles',np.rad2deg([yaw,pitch,roll]))
+for pair in sys.argv[2:]:
+ u,v=map(int,pair.split(','));z=np.median(d[v-2:v+3,u-2:u+3]);print(pair,'depth',z,'world',np.round(pos+R@np.array([z+.25,(u-320)/320*z,-(v-180)/320*z-.05]),3))

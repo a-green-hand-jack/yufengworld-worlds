@@ -1,0 +1,26 @@
+"""Thin in-process access to the airspace routes `ht-role` uses (status, command, step)."""
+import json
+import os
+from contextlib import contextmanager
+
+from hutian.definition import current, for_world, running
+from yufengworld import role_cli
+
+
+@contextmanager
+def session():
+    world_id = os.environ.get('HT_WORLD_ID')
+    with running(for_world(world_id) if world_id else current()):
+        yield
+
+
+def status():
+    return json.loads(role_cli._ask('/member/status')[0])
+
+
+def command(body):
+    return json.loads(role_cli._ask('/member/command', body)[0])
+
+
+def step(seconds):
+    return json.loads(role_cli._ask('/member/step', {'seconds': seconds})[0])

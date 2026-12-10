@@ -1,0 +1,124 @@
+import json
+import os
+import subprocess
+import time
+import urllib.request
+import urllib.error
+
+TOKEN = os.environ.get('HT_RESOURCE_TOKEN', '')
+BASE_URL = 'http://172.17.0.1:37091/r/airspace'
+
+def ask(path, body=None):
+    req = urllib.request.Request(
+        BASE_URL + path,
+        data=None if body is None else json.dumps(body).encode(),
+        headers={'Authorization': f'Bearer {TOKEN}', 'Content-Type': 'application/json'}
+    )
+    with urllib.request.urlopen(req) as resp:
+        return json.loads(resp.read().decode())
+
+def post_radio(msg):
+    print(f"\n[RADIO TRANSMISSION]:\n{msg}\n")
+    for issue_num in ["2", "1"]:
+        try:
+            subprocess.run(
+                ["forge", "issue", "comment", issue_num, "-b", msg],
+                cwd="/hutian/repo",
+                check=True,
+                capture_output=True,
+                text=True
+            )
+        except Exception as e:
+            print(f"Error posting comment to issue {issue_num}: {e}")
+
+def main():
+    print("Starting Canyon Airspace Controller loop...")
+    cleared_a2 = False
+    reported_a1_entry = False
+    reported_a2_entry = False
+    last_comment_check = 0
+
+    while True:
+        # 1. Advance step
+        try:
+            step_res = ask('/member/step', {'seconds': 1.0})
+        except Exception as e:
+            print(f"Step call error: {e}")
+            break
+
+        sim_time = step_res.get('sim_time', 0.0)
+        phase = step_res.get('phase', '')
+        print(f"--- Sim Time: {sim_time:.1f} s | Phase: {phase} ---")
+
+        # 2. Query tracks
+        try:
+            tracks_data = ask('/member/tracks')
+        except Exception as e:
+            print(f"Tracks call error: {e}")
+            tracks_data = {}
+
+        verdict = tracks_data.get('verdict')
+        if verdict:
+            print(f"Flight concluded with verdict: {verdict}")
+            break
+
+        stations = tracks_data.get('stations', {})
+        tower_tracks = stations.get('tower', [])
+
+        print(f"Radar tracks ({len(tower_tracks)} detected):")
+        a1_pos = None
+        a2_pos = None
+
+        for trk in tower_tracks:
+            print(f"  Track: {trk}")
+            # Try to identify aircraft by position or name
+            pos = trk.get('position', [0, 0, 0])
+            name = trk.get('aircraft') or trk.get('id') or ''
+            # If name not explicit, deduce from position and velocity
+            north = pos[0]
+            if name == 'A1' or (not name and north < 0 and not cleared_a2):
+                a1_pos = pos
+            elif name == 'A2' or (not name and north > 0 and not cleared_a2):
+                a2_pos = pos
+            elif a1_pos is None:
+                a1_pos = pos
+            else:
+                a2_pos = pos
+
+        # If we have positions or tracked aircraft:
+        if tower_tracks:
+            # Let's inspect all tracked positions
+            for trk in tower_tracks:
+                pos = trk.get('position', [0, 0, 0])
+                north, east, height = pos[0], pos[1], pos[2]
+                vel = trk.get('speed', 0.0)
+
+                # Check if this is A1 exiting the gorge to the North:
+                # North exit is North=14.0. If an aircraft flying north reaches North >= 14.5
+                if not cleared_a2 and north >= 14.5 and trk.get('heading', 0) < 90 or trk.get('heading', 0) > 270:
+                    print(f"A1 detected clearing North exit! Position: {pos}")
+                    cleared_a2 = True
+                    msg = (
+                        f"Tower calling Pilot-B (A2):\n"
+                        f"Radar confirms A1 has cleared the North canyon exit (Current track: North {north:.1f}m, East {east:.1f}m, Height {height:.1f}m).\n"
+                        f"Narrow canyon corridor is completely CLEAR.\n"
+                        f"Pilot-B (A2) is CLEARED to depart Holding Point, descend to cruise altitude 5.0m, enter North entrance at [14.0, 4.5], and transit S-bend corridor to South destination pad [-40.0, 0.0]."
+                    )
+                    post_radio(msg)
+
+                if not reported_a1_entry and -14.0 <= north <= -10.0 and east < 0:
+                    reported_a1_entry = True
+                    print(f"A1 entering South gorge: {pos}")
+                    msg = f"Tower advisory: A1 radar contact confirmed entering South gorge at North {north:.1f}m, East {east:.1f}m, Height {height:.1f}m. Corridor clear ahead."
+                    post_radio(msg)
+
+        if phase not in ('flying', 'active', 'ready'):
+            print(f"Phase is {phase}. Final tracks: {tracks_data}")
+            break
+
+        if sim_time >= 62.0:
+            print("Reached time limit 62.0s.")
+            break
+
+if __name__ == '__main__':
+    main()

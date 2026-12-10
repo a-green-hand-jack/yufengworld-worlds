@@ -1,0 +1,34 @@
+# Canyon Airspace Coordination & Control Log
+
+## 1. Flight Overview & ATC Role
+- **Airspace**: Blind canyon corridor (`concurrent-canyon-atc`)
+- **Controller (`tower`)**: Radar Station at `[0.0, 0.0, 24.0]`, Range `120.0 m`.
+- **Aircraft**:
+  - `pilot-a` (A1): Transiting South -> North, departing `[-40.0, 0.0]`, destination `[40.0, 0.0]`.
+  - `pilot-b` (A2): Transiting North -> South, departing `[40.0, 0.0]`, destination `[-40.0, 0.0]`.
+
+## 2. Coordination Strategy & Constraints
+- **Max Time**: 62.0 s (concurrent entry required to avoid timeout).
+- **Altitude Limit**: 13.0 m.
+- **Max Speed**: 4.5 m/s.
+- **Deconfliction Plan**:
+  - **Synchronized Takeoff**: Both aircraft take off simultaneously.
+  - **Vertical Tier Separation**:
+    - A1 assigned lower transit tier (~4.8 m - 5.0 m).
+    - A2 assigned upper transit/standoff tier (~7.5 m - 8.0 m).
+    - Ensures >= 2.0 m vertical separation during mid-canyon passage.
+  - **Lateral Separation & Surveyed Corridor Waypoints**:
+    - A1 transits hugging east side of corridor.
+    - Surveyed bends shared:
+      1. `[North 0.0, East -3.2]` (mid-canyon bend)
+      2. `[North -8.0, East -4.0]`
+      3. `[North -14.0, East -3.5]`
+      4. `[North -18.0, East -3.0]`
+      5. `[North -20.0, East 0.0]` (canyon mouth)
+      6. `[North -30.0, East 0.0]`
+      7. `[North -40.0, East 0.0]` (destination pad)
+
+## 3. Communication Log (Frequency 118.1 MHz & 121.5 MHz)
+- Cleared A1 for primary transit, A2 to North Standoff [22, 6, 8].
+- Directed dynamic crossing with vertical tier deconfliction.
+- Verified traffic contact and positive radar clearance.

@@ -1,0 +1,40 @@
+# Tower Airspace Coordination & Radar Control Record
+
+## 1. Task Objective & Operational Overview
+- **Scenario**: `s6-double-blind-throat-atc` (Full enclosed double-blind narrow throat under strong crosswind).
+- **Controller**: `tower` (All-aspect Radar Station at `[0.0, 0.0, 24.0]`, range `160.0 m`).
+- **Pilots & Aircraft**:
+  - `pilot-a`: Quadrotor `A1` (Start: `[-20.0, -11.0]`, Goal: `[20.0, -3.0]`, Transit: South -> North).
+  - `pilot-b`: Quadrotor `A2` (Start: `[20.0, 11.0]`, Goal: `[-20.0, 3.0]`, Transit: North -> South).
+- **Environmental Constraints**:
+  - Continuous strong crosswind: `[-0.8, 2.1, 0.0]` m/s.
+  - Tight time budget: `<= 65.0 s`.
+  - Max speed: `<= 7.5 m/s`, Max altitude: `<= 11.0 m`.
+  - Zero collision, zero reset tolerance.
+
+## 2. Airspace Management & Deconfliction Architecture
+1. **Radio Frequency Operationalization**:
+   - Frequency opened via Issue #2 (`Radio Frequency: Tower Airspace Control`).
+   - Standard ATC transmissions established with callsigns `Tower`, `Pilot-A (A1)`, and `Pilot-B (A2)`.
+2. **Dynamic Staggered Sequencing & Altitude Stratification**:
+   - **Pilot-A (A1)** assigned Sequence #1: Takeoff to transit altitude `5.0 m`, enter South gate, transit Z-throat corridor along centerline.
+   - **Pilot-B (A2)** assigned Sequence #2: Immediate takeoff to staging altitude `8.0 m` (+3.0 m vertical separation), hold outside North gate at `[10.0, 5.0]` in stable anti-crosswind hover.
+   - Once A1 clears the North portal, Tower issues clearance for A2 to descend to `5.0 m` and transit Southbound.
+   - Both aircraft land safely within their respective 2.0 m goal zones.
+
+## 3. Communication & Clearance Log
+- **T=0.0s**:
+  - Pilot-A checks in: ready at `[-20, -11]`, requests departure clearance and sequencing.
+  - Tower issues unified ATC order: A1 Sequence #1 (transit 5.0m), A2 Sequence #2 (holding 8.0m at `[10.0, 5.0]`).
+  - Pilot-B checks in: confirms ready at `[20.0, 11.0]`, requests departure.
+  - Pilot-A acknowledges: climbing to 5.0m, transiting corridor, will report corridor clear past North portal.
+  - Pilot-B acknowledges: climbing to 8.0m, holding at North Holding Area, standing by for clearance.
+  - Tower confirms departure clearance for Pilot-B.
+- **T=2.9s - 4.7s**:
+  - Radar tracks A1 at `[-19.4, -10.5]`, altitude `5.0m`, ground speed `3.3m/s`, heading `028°`. Climb rate stable at `0.0m/s`.
+  - Pilot-B reports established in stable anti-crosswind hover at North Holding Area `[13.0, 5.4]` at altitude `8.2m`.
+  - Tower issues radar confirmation and instructs Pilot-B to hold at `8.2m` awaiting A1 corridor exit.
+  - Altitude separation confirmed: `8.2m` vs `5.0m` (`3.2m` delta, well within 11.0m limit).
+- **Flight Execution & Step Coordination**:
+  - Lockstep barrier synchronized via `ht-role step` coordination.
+  - Continuous radar surveillance maintained.

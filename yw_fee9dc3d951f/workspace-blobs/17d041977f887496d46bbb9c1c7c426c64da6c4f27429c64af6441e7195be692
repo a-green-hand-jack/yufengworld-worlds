@@ -1,0 +1,63 @@
+"""Panorama depth scan of A1 -> world points (north, east, height). Lockstep: costs 0 s."""
+import json, subprocess, sys, time, numpy as np
+
+FX = 320.0; CX = 320.0; CY = 180.0
+
+def state():
+    return json.loads(subprocess.check_output(["ht-role", "aircraft"]))
+
+def cam(name, pitch, yaw, tries=6):
+    for k in range(tries):
+        r = subprocess.run(["ht-role", "camera", name, "--pitch", str(pitch), "--yaw", str(yaw), "--depth", "/tmp/s/d.npy"], capture_output=True, text=True)
+        if r.returncode == 0 and "error" not in r.stdout[:12]:
+            return
+        time.sleep(0.5)
+    raise RuntimeError(r.stdout + r.stderr)
+
+def scan(yaws=(-90, -45, 0, 45, 90), pitch=0.0, name="A1", stride=4):
+    s = state(); a = s["aircraft"][0]
+    n0, e0, h0, hd = a["north"], a["east"], a["height"], a["heading_deg"]
+    pts = []
+    for yaw in yaws:
+        cam(name, pitch, yaw)
+        d = np.load("/tmp/s/d.npy")[::stride, ::stride]
+        v, u = np.mgrid[0:360:stride, 0:640:stride]
+        ok = d > 0.05
+        z = d[ok]; x = (u[ok] - CX) / FX * z; y = (v[ok] - CY) / FX * z
+        p = np.radians(pitch)
+        fwd = z * np.cos(p) + y * np.sin(p) + 0.25
+        up = z * np.sin(p) - y * np.cos(p) - 0.05
+        az = np.radians(hd + yaw)
+        north = n0 + fwd * np.cos(az) - x * np.sin(az)
+        east = e0 + fwd * np.sin(az) + x * np.cos(az)
+        pts.append(np.stack([north, east, h0 + up], 1))
+    return a, np.concatenate(pts)
+
+def ascii_map(a, pts, hmin=1.0, hmax=11.0, nlo=-30, nhi=30, elo=-25, ehi=25, res=1.0):
+    m = (pts[:, 2] > hmin) & (pts[:, 2] < hmax)
+    q = pts[m]
+    H = int((nhi - nlo) / res); W = int((ehi - elo) / res)
+    g = np.zeros((H, W), int)
+    i = ((q[:, 0] - nlo) / res).astype(int); j = ((q[:, 1] - elo) / res).astype(int)
+    k = (i >= 0) & (i < H) & (j >= 0) & (j < W)
+    np.add.at(g, (i[k], j[k]), 1)
+    rows = []
+    for r in range(H - 1, -1, -1):
+        line = ""
+        for c in range(W):
+            ch = "#" if g[r, c] >= 3 else "."
+            if int((a["north"] - nlo) / res) == r and int((a["east"] - elo) / res) == c: ch = "A"
+            line += ch
+        rows.append("%6.1f %s" % (nlo + (r + 0.5) * res, line))
+    hdr = "       " + "".join(str(abs(int(elo + c * res)) % 10) for c in range(W))
+    return hdr + "\n" + "\n".join(rows)
+
+if __name__ == "__main__":
+    pitch = float(sys.argv[1]) if len(sys.argv) > 1 else 0.0
+    hmin = float(sys.argv[2]) if len(sys.argv) > 2 else 1.0
+    hmax = float(sys.argv[3]) if len(sys.argv) > 3 else 11.0
+    a, pts = scan(pitch=pitch)
+    np.save("/tmp/s/pts.npy", pts)
+    print({k: a[k] for k in ("north", "east", "height", "heading_deg", "state")})
+    print("max height seen", pts[:, 2].max())
+    print(ascii_map(a, pts, hmin, hmax))

@@ -1,0 +1,23 @@
+import json, subprocess, sys, math
+import numpy as np
+def sh(*a):
+    return json.loads(subprocess.run(a, capture_output=True, text=True).stdout.strip().splitlines()[-1] if False else subprocess.run(a, capture_output=True, text=True).stdout.strip().splitlines()[0])
+def state():
+    return json.loads(subprocess.run(['ht-role','aircraft'],capture_output=True,text=True).stdout.splitlines()[0])['aircraft'][0] if False else json.loads(subprocess.run(['ht-role','aircraft'],capture_output=True,text=True).stdout)['aircraft'][0]
+def depth():
+    subprocess.run(['ht-role','camera','A1','--pitch','0','--depth','/tmp/d.npy'],capture_output=True)
+    return np.load('/tmp/d.npy')
+def vel(n,e,u,s):
+    r=subprocess.run(['ht-role','fly','A1','velocity','--north',f'{n:.2f}','--east',f'{e:.2f}','--up',f'{u:.2f}','--seconds',f'{s}','--step-seconds',f'{s}'],capture_output=True,text=True)
+    return r.stdout
+def sectors(d):
+    d=np.where(d<=0.1,60,d)
+    cols=[float(np.percentile(d[100:260,c:c+40],10)) for c in range(0,640,40)]
+    return cols
+if __name__=='__main__':
+    n,e,u,s=map(float,sys.argv[1:5])
+    print(vel(n,e,u,s)[:200])
+    st=state()
+    print({k:st[k] for k in ('north','east','height','heading_deg','velocity_north','velocity_east','state')})
+    print([(o['bearing_deg'],o['distance']) for o in st['obstacles']])
+    print([round(x,1) for x in sectors(depth())])

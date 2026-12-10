@@ -1,0 +1,13 @@
+import numpy as np, math, sys
+f,n0,e0,h0,brg=sys.argv[1],*map(float,sys.argv[2:6])
+d=np.load(f)
+v=np.arange(360)[:,None]; u=np.arange(640)[None,:]
+x=d*(u-320)/320; y=d*(v-180)/320
+fwd=d+0.25; up=-y+h0
+ok=(d>0.5)&(d<49)&(up>0.6)&(up<6)
+a=math.radians(brg)
+N=n0+fwd*math.cos(a)-x*math.sin(a); E=e0+fwd*math.sin(a)+x*math.cos(a)
+for uu in range(0,640,16):
+    m=ok[:,uu:uu+16]
+    if m.sum()<5: print(uu,'none'); continue
+    print(uu, 'brg %.0f z %.1f  N %.1f E %.1f'%(brg+math.degrees(math.atan((uu+8-320)/320)), np.median(d[:,uu:uu+16][m]), np.median(N[:,uu:uu+16][m]), np.median(E[:,uu:uu+16][m])))

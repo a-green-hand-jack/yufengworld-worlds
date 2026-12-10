@@ -1,0 +1,34 @@
+"""A2 own-aircraft closed loop. Only tower-clearance-backed plans are installed."""
+import argparse,json,math,os,urllib.request,pathlib
+p=argparse.ArgumentParser();p.add_argument('--base',required=True);a=p.parse_args()
+opener=urllib.request.build_opener(urllib.request.ProxyHandler({}))
+def ask(path,body=None):
+ req=urllib.request.Request(a.base.rstrip('/')+path,data=None if body is None else json.dumps(body).encode(),headers={'Authorization':'Bearer '+os.environ.get('HT_RESOURCE_TOKEN',''),'Content-Type':'application/json'})
+ with opener.open(req,timeout=90) as r:return json.load(r)
+def command(**kw): return ask('/member/command',dict(aircraft='A2',**kw))
+planfile=pathlib.Path('flight/a2_plan.json');old=None;stage=0;reached=False
+with open('flight/a2_state.jsonl','a',buffering=1) as log:
+ while True:
+  plan=planfile.read_text()
+  if plan!=old:
+   old=plan;cfg=json.loads(plan);route=cfg['route'];stage=0;reached=False
+   n,e,h,v=route[0];print('PLAN',cfg['name'],command(action='goto',north=n,east=e,height=h,speed=v),flush=True)
+  s=ask('/member/status');ac=s['aircraft'][0];log.write(json.dumps(s)+'\n')
+  if s['phase']!='flying':print('HUTIAN_WAKE: flight ended',json.dumps(s),flush=True);break
+  n,e,h,v=route[stage];d=math.hypot(ac['north']-n,ac['east']-e);speed=math.hypot(ac['velocity_north'],ac['velocity_east'])
+  print(json.dumps({'plan':cfg['name'],'stage':stage,'t':s['sim_time'],'n':ac['north'],'e':ac['east'],'h':ac['height'],'vN':ac['velocity_north'],'vE':ac['velocity_east'],'vU':ac['velocity_up'],'d':d}),flush=True)
+  if d<0.6 and speed<1.2 and abs(ac['height']-h)<0.6:
+   if stage+1<len(route):
+    stage+=1;n,e,h,v=route[stage];print('NEXT',command(action='goto',north=n,east=e,height=h,speed=v),flush=True)
+   elif not reached:
+    reached=True
+    if cfg.get('land'):
+     if speed>=0.4 or abs(ac['velocity_up'])>=0.3 or abs(ac['roll_deg'])>=8 or abs(ac['pitch_deg'])>=8:
+      reached=False
+      print('PRELAND_STABILIZING',flush=True)
+     else:
+      print('LAND',command(action='land'),flush=True)
+    print('HUTIAN_WAKE: A2 plan reached '+cfg['name']+' '+json.dumps(s),flush=True)
+  if reached and not cfg.get('land') and d>0.8:
+   print('HOLD_CORRECT',command(action='goto',north=n,east=e,height=h,speed=2),flush=True)
+  print('STEP',ask('/member/step',{'seconds':1.0}),flush=True)

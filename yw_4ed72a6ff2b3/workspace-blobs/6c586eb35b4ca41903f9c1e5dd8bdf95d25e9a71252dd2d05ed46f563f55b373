@@ -1,0 +1,133 @@
+#!/usr/bin/env python3
+"""Closed-loop monitored flight of A1 through G1..G4 in lockstep."""
+import json, subprocess, math, sys, os
+
+REPO = "/hutian/repo"
+LOG = os.path.join(REPO, "flight_log.jsonl")
+
+def run(args, timeout=120):
+    p = subprocess.run(args, cwd=REPO, capture_output=True, text=True, timeout=timeout)
+    return p.returncode, p.stdout, p.stderr
+
+def state():
+    rc, out, err = run(["ht-role", "aircraft"])
+    d = json.loads(out)
+    a = d["aircraft"][0]
+    return a, d
+
+def fly(args):
+    rc, out, err = run(["ht-role", "fly", "A1"] + args)
+    if rc != 0:
+        return {"error": out + err}
+    return json.loads(out)
+
+def step(s):
+    rc, out, err = run(["ht-role", "step", "--seconds", str(s)])
+    if rc != 0:
+        return {"error": out + err}
+    return json.loads(out)
+
+def vec(a):
+    return (a["north"], a["east"], a["height"])
+
+def spd(a):
+    return math.sqrt(a["velocity_north"]**2 + a["velocity_east"]**2 + a["velocity_up"]**2)
+
+def log(rec):
+    with open(LOG, "a") as f:
+        f.write(json.dumps(rec) + "\n")
+
+# waypoints: A=approach, C=gate centre, E=exit, then goal
+WP = [
+    (12.15, -2.67, 2.80),  # G1 approach
+    (15.00, -3.60, 2.80),  # G1 centre
+    (17.85, -4.53, 2.80),  # G1 exit
+    (27.18,  2.57, 4.80),  # G2 approach
+    (30.00,  3.60, 4.80),  # G2 centre
+    (32.82,  4.63, 4.80),  # G2 exit
+    (42.22, -2.475, 3.20), # G3 approach
+    (45.00, -3.60, 3.20),  # G3 centre
+    (47.78, -4.725, 3.20), # G3 exit
+    (57.18,  2.57, 5.60),  # G4 approach
+    (60.00,  3.60, 5.60),  # G4 centre
+    (62.82,  4.63, 5.60),  # G4 exit
+    (69.00,  1.00, 4.00),  # descent approach
+    (73.00,  0.00, 1.50),  # over goal
+]
+
+if os.path.exists(LOG):
+    os.remove(LOG)
+
+a, d = state()
+print("start", vec(a), "t", d["sim_time"])
+log({"event": "start", "pos": vec(a), "t": d["sim_time"]})
+
+cmd = ["path", "--speed", "4.0"]
+for w in WP:
+    cmd += ["--point", str(w[0]), str(w[1]), str(w[2])]
+res = fly(cmd)
+print("path cmd:", json.dumps(res)[:300])
+log({"event": "cmd_path", "res": res, "t": d["sim_time"]})
+
+maxspeed = 0.0
+maxheight = 0.0
+abort = False
+last_t = d["sim_time"]
+while True:
+    r = step(0.5)
+    if "error" in r:
+        print("STEP ERROR", r); abort = True; break
+    a, d = state()
+    s = spd(a); maxspeed = max(maxspeed, s); maxheight = max(maxheight, a["height"])
+    rec = {"event": "sample", "t": d["sim_time"], "n": a["north"], "e": a["east"],
+           "h": a["height"], "spd": round(s, 3), "hdg": a["heading_deg"],
+           "state": a["state"], "cmd": (a.get("command") or {}).get("status"),
+           "events": r.get("events")}
+    log(rec)
+    if r.get("events"):
+        print("EVENTS", json.dumps(r["events"]))
+    if d.get("verdict"):
+        print("VERDICT", d["verdict"]); break
+    if a["state"] in ("crashed", "landed") and a["command"] is None:
+        pass
+    # safety monitors
+    if a["height"] > 9.3:
+        print("HEIGHT LIMIT", a["height"]); abort = True; break
+    if abs(a["east"]) > 6.6:
+        print("EAST LIMIT", a["east"]); abort = True; break
+    if s > 7.6:
+        print("SPEED LIMIT", s); abort = True; break
+    if a.get("contacts"):
+        print("CONTACT", a["contacts"]); abort = True; break
+    cstat = (a.get("command") or {}).get("status")
+    if cstat == "done" or a["command"] is None:
+        print("path finished at t", d["sim_time"], vec(a)); break
+    if d["sim_time"] - last_t > 60:
+        print("timeout guard"); break
+    last_t = d["sim_time"]
+
+print("maxspeed", round(maxspeed,3), "maxheight", round(maxheight,3), "abort", abort)
+log({"event": "path_done", "maxspeed": maxspeed, "maxheight": maxheight,
+     "abort": abort, "t": d["sim_time"], "pos": vec(a)})
+
+if not abort:
+    a, d = state()
+    res = fly(["land"])
+    print("land cmd:", json.dumps(res)[:300])
+    log({"event": "cmd_land", "res": res, "t": d["sim_time"]})
+    for i in range(60):
+        r = step(0.5)
+        if "error" in r:
+            print("STEP ERROR", r); break
+        a, d = state()
+        log({"event": "land_sample", "t": d["sim_time"], "n": a["north"],
+             "e": a["east"], "h": a["height"], "state": a["state"],
+             "arrived": a.get("arrived")})
+        if a["state"] == "landed" or d.get("verdict") or a.get("arrived"):
+            print("LANDED/VERDICT", a["state"], a.get("arrived"), d.get("verdict"))
+            break
+
+a, d = state()
+print("FINAL", json.dumps({k: a.get(k) for k in ["north","east","height","state","arrived","distance_to_goal"]}), "t", d["sim_time"], "verdict", d.get("verdict"))
+log({"event": "final", "pos": vec(a), "state": a["state"], "arrived": a.get("arrived"),
+     "t": d["sim_time"], "verdict": d.get("verdict")})

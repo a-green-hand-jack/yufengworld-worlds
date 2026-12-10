@@ -1,0 +1,269 @@
+#!/usr/bin/env python3
+"""Closed-loop lockstep S-curve corridor navigation & wind-compensated landing controller for A1."""
+
+import json
+import math
+import subprocess
+import sys
+from pathlib import Path
+import numpy as np
+
+
+OBSTACLES_TRUTH = [
+    ("West wall", (-8.0, 52.0), (-38.5, -10.5)),
+    ("East wall", (-8.0, 52.0), (10.5, 38.5)),
+    ("South wall", (-8.0, -6.0), (-10.5, 10.5)),
+    ("North wall", (50.0, 52.0), (-10.5, 10.5)),
+    ("Baffle 1", (13.5, 15.5), (-10.5, 2.0)),
+    ("Baffle 2", (28.5, 30.5), (-2.0, 10.5)),
+]
+
+
+def run_json(cmd):
+    res = subprocess.run(cmd, capture_output=True, text=True, check=True)
+    return json.loads(res.stdout.strip().splitlines()[-1])
+
+
+def get_aircraft():
+    data = run_json(["ht-role", "aircraft"])
+    ac = data["aircraft"][0]
+    return data, ac
+
+
+def capture_depth_check(tag, yaw_deg=0.0, pitch_deg=0.0):
+    out_path = f"/tmp/depth_{tag}.npy"
+    run_json([
+        "ht-role", "camera", "A1",
+        "--pitch", f"{pitch_deg:.1f}",
+        "--yaw", f"{yaw_deg:.1f}",
+        "--depth", out_path,
+    ])
+    d = np.load(out_path)
+    mid = d[d.shape[0] // 2, :]
+    valid = mid[mid > 0.1]
+    summary = {
+        "tag": tag,
+        "yaw_deg": yaw_deg,
+        "pitch_deg": pitch_deg,
+        "horizon_8cols_m": [round(float(x), 2) for x in mid[::80]],
+        "min_horizon_m": round(float(valid.min()), 2) if valid.size else None,
+        "max_horizon_m": round(float(valid.max()), 2) if valid.size else None,
+    }
+    return summary
+
+
+def cos_interp_and_slope(x, x0, x1, y0, y1):
+    if x <= x0:
+        return y0, 0.0
+    if x >= x1:
+        return y1, 0.0
+    u = (x - x0) / (x1 - x0)
+    val = y0 + (y1 - y0) * 0.5 * (1.0 - math.cos(math.pi * u))
+    slope = ((y1 - y0) / (x1 - x0)) * 0.5 * math.pi * math.sin(math.pi * u)
+    return val, slope
+
+
+def east_ref_and_slope(n):
+    if n < 10.5:
+        return cos_interp_and_slope(n, 0.4, 10.5, 0.4, 6.25)
+    elif n < 17.5:
+        return 6.25, 0.0
+    elif n < 26.0:
+        return cos_interp_and_slope(n, 17.5, 26.0, 6.25, -6.25)
+    elif n < 32.5:
+        return -6.25, 0.0
+    elif n < 42.5:
+        return cos_interp_and_slope(n, 32.5, 42.5, -6.25, 0.0)
+    else:
+        return 0.0, 0.0
+
+
+def true_min_clearance(n, e):
+    best = 999.0
+    best_name = ""
+    for name, nb, eb in OBSTACLES_TRUTH:
+        dn = max(nb[0] - n, 0.0, n - nb[1])
+        de = max(eb[0] - e, 0.0, e - eb[1])
+        d = math.hypot(dn, de)
+        if d < best:
+            best = d
+            best_name = name
+    return best, best_name
+
+
+def fly_to_goal_hover(log_path="/tmp/flight_log_phase1.json"):
+    dt = 0.25
+    int_e = -0.20  # Initial slight westward feedforward against +2.0 m/s East wind
+    int_n = 0.0
+    goal_n, goal_e = 44.0, 0.0
+
+    logs = []
+    depth_checks = set()
+    sensor_snapshots = []
+
+    for step_idx in range(160):
+        world, ac = get_aircraft()
+        t = world["sim_time"]
+        if world.get("verdict") is not None or world.get("phase") != "flying":
+            print(f"Flight ended early at t={t}: phase={world.get('phase')} verdict={world.get('verdict')}")
+            break
+
+        n = float(ac["north"])
+        e = float(ac["east"])
+        h = float(ac["height"])
+        vn = float(ac["velocity_north"])
+        ve = float(ac["velocity_east"])
+        vu = float(ac["velocity_up"])
+        speed_3d = math.sqrt(vn * vn + ve * ve + vu * vu)
+        dist_goal = math.hypot(goal_n - n, goal_e - e)
+        clr_true, clr_name = true_min_clearance(n, e)
+
+        obs_list = ac.get("obstacles", [])
+        min_lidar = min((float(o["distance"]) for o in obs_list), default=99.0)
+
+        # Periodic depth-camera checks at key corridor stages (0 sim-time cost in lockstep)
+        if "pre_baffle1" not in depth_checks and n >= 8.0:
+            depth_checks.add("pre_baffle1")
+            snap = capture_depth_check("pre_baffle1", yaw_deg=0.0, pitch_deg=0.0)
+            snap["sim_time"] = t
+            snap["pos"] = [round(n, 2), round(e, 2), round(h, 2)]
+            sensor_snapshots.append(snap)
+            print("Depth snapshot:", snap)
+        elif "mid_s_turn" not in depth_checks and n >= 18.0:
+            depth_checks.add("mid_s_turn")
+            snap = capture_depth_check("mid_s_turn", yaw_deg=-35.0, pitch_deg=0.0)
+            snap["sim_time"] = t
+            snap["pos"] = [round(n, 2), round(e, 2), round(h, 2)]
+            sensor_snapshots.append(snap)
+            print("Depth snapshot:", snap)
+        elif "pre_baffle2" not in depth_checks and n >= 26.0:
+            depth_checks.add("pre_baffle2")
+            snap = capture_depth_check("pre_baffle2", yaw_deg=0.0, pitch_deg=0.0)
+            snap["sim_time"] = t
+            snap["pos"] = [round(n, 2), round(e, 2), round(h, 2)]
+            sensor_snapshots.append(snap)
+            print("Depth snapshot:", snap)
+        elif "final_approach" not in depth_checks and n >= 38.0:
+            depth_checks.add("final_approach")
+            snap = capture_depth_check("final_approach", yaw_deg=15.0, pitch_deg=-15.0)
+            snap["sim_time"] = t
+            snap["pos"] = [round(n, 2), round(e, 2), round(h, 2)]
+            sensor_snapshots.append(snap)
+            print("Depth snapshot:", snap)
+
+        # Check convergence over goal hover point (44.0, 0.0, 1.15 m)
+        horiz_speed = math.hypot(vn, ve)
+        if dist_goal < 0.25 and abs(h - 1.15) < 0.15 and horiz_speed < 0.22 and abs(vu) < 0.20:
+            print(
+                f"CONVERGED over goal at t={t:.2f}s: pos=({n:.2f}, {e:.2f}, {h:.2f}), "
+                f"vel=({vn:.2f}, {ve:.2f}, {vu:.2f}), dist_goal={dist_goal:.3f}m, "
+                f"wind_int_e={int_e:.3f}"
+            )
+            logs.append({
+                "sim_time": t, "north": n, "east": e, "height": h,
+                "vn": vn, "ve": ve, "vu": vu, "speed_3d": speed_3d,
+                "dist_goal": dist_goal, "min_clearance_m": clr_true,
+                "nearest_obstacle": clr_name, "min_lidar_m": min_lidar,
+                "int_e": int_e, "int_n": int_n, "status": "hover_converged"
+            })
+            break
+
+        # Altitude schedule: cruise at 2.6 m, descend smoothly to 1.15 m near goal
+        if dist_goal > 4.5:
+            h_ref = 2.6
+        else:
+            u_h = max(0.0, min(1.0, (4.5 - dist_goal) / 4.5))
+            h_ref = 2.6 + (1.15 - 2.6) * (0.5 * (1.0 - math.cos(math.pi * u_h)))
+
+        vu_cmd = max(-1.1, min(1.4, 1.35 * (h_ref - h) - 0.15 * vu))
+
+        if dist_goal > 3.0 and n < 42.0:
+            # S-curve path tracking with slightly ahead lookahead for smoother cornering
+            n_look = min(43.5, n + 0.45)
+            e_ref, slope = east_ref_and_slope(n_look)
+            e_ref_now, _ = east_ref_and_slope(n)
+            err_e = e_ref_now - e
+            int_e = max(-1.2, min(1.2, int_e + 0.45 * err_e * dt))
+
+            tn = 1.0 / math.hypot(1.0, slope)
+            te = slope * tn
+
+            # Speed schedule: cruise 4.25 m/s, slightly gentler in tight S inflection
+            v_cruise = 4.25 if abs(slope) < 1.2 else 3.95
+            v_goal_cap = min(v_cruise, math.sqrt(2.0 * 1.4 * max(0.1, dist_goal)))
+            v_path = min(v_cruise, v_goal_cap)
+
+            vn_cmd = v_path * tn
+            ve_cmd = v_path * te + 1.25 * (e_ref - e) + int_e - 0.12 * (ve - v_path * te)
+        else:
+            # Final 2D precision goal hold + smooth braking onto (44.0, 0.0)
+            err_n = goal_n - n
+            err_e = goal_e - e
+            int_n = max(-0.8, min(0.8, int_n + 0.35 * err_n * dt))
+            int_e = max(-1.2, min(1.2, int_e + 0.50 * err_e * dt))
+
+            kp = 1.05
+            kd = 0.30
+            vn_raw = kp * err_n + int_n - kd * vn
+            ve_raw = kp * err_e + int_e - kd * ve
+            v_horiz_cap = min(3.2, max(0.35, math.sqrt(2.0 * 1.2 * max(0.05, dist_goal))))
+            vh = math.hypot(vn_raw, ve_raw)
+            if vh > v_horiz_cap:
+                vn_cmd = vn_raw * (v_horiz_cap / vh)
+                ve_cmd = ve_raw * (v_horiz_cap / vh)
+            else:
+                vn_cmd, ve_cmd = vn_raw, ve_raw
+
+        # Hard 3D speed cap well below 6.0 m/s limit
+        max_cmd_3d = 4.35 if speed_3d < 4.7 else 3.80
+        cmd_3d = math.sqrt(vn_cmd * vn_cmd + ve_cmd * ve_cmd + vu_cmd * vu_cmd)
+        if cmd_3d > max_cmd_3d:
+            scale = max_cmd_3d / cmd_3d
+            vn_cmd *= scale
+            ve_cmd *= scale
+            vu_cmd *= scale
+
+        logs.append({
+            "sim_time": round(t, 3),
+            "north": round(n, 3),
+            "east": round(e, 3),
+            "height": round(h, 3),
+            "vn": round(vn, 3),
+            "ve": round(ve, 3),
+            "vu": round(vu, 3),
+            "speed_3d": round(speed_3d, 3),
+            "vn_cmd": round(vn_cmd, 3),
+            "ve_cmd": round(ve_cmd, 3),
+            "vu_cmd": round(vu_cmd, 3),
+            "dist_goal": round(dist_goal, 3),
+            "min_clearance_m": round(clr_true, 3),
+            "nearest_obstacle": clr_name,
+            "min_lidar_m": round(min_lidar, 2),
+            "int_e": round(int_e, 3),
+        })
+
+        if step_idx % 4 == 0:
+            print(
+                f"t={t:5.2f}s | pos=({n:5.2f}, {e:6.2f}, {h:4.2f}) | "
+                f"v=({vn:4.2f}, {ve:5.2f}, {vu:4.2f}) | |v|={speed_3d:4.2f} | "
+                f"clr={clr_true:4.2f}m ({clr_name}) | lidar_min={min_lidar:4.1f}m"
+            )
+
+        run_json([
+            "ht-role", "fly", "A1", "velocity",
+            "--north", f"{vn_cmd:.4f}",
+            "--east", f"{ve_cmd:.4f}",
+            "--up", f"{vu_cmd:.4f}",
+            "--seconds", "0.60",
+            "--step-seconds", f"{dt:.2f}",
+        ])
+
+    out = {"logs": logs, "sensor_snapshots": sensor_snapshots}
+    Path(log_path).write_text(json.dumps(out, indent=2))
+    print(f"Saved {len(logs)} log rows to {log_path}")
+
+
+if __name__ == "__main__":
+    mode = sys.argv[1] if len(sys.argv) > 1 else "transit"
+    if mode == "transit":
+        fly_to_goal_hover()

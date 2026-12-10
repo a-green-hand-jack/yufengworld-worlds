@@ -1,0 +1,86 @@
+import json
+import os
+import struct
+import urllib.error
+import urllib.request
+import numpy as np
+
+
+class AirspaceClient:
+    def __init__(self):
+        ctx_path = os.environ.get("HT_RESOURCE_CONTEXT")
+        url = None
+        if ctx_path and os.path.exists(ctx_path):
+            ctx = json.loads(open(ctx_path, encoding="utf-8").read())
+            resources = ctx.get("resources") or {}
+            if "airspace" in resources:
+                url = resources["airspace"].get("url")
+        if not url:
+            # Fallback via ht-resource url airspace
+            import subprocess
+            url = subprocess.check_output(["ht-resource", "url", "airspace"], text=True).strip()
+        self.base_url = url.rstrip("/")
+        self.token = os.environ.get("HT_RESOURCE_TOKEN", "")
+        self.opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+    def request_raw(self, path, body=None, timeout=60.0):
+        data = None if body is None else json.dumps(body).encode("utf-8")
+        req = urllib.request.Request(
+            self.base_url + path,
+            data=data,
+            headers={
+                "Authorization": "Bearer " + self.token,
+                "Content-Type": "application/json",
+            },
+        )
+        try:
+            with self.opener.open(req, timeout=timeout) as resp:
+                headers = {k.lower(): v for k, v in resp.headers.items()}
+                return resp.read(), resp.headers.get_content_type(), headers
+        except urllib.error.HTTPError as err:
+            msg = err.read().decode("utf-8", "replace")
+            raise RuntimeError(f"HTTP {err.code} on {path}: {msg}") from None
+
+    def brief(self):
+        raw, _, _ = self.request_raw("/member/brief")
+        return json.loads(raw)
+
+    def status(self):
+        raw, _, _ = self.request_raw("/member/status")
+        return json.loads(raw)
+
+    def step(self, seconds):
+        raw, _, _ = self.request_raw("/member/step", {"seconds": float(seconds)})
+        return json.loads(raw)
+
+    def command(self, aircraft, action, **kwargs):
+        payload = {"aircraft": aircraft, "action": action}
+        for k, v in kwargs.items():
+            if v is not None:
+                payload[k] = v
+        raw, _, _ = self.request_raw("/member/command", payload)
+        return json.loads(raw)
+
+    def gimbal(self, aircraft, pitch_deg=None, yaw_deg=None):
+        payload = {"aircraft": aircraft}
+        if pitch_deg is not None:
+            payload["pitch_deg"] = float(pitch_deg)
+        if yaw_deg is not None:
+            payload["yaw_deg"] = float(yaw_deg)
+        raw, _, _ = self.request_raw("/member/gimbal", payload)
+        return json.loads(raw)
+
+    def depth(self, aircraft="A1"):
+        raw, _, headers = self.request_raw(f"/member/camera/{aircraft}.depth")
+        w = int(headers.get("x-depth-width", "640"))
+        h = int(headers.get("x-depth-height", "360"))
+        sim_t = float(headers.get("x-sim-time", "0.0"))
+        arr = np.frombuffer(raw, dtype="<f4").reshape(h, w).copy()
+        return arr, sim_t
+
+    def jpeg(self, aircraft="A1", save_path=None):
+        raw, _, _ = self.request_raw(f"/member/camera/{aircraft}.jpg")
+        if save_path:
+            with open(save_path, "wb") as f:
+                f.write(raw)
+        return raw

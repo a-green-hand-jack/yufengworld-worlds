@@ -1,0 +1,13 @@
+import json,subprocess,time
+while True:
+ p=subprocess.run(['ht-role','aircraft'],capture_output=True,text=True)
+ try:
+  d=json.loads(p.stdout); a=d['aircraft'][0]
+ except Exception:
+  print(p.stdout,p.stderr,flush=True); break
+ print(json.dumps(d),flush=True)
+ if d.get('verdict') or d.get('phase') not in ('flying','ready'): break
+ if a['distance_to_goal']<1.5:
+  print(subprocess.run(['ht-role','fly','A1','land'],capture_output=True,text=True).stdout,flush=True)
+  break
+ time.sleep(.3)

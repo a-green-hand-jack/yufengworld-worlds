@@ -1,0 +1,172 @@
+import json
+import math
+import numpy as np
+
+GATES = [
+    {"name": "G1", "position": np.array([16.0, 4.2, 3.2]), "heading_deg": 24.0, "width_m": 2.4, "height_m": 2.3, "thickness_m": 0.3},
+    {"name": "G2", "position": np.array([34.0, -4.2, 4.8]), "heading_deg": -26.0, "width_m": 2.4, "height_m": 2.3, "thickness_m": 0.3},
+    {"name": "G3", "position": np.array([52.0, 4.2, 3.0]), "heading_deg": 22.0, "width_m": 2.4, "height_m": 2.3, "thickness_m": 0.3},
+]
+
+OBSTACLES = [
+    {"bottom": 0.0, "east": [-42.0, -8.0], "north": [-16.0, 76.0], "top": 14.0},
+    {"bottom": 0.0, "east": [8.0, 42.0], "north": [-16.0, 76.0], "top": 14.0},
+    {"bottom": 0.0, "east": [-42.0, 42.0], "north": [-16.0, -8.0], "top": 14.0},
+    {"bottom": 0.0, "east": [-42.0, 42.0], "north": [68.0, 76.0], "top": 14.0},
+    {"bottom": 0.0, "east": [-8.0, 1.8], "north": [15.2, 16.8], "top": 14.0},
+    {"bottom": 0.0, "east": [6.4, 8.0], "north": [15.2, 16.8], "top": 14.0},
+    {"bottom": 0.0, "east": [-1.8, 8.0], "north": [33.2, 34.8], "top": 14.0},
+    {"bottom": 0.0, "east": [-8.0, -6.4], "north": [33.2, 34.8], "top": 14.0},
+    {"bottom": 0.0, "east": [-8.0, 1.8], "north": [51.2, 52.8], "top": 14.0},
+    {"bottom": 0.0, "east": [6.4, 8.0], "north": [51.2, 52.8], "top": 14.0},
+]
+
+def gate_frame(g):
+    th = math.radians(g["heading_deg"])
+    n_hat = np.array([math.cos(th), math.sin(th), 0.0])
+    r_hat = np.array([-math.sin(th), math.cos(th), 0.0])
+    u_hat = np.array([0.0, 0.0, 1.0])
+    return n_hat, r_hat, u_hat
+
+def dist_to_aabb(p, obs):
+    dn = max(obs["north"][0] - p[0], 0.0, p[0] - obs["north"][1])
+    de = max(obs["east"][0] - p[1], 0.0, p[1] - obs["east"][1])
+    dh = max(obs["bottom"] - p[2], 0.0, p[2] - obs["top"])
+    return math.sqrt(dn*dn + de*de + dh*dh)
+
+def dist_to_gate_frame(p, g):
+    # Gate opening is |r| < width/2, |u| < height/2, |n| < thickness/2
+    # Frame beams sit outside opening with beam thickness ~0.3m
+    n_hat, r_hat, u_hat = gate_frame(g)
+    d = p - g["position"]
+    ln = float(np.dot(d, n_hat))
+    lr = float(np.dot(d, r_hat))
+    lu = float(np.dot(d, u_hat))
+    hw = g["width_m"] / 2.0
+    hh = g["height_m"] / 2.0
+    ht = g["thickness_m"] / 2.0
+    bw = 0.35  # conservative beam width
+    # 4 frame boxes in local (ln, lr, lu):
+    boxes = [
+        ((-ht, ht), (-hw - bw, -hw), (-hh - bw, hh + bw)),  # left post
+        ((-ht, ht), (hw, hw + bw), (-hh - bw, hh + bw)),    # right post
+        ((-ht, ht), (-hw - bw, hw + bw), (hh, hh + bw)),    # top beam
+        ((-ht, ht), (-hw - bw, hw + bw), (-hh - bw, -hh)),  # bottom beam
+    ]
+    best = 1e9
+    for (n0, n1), (r0, r1), (u0, u1) in boxes:
+        dn = max(n0 - ln, 0.0, ln - n1)
+        dr = max(r0 - lr, 0.0, lr - r1)
+        du = max(u0 - lu, 0.0, lu - u1)
+        best = min(best, math.sqrt(dn*dn + dr*dr + du*du))
+    return best
+
+def build_trajectory():
+    # Build cubic Hermite segments with explicit waypoints (pos, vel, duration)
+    # Straight aligned transits through each gate from s=-2.2m to s=+2.2m along n_hat!
+    v_gate = 3.5  # m/s smoothly through gates
+    v_cruise = 4.2 # m/s between gates
+    lead = 2.4    # m before gate center along normal
+    trail = 2.4   # m after gate center along normal
+
+    wps = []  # list of (pos, vel, seg_time_from_prev)
+    # Start after takeoff at (0, 0, 2.5)
+    p_start = np.array([0.0, 0.0, 2.5])
+    wps.append((p_start, np.array([0.0, 0.0, 0.0]), 0.0))
+
+    for idx, g in enumerate(GATES):
+        n_hat, _, _ = gate_frame(g)
+        c = g["position"]
+        p_pre = c - lead * n_hat
+        p_post = c + trail * n_hat
+        v_g = v_gate * n_hat
+
+        # Estimate travel time from previous waypoint to p_pre
+        p_prev = wps[-1][0]
+        dist = float(np.linalg.norm(p_pre - p_prev))
+        # Use comfortable speed ~3.6-4.2 m/s (plus extra time for hairpin curve)
+        avg_spd = 3.4 if idx == 0 else 3.8
+        t_seg = max(dist / avg_spd, 1.5)
+        wps.append((p_pre, v_g, t_seg))
+
+        # Straight constant-velocity segment through the gate from p_pre to p_post
+        t_gate = (lead + trail) / v_gate
+        wps.append((p_post, v_g, t_gate))
+
+    # From post-G3 to hover above goal (64.0, 0.0, 2.0)
+    p_goal_hover = np.array([64.0, 0.0, 2.0])
+    dist_end = float(np.linalg.norm(p_goal_hover - wps[-1][0]))
+    t_end = max(dist_end / 3.2, 2.5)
+    wps.append((p_goal_hover, np.array([0.0, 0.0, 0.0]), t_end))
+
+    return wps
+
+def eval_hermite(p0, v0, p1, v1, T, t):
+    u = t / T
+    u2 = u * u
+    u3 = u2 * u
+    h00 = 2*u3 - 3*u2 + 1
+    h10 = u3 - 2*u2 + u
+    h01 = -2*u3 + 3*u2
+    h11 = u3 - u2
+    p = h00*p0 + h10*T*v0 + h01*p1 + h11*T*v1
+
+    dh00 = (6*u2 - 6*u) / T
+    dh10 = (3*u2 - 4*u + 1)
+    dh01 = (-6*u2 + 6*u) / T
+    dh11 = (3*u2 - 2*u)
+    v = dh00*p0 + dh10*v0 + dh01*p1 + dh11*v1
+
+    d2h00 = (12*u - 6) / (T*T)
+    d2h10 = (6*u - 4) / T
+    d2h01 = (-12*u + 6) / (T*T)
+    d2h11 = (6*u - 2) / T
+    a = d2h00*p0 + d2h10*v0 + d2h01*p1 + d2h11*v1
+    return p, v, a
+
+def sample_trajectory(wps, dt=0.01):
+    ts, ps, vs, accs = [], [], [], []
+    t_cum = 0.0
+    for i in range(len(wps) - 1):
+        p0, v0, _ = wps[i]
+        p1, v1, T = wps[i + 1]
+        n_steps = max(1, int(round(T / dt)))
+        for k in range(n_steps):
+            tau = k * T / n_steps
+            p, v, a = eval_hermite(p0, v0, p1, v1, T, tau)
+            ts.append(t_cum + tau)
+            ps.append(p)
+            vs.append(v)
+            accs.append(a)
+        t_cum += T
+    ts.append(t_cum)
+    ps.append(wps[-1][0])
+    vs.append(wps[-1][1])
+    accs.append(np.zeros(3))
+    return np.array(ts), np.array(ps), np.array(vs), np.array(accs)
+
+if __name__ == "__main__":
+    wps = build_trajectory()
+    for i, (p, v, T) in enumerate(wps):
+        print(f"WP {i}: pos=({p[0]:6.2f}, {p[1]:6.2f}, {p[2]:5.2f}) vel=({v[0]:5.2f}, {v[1]:5.2f}, {v[2]:5.2f}) segT={T:5.2f}s")
+    ts, ps, vs, accs = sample_trajectory(wps, dt=0.02)
+    speeds = np.linalg.norm(vs, axis=1)
+    acc_norms = np.linalg.norm(accs, axis=1)
+    min_obs = min(dist_to_aabb(p, o) for p in ps for o in OBSTACLES)
+    min_gate = min(dist_to_gate_frame(p, g) for p in ps for g in GATES)
+    print(f"\nTotal cruise duration (after takeoff, before landing): {ts[-1]:.2f} s")
+    print(f"Max speed: {speeds.max():.2f} m/s (limit 8.0)")
+    print(f"Max accel: {acc_norms.max():.2f} m/s^2")
+    print(f"Height range: [{ps[:,2].min():.2f}, {ps[:,2].max():.2f}] m (limit 9.5)")
+    print(f"Min clearance to ALL walls/obstacles: {min_obs:.3f} m")
+    print(f"Min clearance to ALL gate frames:     {min_gate:.3f} m")
+    for g in GATES:
+        n_hat, r_hat, u_hat = gate_frame(g)
+        dists = [abs(np.dot(p - g["position"], n_hat)) for p in ps]
+        k = int(np.argmin(dists))
+        d = ps[k] - g["position"]
+        lr = np.dot(d, r_hat)
+        lu = np.dot(d, u_hat)
+        v_dir = vs[k] / (np.linalg.norm(vs[k]) + 1e-9)
+        ang_err = math.degrees(math.acos(np.clip(np.dot(v_dir, n_hat), -1.0, 1.0)))
+        print(f"  {g['name']} crossing at t={ts[k]:5.2f}s: lat_err={lr:+.4f}m, vert_err={lu:+.4f}m, speed={speeds[k]:.2f}m/s, angle_err={ang_err:.2f}deg")

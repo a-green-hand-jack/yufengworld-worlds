@@ -1,0 +1,7 @@
+import json
+from api import *
+r = command('land', step=0.1); print(r)
+for i in range(6):
+    s, a = status()
+    print(s['sim_time'], a['state'], 'pos', a['north'], a['east'], a['height'], 'vel', a['velocity_north'], a['velocity_east'], a['velocity_up'], 'goal', a['goal'], a['command'], a['roll_deg'], a['pitch_deg'])
+    if i < 5: step(0.1)

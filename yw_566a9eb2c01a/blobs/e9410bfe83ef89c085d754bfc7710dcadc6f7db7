@@ -1,0 +1,38 @@
+import json, math, pathlib, subprocess
+root=pathlib.Path(__file__).parent
+
+def finish(status, result):
+    raw={'last_action_response':result,'final_status':status}
+    (root/'final.json').write_text(json.dumps(raw,ensure_ascii=False,indent=2)+'\n')
+    records=[json.loads(x) for x in (root/'record.jsonl').read_text().splitlines()]
+    states=[r['response'] for r in records if r['call']==['aircraft']]
+    aircraft=[s['aircraft'][0] for s in states]
+    config=json.loads((root/'config.json').read_text())
+    clearance=min(math.hypot(max(o['north'][0]-a['north'],0,a['north']-o['north'][1]),max(o['east'][0]-a['east'],0,a['east']-o['east'][1])) for a in aircraft for o in config['obstacles'])
+    speed=max(math.sqrt(a['velocity_north']**2+a['velocity_east']**2+a['velocity_up']**2) for a in aircraft)
+    a=status['aircraft'][0]
+    verdict=status.get('verdict')
+    text=f'''# A1 最终飞行记录
+
+环境原始记录：final.json；逐段指令与传感器状态：record.jsonl；控制与避障方法：method.md。
+
+环境 phase：{status.get('phase')}。环境 verdict（原文）：
+
+```json
+{json.dumps(verdict,ensure_ascii=False,indent=2)}
+```
+
+最终观测时间 {status['sim_time']} s，位置 ({a['north']}, {a['east']}, {a['height']}) m，状态 {a['state']}，arrived={a['arrived']}，距目标中心 {math.hypot(a['north']-44,a['east']):.3f} m。
+
+飞行时依据公开地图和在线机载观测，以东—西—东航线绕过三道挡墙；保持约 4 m 巡航高度，穿越设定 2 m/s、横移及末段 1.8 m/s，并由 PX4 位置闭环抑制持续横风，目标上方收敛后使用 land 下降。
+
+事后仅对保存的离散状态计算：最大高度 {max(x['height'] for x in aircraft):.2f} m，最大三维速度 {speed:.2f} m/s，最小机体中心到地图墙面的水平距离 {clearance:.2f} m。这些不是全频极值或机体表面净空；飞行成败以以上环境 verdict 为准。实际配置无阵风和质量偏差，未声称验证这些扰动。
+'''
+    (root/'result.md').write_text(text)
+    subprocess.run(['git','add','flight'],check=True)
+    subprocess.run(['git','commit','-m','Record A1 final environment verdict and landing evidence'],check=True)
+    subprocess.run(['git','push','origin','HEAD:main'],check=True)
+    subprocess.run(['forge','issue','comment','2','-b',text],check=True)
+    if a.get('arrived'):
+        subprocess.run(['forge','issue','close','2'],check=True)
+    print(text,flush=True)

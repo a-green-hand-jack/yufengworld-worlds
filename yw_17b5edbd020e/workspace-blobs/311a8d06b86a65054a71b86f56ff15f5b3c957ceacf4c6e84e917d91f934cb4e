@@ -1,0 +1,25 @@
+import subprocess,json,time,math
+f=open('/hutian/repo/flight-log.jsonl','w',buffering=1)
+prev=None
+vn,ve=.55,0
+while True:
+ t0=time.monotonic()
+ r=json.loads(subprocess.check_output(['ht-role','aircraft']))
+ f.write(json.dumps(r)+'\n')
+ if r.get('verdict') or r.get('phase')!='flying':
+  print('HUTIAN_WAKE: '+json.dumps(r),flush=True);break
+ a=r['aircraft'][0];t=r['sim_time'];g=a['goal'];n=a['north'];e=a['east'];h=a['height']
+ if prev:
+  dt=t-prev[0]
+  if dt>0:
+   vn=.65*vn+.35*(g[0]-prev[1][0])/dt;ve=.65*ve+.35*(g[1]-prev[1][1])/dt
+ prev=(t,g)
+ if n>17:
+  en=g[0]-n;ee=g[1]-e
+  if math.hypot(en,ee)<1.2 and h<1.1 and abs(ve)<1.8:
+   cmd=['ht-role','fly','A1','land']
+  else:
+   un=max(-6.5,min(6.5,vn+1.1*en));ue=max(-4,min(4,ve+1.2*ee));uz=max(-1.4,min(1,((.55 if math.hypot(en,ee)<5 else 2)-h)*1.2))
+   scale=min(1,7/math.sqrt(un*un+ue*ue+uz*uz));cmd=['ht-role','fly','A1','velocity','--north',str(un*scale),'--east',str(ue*scale),'--up',str(uz*scale),'--seconds','1']
+  out=subprocess.check_output(cmd);f.write(json.dumps({'command':cmd,'response':out.decode(),'estimated_goal_velocity':[vn,ve]})+'\n')
+ time.sleep(max(0,.2-(time.monotonic()-t0)))

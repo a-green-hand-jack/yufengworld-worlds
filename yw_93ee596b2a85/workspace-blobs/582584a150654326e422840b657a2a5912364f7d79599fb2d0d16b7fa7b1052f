@@ -1,0 +1,57 @@
+"""Lockstep state-feedback flight; all positions in metres (north,east,up)."""
+import json, math, subprocess, sys
+from pathlib import Path
+
+LOG=Path('records/control.jsonl')
+def cli(*args):
+    p=subprocess.run(['ht-role',*map(str,args)],capture_output=True,text=True,check=True)
+    return json.loads(p.stdout)
+def smooth(n,a,b,start,end):
+    u=max(0.,min(1.,(n-a)/(b-a)))
+    return start+(end-start)*(3*u*u-2*u*u*u), (end-start)*6*u*(1-u)/(b-a)
+def course(n):
+    if n<9:
+        e,de=smooth(n,0,9,0,-2.6); return e,de,3.,0.
+    if n<16: return -2.6,0.,3.,0.
+    if n<25:
+        e,de=smooth(n,16,25,-2.6,2.6); h,dh=smooth(n,16,25,3,4); return e,de,h,dh
+    if n<30: return 2.6,0.,4.,0.
+    if n<39:
+        e,de=smooth(n,30,39,2.6,-2.6); h,dh=smooth(n,30,39,4,3.2); return e,de,h,dh
+    if n<44: return -2.6,0.,3.2,0.
+    e,de=smooth(n,44,52,-2.6,0); h,dh=smooth(n,44,52,3.2,2); return e,de,h,dh
+
+def main():
+    stop=float(sys.argv[1]) if len(sys.argv)>1 else 54
+    with LOG.open('a',buffering=1) as f:
+        for k in range(240):
+            state=cli('aircraft'); a=state['aircraft'][0]
+            f.write(json.dumps({'type':'state','data':state})+'\n')
+            n,e,h=a['north'],a['east'],a['height']
+            vn,ve,vh=a['velocity_north'],a['velocity_east'],a['velocity_up']
+            speed=math.sqrt(vn*vn+ve*ve+vh*vh)
+            if state['phase']!='flying':
+                print(json.dumps(state),flush=True); return
+            if speed>=7.5 or h>=8 or abs(e)>5.5:
+                raise RuntimeError(f'Safety envelope n={n} e={e} h={h} speed={speed}')
+            if n>=stop and stop<54:
+                print(json.dumps({'segment_complete':stop,'state':state}),flush=True);return
+            if abs(n-54)<.12 and abs(e)<.12 and abs(h-2)<.15 and speed<.25:
+                print(json.dumps({'ready_to_land':True,'state':state}),flush=True);return
+            if state['sim_time']>42:
+                raise RuntimeError('Approach time guard exceeded')
+            er,der,hr,dhr=course(n)
+            cn=min(3.5,max(-1.,1.4*(54-n)))
+            cn=min(cn,vn+.6)
+            ce=der*cn+1.6*(er-e)
+            ch=dhr*cn+1.7*(hr-h)
+            ce=max(-3.8,min(3.8,ce));ch=max(-1.4,min(1.4,ch))
+            args=['fly','A1','velocity','--north',cn,'--east',ce,'--up',ch,'--seconds',.4,'--step-seconds',.2]
+            result=cli(*args)
+            f.write(json.dumps({'type':'command','n_e_u':[cn,ce,ch],'response':result})+'\n')
+            if k%5==0 or result.get('events'):
+                print(json.dumps({'time':state['sim_time'],'position':[n,e,h],'velocity':[vn,ve,vh],'events':result.get('events')}),flush=True)
+            if result.get('phase')!='flying':
+                print(json.dumps(result),flush=True);return
+        raise RuntimeError('Control iteration guard exceeded')
+if __name__=='__main__':main()

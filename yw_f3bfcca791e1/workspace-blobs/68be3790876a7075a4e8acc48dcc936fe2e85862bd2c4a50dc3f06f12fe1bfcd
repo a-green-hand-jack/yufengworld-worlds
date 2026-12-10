@@ -1,0 +1,133 @@
+#!/usr/bin/env python3
+"""Closed-loop corridor flight for A1 (scene s2-wide-pillar-alcove).
+
+Reads the aircraft state every control tick from `ht-role aircraft`, chooses the
+next waypoint, and sends a `goto` command advanced by a short lockstep horizon.
+Records every tick to logs/states.jsonl and captures RGB + metric depth frames
+at chosen checkpoints into evidence/.
+"""
+import json
+import os
+import subprocess
+import sys
+import time
+
+ROOT = os.path.dirname(os.path.abspath(__file__))
+LOGDIR = os.path.join(ROOT, "logs")
+EVID = os.path.join(ROOT, "evidence")
+os.makedirs(LOGDIR, exist_ok=True)
+os.makedirs(EVID, exist_ok=True)
+
+# (north, east, height) — planned around the two offset pillars, generous clearance
+WAYPOINTS = [
+    (6.0, -5.0, 3.0),
+    (12.0, -9.0, 3.0),
+    (19.0, -9.0, 3.0),   # through the west-side gap of pillar 1 (north 14.75..19.25)
+    (24.0, -4.0, 3.0),
+    (28.0, 6.0, 3.0),
+    (31.0, 9.0, 3.0),
+    (38.0, 9.0, 3.0),    # through the east-side gap of pillar 2 (north 32.75..37.25)
+    (44.0, 4.0, 3.0),
+    (48.5, 0.5, 2.6),
+    (52.0, 0.0, 2.0),
+]
+SPEED = 3.0
+DT = 0.5
+ARRIVE_R = 0.9
+
+
+def run(args, timeout=120):
+    p = subprocess.run(args, capture_output=True, text=True, timeout=timeout)
+    if p.returncode != 0:
+        raise RuntimeError(f"{' '.join(args)} -> {p.returncode}: {p.stderr[:500]}")
+    return p.stdout
+
+
+def state():
+    return json.loads(run(["ht-role", "aircraft"]))["aircraft"][0]
+
+
+def log(rec):
+    with open(os.path.join(LOGDIR, "states.jsonl"), "a") as f:
+        f.write(json.dumps(rec, sort_keys=True) + "\n")
+
+
+def capture(tag):
+    try:
+        run(["ht-role", "camera", "A1", "--pitch", "-25", "--yaw", "0",
+             "--output", os.path.join(EVID, f"{tag}.jpg"),
+             "--depth", os.path.join(EVID, f"{tag}_depth.npy")])
+        print(f"captured {tag}", flush=True)
+    except Exception as e:  # keep flying even if a capture fails
+        print(f"capture {tag} failed: {e}", flush=True)
+
+
+def main():
+    wp_i = 0
+    t0 = time.time()
+    captures = {0: "wp0_start", 2: "wp2_pillar1_gap", 5: "wp5_pillar2_approach", 7: "wp7_far"}
+    while True:
+        s = state()
+        rec = {
+            "wall_time": round(time.time() - t0, 2),
+            "sim_time": s["sim_time"],
+            "step": s["step"],
+            "north": s["north"],
+            "east": s["east"],
+            "height": s["height"],
+            "agl_m": s["agl_m"],
+            "vel_n": s["velocity_north"],
+            "vel_e": s["velocity_east"],
+            "vel_u": s["velocity_up"],
+            "heading": s["heading_deg"],
+            "state": s["state"],
+            "battery": s["battery_percent"],
+            "distance_to_goal": s["distance_to_goal"],
+            "contacts": s["contacts"],
+            "wp": wp_i,
+        }
+        log(rec)
+        print(json.dumps({k: rec[k] for k in ("sim_time", "north", "east", "height",
+                                              "vel_n", "vel_e", "state", "wp")}), flush=True)
+        if s["state"] == "crashed" or s["contacts"]:
+            print("ABORT: contact/crash", flush=True)
+            return 2
+        if s["height"] > 8.0:
+            print("ABORT: too high", flush=True)
+            return 3
+        if abs(s["velocity_north"]) > 6.0 or abs(s["velocity_east"]) > 6.0:
+            print("ABORT: overspeed", flush=True)
+            return 4
+        if s["sim_time"] > 110.0:
+            print("ABORT: time budget", flush=True)
+            return 5
+
+        if wp_i < len(WAYPOINTS):
+            n, e, h = WAYPOINTS[wp_i]
+            d = ((s["north"] - n) ** 2 + (s["east"] - e) ** 2) ** 0.5
+            if d < ARRIVE_R:
+                print(f"reached wp{wp_i} ({n},{e})", flush=True)
+                wp_i += 1
+                if wp_i in captures:
+                    capture(captures[wp_i])
+                continue
+            run(["ht-role", "fly", "A1", "goto", "--north", str(n), "--east", str(e),
+                 "--height", str(h), "--speed", str(SPEED), "--step-seconds", str(DT)])
+        else:
+            # at the goal area: descend and land
+            run(["ht-role", "fly", "A1", "land", "--step-seconds", "1.0"])
+            s2 = state()
+            log({**rec, "phase": "landing", "sim_time": s2["sim_time"],
+                 "north": s2["north"], "east": s2["east"], "height": s2["height"],
+                 "state": s2["state"], "distance_to_goal": s2["distance_to_goal"],
+                 "contacts": s2["contacts"]})
+            if s2["state"] == "landed":
+                print("LANDED", json.dumps({"north": s2["north"], "east": s2["east"],
+                                            "distance_to_goal": s2["distance_to_goal"],
+                                            "sim_time": s2["sim_time"],
+                                            "arrived": s2["arrived"]}), flush=True)
+                return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,0 +1,34 @@
+"""Member-only airspace IO, noisy camera reconstruction and flight recording."""
+import json, os, subprocess, urllib.request, pathlib, math
+import numpy as np
+ROOT=pathlib.Path('/hutian/repo'); LOG=ROOT/'flight_log'; LOG.mkdir(exist_ok=True)
+URL=subprocess.check_output(['ht-resource','url','airspace'],text=True).strip()
+OPENER=urllib.request.build_opener(urllib.request.ProxyHandler({}))
+def request(path,body=None,raw=False):
+ req=urllib.request.Request(URL+path,data=None if body is None else json.dumps(body).encode(),headers={'Authorization':'Bearer '+os.environ.get('HT_RESOURCE_TOKEN',''),'Content-Type':'application/json'})
+ with OPENER.open(req,timeout=60) as res:
+  data=res.read(); headers=dict(res.headers)
+ return (data,headers) if raw else json.loads(data)
+def status(): return request('/member/status')
+def command(action,**kwargs): return request('/member/command',dict(aircraft='A1',action=action,**kwargs))
+def step(dt): return request('/member/step',{'seconds':dt})
+def rotation(yaw,pitch,roll):
+ y,p,r=np.radians([yaw,pitch,roll]); cy,sy,cp,sp,cr,sr=np.cos(y),np.sin(y),np.cos(p),np.sin(p),np.cos(r),np.sin(r)
+ return np.array([[cy,-sy,0],[sy,cy,0],[0,0,1]])@np.array([[cp,0,-sp],[0,1,0],[sp,0,cp]])@np.array([[1,0,0],[0,cr,sr],[0,-sr,cr]])
+def capture(label='view',pitch=0,yaw=0):
+ request('/member/gimbal',{'aircraft':'A1','pitch_deg':pitch,'yaw_deg':yaw})
+ s=status(); a=s['aircraft'][0]; tag=f'{s["sim_time"]:06.2f}_{label}'
+ data,_=request('/member/camera/A1.jpg',raw=True); (LOG/(tag+'.jpg')).write_bytes(data)
+ data,h=request('/member/camera/A1.depth',raw=True); d=np.frombuffer(data,dtype='<f4').reshape(360,640).copy(); np.save(LOG/(tag+'_depth.npy'),d)
+ v,u=np.mgrid[0:360:3,0:640:3]; z=d[::3,::3]; p=np.stack([z,(u-320)*z/320,-(v-180)*z/320],-1)
+ R=rotation(a['heading_deg'],a['pitch_deg'],a['roll_deg']); G=rotation(yaw,pitch,0)
+ p=(p@G.T+np.array([.25,0,-.05]))@R.T+np.array([a['north'],a['east'],a['height']]); p=p[(z>0)&(z<48)]
+ np.save(LOG/(tag+'_points.npy'),p); (LOG/(tag+'.json')).write_text(json.dumps(s,indent=2)); return s,d,p
+if __name__=='__main__':
+ import sys
+ s,d,p=capture(sys.argv[1] if len(sys.argv)>1 else 'view'); print(json.dumps(s))
+ # Summarize observed horizontal surfaces as N/E bins at flight heights.
+ q=p[(p[:,2]>.8)&(p[:,2]<5)]
+ for lo in np.arange(0,60,1):
+  r=q[(q[:,0]>=lo)&(q[:,0]<lo+1)]
+  if len(r)>50: print('N',lo,'count',len(r),'E q',np.round(np.percentile(r[:,1],[0,5,50,95,100]),2).tolist(),'H',np.round(np.percentile(r[:,2],[5,95]),2).tolist())

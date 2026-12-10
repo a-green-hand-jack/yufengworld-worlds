@@ -1,0 +1,46 @@
+# A1 scene map — sensed by pilot-a (2026-12-07)
+
+Mission: `s5-offset-throat-relay`. Clock `lockstep`, backend `pybullet`, control 50 Hz.
+A1 start `(north, east) = (-18.0, -5.0)`, goal `(18.0, -7.0)`, goal radius 1.5 m.
+Rules: height <= 10 m, speed <= 5.5 m/s, crash threshold 2.5 m/s on contact, limit 43.5 s.
+Wind `[north 0.6, east -2.0, up 0.0]` m/s with periodic gusts; noisy telemetry.
+
+## Measurement method
+
+Depth from A1's camera (`GET /member/camera/A1.depth`, 640x360 float32 Z in metres,
+fx=fy=320, cx=320, cy=180), back-projected with the reported gimbal pitch/yaw and
+camera mount `[0.25 fwd, 0 right, -0.05 up]` into world `(north, east, up)`.
+A1 sits at 0.47 m height; gimbal swept at pitch 0/-8/-25 deg and yaw 0/+45/+90/-45/-90.
+Map below is from those sweeps (`scripts/capture_depth.py`, `scripts/map_all.py`).
+
+## Sensed geometry (approximate, metres, scene frame)
+
+- **Dividing wall** (east-west): south face at about `north -3.5` to `-5`, running from
+  the west perimeter (about `east -21`) east to about `east +0.5`. Wall is tall
+  (thicker/higher than the 10 m ceiling).
+- **Throat gap**: clear opening about `east +0.5` to `+4.0` (centre `east ~2.2`),
+  i.e. offset to the east. This is the only passage between south and north.
+- **East wing / pocket structure**: a wall begins near `(north +2, east +5)` and runs
+  north-east to about `(north +18, east +15)`, forming the east side of the
+  semi-enclosed forward holding pocket north of the throat.
+- **North region**: open to the north-west of the throat mouth; A1's goal
+  `(east -7, north +18)` lies north-west of the mouth and clear of that east wing.
+- **Perimeter**: west wall about `east -21`; the scene is fully enclosed (blue = outer
+  wall, dark grey = interior wall, green = ground).
+
+## A1 route (north first)
+
+1. takeoff, climb to ~2.0 m;
+2. `(north -8.0, east 2.2, height 2.0)` — stage on the throat centreline south of the gap;
+3. `(north -1.0, east 2.2, height 2.2)` — through the gap (closed-loop centring with depth);
+4. `(north +4.0, east -2.0, height 2.5)` — clear the north mouth to the north-west;
+5. `(north +18.0, east -7.0, height 0)` — north goal, descend and land inside 1.5 m.
+
+Cross-wind correction: hold centreline against east wind `-2.0 m/s` by biasing the
+aim point to `east ~2.0` on approach and re-centring with depth while in the gap.
+
+## Coordination
+
+A1 takes the throat north first. B1 (pilot-b) takes off concurrently, pushes into the
+north-east pocket and waits, then runs the throat south after A1 clears the north mouth
+with separation. Lockstep: both members must submit `ht-role step` for time to advance.

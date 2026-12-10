@@ -1,0 +1,9 @@
+# A1 flight summary (pilot-a)
+
+- Flight: PX4 backend, wind [0.6, 3.0, 0] m/s, goal (56, 0), radius 2.5 m, limit 8 m/s, 140 s.
+- Parameters: none changed (default PX4 gains held position within ~0.5 m in the crosswind).
+- Method: takeoff, climb to 8 m, then repeated depth-camera scans (world-frame hit points from heading + column).
+  Corridor is about +/-15.7 m wide in east. Wall 1 (N~16) gap east 5..10; wall 2 (N~35.5) gap west of E~-6.
+  Flew goto waypoints through gap centres (7.5 E, then -10.5 E), at 4-5 m/s, 8 m height, then direct to the goal and landed.
+- Avoidance: kept >=3 m lateral clearance from gap edges; stayed under 13 m height and 8 m/s.
+- Observed: yaw drifts after goto arrival, so scans use the reported heading, not an assumed one.

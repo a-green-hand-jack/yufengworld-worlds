@@ -1,0 +1,138 @@
+#!/usr/bin/env python3
+"""Closed-loop intercept of the drifting landing platform (aircraft A1).
+
+Every simulation step reads the live aircraft state (position, velocity, height)
+and the live platform goal from `ht-role aircraft`, then commands a world-frame
+velocity toward a lead-corrected intercept point.  The platform drift velocity is
+estimated from successive live goal readings, so nothing is flown open loop on
+the initial goal coordinate.
+"""
+import json
+import math
+import subprocess
+import sys
+import time
+from collections import deque
+
+AIRCRAFT = "A1"
+DT = 0.4                 # simulation seconds per closed-loop step
+MAX_SPEED = 4.5          # m/s, below the 6.0 m/s limit
+CRUISE_H = 5.0
+LOG = "flight/log.csv"
+
+
+def run(args):
+    p = subprocess.run(args, capture_output=True, text=True)
+    if p.returncode != 0:
+        raise RuntimeError(f"{args} -> {p.returncode}: {p.stderr[:500]}")
+    return p.stdout
+
+
+def read_state():
+    d = json.loads(run(["ht-role", "aircraft"]))
+    a = next(x for x in d["aircraft"] if x["aircraft"] == AIRCRAFT)
+    return d, a
+
+
+def clamp(v, lo, hi):
+    return max(lo, min(hi, v))
+
+
+def main():
+    logf = open(LOG, "w")
+    logf.write("sim_time,north,east,height,velocity_north,velocity_east,velocity_up,"
+               "goal_north,goal_east,platform_vn,platform_ve,dist,phase\n")
+    goals = deque(maxlen=6)
+    steps = 0
+    t_start = time.time()
+    phase = "climb"
+    while True:
+        d, a = read_state()
+        t = float(d["sim_time"])
+        pn, pe, h = float(a["north"]), float(a["east"]), float(a["height"])
+        vn, ve, vu = (float(a["velocity_north"]), float(a["velocity_east"]),
+                      float(a["velocity_up"]))
+        gn, ge = float(a["goal"][0]), float(a["goal"][1])
+        goals.append((t, gn, ge))
+        # platform drift velocity from the two most recent live readings
+        if len(goals) >= 2:
+            (t0, n0, e0), (t1, n1, e1) = goals[-2], goals[-1]
+            ddt = max(1e-3, t1 - t0)
+            pvn, pve = (n1 - n0) / ddt, (e1 - e0) / ddt
+        else:
+            pvn = pve = 0.0
+        dx, dy = gn - pn, ge - pe
+        dist = math.hypot(dx, dy)
+
+        if a.get("arrived") or a.get("state") == "landed":
+            logf.write(f"{t},{pn:.3f},{pe:.3f},{h:.3f},{vn:.3f},{ve:.3f},{vu:.3f},"
+                       f"{gn:.3f},{ge:.3f},{pvn:.3f},{pve:.3f},{dist:.3f},done\n")
+            print(f"END t={t:.2f} state={a.get('state')} arrived={a.get('arrived')} "
+                  f"pos=({pn:.2f},{pe:.2f},{h:.2f}) goal=({gn:.2f},{ge:.2f})")
+            break
+
+        # ---- phase and setpoints -------------------------------------------------
+        # lead the intercept point by the time needed to close the remaining gap
+        lead = clamp(dist / MAX_SPEED, 0.0, 2.0)
+        tx, ty = gn + pvn * lead, ge + pve * lead
+
+        # let the target platform velocity carry us: feed-forward + proportional pull
+        gain = 0.9
+        dvn = pvn + gain * (tx - pn)
+        dve = pve + gain * (ty - pe)
+
+        if dist > 9.0:
+            phase = "cruise"
+            h_target = CRUISE_H
+            vmax = MAX_SPEED
+        elif dist > 4.0:
+            phase = "approach"
+            h_target = 2.5
+            vmax = min(MAX_SPEED, 1.5 + 0.35 * dist)
+        else:
+            phase = "final"
+            h_target = 1.0
+            vmax = min(2.0, 0.8 + 0.35 * dist)
+
+        vh = math.hypot(dvn, dve)
+        if vh > vmax and vh > 1e-9:
+            dvn, dve = dvn * vmax / vh, dve * vmax / vh
+        dvn = clamp(dvn, -MAX_SPEED, MAX_SPEED)
+        dve = clamp(dve, -MAX_SPEED, MAX_SPEED)
+        dup = clamp(1.2 * (h_target - h), -1.0, 1.0)
+
+        logf.write(f"{t:.3f},{pn:.3f},{pe:.3f},{h:.3f},{vn:.3f},{ve:.3f},{vu:.3f},"
+                   f"{gn:.3f},{ge:.3f},{pvn:.3f},{pve:.3f},{dist:.3f},{phase}\n")
+        logf.flush()
+
+        # ---- touchdown decision -------------------------------------------------
+        # Descend onto the platform while matching its drift, then issue land from
+        # low altitude so the residual horizontal/vertical speed is small.
+        if phase == "final" and dist < 1.1 and h < 1.3 and abs(vu) < 0.7:
+            print(f"LAND t={t:.2f} pos=({pn:.2f},{pe:.2f},{h:.2f}) "
+                  f"goal=({gn:.2f},{ge:.2f}) dist={dist:.2f} v=({vn:.2f},{ve:.2f},{vu:.2f})")
+            logf.close()
+            out = run(["ht-role", "fly", AIRCRAFT, "land", "--step-seconds", "0.2"])
+            print(out[:300])
+            return
+
+        # ---- advance the lockstep clock under the velocity setpoint -------------
+        args = ["ht-role", "fly", AIRCRAFT, "velocity",
+                "--north", f"{dvn:.4f}", "--east", f"{dve:.4f}", "--up", f"{dup:.4f}",
+                "--seconds", f"{DT}", "--step-seconds", f"{DT}"]
+        run(args)
+        steps += 1
+        if steps % 10 == 0:
+            print(f"t={t:.1f} pos=({pn:.2f},{pe:.2f},{h:.2f}) "
+                  f"goal=({gn:.2f},{ge:.2f}) d={dist:.2f} v=({vn:.2f},{ve:.2f}) "
+                  f"p=({pvn:.2f},{pve:.2f}) {phase} wall={time.time()-t_start:.1f}s",
+                  flush=True)
+        if t > 84.0:
+            print("TIME MARGIN: forcing land")
+            run(["ht-role", "fly", AIRCRAFT, "land", "--step-seconds", "0.2"])
+            return
+    logf.close()
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,35 @@
+import subprocess,json,sys,numpy as np
+from pathlib import Path
+P=Path('flight_records/telemetry.jsonl')
+def cli(args):
+    r=subprocess.run(['ht-role']+args,capture_output=True,text=True,check=True)
+    return json.loads(r.stdout)
+def log(x):
+    with P.open('a') as f: f.write(json.dumps(x)+'\n')
+history=[]
+if P.exists():
+    for line in P.read_text().splitlines():
+        r=json.loads(line)
+        if r['kind']=='observation': history.append(r['data'])
+end=float(sys.argv[1]); altitude=float(sys.argv[2]) if len(sys.argv)>2 else 2.0
+for i in range(200):
+    s=cli(['aircraft']); log({'kind':'observation','data':s})
+    if s['phase']!='flying': print(json.dumps(s),flush=True); break
+    a=s['aircraft'][0]; t=s['step']*.02
+    if t>=end: break
+    history.append(s)
+    recent=[x for x in history if t-1.2<=x['step']*.02<=t]
+    ts=np.array([x['step']*.02-t for x in recent]); gs=np.array([x['aircraft'][0]['goal'] for x in recent])
+    v=np.zeros(2); acc=np.zeros(2)
+    if len(set(ts))>=4 and np.ptp(ts)>.4:
+        co=np.polynomial.polynomial.polyfit(ts,gs,2); v=co[1];acc=2*co[2]
+    pos=np.array([a['north'],a['east']]); goal=np.array(a['goal']); err=goal-pos
+    cmd=v+0.7*err+0.2*acc
+    speed=np.linalg.norm(cmd)
+    if speed>6:cmd*=6/speed
+    up=float(np.clip(.8*(altitude-a['height']),-.6,.6))
+    args=['fly','A1','velocity','--north',str(cmd[0]),'--east',str(cmd[1]),'--up',str(up),'--seconds','1','--step-seconds','0.2']
+    log({'kind':'control','time':t,'goal_velocity':v.tolist(),'goal_acceleration':acc.tolist(),'args':args})
+    r=cli(args); log({'kind':'step','data':r})
+    if i%5==0:print(json.dumps({'t':t,'pos':pos.tolist(),'h':a['height'],'goal':goal.tolist(),'gv':v.tolist(),'v':[a['velocity_north'],a['velocity_east'],a['velocity_up']],'cmd':cmd.tolist(),'err':float(np.linalg.norm(err))}),flush=True)
+    if r['phase']!='flying':print(json.dumps(r),flush=True);break

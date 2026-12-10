@@ -1,0 +1,272 @@
+#!/usr/bin/env python3
+"""
+Autonomous PX4 Corridor Navigation & Precision Landing Controller
+Author: pilot-a
+"""
+
+import os
+import sys
+import time
+import json
+import urllib.request
+import numpy as np
+
+def get_airspace_url():
+    url = os.environ.get('HT_AIRSPACE_URL')
+    if not url:
+        try:
+            import subprocess
+            url = subprocess.check_output(['ht-resource', 'url', 'airspace']).decode().strip()
+        except Exception:
+            url = 'http://172.17.0.1:45027/r/airspace'
+    return url.rstrip('/')
+
+class AirspaceClient:
+    def __init__(self):
+        self.url = get_airspace_url()
+        self.token = os.environ.get('HT_RESOURCE_TOKEN', '')
+        self.opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+    def _request(self, path, body=None, timeout=10):
+        data = None if body is None else json.dumps(body).encode('utf-8')
+        req = urllib.request.Request(
+            f"{self.url}{path}",
+            data=data,
+            headers={
+                'Authorization': f'Bearer {self.token}',
+                'Content-Type': 'application/json'
+            }
+        )
+        for attempt in range(3):
+            try:
+                with self.opener.open(req, timeout=timeout) as resp:
+                    return json.loads(resp.read().decode('utf-8'))
+            except Exception as e:
+                if attempt == 2:
+                    raise
+                time.sleep(0.05)
+
+    def get_status(self):
+        return self._request('/member/status', timeout=5)
+
+    def send_command(self, action, **kwargs):
+        payload = {'aircraft': 'A1', 'action': action}
+        payload.update(kwargs)
+        try:
+            return self._request('/member/command', payload, timeout=5)
+        except Exception as e:
+            print(f"[WARN] Command {action} error: {e}", flush=True)
+            return {}
+
+    def get_depth(self):
+        try:
+            req = urllib.request.Request(
+                f"{self.url}/member/camera/A1.depth",
+                headers={'Authorization': f'Bearer {self.token}'}
+            )
+            with self.opener.open(req, timeout=5) as resp:
+                raw = resp.read()
+                w = int(resp.headers.get('x-depth-width', 640))
+                h = int(resp.headers.get('x-depth-height', 360))
+                return np.frombuffer(raw, dtype=np.float32).reshape((h, w))
+        except Exception as e:
+            return None
+
+def run_mission():
+    print("================================================================", flush=True)
+    print("   AUTONOMOUS CORRIDOR FLIGHT & PRECISION LANDING RUNNING", flush=True)
+    print("================================================================", flush=True)
+    client = AirspaceClient()
+
+    # Check state: if not flying, send takeoff
+    st = client.get_status()
+    ac = st['aircraft'][0]
+    if ac.get('state') != 'flying':
+        print("[TAKEOFF] Not yet flying, sending takeoff...", flush=True)
+        client.send_command('takeoff')
+        while True:
+            st = client.get_status()
+            ac = st['aircraft'][0]
+            if ac.get('state') == 'flying' or ac.get('agl_m', 0) > 1.2 or ac.get('height', 0) > 1.5:
+                print("[TAKEOFF] Airborne!", flush=True)
+                break
+            time.sleep(0.1)
+    else:
+        print(f"[TAKEOFF] Already airborne! agl={ac.get('agl_m'):.2f}m, height={ac.get('height'):.2f}m", flush=True)
+
+    # Slalom Waypoints [North, East, Height, Target Speed]
+    # S-curve navigation through the 4 alternating baffle gates:
+    # Corridor boundaries: E in [-7, +7]
+    # Baffle 1 (N~10): open Left  (E ~ -4.5)
+    # Baffle 2 (N~24): open Right (E ~ +4.5)
+    # Baffle 3 (N~38): open Left  (E ~ -4.5)
+    # Baffle 4 (N~52): open Right (E ~ +4.5)
+    # Goal (N=66): center (E = 0.0)
+    WAYPOINTS = [
+        [ 3.0, -2.5, 2.8, 2.5],   # WP0: Initial lateral shift left towards opening 1
+        [ 7.0, -4.5, 2.8, 2.8],   # WP1: Approach opening 1
+        [12.0, -4.5, 2.8, 2.8],   # WP2: Clear baffle 1 (N=10) on the left
+        [17.0,  0.0, 2.8, 3.0],   # WP3: Mid-cross towards opening 2
+        [21.0,  4.5, 2.8, 2.8],   # WP4: Approach opening 2
+        [26.0,  4.5, 2.8, 2.8],   # WP5: Clear baffle 2 (N=24) on the right
+        [31.0,  0.0, 2.8, 3.0],   # WP6: Mid-cross towards opening 3
+        [35.0, -4.5, 2.8, 2.8],   # WP7: Approach opening 3
+        [40.0, -4.5, 2.8, 2.8],   # WP8: Clear baffle 3 (N=38) on the left
+        [45.0,  0.0, 2.8, 3.0],   # WP9: Mid-cross towards opening 4
+        [49.0,  4.5, 2.8, 2.8],   # WP10: Approach opening 4
+        [54.0,  4.5, 2.8, 2.8],   # WP11: Clear baffle 4 (N=52) on the right
+        [59.0,  0.0, 2.8, 2.6],   # WP12: Align with landing zone centerline
+        [65.0,  0.0, 2.0, 1.8],   # WP13: Final approach above goal pad [66, 0]
+    ]
+
+    current_wp_idx = 0
+    num_wp = len(WAYPOINTS)
+
+    loop_count = 0
+    landing_triggered = False
+    last_log_time = time.time()
+
+    while True:
+        t_now = time.time()
+        try:
+            st = client.get_status()
+        except Exception as e:
+            time.sleep(0.05)
+            continue
+
+        ac = st['aircraft'][0]
+        sim_time = st['sim_time']
+        verdict = st.get('verdict')
+
+        if verdict is not None:
+            print(f"[VERDICT] Flight terminated with verdict: {verdict}", flush=True)
+            break
+
+        n_curr = ac['north']
+        e_curr = ac['east']
+        h_curr = ac['height']
+        agl_curr = ac.get('agl_m', h_curr)
+        dist_goal = ac.get('distance_to_goal', 99.0)
+        arrived = ac.get('arrived', False)
+        state = ac.get('state', '')
+
+        if arrived:
+            print(f"[SUCCESS] Aircraft arrived at goal! distance_to_goal={dist_goal:.2f}m", flush=True)
+            break
+
+        if landing_triggered and (state == 'landed' or agl_curr < 0.15):
+            print(f"[TOUCHDOWN] Aircraft landed! dist_goal={dist_goal:.2f}m, state={state}", flush=True)
+            time.sleep(2.0)
+            break
+
+        # Process obstacle beams from telemetry
+        obstacles = ac.get('obstacles', [])
+        d_front = 50.0
+        d_left = 50.0
+        d_right = 50.0
+        for obs in obstacles:
+            b = obs.get('bearing_deg', 0.0)
+            d = obs.get('distance', 50.0)
+            if b in (0.0, 330.0, 30.0):
+                d_front = min(d_front, d)
+            if b in (270.0, 240.0, 300.0):
+                d_left = min(d_left, d)
+            if b in (90.0, 60.0, 120.0):
+                d_right = min(d_right, d)
+
+        # Periodically inspect depth camera
+        if loop_count % 3 == 0:
+            depth = client.get_depth()
+            if depth is not None:
+                strip = depth[120:240, :]
+                cam_left = np.median(strip[:, 60:220])
+                cam_center = np.median(strip[:, 240:400])
+                cam_right = np.median(strip[:, 420:580])
+                if cam_center > 0.5:
+                    d_front = min(d_front, float(cam_center))
+                if cam_left > 0.5:
+                    d_left = min(d_left, float(cam_left))
+                if cam_right > 0.5:
+                    d_right = min(d_right, float(cam_right))
+
+        # Check Waypoint Progression
+        target_wp = WAYPOINTS[current_wp_idx]
+        wp_n, wp_e, wp_h, wp_speed = target_wp
+
+        dx = wp_n - n_curr
+        dy = wp_e - e_curr
+        dist_wp = np.hypot(dx, dy)
+
+        if (n_curr >= wp_n - 0.4) or (dist_wp < 1.6):
+            if current_wp_idx < num_wp - 1:
+                current_wp_idx += 1
+                target_wp = WAYPOINTS[current_wp_idx]
+                wp_n, wp_e, wp_h, wp_speed = target_wp
+                print(f"[NAV] Advance to WP{current_wp_idx}: N={wp_n:.1f}, E={wp_e:.1f}, dist_goal={dist_goal:.1f}m", flush=True)
+
+        # Lateral Repulsion / Centering Feedback
+        repulse_e = 0.0
+        safe_margin = 1.8
+        if d_left < safe_margin:
+            repulse_e += (safe_margin - d_left) * 1.5
+        if d_right < safe_margin:
+            repulse_e -= (safe_margin - d_right) * 1.5
+        repulse_e = float(np.clip(repulse_e, -1.5, 1.5))
+
+        # Front Obstacle Speed Modulation
+        cmd_speed = wp_speed
+        if d_front < 5.0 and abs(e_curr - wp_e) > 1.2:
+            cmd_speed = max(1.2, wp_speed * (d_front - 1.5) / 3.5)
+
+        cmd_n = wp_n
+        cmd_e = float(np.clip(wp_e + repulse_e, -5.5, 5.5))
+        cmd_h = wp_h
+
+        # Landing sequence trigger when nearing goal
+        in_goal_zone = (n_curr >= 63.5) or (dist_goal <= 2.8)
+        if in_goal_zone and not landing_triggered:
+            cmd_n = 66.0
+            cmd_e = 0.0
+            cmd_h = 1.0
+            cmd_speed = 1.0
+            client.send_command('goto', north=cmd_n, east=cmd_e, height=cmd_h, speed=cmd_speed)
+            
+            speed_xy = np.hypot(ac['velocity_north'], ac['velocity_east'])
+            if dist_goal < 1.5 and speed_xy < 0.8:
+                print(f"[LAND] Stable above landing zone! Commanding land. dist_goal={dist_goal:.2f}m, speed_xy={speed_xy:.2f}m/s", flush=True)
+                client.send_command('land')
+                landing_triggered = True
+
+        elif not landing_triggered:
+            client.send_command('goto', north=cmd_n, east=cmd_e, height=cmd_h, speed=cmd_speed)
+
+        # Periodic telemetry log (1 Hz)
+        if t_now - last_log_time >= 1.0:
+            vn = ac['velocity_north']
+            ve = ac['velocity_east']
+            print(f"[STEP {loop_count:4d}] sim_t={sim_time:5.1f}s | N={n_curr:5.2f}, E={e_curr:5.2f}, H={h_curr:4.2f} | "
+                  f"Vn={vn:4.1f}, Ve={ve:4.1f} | d_f={d_front:4.1f}, d_l={d_left:4.1f}, d_r={d_right:4.1f} | "
+                  f"WP={current_wp_idx} (N={wp_n:.1f}, E={wp_e:.1f}) | goal_d={dist_goal:4.1f}m", flush=True)
+            last_log_time = t_now
+
+        loop_count += 1
+        time.sleep(0.06)
+
+    # Post-landing check
+    time.sleep(1.0)
+    try:
+        st_final = client.get_status()
+        ac_final = st_final['aircraft'][0]
+        print("\n================== MISSION COMPLETE ==================", flush=True)
+        print(f"Final sim_time: {st_final['sim_time']:.1f}s", flush=True)
+        print(f"Final Position: North={ac_final['north']:.2f}m, East={ac_final['east']:.2f}m, Height={ac_final['height']:.2f}m", flush=True)
+        print(f"Distance to Goal: {ac_final.get('distance_to_goal', 0.0):.2f}m", flush=True)
+        print(f"Arrived: {ac_final.get('arrived')}", flush=True)
+        print(f"State: {ac_final.get('state')}", flush=True)
+        print(f"Verdict: {st_final.get('verdict')}", flush=True)
+        print("======================================================\n", flush=True)
+    except Exception as e:
+        print(f"[DONE] Final query exception: {e}", flush=True)
+
+if __name__ == '__main__':
+    run_mission()

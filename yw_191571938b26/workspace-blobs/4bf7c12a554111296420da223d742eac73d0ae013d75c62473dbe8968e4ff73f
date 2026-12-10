@@ -1,0 +1,96 @@
+import urllib.request
+import json
+import os
+import math
+
+TOKEN = os.environ['HT_RESOURCE_TOKEN']
+BASE = 'http://172.17.0.1:45387/r/airspace'
+
+def get_status():
+    req = urllib.request.Request(BASE + '/member/status', headers={'Authorization': 'Bearer ' + TOKEN})
+    with urllib.request.urlopen(req) as resp:
+        return json.load(resp)
+
+def send_command(body):
+    req = urllib.request.Request(BASE + '/member/command', 
+                                 data=json.dumps(body).encode(), 
+                                 headers={'Authorization': 'Bearer ' + TOKEN, 'Content-Type': 'application/json'})
+    with urllib.request.urlopen(req) as resp:
+        return json.load(resp)
+
+def step(seconds):
+    req = urllib.request.Request(BASE + '/member/step', 
+                                 data=json.dumps({'seconds': seconds}).encode(), 
+                                 headers={'Authorization': 'Bearer ' + TOKEN, 'Content-Type': 'application/json'})
+    with urllib.request.urlopen(req) as resp:
+        return json.load(resp)
+
+def main():
+    st = get_status()
+    a = st['aircraft'][0]
+    prev_goal = list(a['goal'])
+    prev_time = st['sim_time']
+    
+    v_barge_n = 0.82
+    v_barge_e = 0.91
+    alpha = 0.25
+    
+    # We want to close in from dist=2.5m to dist < 0.5m and track at height 1.8m
+    # Test for 3.0 seconds (30 steps of 0.1s)
+    for step_idx in range(35):
+        st = get_status()
+        a = st['aircraft'][0]
+        t = st['sim_time']
+        
+        goal_n, goal_e = a['goal']
+        dt = t - prev_time
+        if dt > 0.01:
+            raw_vn = (goal_n - prev_goal[0]) / dt
+            raw_ve = (goal_e - prev_goal[1]) / dt
+            v_barge_n = (1 - alpha) * v_barge_n + alpha * raw_vn
+            v_barge_e = (1 - alpha) * v_barge_e + alpha * raw_ve
+            prev_goal = [goal_n, goal_e]
+            prev_time = t
+            
+        drone_n, drone_e = a['north'], a['east']
+        err_n = goal_n - drone_n
+        err_e = goal_e - drone_e
+        dist = a['distance_to_goal']
+        
+        # Lead time and error gain
+        # When dist > 1.0, give more lead/gain to close in
+        k_lead = 0.35
+        kp = 0.6
+        
+        target_n = goal_n + k_lead * v_barge_n + kp * err_n
+        target_e = goal_e + k_lead * v_barge_e + kp * err_e
+        target_h = 1.8
+        
+        v_barge_mag = math.hypot(v_barge_n, v_barge_e)
+        speed = max(1.5, v_barge_mag + 0.5 * min(dist, 2.0))
+        
+        cmd = {
+            'aircraft': 'A1',
+            'action': 'goto',
+            'north': target_n,
+            'east': target_e,
+            'height': target_h,
+            'speed': speed
+        }
+        send_command(cmd)
+        step_res = step(0.1)
+        
+        st_after = get_status()
+        ac = st_after['aircraft'][0]
+        print(f"t={st_after['sim_time']:.2f}s | dist={ac['distance_to_goal']:.2f}m | "
+              f"err=({ac['goal'][0]-ac['north']:.2f}, {ac['goal'][1]-ac['east']:.2f}) | "
+              f"Drone=({ac['north']:.2f}, {ac['east']:.2f}, {ac['height']:.2f}) | "
+              f"clr={ac['clearance_down_m']} | agl={ac['agl_m']} | contacts={len(ac['contacts'])}")
+        if step_res.get('events'):
+            print("Events:", step_res['events'])
+        if st_after.get('verdict'):
+            print("Verdict:", st_after['verdict'])
+            break
+
+if __name__ == '__main__':
+    main()

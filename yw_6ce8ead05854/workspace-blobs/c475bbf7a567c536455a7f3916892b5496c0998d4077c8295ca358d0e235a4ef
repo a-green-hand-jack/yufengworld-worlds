@@ -1,0 +1,21 @@
+import json, math
+from pathlib import Path
+p=Path(__file__).parent
+rows=[json.loads(x) for x in (p/'telemetry.jsonl').read_text().splitlines()]
+obs={r['observation']['step']:r['observation'] for r in rows if 'observation' in r}
+boxes=json.loads((p/'config.json').read_text())['obstacles']
+summary={'samples':len(obs),'max_observed_speed':0,'max_observed_height':0,'min_sampled_center_wall_distance':float('inf'),'contacts':[],'gate_crossing_samples':{}}
+for s in obs.values():
+    a=s['aircraft'][0]
+    summary['last_time']=s['sim_time']; summary['last_position']=[a['north'],a['east'],a['height']]
+    summary['max_observed_speed']=max(summary['max_observed_speed'],math.sqrt(sum(a['velocity_'+v]**2 for v in ('north','east','up'))))
+    summary['max_observed_height']=max(summary['max_observed_height'],a['height'])
+    for b in boxes:
+        dn=max(b['north'][0]-a['north'],0,a['north']-b['north'][1]); de=max(b['east'][0]-a['east'],0,a['east']-b['east'][1])
+        summary['min_sampled_center_wall_distance']=min(summary['min_sampled_center_wall_distance'],math.hypot(dn,de))
+    if a['contacts']: summary['contacts'].append({'time':s['sim_time'],'contacts':a['contacts']})
+    for n in (9,18,27,36):
+        if abs(a['north']-n)<.3:
+            summary['gate_crossing_samples'].setdefault(str(n),[]).append({'time':s['sim_time'],'east':a['east'],'height':a['height']})
+(p/'observed-summary.json').write_text(json.dumps(summary,indent=2))
+print(json.dumps(summary,indent=2))

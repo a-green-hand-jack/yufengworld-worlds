@@ -1,0 +1,7 @@
+# A1 flight notes (s7-px4-twin-baffle-lane, realtime)
+
+- Takeoff accepted at sim 4.9 s; climb was slow (~1.5 m at 10 s), so the time limit (52 s) was tight from the start.
+- First baffle sensed near N≈14.7 (obstacle ring: 0.6 m ahead, 330–90° blocked, openings toward 270°/120°). The ring's `rises_to` grew with my own height, so the walls are not clearable.
+- Mistakes: used `hover` mid-run (height fell to ~1 m and never recovered), reacted to the ring one step late, and pushed the goto east/west by guess instead of picking the gap from a slow lateral scan.
+- Result: did not pass the first baffle before the clock ran out; the verdict is the environment's.
+- Lesson: command a held altitude and a lateral velocity toward the open side of the ring, avoid `hover`/`goto` re-issues that reset altitude control, and decide on the gap within ~2 s of seeing a baffle.

@@ -1,0 +1,214 @@
+import os
+import sys
+import json
+import math
+import time
+import urllib.request
+import urllib.error
+
+TOKEN = os.environ.get("HT_RESOURCE_TOKEN", "")
+BASE_URL = "http://172.17.0.1:41563/r/airspace"
+
+def call_api(endpoint, payload=None):
+    url = f"{BASE_URL}{endpoint}"
+    data = None
+    headers = {
+        "Authorization": f"Bearer {TOKEN}",
+        "Content-Type": "application/json"
+    }
+    if payload is not None:
+        data = json.dumps(payload).encode("utf-8")
+    req = urllib.request.Request(url, data=data, headers=headers)
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    try:
+        with opener.open(req, timeout=30) as resp:
+            raw = resp.read()
+            if resp.headers.get_content_type() == "application/json":
+                return json.loads(raw.decode("utf-8"))
+            return raw
+    except urllib.error.HTTPError as e:
+        body = e.read().decode("utf-8", "replace")
+        print(f"HTTPError {e.code} on {endpoint}: {body}")
+        raise
+
+def get_status():
+    return call_api("/member/status")
+
+def send_command(action, **kwargs):
+    body = {"aircraft": "A1", "action": action}
+    body.update(kwargs)
+    return call_api("/member/command", body)
+
+def step_sim(seconds=0.2):
+    return call_api("/member/step", {"seconds": seconds})
+
+def get_aircraft(status):
+    for ac in status.get("aircraft", []):
+        if ac.get("aircraft") == "A1":
+            return ac
+    return None
+
+def compute_speed(ac):
+    vn = ac.get("velocity_north", 0.0)
+    ve = ac.get("velocity_east", 0.0)
+    vu = ac.get("velocity_up", 0.0)
+    return math.sqrt(vn*vn + ve*ve + vu*vu)
+
+def dist(p1, p2):
+    return math.hypot(p1[0] - p2[0], p1[1] - p2[1])
+
+def capture_camera(tag, sim_time):
+    # Save camera image
+    try:
+        req = urllib.request.Request(f"{BASE_URL}/member/camera/A1.jpg", 
+                                     headers={"Authorization": f"Bearer {TOKEN}"})
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        with opener.open(req, timeout=10) as resp:
+            img = resp.read()
+            with open(f"/hutian/repo/camera_{tag}_{sim_time:.1f}s.jpg", "wb") as f:
+                f.write(img)
+            print(f"Captured /hutian/repo/camera_{tag}_{sim_time:.1f}s.jpg ({len(img)} bytes)")
+    except Exception as e:
+        print(f"Camera capture error: {e}")
+
+def main():
+    print("Starting flight execution...")
+    status = get_status()
+    ac = get_aircraft(status)
+    print(f"Initial state: SimTime={status.get('sim_time'):.2f}s, Pos=({ac['north']:.2f}, {ac['east']:.2f}, {ac['height']:.2f}), State={ac['state']}")
+
+    waypoints = [
+        {"name": "WP2_EnterGap1Lane", "north": 12.0, "east": 9.5, "height": 3.5, "speed": 2.5},
+        {"name": "WP3_PassGap1",       "north": 24.0, "east": 9.5, "height": 3.5, "speed": 2.5},
+        {"name": "WP4_EnterGap2Lane", "north": 32.0, "east": -9.5, "height": 3.5, "speed": 2.5},
+        {"name": "WP5_PassGap2",       "north": 44.0, "east": -9.5, "height": 3.5, "speed": 2.5},
+        {"name": "WP6_AboveGoal",     "north": 56.0, "east": 0.0, "height": 3.5, "speed": 2.5},
+    ]
+
+    telemetry = []
+
+    for wp in waypoints:
+        print(f"\n--- Navigating to {wp['name']}: ({wp['north']}, {wp['east']}, {wp['height']}) @ {wp['speed']} m/s ---")
+        cmd_resp = send_command("goto", north=wp["north"], east=wp["east"], height=wp["height"], speed=wp["speed"])
+        print("Command response:", cmd_resp)
+
+        reached = False
+        step_count = 0
+        while not reached:
+            step_resp = step_sim(0.2)
+            step_count += 1
+            status = get_status()
+            ac = get_aircraft(status)
+            speed = compute_speed(ac)
+            d = dist((ac["north"], ac["east"]), (wp["north"], wp["east"]))
+            dh = abs(ac["height"] - wp["height"])
+
+            telemetry.append({
+                "time": status.get("sim_time"),
+                "north": ac["north"],
+                "east": ac["east"],
+                "height": ac["height"],
+                "speed": speed,
+                "roll": ac["roll_deg"],
+                "pitch": ac["pitch_deg"],
+                "yaw": ac["heading_deg"],
+                "state": ac["state"],
+                "cmd": wp["name"]
+            })
+
+            # Check wake events
+            for ev in step_resp.get("events", []):
+                print(f"  [Event @ {ev.get('sim_time'):.2f}s] {ev.get('text')}")
+                if "finished goto" in ev.get("text", ""):
+                    reached = True
+
+            # If close enough, proceed
+            if d < 0.4 and dh < 0.4:
+                reached = True
+
+            if step_count % 10 == 0 or reached:
+                print(f"  t={status.get('sim_time'):.1f}s | Pos=({ac['north']:.2f}, {ac['east']:.2f}, {ac['height']:.2f}) | Spd={speed:.2f} m/s | DistToWP={d:.2f}m")
+
+            if status.get("sim_time", 0) > 130.0:
+                print("WARNING: Approaching time limit!")
+                break
+
+        # Capture camera shot at waypoint
+        capture_camera(wp["name"], status.get("sim_time"))
+
+    # Above goal: hover to stabilize
+    print("\n--- Stabilizing above goal (Hover) ---")
+    send_command("hover")
+    for _ in range(10): # 2.0s hover
+        step_sim(0.2)
+        status = get_status()
+        ac = get_aircraft(status)
+        d_goal = dist((ac["north"], ac["east"]), (56.0, 0.0))
+        print(f"  Hovering: t={status.get('sim_time'):.1f}s | Pos=({ac['north']:.2f}, {ac['east']:.2f}, {ac['height']:.2f}) | DistToGoal={d_goal:.2f}m | Spd={compute_speed(ac):.2f} m/s")
+
+    capture_camera("AboveGoal_Settled", status.get("sim_time"))
+
+    # Command Land
+    print("\n--- Commencing Landing ---")
+    send_command("land")
+    landed = False
+    step_count = 0
+    while not landed and step_count < 100:
+        step_resp = step_sim(0.2)
+        step_count += 1
+        status = get_status()
+        ac = get_aircraft(status)
+        speed = compute_speed(ac)
+        d_goal = dist((ac["north"], ac["east"]), (56.0, 0.0))
+
+        telemetry.append({
+            "time": status.get("sim_time"),
+            "north": ac["north"],
+            "east": ac["east"],
+            "height": ac["height"],
+            "speed": speed,
+            "roll": ac["roll_deg"],
+            "pitch": ac["pitch_deg"],
+            "yaw": ac["heading_deg"],
+            "state": ac["state"],
+            "cmd": "land"
+        })
+
+        for ev in step_resp.get("events", []):
+            print(f"  [Event @ {ev.get('sim_time'):.2f}s] {ev.get('text')}")
+            if "finished land" in ev.get("text", "") or "landed" in ev.get("text", ""):
+                landed = True
+
+        if ac["state"] == "landed" or ac.get("arrived", False) or (ac["height"] < 0.1 and speed < 0.1):
+            landed = True
+
+        if step_count % 5 == 0 or landed:
+            print(f"  Landing: t={status.get('sim_time'):.1f}s | Pos=({ac['north']:.2f}, {ac['east']:.2f}, {ac['height']:.2f}) | DistToGoal={d_goal:.2f}m | Spd={speed:.2f} m/s | State={ac['state']}")
+
+    capture_camera("Final_Touchdown", status.get("sim_time"))
+
+    # Final verdict and summary
+    final_status = get_status()
+    final_ac = get_aircraft(final_status)
+    d_final = dist((final_ac["north"], final_ac["east"]), (56.0, 0.0))
+    print("\n================ FLIGHT COMPLETED ================")
+    print(f"Final Sim Time: {final_status.get('sim_time'):.2f} s")
+    print(f"Phase: {final_status.get('phase')}")
+    print(f"Verdict: {final_status.get('verdict')}")
+    print(f"Final Position: North={final_ac['north']:.3f} m, East={final_ac['east']:.3f} m, Height={final_ac['height']:.3f} m")
+    print(f"Distance to Goal (56.0, 0.0): {d_final:.3f} m (Goal radius <= 2.5m)")
+    print(f"Arrived Flag: {final_ac.get('arrived')}")
+    print(f"State: {final_ac.get('state')}")
+    print(f"Battery Remaining: {final_ac.get('battery_percent'):.1f}%")
+    print("==================================================\n")
+
+    # Save telemetry log to JSON
+    with open("/hutian/repo/flight_telemetry.json", "w") as f:
+        json.dump({
+            "final_status": final_status,
+            "telemetry": telemetry
+        }, f, indent=2)
+    print("Saved flight telemetry to /hutian/repo/flight_telemetry.json")
+
+if __name__ == "__main__":
+    main()

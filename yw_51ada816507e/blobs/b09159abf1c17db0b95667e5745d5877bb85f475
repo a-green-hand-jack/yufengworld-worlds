@@ -1,0 +1,12 @@
+from flight_control import run
+import sys, numpy as np,json
+state=run('aircraft');a=state['aircraft'][0]
+gate=sys.argv[1]
+yaw=-(a['heading_deg']+180)%360-180
+pitch=-a['pitch_deg']
+print(json.dumps({'t':state['sim_time'],'p':[a['north'],a['east'],a['height']],'heading':a['heading_deg'],'pitch':a['pitch_deg'],'gimbal':[pitch,yaw]}))
+result=run('camera','A1','--pitch',pitch,'--yaw',yaw,'--output',f'flight-record/{gate}-approach.jpg','--depth',f'flight-record/{gate}-approach.npy')
+x=np.load(f'flight-record/{gate}-approach.npy')
+summary={'gate':gate,'depth_center_m':float(x[180,320]),'central_row_m':x[180,80:561:40].tolist(),'central_column_m':x[20:341:40,320].tolist()}
+print(json.dumps(summary))
+with open(f'flight-record/{gate}-depth-summary.json','w') as f:json.dump(summary,f,indent=2)

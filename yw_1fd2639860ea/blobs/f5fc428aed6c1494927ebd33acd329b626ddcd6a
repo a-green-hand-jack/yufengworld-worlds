@@ -1,0 +1,16 @@
+"""Summarize recorded observations without inventing the environment verdict."""
+import json,pathlib,math
+p=pathlib.Path(__file__).resolve().parent
+rows=[json.loads(line) for line in (p/'telemetry.jsonl').read_text().splitlines() if line]
+by_step={r['step']:r for r in rows}
+rows=list(by_step.values())
+a=[r['aircraft'][0] for r in rows]
+portal=[x for x in a if 24.5<=x['north']<=27.5]
+out={'sample_count':len(rows),'recorded_until_s':max(r['sim_time'] for r in rows),
+ 'sampled_max_speed_m_s':max(math.sqrt(x['velocity_north']**2+x['velocity_east']**2+x['velocity_up']**2) for x in a),
+ 'sampled_max_height_m':max(x['height'] for x in a),
+ 'sampled_contact_count':sum(len(x.get('contacts',[])) for x in a),
+ 'portal_samples':[{'north':x['north'],'east':x['east'],'height':x['height'],'up_clearance':x.get('clearance_up_m'),'down_clearance':x.get('clearance_down_m')} for x in portal]}
+if (p/'final.json').exists(): out['environment_final_record']=json.loads((p/'final.json').read_text())
+(p/'observed_summary.json').write_text(json.dumps(out,ensure_ascii=False,indent=2))
+print(json.dumps(out,ensure_ascii=False,indent=2))

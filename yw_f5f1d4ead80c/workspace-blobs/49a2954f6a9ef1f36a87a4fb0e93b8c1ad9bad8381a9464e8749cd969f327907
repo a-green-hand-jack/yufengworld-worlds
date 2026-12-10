@@ -1,0 +1,267 @@
+#!/usr/bin/env python3
+"""Online wind-compensated closed-loop velocity/position controller with LIDAR safety shield."""
+
+from __future__ import annotations
+
+import json
+import math
+import subprocess
+from dataclasses import dataclass, field
+from typing import Dict, List, Optional, Tuple
+
+
+def wrap_deg(angle_deg: float) -> float:
+    a = (angle_deg + 180.0) % 360.0 - 180.0
+    return a
+
+
+def get_aircraft_state(aircraft: str = "A1") -> Tuple[dict, dict]:
+    """Return (full_world_state, aircraft_dict) from `ht-role aircraft`."""
+    out = subprocess.check_output(["ht-role", "aircraft"], text=True)
+    data = json.loads(out)
+    for ac in data.get("aircraft", []):
+        if ac.get("aircraft") == aircraft:
+            return data, ac
+    raise RuntimeError(f"Aircraft {aircraft} not found in ht-role aircraft output")
+
+
+def send_takeoff(aircraft: str, step_seconds: float) -> dict:
+    out = subprocess.check_output(
+        [
+            "ht-role",
+            "fly",
+            aircraft,
+            "takeoff",
+            "--step-seconds",
+            f"{step_seconds:.2f}",
+        ],
+        text=True,
+    )
+    return json.loads(out)
+
+
+def send_land(aircraft: str, step_seconds: float) -> dict:
+    out = subprocess.check_output(
+        [
+            "ht-role",
+            "fly",
+            aircraft,
+            "land",
+            "--step-seconds",
+            f"{step_seconds:.2f}",
+        ],
+        text=True,
+    )
+    return json.loads(out)
+
+
+def send_stick(
+    aircraft: str,
+    forward: float,
+    right: float,
+    up: float,
+    yaw_rate: float,
+    cmd_seconds: float,
+    step_seconds: float,
+) -> dict:
+    out = subprocess.check_output(
+        [
+            "ht-role",
+            "fly",
+            aircraft,
+            "stick",
+            "--forward",
+            f"{forward:.3f}",
+            "--right",
+            f"{right:.3f}",
+            "--up",
+            f"{up:.3f}",
+            "--yaw-rate",
+            f"{yaw_rate:.2f}",
+            "--seconds",
+            f"{cmd_seconds:.2f}",
+            "--step-seconds",
+            f"{step_seconds:.2f}",
+        ],
+        text=True,
+    )
+    return json.loads(out)
+
+
+@dataclass
+class ClosedLoopController:
+    """Filtered pose/velocity tracker with wind disturbance observer and LIDAR repulsion."""
+
+    aircraft: str = "A1"
+    cruise_height_m: float = 2.4
+    max_speed_m_s: float = 3.9
+    near_wall_speed_m_s: float = 2.1
+
+    # Filtered position & velocity in NEU
+    filt_n: Optional[float] = None
+    filt_e: Optional[float] = None
+    filt_h: Optional[float] = None
+    filt_vn: float = 0.0
+    filt_ve: float = 0.0
+    filt_vu: float = 0.0
+    prev_sim_time: Optional[float] = None
+
+    # Online wind/lag velocity feedforward compensation (opposing nominal wind [-0.8, -1.9, 0.0])
+    wind_comp_n: float = 0.15
+    wind_comp_e: float = 0.35
+    prev_cmd_vn: Optional[float] = None
+    prev_cmd_ve: Optional[float] = None
+
+    def update_state(
+        self,
+        sim_time: float,
+        corr_pos: Tuple[float, float, float],
+        tel: dict,
+    ) -> Tuple[float, float, float]:
+        n_raw, e_raw, h_raw = corr_pos
+        vn_tel = float(tel.get("velocity_north", 0.0))
+        ve_tel = float(tel.get("velocity_east", 0.0))
+        vu_tel = float(tel.get("velocity_up", 0.0))
+
+        if self.filt_n is None or self.prev_sim_time is None:
+            self.filt_n, self.filt_e, self.filt_h = n_raw, e_raw, h_raw
+            self.filt_vn, self.filt_ve, self.filt_vu = vn_tel, ve_tel, vu_tel
+            self.prev_sim_time = sim_time
+            return self.filt_n, self.filt_e, self.filt_h
+
+        dt = max(1e-3, sim_time - self.prev_sim_time)
+        # Alpha-beta style blend between kinematic prediction and SLAM-corrected observation
+        pred_n = self.filt_n + 0.5 * (self.filt_vn + vn_tel) * dt
+        pred_e = self.filt_e + 0.5 * (self.filt_ve + ve_tel) * dt
+        self.filt_n = 0.30 * pred_n + 0.70 * n_raw
+        self.filt_e = 0.30 * pred_e + 0.70 * e_raw
+        self.filt_h = 0.25 * self.filt_h + 0.75 * h_raw
+
+        self.filt_vn = 0.35 * self.filt_vn + 0.65 * vn_tel
+        self.filt_ve = 0.35 * self.filt_ve + 0.65 * ve_tel
+        self.filt_vu = 0.35 * self.filt_vu + 0.65 * vu_tel
+
+        # Adapt wind disturbance compensation gently when settled in steady flight
+        if self.prev_cmd_vn is not None and dt >= 0.25:
+            err_vn = self.prev_cmd_vn - self.filt_vn
+            err_ve = self.prev_cmd_ve - self.filt_ve
+            # Only adapt when not undergoing large acceleration step (> 2.2 m/s mismatch)
+            if abs(err_vn) < 2.2:
+                self.wind_comp_n = max(-1.4, min(1.4, self.wind_comp_n + 0.14 * err_vn))
+            if abs(err_ve) < 2.2:
+                self.wind_comp_e = max(-1.8, min(1.8, self.wind_comp_e + 0.16 * err_ve))
+
+        self.prev_sim_time = sim_time
+        return self.filt_n, self.filt_e, self.filt_h
+
+    def lidar_repulsion(self, tel: dict) -> Tuple[float, float, float]:
+        """Compute repulsive (vn, ve) from short-range LIDAR wall detections and min wall distance."""
+        rep_n = 0.0
+        rep_e = 0.0
+        min_wall_dist = 99.0
+        for obs in tel.get("obstacles", []):
+            rises_to = float(obs.get("rises_to", 0.0))
+            dist = float(obs.get("distance", 99.0))
+            # Exclude flat ground hits (rises_to <= 0.6m)
+            if rises_to <= 0.6:
+                continue
+            min_wall_dist = min(min_wall_dist, dist)
+            safety_margin = 2.15
+            if dist < safety_margin:
+                bearing_rad = math.radians(float(obs.get("bearing_deg", 0.0)))
+                # Push directly away from obstacle bearing
+                strength = 1.35 * (safety_margin - dist) / max(0.45, dist)
+                rep_n -= strength * math.cos(bearing_rad)
+                rep_e -= strength * math.sin(bearing_rad)
+        rep_mag = math.hypot(rep_n, rep_e)
+        if rep_mag > 1.8:
+            rep_n *= 1.8 / rep_mag
+            rep_e *= 1.8 / rep_mag
+        return rep_n, rep_e, min_wall_dist
+
+    def compute_velocity_command(
+        self,
+        target_n: float,
+        target_e: float,
+        target_h: float,
+        tel: dict,
+        target_heading_deg: float = 0.0,
+        speed_limit: Optional[float] = None,
+        corridor_axis: Optional[str] = None,  # "N" (moving N/S, center E) or "E" (moving E/W, center N)
+    ) -> Tuple[float, float, float, float, dict]:
+        """Compute body-frame (forward, right, up, yaw_rate) command to track (target_n, target_e, target_h)."""
+        assert self.filt_n is not None and self.filt_e is not None and self.filt_h is not None
+
+        err_n = target_n - self.filt_n
+        err_e = target_e - self.filt_e
+        err_h = target_h - self.filt_h
+
+        # Stronger cross-track centering gain in narrow openings & transverse corridors
+        kp_along = 0.95
+        kp_cross = 1.25
+        kd_damp = 0.18
+
+        if corridor_axis == "N":
+            vn_des = kp_along * err_n - kd_damp * self.filt_vn
+            ve_des = kp_cross * err_e - 0.22 * self.filt_ve
+        elif corridor_axis == "E":
+            vn_des = kp_cross * err_n - 0.22 * self.filt_vn
+            ve_des = kp_along * err_e - kd_damp * self.filt_ve
+        else:
+            vn_des = 1.05 * err_n - kd_damp * self.filt_vn
+            ve_des = 1.05 * err_e - kd_damp * self.filt_ve
+
+        rep_n, rep_e, min_wall_dist = self.lidar_repulsion(tel)
+
+        vmax = speed_limit if speed_limit is not None else self.max_speed_m_s
+        if min_wall_dist < 1.9:
+            vmax = min(vmax, self.near_wall_speed_m_s)
+
+        # Clamp desired ground velocity before adding disturbance feedforward
+        v_mag = math.hypot(vn_des, ve_des)
+        if v_mag > vmax:
+            vn_des *= vmax / v_mag
+            ve_des *= vmax / v_mag
+
+        # Add LIDAR repulsion and wind disturbance compensation
+        vn_cmd = vn_des + rep_n + self.wind_comp_n
+        ve_cmd = ve_des + rep_e + self.wind_comp_e
+
+        # Hard safety cap well below rules.speed_limit_m_s (6.8 m/s)
+        cmd_mag = math.hypot(vn_cmd, ve_cmd)
+        hard_cap = min(4.8, vmax + 1.1)
+        if cmd_mag > hard_cap:
+            vn_cmd *= hard_cap / cmd_mag
+            ve_cmd *= hard_cap / cmd_mag
+
+        self.prev_cmd_vn = vn_des
+        self.prev_cmd_ve = ve_des
+
+        # Altitude & heading lock
+        up_cmd = max(-1.1, min(1.6, 1.35 * err_h - 0.22 * self.filt_vu))
+        heading = float(tel.get("heading_deg", 0.0))
+        heading_err = wrap_deg(target_heading_deg - heading)
+        yaw_rate_cmd = max(-35.0, min(35.0, 1.8 * heading_err))
+
+        # Rotate world (vn_cmd, ve_cmd) into body (forward, right)
+        psi = math.radians(heading)
+        forward_cmd = vn_cmd * math.cos(psi) + ve_cmd * math.sin(psi)
+        right_cmd = -vn_cmd * math.sin(psi) + ve_cmd * math.cos(psi)
+
+        diag = {
+            "err_n": round(err_n, 3),
+            "err_e": round(err_e, 3),
+            "err_h": round(err_h, 3),
+            "vn_des": round(vn_des, 3),
+            "ve_des": round(ve_des, 3),
+            "rep_n": round(rep_n, 3),
+            "rep_e": round(rep_e, 3),
+            "wind_comp_n": round(self.wind_comp_n, 3),
+            "wind_comp_e": round(self.wind_comp_e, 3),
+            "min_wall_dist": round(min_wall_dist, 3),
+            "forward_cmd": round(forward_cmd, 3),
+            "right_cmd": round(right_cmd, 3),
+            "up_cmd": round(up_cmd, 3),
+            "yaw_rate_cmd": round(yaw_rate_cmd, 2),
+        }
+        return forward_cmd, right_cmd, up_cmd, yaw_rate_cmd, diag

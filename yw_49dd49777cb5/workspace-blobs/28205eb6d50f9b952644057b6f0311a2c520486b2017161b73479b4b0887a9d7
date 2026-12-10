@@ -1,0 +1,108 @@
+"""Closed-loop gate flight for A1 under the lockstep clock; resumable (state.json)."""
+import json, os, sys, math, argparse
+import numpy as np
+import air, percep
+
+ap = argparse.ArgumentParser()
+ap.add_argument('--until', type=float, default=1e9, help='stop (hover not commanded) when sim time reaches this')
+ap.add_argument('--until-gates', type=int, default=3, help='stop once this many gates are passed')
+ap.add_argument('--goal', action='store_true', help='fly the goal phase and land')
+ap.add_argument('--vmax', type=float, default=3.0)
+args = ap.parse_args()
+
+SF = os.path.join(os.path.dirname(__file__), '..', 'log', 'state.json')
+st = json.load(open(SF)) if os.path.exists(SF) else dict(passed=0, gate=None, gates=[], hold=None, pitch_bias=0.0)
+DT = 0.2
+
+def save():
+    json.dump(st, open(SF, 'w'))
+
+def clip(x, a):
+    return max(-a, min(a, x))
+
+def sense(a):
+    d, t = air.depth()
+    ff = percep.floor_fit(d)
+    tel_pitch = a['camera_pitch_deg'] + a['pitch_deg']
+    agl = max(a['agl_m'] if a['agl_m'] is not None else a['height'], 0.05)
+    if ff is not None and abs(ff[0] - tel_pitch) < 2.5 and abs(ff[1] - agl) < 0.5 and abs(ff[2] - a['roll_deg']) < 4:
+        pitch, cam_h, roll = ff
+    else:
+        pitch, cam_h, roll = tel_pitch, agl, a['roll_deg']
+    g = percep.find_gate2(d, pitch, a['heading_deg'], cam_h, roll)
+    return g, ff, tel_pitch
+
+while True:
+    a, s = air.ac()
+    t = s['sim_time']
+    if s.get('verdict') is not None or s.get('phase') != 'flying':
+        print('END', json.dumps({k: s.get(k) for k in ('phase', 'verdict', 'sim_time')})); break
+    if t >= args.until or (st['passed'] >= args.until_gates and not args.goal):
+        print('STOP at', t, 'passed', st['passed']); break
+    n, e, h = a['north'], a['east'], a['height']
+    if st['hold'] is None:
+        st['hold'] = [e, max(h, 2.6)]
+    line = dict(t=round(t, 2), n=n, e=e, h=h, agl=a['agl_m'], up=a['clearance_up_m'], v=[a['velocity_north'], a['velocity_east'], a['velocity_up']],
+                att=[a['roll_deg'], a['pitch_deg'], a['heading_deg']], state=a['state'], passed=st['passed'])
+    if st['passed'] < 3:
+        g, ff, tel_pitch = sense(a)
+        line.update(ff=ff, tel_pitch=tel_pitch)
+        if g:
+            line['g'] = {k: (round(v, 2) if isinstance(v, float) else v) for k, v in g.items() if k not in ('npix', 'slot_lo', 'slot_hi', 'gate_n')}
+        if ff: line['ff'] = [round(x, 2) for x in ff]
+        G = st['gate']
+        if g and g.get('ok'):
+            meas = [n + g['gate_n'], e + g['e_c'], h + g['u_c'], g['e_hi'] - g['e_lo'], g['h_hi'] - g['h_lo']]
+            d_wall = g['wall']
+            if G is None:
+                if d_wall > 3.0:
+                    st['gate'] = G = meas + [1]
+            elif abs(meas[0] - G[0]) < 2.0 and d_wall > 2.8 and (G[5] < 3 or (abs(meas[1] - G[1]) < 1.0 and abs(meas[2] - G[2]) < 1.0)):
+                al = 0.35
+                G[:5] = [(1 - al) * G[i] + al * meas[i] for i in range(5)]; G[5] += 1
+        if G is None:
+            # no gate yet: creep forward on the held line
+            vn, ve, vu = (1.2 if h > 1.0 else 0.0), clip(1.2 * (st['hold'][0] - e), 2.0), clip(1.5 * (st['hold'][1] - h), 1.5)
+        else:
+            dn = G[0] - n
+            ee, eh = G[1] - e, G[2] - h
+            err = math.hypot(ee, eh)
+            ve, vu = clip(1.3 * ee, 2.2), clip(1.3 * eh, 1.5)
+            if dn < 1.0 or err < 0.4:
+                vn = args.vmax
+            else:
+                vn = max(0.0, min(args.vmax, 0.8 * (dn - 3.2)))
+            line.update(G=[round(x, 2) for x in G], dn=round(dn, 2), err=round(err, 2))
+            if dn < -1.6:
+                st['gates'].append(G); st['passed'] += 1; st['gate'] = None; st['hold'] = [G[1], G[2]]
+        pv = st.get('pv') or [a['velocity_north'], a['velocity_east'], a['velocity_up']]
+        vn, ve, vu = [p + clip(c - p, 1.0) for c, p in zip((vn, ve, vu), pv)]
+        st['pv'] = cmdv = [vn, ve, vu]
+        air.cmd('velocity', north=vn, east=ve, up=vu, seconds=0.6)
+    else:
+        gn, ge = a['goal']
+        dn, de = gn - n, ge - e
+        dist = math.hypot(dn, de)
+        sp = math.hypot(a['velocity_north'], a['velocity_east'])
+        if a['state'] == 'landed' or a.get('arrived'):
+            print('LANDED', json.dumps(line)); 
+        if st.get('landing') or (dist < 0.35 and sp < 0.5):
+            if not st.get('landing'):
+                st['landing'] = True
+                print('LAND cmd', air.cmd('land'))
+            cmdv = 'land'
+        else:
+            v = min(args.vmax, 1.0 * dist)
+            vn, ve = v * dn / max(dist, 1e-6), v * de / max(dist, 1e-6)
+            Htgt = 2.0 if dist > 4 else 1.2
+            vu = clip(1.2 * (Htgt - h), 1.2)
+            cmdv = [vn, ve, vu]
+            air.cmd('velocity', north=vn, east=ve, up=vu, seconds=0.6)
+        line.update(dist=round(dist, 2))
+    line['cmd'] = [round(x, 2) for x in cmdv] if isinstance(cmdv, list) else cmdv
+    print(json.dumps(line))
+    save()
+    r = air.step(DT)
+    if r.get('events') or r.get('verdict') or r.get('status') not in (None, 'ok', 'advanced'):
+        print('STEP', json.dumps(r)[:600])
+save()

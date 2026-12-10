@@ -1,0 +1,12 @@
+import os, subprocess,json,urllib.request
+import numpy as np
+base=subprocess.check_output(['ht-resource','url','airspace'],text=True).strip()
+opener=urllib.request.build_opener(urllib.request.ProxyHandler({}))
+def ask(p,b=None):
+ r=urllib.request.Request(base+p,data=None if b is None else json.dumps(b).encode(),headers={'Authorization':'Bearer '+os.environ.get('HT_RESOURCE_TOKEN',''),'Content-Type':'application/json'})
+ with opener.open(r,timeout=5) as a:return a.read(),dict(a.headers)
+for y in [-60,0,60]:
+ ask('/member/gimbal',{'aircraft':'A1','pitch_deg':0,'yaw_deg':y})
+ d,h=ask('/member/camera/A1.depth');a=np.frombuffer(d,dtype='<f4').reshape(360,640);np.save(f'scan_{y}.npy',a)
+ print(y,[(i,round(float(np.median(a[100:150,i:i+20])),2)) for i in range(0,640,40)],flush=True)
+print(ask('/member/status')[0].decode())

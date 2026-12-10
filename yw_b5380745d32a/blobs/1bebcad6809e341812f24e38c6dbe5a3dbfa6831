@@ -1,0 +1,7 @@
+import json,subprocess
+def sh(*a):
+    r=subprocess.run(a,capture_output=True,text=True)
+    try: return json.loads(r.stdout)
+    except Exception: return r.stdout+r.stderr
+def st():
+    d=sh('ht-role','aircraft'); a=d['aircraft'][0]; a['t']=d['sim_time']; return a

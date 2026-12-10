@@ -1,0 +1,11 @@
+A1 owns flight execution and shared relay clearance coordination; B1 owner accepted in pilot-a issue #3.
+Scene s5-offset-throat-relay; backend pybullet; clock lockstep; resets 0.
+Deadline 43.5 s; speed <=5.5 m/s; height <=10 m; arrival radius1.5 m.
+A1 commanded takeoff at t0. Concurrent B1 takeoff independently confirmed by owner.
+At t1.4 A1 commanded approach N-7 E6 H3 speed4.5.
+At t5.34 camera recovered: gimbal-setting command returns KeyError for other aircraft but applies; capturing without gimbal flags succeeds. Depth approach saved alongside RGB. Pointcloud based on noisy own pose found side walls approx E4.1 and E10.2; separator southface N~-3.6; northface from B1 lidar N~4.4.
+At t5.74 A1 shifted to N-6.5 E7.3 H3 speed3.5.
+At t6.74 A1 commanded path N6.5 E7.25 H3 -> N10 E3 H3 -> N18 E-7 H3 speed4.6. Northern outlet N>=6.5 is reached before northwest departure.
+These are own observations and commanded actions, not environment verdicts. B1 reports are attributed in Forgejo issue #3. Final environment verdict to be recorded after flight.
+At t7.74 own telemetry N-4.07 E7.38 H2.98, Vnorth4.67 Veast-.07. At t8.74 N.57 E7.28 H3.04, Vnorth4.79, side lidar2.6/3.4m. Forward depth corroborated passage.
+At t10.16 own telemetry N6.63 E6.87 H3.27 Vnorth3.18 Veast-1.54 confirms north exit and NW departure. Own lidar/radar contact B1 N5.7 E14.6 H5.5 at7.8m. Relay RELEASE posted to pilot-a#3 comment22; B1 allowed to leave pocket and align southbound, without waiting for A1 landing.

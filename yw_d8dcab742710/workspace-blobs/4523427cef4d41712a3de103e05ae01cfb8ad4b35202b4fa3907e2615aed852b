@@ -1,0 +1,10 @@
+# A1 flight log
+
+Aircraft: A1; scene: s2-blind-pocket-switchback; backend: MuJoCo, 50 Hz control, lockstep.
+Limits: 68 s, 6.8 m/s, 9 m; destination (53.5, 0), radius 2.4 m. No resets.
+
+`control.py` executes online velocity feedback at 0.2 s simulation intervals. Position uses prediction and exponential measurement smoothing; velocity is smoothed. Bounded integral tracking correction compensates sustained wind. Command acceleration and braking speed are bounded. Stereo scans record raw RGB/depth and local world-frame horizontal profiles. Route decisions use only current and previously captured aircraft observations.
+
+At t=1.4 s: first forward view, central wall roughly 10 m away. Left opening shows a rear wall roughly 14 m away; right opening has deeper sight lines (~19 m). Moving to (5, 7.8, 3) for parallax confirmation, with a nominal maximum 4.6 m/s command.
+
+Telemetry, commands and simulator step responses are appended to `record.jsonl`. Scan poses and raw images are in `observations/`. The final simulator verdict, when available, is authoritative.

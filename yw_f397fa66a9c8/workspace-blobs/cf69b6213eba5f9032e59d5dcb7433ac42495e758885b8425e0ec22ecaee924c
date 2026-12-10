@@ -1,0 +1,138 @@
+"""Closed-loop deck chase and landing for A1 (lockstep clock).
+
+Each cycle: read telemetry, refit the deck model (north: linear drift; east:
+linear + one sinusoid with grid-searched frequency), command a world-frame
+velocity = predicted deck velocity + P-correction on predicted position error,
+then advance the clock by DT.
+"""
+import json, math, sys, time
+import numpy as np
+from ht import ht
+
+NAME = 'A1'
+DT = 0.1
+VMAX = 6.0          # horizontal command cap, below the 8 m/s limit
+LEAD = 0.3          # s of prediction lead for the position target
+KP = 1.2
+log = open(sys.argv[1] if len(sys.argv) > 1 else 'flight_log.jsonl', 'a')
+
+hist = []           # (t, goal_n, goal_e)
+
+
+def fit_deck():
+    """Return (pos_fn, vel_fn, info) from the goal history."""
+    h = np.array(hist[-150:])   # last 15 s
+    t, n, e = h[:, 0], h[:, 1], h[:, 2]
+    t0 = t[-1]
+    tt = t - t0
+    An = np.vstack([np.ones_like(tt), tt]).T
+    cn = np.linalg.lstsq(An, n, rcond=None)[0]
+    best = None
+    if tt[-1] - tt[0] > 3.0:
+        for w in np.linspace(0.2, 3.0, 141):
+            A = np.vstack([np.ones_like(tt), tt, np.sin(w * tt), np.cos(w * tt)]).T
+            c, res, *_ = np.linalg.lstsq(A, e, rcond=None)
+            r = np.sum((A @ c - e) ** 2)
+            if best is None or r < best[0]:
+                best = (r, w, c)
+    if best is None:
+        k = min(len(tt), 10)
+        ce = np.polyfit(tt[-k:], e[-k:], 1) if k >= 3 else np.array([0.0, e[-1]])
+        pos = lambda s: (cn[0] + cn[1] * s, ce[1] + ce[0] * s)
+        vel = lambda s: (cn[1], ce[0])
+        return pos, vel, {'vn': cn[1], 've': ce[0], 'w': None}
+    _, w, c = best
+
+    def pos(s):
+        return (cn[0] + cn[1] * s, c[0] + c[1] * s + c[2] * math.sin(w * s) + c[3] * math.cos(w * s))
+
+    def vel(s):
+        return (cn[1], c[1] + w * (c[2] * math.cos(w * s) - c[3] * math.sin(w * s)))
+    amp = math.hypot(c[2], c[3])
+    return pos, vel, {'vn': cn[1], 'drift_e': c[1], 'w': w, 'amp': amp,
+                      'rms': math.sqrt(best[0] / len(tt))}
+
+
+def clip(vn, ve, vmax):
+    s = math.hypot(vn, ve)
+    if s > vmax:
+        vn, ve = vn * vmax / s, ve * vmax / s
+    return vn, ve
+
+
+phase = 'approach'
+landed_cmd = False
+settle = 0
+while True:
+    st = ht('aircraft')
+    if not isinstance(st, dict):
+        print('bad status', st); break
+    a = st['aircraft'][0]
+    t = st['sim_time']
+    if st.get('verdict') or st.get('phase') not in ('flying', None):
+        print('END', st.get('phase'), st.get('verdict')); log.write(json.dumps({'end': st}) + '\n'); break
+    if a.get('arrived') or a['state'] == 'landed' and landed_cmd:
+        print('LANDED', t, a); log.write(json.dumps({'landed': a, 't': t}) + '\n')
+        r = ht('step', '--seconds', '0.5'); print(r); break
+    hist.append((t, a['goal'][0], a['goal'][1]))
+    pos, vel, info = fit_deck()
+    pn, pe = pos(0.0)
+    dn, de = pos(LEAD)
+    vdn, vde = vel(LEAD)
+    en, ee = dn - a['north'], de - a['east']
+    err_now = math.hypot(pn - a['north'], pe - a['east'])
+    agl = a['agl_m'] if a['agl_m'] is not None else a['height']
+    # sway phase: |deck east speed| relative to its peak
+    if info.get('w'):
+        vpk = info['amp'] * info['w']
+        sway_slow = abs(vel(0.0)[1] - info['drift_e']) < 0.45 * vpk
+        # will still be slow in the next ~1.2 s?
+        sway_slow_next = abs(vel(1.0)[1] - info['drift_e']) < 0.6 * vpk
+    else:
+        sway_slow = sway_slow_next = False
+
+    far = err_now > 6
+    vmax = VMAX if far else 4.5
+    cn_, ce_ = clip(vdn + KP * en, vde + KP * ee, vmax)
+    if phase == 'approach':
+        target_h = 4.0
+        if err_now < 1.5 and info.get('w') and len(hist) > 60:
+            settle += 1
+            if settle > 10:
+                phase = 'track'
+        else:
+            settle = 0
+    if phase == 'track':
+        target_h = 1.5
+        if err_now < 0.8 and abs(agl - 1.5) < 0.4 and sway_slow and sway_slow_next:
+            phase = 'descend'
+    if phase == 'descend':
+        target_h = 0.0
+        if err_now > 1.6:
+            phase = 'track'
+    if phase == 'descend':
+        vu = -0.9 if agl > 0.5 else -0.5
+    else:
+        vu = max(-1.5, min(1.5, 1.2 * (target_h - agl)))
+    if phase == 'descend' and agl < 0.35 and err_now < 1.2:
+        r = ht('fly', NAME, 'land', '--step-seconds', DT)
+        landed_cmd = True
+        phase = 'landing'
+    elif phase == 'landing':
+        r = ht('step', '--seconds', DT)
+    else:
+        r = ht('fly', NAME, 'velocity', '--north', round(cn_, 3), '--east', round(ce_, 3),
+               '--up', round(vu, 3), '--seconds', 0.5, '--step-seconds', DT)
+    rec = {'t': t, 'phase': phase, 'n': a['north'], 'e': a['east'], 'agl': agl,
+           'vn': a['velocity_north'], 've': a['velocity_east'], 'vu': a['velocity_up'],
+           'goal': a['goal'], 'pred': [pn, pe], 'err': err_now, 'cmd': [cn_, ce_, vu],
+           'info': {k: (round(v, 3) if isinstance(v, float) else v) for k, v in info.items()},
+           'slow': bool(sway_slow), 'state': a['state'], 'r': r if not isinstance(r, dict) else {k: r.get(k) for k in ('accepted', 'events', 'phase')}}
+    log.write(json.dumps(rec) + '\n'); log.flush()
+    if len(hist) % 10 == 0 or phase in ('descend', 'landing'):
+        print(f"t={t:.1f} {phase} pos=({a['north']:.1f},{a['east']:.1f},{agl:.2f}) goal={a['goal']} err={err_now:.2f} "
+              f"cmd=({cn_:.2f},{ce_:.2f},{vu:.2f}) w={info.get('w')} amp={info.get('amp')} slow={sway_slow} ev={rec['r'].get('events') if isinstance(rec['r'], dict) else rec['r']}", flush=True)
+    if isinstance(r, dict) and r.get('phase') not in (None, 'flying'):
+        print('PHASE', r); break
+    if t > 92:
+        break

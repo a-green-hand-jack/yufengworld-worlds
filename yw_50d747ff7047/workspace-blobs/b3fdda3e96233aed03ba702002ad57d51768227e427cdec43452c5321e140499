@@ -1,0 +1,94 @@
+import argparse
+import json
+import subprocess
+
+import numpy as np
+
+from gate_pose import measure, unit
+
+
+def role(*arguments):
+    return json.loads(subprocess.check_output(['ht-role', *arguments], text=True))
+
+
+def state(snapshot):
+    aircraft = snapshot['aircraft'][0]
+    position = np.array([aircraft['north'], aircraft['east'], aircraft['agl_m']])
+    velocity = np.array([aircraft['velocity_north'], aircraft['velocity_east'], aircraft['velocity_up']])
+    return position, velocity
+
+
+def cross(geometry, initial, speed, exit_margin):
+    normal = unit(np.array([*geometry['normal'][:2], 0.0]))
+    across = np.array([-normal[1], normal[0], 0.0])
+    lateral_vertical = np.array([across, [0.0, 0.0, 1.0]])
+    initial_position, velocity = state(initial)
+    displacement = np.zeros(3)
+    relative = geometry['relative']
+    trim = np.zeros(2)
+    if not 1.2 < relative @ normal < 5.2:
+        raise ValueError('Expected a resolved gate plane 1.2 to 5.2 m ahead')
+    if np.any(np.abs(lateral_vertical @ relative) > 0.55):
+        raise ValueError('Not yet aligned with the centreline')
+    if np.any(geometry['opening'] < 1.5):
+        raise ValueError('Insufficient measured opening')
+    snapshot = initial
+    previous_command = velocity.copy()
+    print(json.dumps({'anchor_step': snapshot['step'], 'relative': relative.tolist(),
+                      'normal': normal.tolist(), 'opening': geometry['opening'].tolist()}), flush=True)
+    for _ in range(24):
+        remaining = relative - displacement
+        distance = remaining @ normal
+        error = lateral_vertical @ remaining
+        if distance <= -exit_margin:
+            return
+        correction = np.clip(1.05 * error + trim, -0.65, 0.65)
+        command = speed * normal + correction @ lateral_vertical
+        step_seconds = 0.16 if distance < 1.35 else 0.20
+        result = role('fly', 'A1', 'velocity', '--north', f'{command[0]:.3f}',
+                      '--east', f'{command[1]:.3f}', '--up', f'{command[2]:.3f}',
+                      '--seconds', '5', '--step-seconds', str(step_seconds))
+        if not result.get('accepted') or result['phase'] != 'flying':
+            raise RuntimeError(result)
+        following = role('aircraft')
+        delta = (following['step'] - snapshot['step']) / 100.0
+        if delta <= 0:
+            raise RuntimeError('Flight clock did not advance')
+        measured_position, measured_velocity = state(following)
+        prior_velocity = 0.68 * velocity + 0.24 * command + 0.08 * previous_command
+        next_velocity = 0.55 * prior_velocity + 0.45 * measured_velocity
+        prediction = displacement + delta * 0.5 * (velocity + next_velocity)
+        innovation = np.clip(measured_position - initial_position - prediction, -0.36, 0.36)
+        displacement = prediction + np.array([0.14, 0.14, 0.25]) * innovation
+        velocity = next_velocity
+        trim = np.clip(trim + delta * (0.65 * (correction - lateral_vertical @ velocity)
+                                      + 0.16 * error), -0.22, 0.22)
+        previous_command = command
+        snapshot = following
+        print(json.dumps({'step': snapshot['step'], 'events': result['events'],
+                          'distance': round(float((relative - displacement) @ normal), 3),
+                          'error': np.round(lateral_vertical @ (relative - displacement), 3).tolist(),
+                          'trim': np.round(trim, 3).tolist()}), flush=True)
+    raise RuntimeError('Gate exit not resolved within the bounded tracking window')
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument('depth')
+    parser.add_argument('telemetry')
+    parser.add_argument('inner', nargs=8, type=float)
+    parser.add_argument('--rim', nargs=8, type=float, required=True)
+    parser.add_argument('--speed', type=float, default=2.65, choices=[2.4, 2.65, 2.85])
+    parser.add_argument('--exit-margin', type=float, default=1.7, choices=[1.55, 1.7, 1.9])
+    args = parser.parse_args()
+    with open(args.telemetry) as source:
+        initial = json.load(source)
+    if role('aircraft')['step'] != initial['step']:
+        raise ValueError('The depth anchor does not match the current lockstep state')
+    geometry = measure(np.load(args.depth), np.reshape(args.inner, (4, 2)),
+                       np.reshape(args.rim, (4, 2)), initial['aircraft'][0])
+    cross(geometry, initial, args.speed, args.exit_margin)
+
+
+if __name__ == '__main__':
+    main()

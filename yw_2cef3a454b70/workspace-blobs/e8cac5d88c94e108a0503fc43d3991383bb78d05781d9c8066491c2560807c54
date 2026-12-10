@@ -1,0 +1,64 @@
+"""Route for A1 through s2-narrow-pillar-chicane and its clearance check."""
+import json
+import subprocess
+
+import numpy as np
+
+CRUISE_H = 2.5
+
+# (north, east) polyline: gap centrelines, mid-way between pillars and walls
+WAYPOINTS = [
+    (0.0, 0.0),
+    (5.0, 5.6),
+    (11.4, 5.6),    # through gap 1 (E 3.2..8.0)
+    (12.4, 2.0),
+    (12.4, -2.0),   # south of pillar 1, mid-way to wall 1
+    (16.0, -5.0),
+    (20.5, -5.6),
+    (25.4, -5.6),   # through gap 2 (E -8.0..-3.2)
+    (26.4, -2.0),
+    (26.4, 2.0),    # south of pillar 2, mid-way to wall 2
+    (30.0, 4.6),
+    (34.5, 3.8),
+    (39.6, 3.8),    # through gap 3 (E 1.4..6.2)
+    (44.5, 1.0),
+    (48.0, 0.0),
+]
+
+
+def obstacles():
+    out = subprocess.run(["ht-role", "flight"], capture_output=True, text=True, check=True).stdout
+    return json.loads(out)["obstacles"]
+
+
+def clearance(p, obs):
+    """Horizontal distance from point p=(n, e) to the nearest obstacle box."""
+    best = np.inf
+    for o in obs:
+        dn = max(o["north"][0] - p[0], 0.0, p[0] - o["north"][1])
+        de = max(o["east"][0] - p[1], 0.0, p[1] - o["east"][1])
+        best = min(best, float(np.hypot(dn, de)))
+    return best
+
+
+def densify(wps, ds=0.05):
+    pts = []
+    for a, b in zip(wps[:-1], wps[1:]):
+        a, b = np.array(a), np.array(b)
+        n = max(int(np.linalg.norm(b - a) / ds), 1)
+        for i in range(n):
+            pts.append(a + (b - a) * i / n)
+    pts.append(np.array(wps[-1]))
+    return np.array(pts)
+
+
+if __name__ == "__main__":
+    obs = obstacles()
+    pts = densify(WAYPOINTS)
+    cl = np.array([clearance(p, obs) for p in pts])
+    seg = np.linalg.norm(np.diff(pts, axis=0), axis=1)
+    print("length %.1f m, min clearance %.2f m at %s" % (seg.sum(), cl.min(), pts[cl.argmin()]))
+    for a, b in zip(WAYPOINTS[:-1], WAYPOINTS[1:]):
+        s = densify([a, b])
+        c = np.array([clearance(p, obs) for p in s])
+        print(a, b, "min %.2f" % c.min())

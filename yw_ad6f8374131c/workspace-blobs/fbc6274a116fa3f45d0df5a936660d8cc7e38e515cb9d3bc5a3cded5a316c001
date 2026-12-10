@@ -1,0 +1,89 @@
+import subprocess
+import json
+import time
+import math
+import sys
+
+def run_cmd(cmd):
+    res = subprocess.run(cmd, shell=True, capture_output=True, text=True)
+    return res.stdout.strip(), res.stderr.strip(), res.returncode
+
+def get_aircraft():
+    out, err, code = run_cmd("ht-role aircraft")
+    try:
+        data = json.loads(out)
+        for a in data.get("aircraft", []):
+            if a.get("aircraft") == "A1":
+                return a, data
+        return None, data
+    except Exception as e:
+        print(f"Error parsing aircraft: {e}, out={out}", file=sys.stderr)
+        return None, {}
+
+def main():
+    waypoints = [
+        (-20.0, -2.5, 6.5),
+        (-16.0, -5.6, 6.5),
+        (-12.0, -5.6, 6.5),
+        (-9.0, -5.6, 6.5),
+        (-5.0, -5.6, 6.5),
+        (0.0, -5.6, 6.5),
+        (3.0, -5.6, 6.5),
+        (5.0, 0.0, 6.5),
+        (7.0, 5.6, 6.5),
+        (9.0, 5.6, 6.5),
+        (12.0, 5.6, 6.5),
+        (16.0, 5.6, 6.5),
+        (20.0, 2.5, 6.5),
+        (23.5, 0.0, 6.5),
+    ]
+
+    pts_str = " ".join([f"--point {n} {e} {h}" for n, e, h in waypoints])
+    path_cmd = f"ht-role fly A1 path {pts_str} --speed 2.4"
+    print("Setting path command...")
+    out, err, code = run_cmd(path_cmd)
+    print(f"Path command result: {out}")
+
+    landed_cmd_sent = False
+    step_count = 0
+
+    while step_count < 150:
+        step_count += 1
+        a1, status = get_aircraft()
+        if not a1:
+            print("Could not get A1 info, status:", status)
+            break
+
+        sim_time = status.get("sim_time", 0.0)
+        north = a1.get("north", 0.0)
+        east = a1.get("east", 0.0)
+        height = a1.get("height", 0.0)
+        dist_goal = a1.get("distance_to_goal", 999.0)
+        arrived = a1.get("arrived", False)
+        verdict = status.get("verdict")
+        phase = status.get("phase")
+
+        print(f"[{sim_time:.2f}s] A1 pos=({north:.2f}, {east:.2f}, {height:.2f}), dist_goal={dist_goal:.2f}, arrived={arrived}, phase={phase}")
+
+        if arrived or verdict is not None:
+            print(f"Flight complete! Arrived={arrived}, Verdict={verdict}")
+            break
+
+        if dist_goal < 1.0 or (north >= 23.0 and abs(east) <= 1.0):
+            if not landed_cmd_sent:
+                print("Near goal! Commanding land...")
+                out, err, code = run_cmd("ht-role fly A1 land")
+                print(f"Land command result: {out}")
+                landed_cmd_sent = True
+
+        # Advance step
+        out, err, code = run_cmd("ht-role step --seconds 1.0")
+        if code != 0:
+            print(f"Step returned code {code}: {out} {err}")
+            # wait a bit if waiting
+            time.sleep(1)
+
+    print("Flight control loop ended.")
+
+if __name__ == "__main__":
+    main()

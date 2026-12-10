@@ -1,0 +1,11 @@
+import sys,time,json,pathlib
+sys.path.append('/opt/hutian/venv/lib/python3.12/site-packages')
+from yufengworld.role_cli import _ask
+p=pathlib.Path('/hutian/repo/flight-record')
+f=open(p/'landing.jsonl','a',buffering=1)
+while True:
+ s=json.loads(_ask('/member/status')[0]);f.write(json.dumps(s)+'\n');(p/'final.json').write_text(json.dumps(s,indent=2))
+ if s.get('verdict') is not None:
+  with open('/hutian/repo/FLIGHT_SUMMARY.md','a') as g:g.write('\n## 环境最终裁决\n\n`'+json.dumps(s['verdict'],ensure_ascii=False)+'`\n\n裁决记录：`flight-record/final.json`。\n')
+  print('HUTIAN_WAKE: '+json.dumps(s),flush=True);break
+ time.sleep(.25)

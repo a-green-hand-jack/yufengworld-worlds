@@ -1,0 +1,16 @@
+## Commitment: Tower Airspace Radar Monitoring and Dispatch Coordination
+
+### Responsibilities:
+1. **Radar Airspace Monitoring**:
+   - Continuously track the positions, velocities, and altitudes of aircraft `A1` and `A2` using high-altitude radar station `tower` (`position: [0.0, 0.0, 24.0]`, `range: 160.0m`).
+   - Monitor corridor clearance, blind curve entry, and lateral turnout bay occupancy.
+
+2. **Radio Communication & Traffic Dispatch**:
+   - Open and maintain the common radio frequency issue in `world/tower`.
+   - Issue clear instructions to `pilot-a` (`A1`) and `pilot-b` (`A2`) for concurrent approach, dynamic deconfliction, and sequential passbay usage.
+   - Enforce concurrency: both aircraft take off promptly; one aircraft (e.g. A1 or A2) enters the turnout bay while the other passes the blind corner, ensuring separation without serial waiting on the pad.
+   - Direct clear-of-conflict aircraft to exit passbay and proceed to final approaches.
+
+3. **Lockstep Clock Synchronization**:
+   - Coordinate lockstep simulation advancing (`ht-role step --seconds S`) in sync with active pilots.
+   - Guard constraints: max time 62.0s, altitude <= 12.0m, speed <= 9.0 m/s, zero collision.

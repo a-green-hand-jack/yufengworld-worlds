@@ -1,0 +1,278 @@
+"""Online closed-loop flight of A1 through the walled canyon slalom (lockstep clock).
+
+Each 0.2 s cycle: read the pose, take two depth views (gimbal yawed either side of the
+travel direction), fuse them into a log-odds occupancy grid, plan with A* over a
+clearance-weighted cost, follow the path with a world-frame velocity command, and push
+away from anything the lidar sectors report close.  Lands with `land` at the goal.
+"""
+import heapq
+import json
+import math
+import os
+import sys
+import time
+
+import numpy as np
+
+import api
+
+CELL = 0.5
+N0, N1, E0, E1 = -10.0, 80.0, -17.0, 17.0
+NN, NE = int((N1 - N0) / CELL), int((E1 - E0) / CELL)
+ROWS = slice(130, 178)          # just above the optical axis: never the ground
+GIMBAL_PITCH = 5.0
+MAX_HIT_RANGE = 28.0
+CRUISE = 3.5
+CRUISE_H = 4.0
+DT = 0.2
+SQ2 = math.sqrt(2.0)
+NEIGH = [(1, 0, 1.0), (-1, 0, 1.0), (0, 1, 1.0), (0, -1, 1.0),
+         (1, 1, SQ2), (1, -1, SQ2), (-1, 1, SQ2), (-1, -1, SQ2)]
+
+
+def cell_of(n, e):
+    return int((n - N0) / CELL), int((e - E0) / CELL)
+
+
+def centre(i, j):
+    return N0 + (i + 0.5) * CELL, E0 + (j + 0.5) * CELL
+
+
+class Map:
+    def __init__(self):
+        self.logodds = np.zeros((NN, NE), dtype=np.float32)
+        self.dist = np.full((NN, NE), 9.0, dtype=np.float32)
+
+    def fuse(self, depth, n, e, heading_deg, yaw_deg):
+        band = depth[ROWS].reshape(ROWS.stop - ROWS.start, 160, 4).transpose(1, 0, 2).reshape(160, -1)
+        valid = band > 0.3
+        count = valid.sum(axis=1)
+        masked = np.where(valid, band, np.nan)
+        with np.errstate(all='ignore'):
+            z = np.nanmedian(masked, axis=1)
+        ok = count > 0.5 * band.shape[1]
+        x = ((np.arange(160) * 4 + 1.5) - 320.0) / 320.0
+        bearing = np.radians(heading_deg + yaw_deg) + np.arctan2(x, 0.99)
+        rng = z * np.hypot(x, 0.99)
+        head = math.radians(heading_deg)
+        cn, ce = n + 0.25 * math.cos(head), e + 0.25 * math.sin(head)
+        bearing, rng = bearing[ok], rng[ok]
+        if not len(rng):
+            return
+        cosb, sinb = np.cos(bearing), np.sin(bearing)
+        # free space along each ray, short of the return
+        reach = np.minimum(rng, 30.0) - np.maximum(0.75, 0.06 * rng)
+        samples = np.arange(0.5, 30.0, 0.25)
+        along = samples[None, :]
+        keep = along < reach[:, None]
+        fn = (cn + along * cosb[:, None])[keep]
+        fe = (ce + along * sinb[:, None])[keep]
+        self._bump(fn, fe, -0.4)
+        hit = rng <= MAX_HIT_RANGE
+        self._bump(cn + rng[hit] * cosb[hit], ce + rng[hit] * sinb[hit], 2.0)
+        np.clip(self.logodds, -4.0, 8.0, out=self.logodds)
+
+    def _bump(self, pn, pe, amount):
+        i = np.floor((pn - N0) / CELL).astype(int)
+        j = np.floor((pe - E0) / CELL).astype(int)
+        inside = (i >= 0) & (i < NN) & (j >= 0) & (j < NE)
+        flat = np.unique(i[inside] * NE + j[inside])
+        self.logodds.ravel()[flat] += amount
+
+    def occupied(self):
+        return self.logodds > 1.5
+
+    def brushfire(self):
+        cur = self.occupied()
+        dist = np.full((NN, NE), 9.0, dtype=np.float32)
+        dist[cur] = 0.0
+        for k in range(1, 10):
+            nxt = cur.copy()
+            nxt[1:] |= cur[:-1]
+            nxt[:-1] |= cur[1:]
+            nxt[:, 1:] |= cur[:, :-1]
+            nxt[:, :-1] |= cur[:, 1:]
+            if k % 2 == 0:
+                nxt[1:, 1:] |= cur[:-1, :-1]
+                nxt[1:, :-1] |= cur[:-1, 1:]
+                nxt[:-1, 1:] |= cur[1:, :-1]
+                nxt[:-1, :-1] |= cur[1:, 1:]
+            dist[nxt & ~cur] = k * CELL
+            cur = nxt
+        self.dist = dist
+
+    def clearance(self, n, e):
+        i, j = cell_of(n, e)
+        if 0 <= i < NN and 0 <= j < NE:
+            return float(self.dist[i, j])
+        return 0.0
+
+    def plan(self, start, goal):
+        d = self.dist
+        cost = np.ones((NN, NE), dtype=np.float32)
+        cost += np.where(d < 4.5, (4.5 - d) * 0.5, 0.0)
+        cost += np.where(d < 2.0, (2.0 - d) * 40.0, 0.0)
+        cost[d <= 0.5] = np.inf
+        cost = cost.tolist()
+        si, sj = cell_of(*start)
+        gi, gj = cell_of(*goal)
+        si, sj = min(max(si, 0), NN - 1), min(max(sj, 0), NE - 1)
+        best = {(si, sj): 0.0}
+        came = {}
+        heap = [(math.hypot(gi - si, gj - sj), 0.0, si, sj)]
+        while heap:
+            _, g, i, j = heapq.heappop(heap)
+            if (i, j) == (gi, gj):
+                path = [(i, j)]
+                while (i, j) in came:
+                    i, j = came[(i, j)]
+                    path.append((i, j))
+                return [centre(*p) for p in reversed(path)]
+            if g > best.get((i, j), 1e18):
+                continue
+            for di, dj, w in NEIGH:
+                a, b = i + di, j + dj
+                if not (0 <= a < NN and 0 <= b < NE):
+                    continue
+                c = cost[a][b]
+                if c == math.inf:
+                    continue
+                ng = g + w * c
+                if ng < best.get((a, b), 1e18):
+                    best[(a, b)] = ng
+                    came[(a, b)] = (i, j)
+                    heapq.heappush(heap, (ng + math.hypot(gi - a, gj - b), ng, a, b))
+        return None
+
+    def line_clear(self, a, b, need):
+        length = math.hypot(b[0] - a[0], b[1] - a[1])
+        steps = max(1, int(length / 0.25))
+        for k in range(1, steps + 1):
+            f = k / steps
+            if self.clearance(a[0] + f * (b[0] - a[0]), a[1] + f * (b[1] - a[1])) < need:
+                return False
+        return True
+
+
+def pick_target(grid, pos, path, lookahead=5.0):
+    need = min(1.5, max(0.5, grid.clearance(*pos) - 0.25))
+    travelled, chosen = 0.0, path[min(3, len(path) - 1)]
+    for k in range(1, len(path)):
+        travelled += math.hypot(path[k][0] - path[k - 1][0], path[k][1] - path[k - 1][1])
+        if travelled > lookahead:
+            break
+        if travelled >= 1.5 and grid.line_clear(pos, path[k], need):
+            chosen = path[k]
+    return chosen
+
+
+def main():
+    log = open(sys.argv[1] if len(sys.argv) > 1 else '/tmp/flight.jsonl', 'a')
+    grid = Map()
+    if os.path.exists('/tmp/map.npy'):
+        grid.logodds = np.load('/tmp/map.npy')
+    found, a = api.status()
+    goal = tuple(a['goal'])
+    cmd = np.zeros(2)
+    travel_deg = 0.0
+    no_path_since = None
+    landing = False
+    wall = time.time()
+    while found['phase'] == 'flying' and not found.get('verdict'):
+        t = found['sim_time']
+        n, e, h = a['north'], a['east'], a['height']
+        pos = (n, e)
+        dist_goal = math.hypot(goal[0] - n, goal[1] - e)
+        sectors = [(o['bearing_deg'], o['distance']) for o in a['obstacles']]
+        near = min((d for _, d in sectors), default=99.0)
+        record = dict(t=t, n=n, e=e, h=h, vn=a['velocity_north'], ve=a['velocity_east'], hdg=a['heading_deg'],
+                      state=a['state'], near=near, goal=round(dist_goal, 2))
+        if a['state'] == 'landed' and t > 5.0:
+            log.write(json.dumps(record) + '\n')
+            api.step(0.5)
+            found, a = api.status()
+            continue
+        if landing:
+            record['mode'] = 'land'
+            log.write(json.dumps(record) + '\n')
+            log.flush()
+            if dist_goal > 2.0 and h > 0.8:
+                api.command('goto', north=goal[0], east=goal[1], height=max(h, 1.0), speed=1.0)
+                landing = False
+            api.step(DT)
+            found, a = api.status()
+            continue
+        if dist_goal < 1.5:
+            speed = math.hypot(a['velocity_north'], a['velocity_east'])
+            if dist_goal < 0.7 and speed < 0.6:
+                api.command('land')
+                landing = True
+                record['mode'] = 'land-start'
+            else:
+                api.command('goto', north=goal[0], east=goal[1], height=2.0, speed=1.0)
+                record['mode'] = 'final-goto'
+            log.write(json.dumps(record) + '\n')
+            log.flush()
+            api.step(DT)
+            found, a = api.status()
+            continue
+
+        for offset in (-35.0, 35.0):
+            yaw = max(-90.0, min(90.0, travel_deg - a['heading_deg'] + offset))
+            yaw = (yaw + 180.0) % 360.0 - 180.0
+            yaw = max(-90.0, min(90.0, yaw))
+            api.gimbal(pitch=GIMBAL_PITCH, yaw=yaw)
+            depth, _ = api.depth()
+            grid.fuse(depth, n, e, a['heading_deg'], yaw)
+        grid.brushfire()
+        path = grid.plan(pos, goal)
+        want = np.zeros(2)
+        here = grid.clearance(n, e)
+        if path is None or len(path) < 2:
+            no_path_since = t if no_path_since is None else no_path_since
+            if t - no_path_since > 2.0:
+                grid.logodds *= 0.8
+            record['mode'] = 'no-path'
+        else:
+            no_path_since = None
+            target = pick_target(grid, pos, path)
+            direction = np.array([target[0] - n, target[1] - e])
+            direction /= max(1e-6, np.linalg.norm(direction))
+            travel_deg = math.degrees(math.atan2(direction[1], direction[0]))
+            ahead = min((d for b, d in sectors
+                         if abs((b - travel_deg + 180.0) % 360.0 - 180.0) <= 50.0), default=99.0)
+            speed = min(CRUISE, 1.2 * here if here > 0 else 0.6, max(0.6, 0.9 * (ahead - 1.2)),
+                        0.3 + 0.7 * dist_goal)
+            speed = max(speed, 0.5)
+            want = direction * speed
+            record.update(mode='track', target=[round(target[0], 1), round(target[1], 1)], ahead=ahead,
+                          plen=len(path))
+        for bearing, d in sectors:
+            if d < 2.5:
+                push = (2.5 - d) * 1.5
+                want -= push * np.array([math.cos(math.radians(bearing)), math.sin(math.radians(bearing))])
+        delta = want - cmd
+        step_limit = 0.7
+        size = np.linalg.norm(delta)
+        cmd = want if size <= step_limit else cmd + delta * (step_limit / size)
+        target_h = CRUISE_H if dist_goal > 6.0 else 2.0
+        up = max(-1.0, min(1.5, 1.0 * (target_h - h)))
+        api.command('velocity', north=float(cmd[0]), east=float(cmd[1]), up=up, seconds=1.0)
+        record.update(cn=round(float(cmd[0]), 2), ce=round(float(cmd[1]), 2), clear=here)
+        log.write(json.dumps(record) + '\n')
+        log.flush()
+        api.step(DT)
+        found, a = api.status()
+        if int(t / DT) % 25 == 0:
+            print(f't={t:.1f} pos=({n:.1f},{e:.1f},{h:.1f}) near={near:.1f} clear={here:.1f} '
+                  f'cmd=({cmd[0]:.1f},{cmd[1]:.1f}) {record.get("mode")} wall={time.time() - wall:.0f}s', flush=True)
+        if len(sys.argv) > 2 and t >= float(sys.argv[2]):
+            api.command('hover')
+            break
+    np.save('/tmp/map.npy', grid.logodds)
+    found, a = api.status()
+    print(json.dumps(found)[:1500])
+
+
+if __name__ == '__main__':
+    main()

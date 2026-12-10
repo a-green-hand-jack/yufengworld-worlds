@@ -1,0 +1,32 @@
+import json,subprocess,sys,time,math
+def sh(*a):
+    return subprocess.run(['ht-role',*a],capture_output=True,text=True).stdout
+def read():
+    d=json.loads(sh('aircraft'));a=d['aircraft'][0];a['t']=d['sim_time'];a['verdict']=d['verdict'];return a
+def show(a):
+    print('t=%.1f N=%.2f E=%.2f H=%.2f v=(%.1f,%.1f) %s'%(a['t'],a['north'],a['east'],a['height'],a['velocity_north'],a['velocity_east'],a['state']),flush=True)
+    print(' obs',[(int(o['bearing_deg']),o['distance']) for o in a['obstacles']],'contacts',a['contacts'],flush=True)
+def sec(a,b):
+    for o in a['obstacles']:
+        if int(o['bearing_deg'])==b: return o['distance']
+    return 99
+def goto(n,e,h,sp,tol=1.5,tmax=8):
+    sh('fly','B1','goto','--north',str(n),'--east',str(e),'--height',str(h),'--speed',str(sp))
+    t0=time.time()
+    while True:
+        a=read()
+        if math.hypot(a['north']-n,a['east']-e)<tol or time.time()-t0>tmax: show(a);return a
+H=4.5
+legs=json.loads(sys.argv[1])
+for leg in legs:
+    if leg[0]=='chk':
+        a=read();show(a)
+        if sec(a,180)<leg[1]:
+            sh('fly','B1','hover');print('BLOCKED');sys.exit(1)
+    elif leg[0]=='land':
+        sh('fly','B1','land')
+        for i in range(12):
+            a=read();show(a)
+            if a['state']=='landed' or a['verdict']: break
+    else:
+        goto(leg[0],leg[1],H,leg[2],*(leg[3:]))

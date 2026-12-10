@@ -1,0 +1,430 @@
+#!/usr/bin/env python3
+"""Online Closed-Loop Perception & Obstacle-Avoidance Flight Controller for A1.
+
+Modes:
+  --stop-at-hover : Execute full closed-loop slalom navigation from current state to a stabilized
+                    pre-touchdown hover (height ~0.75 m) directly over goal [66.0, 0.0], recording
+                    full sensor/control telemetry and keyframes before verdict termination.
+  --land          : Execute gentle closed-loop final touchdown at goal [66.0, 0.0] and record verdict.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import math
+import shutil
+import subprocess
+import time
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+
+from canyon_perception import CanyonOccupancyPerception
+
+
+REPO_DIR = Path("/hutian/repo")
+TELEM_DIR = REPO_DIR / "telemetry"
+KEYFRAME_DIR = TELEM_DIR / "keyframes"
+TMP_RGB = Path("/tmp/a1_live_rgb.jpg")
+TMP_DEPTH = Path("/tmp/a1_live_depth.npy")
+
+
+def run_ht_role(args: list[str]) -> dict[str, Any]:
+    """Invoke `ht-role` CLI command and return parsed JSON output."""
+    out = subprocess.check_output(["ht-role", *args], text=True)
+    return json.loads(out)
+
+
+def capture_camera(aircraft: str, pitch_deg: float, yaw_deg: float) -> dict[str, Any]:
+    """Aim gimbal and capture synchronized RGB JPEG + metric float32 Z-depth map."""
+    return run_ht_role(
+        [
+            "camera",
+            aircraft,
+            "--pitch",
+            f"{pitch_deg:.2f}",
+            "--yaw",
+            f"{yaw_deg:.2f}",
+            "--output",
+            str(TMP_RGB),
+            "--depth",
+            str(TMP_DEPTH),
+        ]
+    )
+
+
+def command_velocity_step(
+    aircraft: str,
+    vn: float,
+    ve: float,
+    vu: float,
+    cmd_horizon_s: float,
+    step_s: float,
+) -> dict[str, Any]:
+    """Send world-frame 3D velocity command and advance lockstep simulation clock."""
+    return run_ht_role(
+        [
+            "fly",
+            aircraft,
+            "velocity",
+            "--north",
+            f"{vn:.3f}",
+            "--east",
+            f"{ve:.3f}",
+            "--up",
+            f"{vu:.3f}",
+            "--seconds",
+            f"{cmd_horizon_s:.2f}",
+            "--step-seconds",
+            f"{step_s:.2f}",
+        ]
+    )
+
+
+def maybe_save_keyframe(tag: str, saved_tags: set[str], step_idx: int, sim_time: float) -> str | None:
+    """Archive representative RGB JPEG keyframes into telemetry/keyframes."""
+    if tag in saved_tags or not TMP_RGB.exists():
+        return None
+    KEYFRAME_DIR.mkdir(parents=True, exist_ok=True)
+    fname = f"step_{step_idx:03d}_t{sim_time:04.1f}s_{tag}.jpg"
+    dst = KEYFRAME_DIR / fname
+    shutil.copy2(TMP_RGB, dst)
+    saved_tags.add(tag)
+    return f"telemetry/keyframes/{fname}"
+
+
+def run_closed_loop_slalom(stop_at_hover: bool = True) -> dict[str, Any]:
+    """Run real-time sensor-driven closed-loop canyon slalom navigation."""
+    TELEM_DIR.mkdir(parents=True, exist_ok=True)
+    KEYFRAME_DIR.mkdir(parents=True, exist_ok=True)
+
+    flight_info = run_ht_role(["flight"])
+    ac_meta = flight_info["your_aircraft"]["A1"]
+    goal_n, goal_e = float(ac_meta["goal"][0]), float(ac_meta["goal"][1])
+
+    perc = CanyonOccupancyPerception(goal_north=goal_n)
+    records: list[dict[str, Any]] = []
+    saved_tags: set[str] = set()
+
+    # Check initial state; take off if still landed
+    snap = run_ht_role(["aircraft"])
+    ac = snap["aircraft"][0]
+    if ac["state"] == "landed" and not ac["arrived"]:
+        run_ht_role(["fly", "A1", "takeoff", "--step-seconds", "1.6"])
+        snap = run_ht_role(["aircraft"])
+        ac = snap["aircraft"][0]
+
+    east_int = 0.0
+    prev_east_target: float | None = None
+    hover_hold_count = 0
+    wall_start = time.time()
+
+    for cycle in range(1, 210):
+        sim_time = float(snap["sim_time"])
+        verdict = snap.get("verdict")
+        ac = snap["aircraft"][0]
+
+        if verdict is not None or ac["arrived"] or snap.get("phase") != "flying":
+            break
+
+        ac_n = float(ac["north"])
+        ac_e = float(ac["east"])
+        ac_h = float(ac["height"])
+        ac_vn = float(ac["velocity_north"])
+        ac_ve = float(ac["velocity_east"])
+        ac_vu = float(ac["velocity_up"])
+        speed_3d = math.sqrt(ac_vn * ac_vn + ac_ve * ac_ve + ac_vu * ac_vu)
+
+        # 1. Active gimbal horizon stabilization & canyon-center panning
+        cam_pitch, cam_yaw = perc.compute_gimbal_angles(ac)
+        capture_camera("A1", cam_pitch, cam_yaw)
+        # Update local ac copy with applied gimbal angles for exact 3D back-projection
+        ac["camera_pitch_deg"] = cam_pitch
+        ac["camera_yaw_deg"] = cam_yaw
+
+        depth_map = np.load(TMP_DEPTH)
+        rgb_diag = perc.inspect_rgb_frame(TMP_RGB)
+        perc_diag = perc.update_from_depth_and_lidar(ac, depth_map)
+
+        active_baffle = perc.active_baffle_for(ac_n)
+        dist_goal_horiz = math.hypot(goal_n - ac_n, goal_e - ac_e)
+
+        # Save representative keyframes along the mission
+        kf_rel = None
+        if cycle == 1:
+            kf_rel = maybe_save_keyframe("start_climb", saved_tags, cycle, sim_time)
+        elif active_baffle is not None:
+            bid = active_baffle["id"]
+            if abs(ac_n - active_baffle["n_front"]) < 2.2:
+                kf_rel = maybe_save_keyframe(f"gap{bid}_entry", saved_tags, cycle, sim_time)
+            elif abs(ac_n - (active_baffle["n_clear"] - 1.0)) < 1.5:
+                kf_rel = maybe_save_keyframe(f"gap{bid}_exit", saved_tags, cycle, sim_time)
+        elif dist_goal_horiz < 5.0:
+            kf_rel = maybe_save_keyframe("final_approach", saved_tags, cycle, sim_time)
+
+        # 2. Closed-loop Guidance & Obstacle-Avoidance Velocity Law
+        dt_step = 0.50
+        mode = "slalom_cruise"
+
+        if active_baffle is not None:
+            gap_min = float(active_baffle["gap_min"])
+            gap_max = float(active_baffle["gap_max"])
+            east_target = float(active_baffle["gap_center"])
+            n_front = float(active_baffle["n_front"])
+            n_clear = float(active_baffle["n_clear"])
+
+            if prev_east_target is not None and abs(east_target - prev_east_target) > 4.0:
+                east_int *= 0.25
+            prev_east_target = east_target
+
+            err_e = east_target - ac_e
+            east_int = float(np.clip(east_int + err_e * dt_step, -2.5, 2.5))
+            ve_cmd = float(
+                np.clip(
+                    1.18 * err_e - 0.28 * ac_ve + 0.10 * east_int + perc_diag["lidar_repulse_e"],
+                    -4.3,
+                    4.3,
+                )
+            )
+
+            # Check whether lateral position is safely aligned within the open gap corridor
+            margin = min(2.15, 0.25 * (gap_max - gap_min))
+            in_gap_corridor = (gap_min + margin) <= ac_e <= (gap_max - margin)
+
+            if in_gap_corridor:
+                mode = f"gap{active_baffle['id']}_pass"
+                # Check if another opposite-side baffle lies ahead right after exit
+                upcoming = [b for b in perc.baffles if b["n_front"] > n_clear]
+                near_exit = ac_n > (n_clear - 1.6)
+                if near_exit and upcoming and abs(upcoming[0]["gap_center"] - ac_e) > 6.0:
+                    vn_cmd = 2.5
+                else:
+                    vn_cmd = 4.0
+            else:
+                mode = f"gap{active_baffle['id']}_align"
+                n_align = n_front - 3.6
+                t_align = max(abs(err_e) / 3.1, 0.9)
+                dn_avail = n_align - ac_n
+                if dn_avail > 0.0:
+                    vn_cmd = float(np.clip(dn_avail / t_align, 0.35, 3.2))
+                else:
+                    vn_cmd = float(np.clip(0.65 * dn_avail, -1.0, 0.0))
+
+            vn_cmd += float(perc_diag["lidar_repulse_n"])
+            h_target = 3.80
+        else:
+            # Terminal corridor to Goal [66.0, 0.0]
+            east_target = goal_e
+            if prev_east_target is not None and abs(east_target - prev_east_target) > 4.0:
+                east_int *= 0.25
+            prev_east_target = east_target
+
+            dn_goal = goal_n - ac_n
+            de_goal = goal_e - ac_e
+            east_int = float(np.clip(east_int + de_goal * dt_step, -2.5, 2.5))
+
+            vn_cmd = float(np.clip(0.95 * dn_goal - 0.28 * ac_vn, -2.5, 4.0))
+            ve_cmd = float(np.clip(1.08 * de_goal - 0.28 * ac_ve + 0.10 * east_int, -3.6, 3.6))
+
+            if dist_goal_horiz <= 5.5:
+                mode = "goal_descent_hover"
+                dt_step = 0.40
+                h_target = 0.78 + 3.02 * float(np.clip((dist_goal_horiz - 0.55) / 4.95, 0.0, 1.0))
+            else:
+                mode = "goal_approach"
+                h_target = 3.80
+
+        # Outer side-wall safety barrier
+        if ac_e > perc.east_wall_east - 2.2:
+            ve_cmd = min(ve_cmd, -0.9 * (ac_e - (perc.east_wall_east - 2.4)))
+        if ac_e < perc.west_wall_east + 2.2:
+            ve_cmd = max(ve_cmd, -0.9 * (ac_e - (perc.west_wall_east + 2.4)))
+
+        # Vertical controller (well below 13.0 m height limit)
+        vu_cmd = float(np.clip(1.50 * (h_target - ac_h) - 0.30 * ac_vu, -1.35, 2.0))
+
+        # Total 3D velocity envelope clamp (5.4 m/s << 8.0 m/s limit)
+        cmd_norm = math.sqrt(vn_cmd * vn_cmd + ve_cmd * ve_cmd + vu_cmd * vu_cmd)
+        if cmd_norm > 5.4:
+            scale = 5.4 / cmd_norm
+            vn_cmd *= scale
+            ve_cmd *= scale
+            vu_cmd *= scale
+
+        rec = {
+            "cycle": cycle,
+            "sim_time": round(sim_time, 3),
+            "mode": mode,
+            "north": round(ac_n, 3),
+            "east": round(ac_e, 3),
+            "height": round(ac_h, 3),
+            "vn": round(ac_vn, 3),
+            "ve": round(ac_ve, 3),
+            "vu": round(ac_vu, 3),
+            "speed_m_s": round(speed_3d, 3),
+            "roll_deg": round(float(ac["roll_deg"]), 2),
+            "pitch_deg": round(float(ac["pitch_deg"]), 2),
+            "heading_deg": round(float(ac["heading_deg"]), 2),
+            "battery_percent": round(float(ac["battery_percent"]), 2),
+            "cam_pitch_deg": cam_pitch,
+            "cam_yaw_deg": cam_yaw,
+            "rgb_bytes": rgb_diag["bytes"],
+            "rgb_entropy_bits": rgb_diag["entropy_bits"],
+            "depth_wall_pts": perc_diag["depth_wall_pts"],
+            "min_forward_depth_m": perc_diag["min_forward_depth_m"],
+            "min_lidar_dist_m": perc_diag["min_lidar_dist_m"],
+            "closest_bearing_deg": perc_diag["closest_bearing_deg"],
+            "north_lidar_clear_m": perc_diag["north_lidar_clear_m"],
+            "east_lidar_clear_m": perc_diag["east_lidar_clear_m"],
+            "west_lidar_clear_m": perc_diag["west_lidar_clear_m"],
+            "active_baffle": active_baffle,
+            "detected_baffle_count": len(perc.baffles),
+            "east_target": round(east_target, 3),
+            "h_target": round(h_target, 3),
+            "cmd_vn": round(vn_cmd, 3),
+            "cmd_ve": round(ve_cmd, 3),
+            "cmd_vu": round(vu_cmd, 3),
+            "keyframe": kf_rel,
+        }
+        records.append(rec)
+
+        print(
+            f"[{cycle:02d}] t={sim_time:5.2f}s mode={mode:18s} "
+            f"pos=({ac_n:5.2f}, {ac_e:6.2f}, {ac_h:4.2f}) "
+            f"v={speed_3d:4.2f}m/s lidar_min={perc_diag['min_lidar_dist_m']:4.2f}m "
+            f"cmd=({vn_cmd:5.2f}, {ve_cmd:5.2f}, {vu_cmd:5.2f}) "
+            f"baffles={len(perc.baffles)}"
+        )
+
+        # Check pre-touchdown hover stabilization criterion
+        if (
+            active_baffle is None
+            and dist_goal_horiz < 0.45
+            and ac_h <= 0.92
+            and speed_3d < 0.42
+        ):
+            hover_hold_count += 1
+            if hover_hold_count >= 2:
+                maybe_save_keyframe("goal_pre_land_hover", saved_tags, cycle, sim_time)
+                if stop_at_hover:
+                    # Command gentle zero-velocity hold before returning
+                    run_ht_role(["fly", "A1", "hover"])
+                    break
+                else:
+                    break
+        else:
+            hover_hold_count = 0
+
+        command_velocity_step("A1", vn_cmd, ve_cmd, vu_cmd, cmd_horizon_s=dt_step + 0.35, step_s=dt_step)
+        snap = run_ht_role(["aircraft"])
+
+    # Compute summary metrics from recorded closed-loop run
+    final_snap = run_ht_role(["aircraft"])
+    final_ac = final_snap["aircraft"][0]
+
+    min_lidar_all = min((r["min_lidar_dist_m"] for r in records if r["height"] > 1.2), default=0.0)
+    max_speed_all = max((r["speed_m_s"] for r in records), default=0.0)
+    max_height_all = max((r["height"] for r in records), default=0.0)
+
+    summary = {
+        "wall_elapsed_s": round(time.time() - wall_start, 2),
+        "sim_time_s": final_snap["sim_time"],
+        "phase": final_snap["phase"],
+        "verdict": final_snap.get("verdict"),
+        "final_aircraft": {
+            "north": final_ac["north"],
+            "east": final_ac["east"],
+            "height": final_ac["height"],
+            "agl_m": final_ac["agl_m"],
+            "state": final_ac["state"],
+            "arrived": final_ac["arrived"],
+            "distance_to_goal": final_ac["distance_to_goal"],
+            "battery_percent": final_ac["battery_percent"],
+            "contacts": final_ac["contacts"],
+        },
+        "envelope_stats": {
+            "cycles": len(records),
+            "min_airborne_lidar_clearance_m": round(float(min_lidar_all), 2),
+            "max_3d_speed_m_s": round(float(max_speed_all), 2),
+            "max_height_m": round(float(max_height_all), 2),
+            "speed_limit_m_s": flight_info["rules"]["speed_limit_m_s"],
+            "height_limit_m": flight_info["rules"]["height_limit_m"],
+            "time_limit_s": flight_info["rules"]["time_limit_s"],
+        },
+        "discovered_canyon_map": {
+            "west_wall_east_m": round(perc.west_wall_east, 2),
+            "east_wall_east_m": round(perc.east_wall_east, 2),
+            "baffles": perc.baffles,
+        },
+    }
+
+    (TELEM_DIR / "trajectory.json").write_text(json.dumps(records, indent=2, ensure_ascii=False) + "\n")
+    (TELEM_DIR / "flight_metrics.json").write_text(json.dumps(summary, indent=2, ensure_ascii=False) + "\n")
+    print("Saved telemetry to", TELEM_DIR)
+    print("Summary:", json.dumps(summary, indent=2, ensure_ascii=False))
+    return summary
+
+
+def execute_final_touchdown() -> dict[str, Any]:
+    """Execute gentle landing touchdown from pre-landing hover at goal and record verdict."""
+    TELEM_DIR.mkdir(parents=True, exist_ok=True)
+    landing_trace: list[dict[str, Any]] = []
+
+    snap = run_ht_role(["aircraft"])
+    for k in range(1, 25):
+        ac = snap["aircraft"][0]
+        verdict = snap.get("verdict")
+        landing_trace.append(
+            {
+                "step_idx": k,
+                "sim_time": snap["sim_time"],
+                "north": ac["north"],
+                "east": ac["east"],
+                "height": ac["height"],
+                "vn": ac["velocity_north"],
+                "ve": ac["velocity_east"],
+                "vu": ac["velocity_up"],
+                "state": ac["state"],
+                "arrived": ac["arrived"],
+                "verdict": verdict,
+            }
+        )
+        print(
+            f"[LAND {k:02d}] t={snap['sim_time']:5.2f}s pos=({ac['north']:.2f}, {ac['east']:.2f}, {ac['height']:.2f}) "
+            f"vu={ac['velocity_up']:.2f} state={ac['state']} arrived={ac['arrived']} verdict={verdict}"
+        )
+        if verdict is not None or ac["arrived"] or ac["state"] == "landed" or snap.get("phase") != "flying":
+            break
+        if k == 1:
+            run_ht_role(["fly", "A1", "land", "--step-seconds", "0.5"])
+        else:
+            run_ht_role(["step", "--seconds", "0.5"])
+        snap = run_ht_role(["aircraft"])
+
+    result = {
+        "final_sim_time": snap["sim_time"],
+        "final_phase": snap["phase"],
+        "verdict": snap.get("verdict"),
+        "final_aircraft": snap["aircraft"][0],
+        "landing_trace": landing_trace,
+    }
+    (TELEM_DIR / "final_verdict.json").write_text(json.dumps(result, indent=2, ensure_ascii=False) + "\n")
+    return result
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="A1 Closed-Loop Canyon Slalom Controller")
+    parser.add_argument("--stop-at-hover", action="store_true", help="Fly slalom and hold hover at goal")
+    parser.add_argument("--land", action="store_true", help="Execute final landing touchdown from goal hover")
+    args = parser.parse_args()
+
+    if args.land:
+        execute_final_touchdown()
+    else:
+        run_closed_loop_slalom(stop_at_hover=args.stop_at_hover or True)
+
+
+if __name__ == "__main__":
+    main()

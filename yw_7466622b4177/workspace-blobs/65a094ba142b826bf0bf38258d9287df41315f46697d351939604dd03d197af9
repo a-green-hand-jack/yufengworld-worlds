@@ -1,0 +1,115 @@
+import json
+import math
+import numpy as np
+from nav_helper import (
+    get_aircraft, capture_depth, project_depth_to_world_rel,
+    estimate_east_from_walls, send_stick_step
+)
+
+bias_N = 0.15
+bias_E = -0.20
+int_e = 0.0
+log_f = open("/tmp/flight_log.jsonl", "a")
+
+for step_idx in range(14):
+    world, ac = get_aircraft()
+    sim_t = world["sim_time"]
+    if world.get("verdict") is not None or ac.get("contacts"):
+        print(f"ABORT: verdict={world.get('verdict')} contacts={ac.get('contacts')}")
+        break
+
+    rendered_pitch = ac.get("camera_pitch_deg", 0.0)
+    rendered_yaw = ac.get("camera_yaw_deg", 0.0)
+
+    n_pred = ac["north"] - bias_N
+    e_pred = ac["east"] - bias_E
+
+    # Aim gimbal -25 deg once approaching N >= 12.8 so final frame scans throat + Pillar 2
+    next_yaw = -25.0 if n_pred >= 12.8 else 0.0
+    depth = capture_depth(pitch_deg=0.0, yaw_deg=next_yaw, depth_path="/tmp/vis/stage2_cur.npy")
+
+    # Reconstruct using the gimbal angles that actually rendered this depth frame
+    ac_render = dict(ac)
+    ac_render["camera_pitch_deg"] = rendered_pitch
+    ac_render["camera_yaw_deg"] = rendered_yaw
+    dn, de, du = project_depth_to_world_rel(depth, ac_render)
+
+    # Landmark N check on Pillar 1 front face (N=10.40, |E|<2.3) when south of N=8.2
+    n_depth = None
+    if n_pred < 8.2:
+        p1m = (du > 1.2) & (du < 5.5) & (np.abs(e_pred + de) < 2.3) & ((n_pred + dn) > 8.5) & ((n_pred + dn) < 12.2)
+        if np.sum(p1m) > 40:
+            p1_dist = float(np.percentile(dn[p1m], 15))
+            n_est = 10.40 - p1_dist
+            if abs(n_est - n_pred) < 1.2:
+                n_depth = n_est
+                bias_N = 0.75 * bias_N + 0.25 * (ac["north"] - n_depth)
+
+    e_depth = estimate_east_from_walls(dn, de, du, e_pred, n_pred)
+    if e_depth is not None:
+        bias_E = 0.70 * bias_E + 0.30 * (ac["east"] - e_depth)
+        E_true = 0.25 * (ac["east"] - bias_E) + 0.75 * e_depth
+    else:
+        E_true = ac["east"] - bias_E
+
+    N_true = ac["north"] - bias_N if n_depth is None else (0.4 * (ac["north"] - bias_N) + 0.6 * n_depth)
+    H_true = ac["agl_m"] if ac["agl_m"] is not None else ac["height"]
+
+    # Near-field obstacle clearance check in world-level band around drone height
+    near_m = (du > max(0.7, H_true - 1.1)) & (du < H_true + 1.2)
+    if np.sum(near_m) > 0:
+        dists = np.hypot(dn[near_m], de[near_m])
+        min_clear = float(np.percentile(dists, 1))
+    else:
+        min_clear = 99.0
+
+    # Target: East passage centerline E = +5.90m, N = 15.6m, H = 2.50m
+    E_target = 5.90
+    N_target = 15.60
+    H_target = 2.50
+
+    err_e = E_target - E_true
+    int_e = max(-0.6, min(0.6, int_e + 0.12 * err_e * 0.45))
+    ve = max(-3.3, min(3.3, 1.15 * err_e + int_e))
+
+    err_n = N_target - N_true
+    vn = max(-1.0, min(3.6, 0.95 * err_n))
+    # Gate forward progress until safely aligned in East passage (E_true >= 4.7m before N = 8.0m)
+    if E_true < 4.70 and N_true > 4.50:
+        vn = min(vn, max(0.0, 0.75 * (7.80 - N_true)))
+
+    vu = max(-1.0, min(1.4, 1.3 * (H_target - H_true)))
+
+    spd = math.hypot(ac["velocity_north"], ac["velocity_east"])
+    rec = {
+        "stage": 2, "sim_time": sim_t,
+        "N_true": round(N_true, 3), "E_true": round(E_true, 3), "H_true": round(H_true, 3),
+        "N_tel": ac["north"], "E_tel": ac["east"], "H_tel": ac["height"],
+        "bias_N": round(bias_N, 3), "bias_E": round(bias_E, 3),
+        "e_depth": None if e_depth is None else round(e_depth, 3),
+        "vn_cmd": round(vn, 2), "ve_cmd": round(ve, 2), "vu_cmd": round(vu, 2),
+        "groundspeed": round(spd, 2), "min_clear_depth": round(min_clear, 2),
+        "roll": ac["roll_deg"], "pitch": ac["pitch_deg"], "yaw": ac["heading_deg"]
+    }
+    print(json.dumps(rec))
+    log_f.write(json.dumps(rec) + "\n")
+    log_f.flush()
+
+    if min_clear < 1.05:
+        print(f"EARLY PAUSE: min_clear={min_clear:.2f}m")
+        break
+
+    if N_true >= 14.90 and E_true >= 4.60:
+        # Hold gentle hover/slow drift for 0.4s so -25 deg gimbal frame renders cleanly!
+        send_stick_step(ac, 0.4, -0.4, vu, target_heading_deg=0.0, step_s=0.40)
+        break
+
+    send_stick_step(ac, vn, ve, vu, target_heading_deg=0.0, step_s=0.45)
+
+# Save final survey frame at end of Stage 2
+world, ac = get_aircraft()
+print("FINAL_STAGE2_AC:", json.dumps({"sim_time": world["sim_time"], "N_tel": ac["north"], "E_tel": ac["east"], "agl": ac["agl_m"], "cam_yaw": ac["camera_yaw_deg"], "vel": [ac["velocity_north"], ac["velocity_east"], ac["velocity_up"]], "contacts": ac["contacts"]}))
+capture_depth(pitch_deg=0.0, yaw_deg=0.0, depth_path="/tmp/vis/stage2_end_scan.npy", jpg_path="/tmp/vis/stage2_end_scan.jpg")
+with open("/tmp/nav_state.json", "w") as sf:
+    json.dump({"bias_N": bias_N, "bias_E": bias_E, "int_e": int_e, "last_rendered_yaw": ac["camera_yaw_deg"]}, sf)
+log_f.close()

@@ -1,0 +1,231 @@
+#!/usr/bin/env python3
+"""Perception, 3D mapping, and closed-loop control helpers for A1 (lockstep)."""
+
+import json
+import math
+import os
+import subprocess
+import urllib.request
+from typing import Any, Dict, List, Optional, Tuple
+
+import numpy as np
+
+# Camera intrinsics from flight brief
+FX = 320.0
+FY = 320.0
+CX = 320.0
+CY = 180.0
+IMG_W = 640
+IMG_H = 360
+MOUNT_FRD = np.array([[0.25], [0.0], [0.05]])  # forward=0.25, right=0, down=+0.05
+
+# Known corridor side walls measured at t=0
+CORRIDOR_WEST = -9.0
+CORRIDOR_EAST = 9.0
+CORRIDOR_WIDTH = 18.0
+
+
+def _run_json(cmd: List[str]) -> Dict[str, Any]:
+    out = subprocess.check_output(cmd, stderr=subprocess.PIPE).decode()
+    return json.loads(out)
+
+
+class AirspaceClient:
+    def __init__(self, aircraft: str = "A1"):
+        self.aircraft = aircraft
+        self.base_url = subprocess.check_output(
+            ["ht-resource", "url", "airspace"]
+        ).decode().strip()
+        self.token = os.environ["HT_RESOURCE_TOKEN"]
+
+    def get_state(self) -> Dict[str, Any]:
+        data = _run_json(["ht-role", "aircraft"])
+        ac = next(a for a in data["aircraft"] if a["aircraft"] == self.aircraft)
+        ac["_sim_time"] = data["sim_time"]
+        ac["_step"] = data["step"]
+        ac["_phase"] = data["phase"]
+        ac["_verdict"] = data["verdict"]
+        return ac
+
+    def aim_camera(self, pitch_deg: float = 0.0, yaw_deg: float = 0.0) -> Dict[str, Any]:
+        return _run_json([
+            "ht-role", "camera", self.aircraft,
+            "--pitch", f"{pitch_deg:.2f}",
+            "--yaw", f"{yaw_deg:.2f}",
+        ])
+
+    def get_depth(self, pitch_deg: Optional[float] = None, yaw_deg: Optional[float] = None) -> np.ndarray:
+        if pitch_deg is not None or yaw_deg is not None:
+            p = 0.0 if pitch_deg is None else pitch_deg
+            y = 0.0 if yaw_deg is None else yaw_deg
+            self.aim_camera(p, y)
+        req = urllib.request.Request(
+            f"{self.base_url}/member/camera/{self.aircraft}.depth",
+            headers={"Authorization": f"Bearer {self.token}"},
+        )
+        with urllib.request.urlopen(req, timeout=15) as r:
+            w = int(r.headers["X-Depth-Width"])
+            h = int(r.headers["X-Depth-Height"])
+            raw = r.read()
+        return np.frombuffer(raw, dtype="<f4").reshape((h, w)).copy()
+
+    def capture_rgb_and_depth(
+        self, pitch_deg: float, yaw_deg: float, rgb_path: str, depth_path: str
+    ) -> np.ndarray:
+        _run_json([
+            "ht-role", "camera", self.aircraft,
+            "--pitch", f"{pitch_deg:.2f}",
+            "--yaw", f"{yaw_deg:.2f}",
+            "--output", rgb_path,
+            "--depth", depth_path,
+        ])
+        return np.load(depth_path)
+
+    def fly_velocity(
+        self,
+        vn: float,
+        ve: float,
+        vu: float,
+        seconds: float = 2.0,
+        step_seconds: Optional[float] = None,
+    ) -> Dict[str, Any]:
+        cmd = [
+            "ht-role", "fly", self.aircraft, "velocity",
+            "--north", f"{vn:.3f}",
+            "--east", f"{ve:.3f}",
+            "--up", f"{vu:.3f}",
+            "--seconds", f"{seconds:.3f}",
+        ]
+        if step_seconds is not None:
+            cmd += ["--step-seconds", f"{step_seconds:.3f}"]
+        return _run_json(cmd)
+
+    def fly_land(self, step_seconds: Optional[float] = None) -> Dict[str, Any]:
+        cmd = ["ht-role", "fly", self.aircraft, "land"]
+        if step_seconds is not None:
+            cmd += ["--step-seconds", f"{step_seconds:.3f}"]
+        return _run_json(cmd)
+
+    def fly_hover(self, step_seconds: Optional[float] = None) -> Dict[str, Any]:
+        cmd = ["ht-role", "fly", self.aircraft, "hover"]
+        if step_seconds is not None:
+            cmd += ["--step-seconds", f"{step_seconds:.3f}"]
+        return _run_json(cmd)
+
+    def step(self, seconds: float) -> Dict[str, Any]:
+        return _run_json(["ht-role", "step", "--seconds", f"{seconds:.3f}"])
+
+
+def _rot_x(a: float) -> np.ndarray:
+    c, s = math.cos(a), math.sin(a)
+    return np.array([[1.0, 0.0, 0.0], [0.0, c, -s], [0.0, s, c]])
+
+
+def _rot_y(a: float) -> np.ndarray:
+    c, s = math.cos(a), math.sin(a)
+    return np.array([[c, 0.0, s], [0.0, 1.0, 0.0], [-s, 0.0, c]])
+
+
+def _rot_z(a: float) -> np.ndarray:
+    c, s = math.cos(a), math.sin(a)
+    return np.array([[c, -s, 0.0], [s, c, 0.0], [0.0, 0.0, 1.0]])
+
+
+def depth_to_world_rel(
+    depth: np.ndarray,
+    roll_deg: float,
+    pitch_deg: float,
+    heading_deg: float,
+    cam_pitch_deg: float,
+    cam_yaw_deg: float,
+    stride: int = 2,
+) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Project depth image pixels to world (N_rel, E_rel, U_rel) relative to aircraft."""
+    H, W = depth.shape
+    vv, uu = np.mgrid[0:H:stride, 0:W:stride]
+    zz = depth[0:H:stride, 0:W:stride]
+    mask = (zz > 3.5) & (zz < 49.0)
+    u = uu[mask].astype(np.float64)
+    v = vv[mask].astype(np.float64)
+    z = zz[mask].astype(np.float64)
+    if len(z) == 0:
+        return np.empty(0), np.empty(0), np.empty(0)
+
+    xc = (u - CX) / FX * z
+    yc = (v - CY) / FY * z
+    p_g = np.vstack([z, xc, yc])
+    R_bg = _rot_z(math.radians(cam_yaw_deg)) @ _rot_y(math.radians(cam_pitch_deg))
+    R_wb = (
+        _rot_z(math.radians(heading_deg))
+        @ _rot_y(math.radians(pitch_deg))
+        @ _rot_x(math.radians(roll_deg))
+    )
+    p_b = R_bg @ p_g + MOUNT_FRD
+    p_ned = R_wb @ p_b
+    return p_ned[0], p_ned[1], -p_ned[2]
+
+
+def lidar_map(ac: Dict[str, Any]) -> Dict[int, Tuple[float, float]]:
+    """Return {bearing_deg_int: (distance, rises_to)}."""
+    return {
+        int(round(o["bearing_deg"])) % 360: (o["distance"], o["rises_to"])
+        for o in ac.get("obstacles", [])
+    }
+
+
+def estimate_east_from_lidar(ac: Dict[str, Any]) -> Optional[float]:
+    """Use 90/270 deg lidar if unobstructed (sum near 18.0 m) to estimate true East."""
+    lm = lidar_map(ac)
+    if 90 in lm and 270 in lm:
+        d_east = lm[90][0]
+        d_west = lm[270][0]
+        if abs((d_east + d_west) - CORRIDOR_WIDTH) < 1.2:
+            return 0.5 * ((CORRIDOR_EAST - d_east) + (CORRIDOR_WEST + d_west))
+    return None
+
+
+def estimate_true_height(ac: Dict[str, Any]) -> float:
+    """Prefer clearance_down_m / agl_m over noisy height when available."""
+    if ac.get("clearance_down_m") is not None:
+        return float(ac["clearance_down_m"])
+    if ac.get("agl_m") is not None:
+        return float(ac["agl_m"])
+    return float(ac["height"])
+
+
+def summarize_ahead_slices(
+    N_pts: np.ndarray,
+    E_pts: np.ndarray,
+    H_pts: np.ndarray,
+    n_min: float,
+    n_max: float,
+    n_step: float = 1.0,
+    e_min: float = -9.0,
+    e_max: float = 9.0,
+    e_step: float = 1.0,
+    h_low: float = 0.5,
+    h_high: float = 5.0,
+) -> str:
+    """Render an ASCII top-down occupancy grid for points in [h_low, h_high]."""
+    mask = (H_pts >= h_low) & (H_pts <= h_high)
+    Nn, Ee, Hh = N_pts[mask], E_pts[mask], H_pts[mask]
+    n_bins = np.arange(n_min, n_max, n_step)
+    e_bins = np.arange(e_min, e_max, e_step)
+    lines = []
+    hdr = " N\\E  " + "".join(f"{e:+3.0f}" for e in e_bins)
+    lines.append(hdr)
+    for n0 in n_bins:
+        row = f"{n0:5.1f} "
+        mn = (Nn >= n0) & (Nn < n0 + n_step)
+        for e0 in e_bins:
+            cnt = int(np.sum(mn & (Ee >= e0) & (Ee < e0 + e_step)))
+            if cnt == 0:
+                row += "  ."
+            elif cnt < 10:
+                row += "  -"
+            elif cnt < 50:
+                row += "  o"
+            else:
+                row += "  #"
+        lines.append(row)
+    return "\n".join(lines)

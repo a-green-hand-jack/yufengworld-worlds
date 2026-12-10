@@ -1,0 +1,47 @@
+import json, subprocess, time, math, numpy as np
+def sh(*a):
+    return subprocess.run(a, capture_output=True, text=True).stdout
+def state():
+    return json.loads(sh('ht-role','aircraft'))['aircraft'][0]
+GN, GE = 52.0, 0.0
+H = 3.0
+V = 4.0
+t0=time.time()
+log=open('/tmp/fly.log','w')
+while True:
+    s = state()
+    n,e,h = s['north'],s['east'],s['height']
+    if s['state']!='flying' or s.get('arrived'): 
+        print('end',s['state'],s.get('arrived'),file=log,flush=True); break
+    dist = math.hypot(GN-n,GE-e)
+    if dist < 4.5:
+        sh('ht-role','fly','A1','land'); print('landing',file=log,flush=True); break
+    sh('ht-role','camera','A1','--pitch','0','--depth','/tmp/d2.npy')
+    d = np.load('/tmp/d2.npy'); d = np.where(d>0, d, 60.0)
+    band = d[130:230]
+    col = band.min(axis=0)  # per column clearance
+    # smooth in sectors of ~6 deg
+    ang = np.degrees(np.arctan((np.arange(640)-320)/320.0))
+    hd = math.radians(s['heading_deg'])
+    gb = math.degrees(math.atan2(GE-e, GN-n)) - s['heading_deg']
+    gb = (gb+180)%360-180
+    best=None
+    for th in range(-40,41,4):
+        m = (ang>th-10)&(ang<th+10)
+        f = np.percentile(col[m],10)
+        free = min(f,25)
+        cost = abs(th-gb)*0.25 - free*0.6 if f>9 else 100 - f
+        if best is None or cost<best[0]: best=(cost,th,f)
+    th = best[1]
+    spd = V if best[2]>10 else 1.5
+    # lateral wall clearance from obstacles list
+    ob = {o['bearing_deg']:o['distance'] for o in s['obstacles']}
+    wl, wr = ob.get(270.0,99), ob.get(90.0,99)
+    brg = math.radians(s['heading_deg']+th)
+    vn, ve = spd*math.cos(brg), spd*math.sin(brg)
+    if wr<4: ve -= (4-wr)*1.0
+    if wl<4: ve += (4-wl)*1.0
+    # wind-ish: none
+    up = max(-1.5,min(1.5,(H-h)*1.0))
+    sh('ht-role','fly','A1','velocity','--north',f'{vn:.2f}','--east',f'{ve:.2f}','--up',f'{up:.2f}','--seconds','1.0')
+    print(f'{time.time()-t0:.1f} n={n:.1f} e={e:.1f} h={h:.1f} gb={gb:.0f} th={th} f={best[2]:.1f} wl={wl} wr={wr} v=({vn:.1f},{ve:.1f})',file=log,flush=True)

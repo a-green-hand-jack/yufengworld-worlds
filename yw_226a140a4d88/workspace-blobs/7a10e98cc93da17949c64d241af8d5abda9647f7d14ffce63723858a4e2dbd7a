@@ -1,0 +1,47 @@
+import os, sys, json, time, urllib.request, subprocess
+
+AIRSPACE_URL = 'http://172.17.0.1:46093/r/airspace'
+TOKEN = os.environ.get('HT_RESOURCE_TOKEN', '')
+FORGEJO_URL = os.environ.get('HT_FORGEJO_URL', '')
+FORGEJO_TOKEN = os.environ.get('FORGEJO_TOKEN', '')
+
+def ask_airspace(path, body=None, timeout=30):
+    req = urllib.request.Request(
+        AIRSPACE_URL + path,
+        data=None if body is None else json.dumps(body).encode(),
+        headers={'Authorization': f'Bearer {TOKEN}', 'Content-Type': 'application/json'}
+    )
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        return json.loads(resp.read().decode())
+
+def get_issue_comments():
+    try:
+        req = urllib.request.Request(
+            f"{FORGEJO_URL}/api/v1/repos/world/tower/issues/2/comments",
+            headers={'Authorization': f'Bearer {FORGEJO_TOKEN}', 'Content-Type': 'application/json'}
+        )
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            return json.loads(resp.read().decode())
+    except Exception as e:
+        print(f"Error fetching comments: {e}")
+        return []
+
+def post_comment(text):
+    try:
+        body = json.dumps({'body': text}).encode()
+        req = urllib.request.Request(
+            f"{FORGEJO_URL}/api/v1/repos/world/tower/issues/2/comments",
+            data=body,
+            headers={'Authorization': f'Bearer {FORGEJO_TOKEN}', 'Content-Type': 'application/json'}
+        )
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            return json.loads(resp.read().decode())
+    except Exception as e:
+        print(f"Error posting comment: {e}")
+        return None
+
+print("Checking initial state...")
+comments = get_issue_comments()
+print(f"Fetched {len(comments)} comments on frequency.")
+status = ask_airspace('/member/status')
+print(f"Sim time: {status['sim_time']:.1f}s")

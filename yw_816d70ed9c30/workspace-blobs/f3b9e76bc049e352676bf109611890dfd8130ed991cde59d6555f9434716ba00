@@ -1,0 +1,49 @@
+# Flight log — A1, scene `s2-narrow-pillar-chicane`
+
+Clock `lockstep`, backend `mujoco`, physics 500 Hz / control 50 Hz, no resets, 60 s sim limit,
+speed limit 6 m/s, height limit 12 m, goal radius 2 m, crash speed 2.5 m/s, wind (N 0.5, E 2.5) m/s.
+
+## What the onboard sensing gave
+
+* Stereo depth camera: 640x360, fx=fy=320, cx=320, cy=180, mount (0.25, 0, -0.05), 90 deg H-FOV.
+  Important limits measured in flight: **no valid return nearer than ~4.0 m** along the optical axis
+  (pitch -75 and -90 returned all-zero frames; -45 returned only 33 % valid), so the camera is a
+  *planning* sensor, not a close-range guard.
+* Lidar/radar obstacle ring in `ht-role aircraft`: 12 sectors of 30 deg, nearest return and its top
+  height, all-round, no minimum-range blind spot observed down to 1.0-1.5 m. Used as the close-range guard.
+* No global map (`map_in_brief: false`): every wall, gap and pillar below was reconstructed online
+  from depth frames (world-frame point cloud, height band 0.95-3.6 m, 0.5-0.6 m lateral margin).
+
+## Geometry as sensed (world frame, metres, north/east)
+
+* Start bay: aircraft at (0.34, -0.18), height 2.0; open ring at ~8 m all round.
+* Cross wall #1: near face north ~8.2-9.2, top ~5.0 m, spans east -8.6 .. +2.6
+  (slightly angled, west end farther). **Gap: east 2.6 .. 6.8** (east wall of the corridor at ~7.5).
+* Beyond: free corridor east ~2 .. 7.5 to north ~13; second obstacle at north ~14.9 on the
+  west side (east <= ~1.5, its west extent off the 45 deg cone), east wall at east ~7.5 from north ~13.
+* Approach used: lateral lane search on the point cloud (free forward distance per 0.25 m east lane,
+  penalties for distance from the goal line and for lane change), 0.25 s command horizon, speed
+  capped at 1.15*(free-1.2) m/s, >= 0.5 m/s (the backend rejects slower `goto`).
+
+## Trace
+
+`flight.jsonl` — one object per control cycle: wall clock, sim time, position, chosen lane,
+free length, commanded speed, target, goal distance, sensed point count, nearest ring return.
+
+## Obstacles found the hard way (turn 1, sim 0 - 24.8 s)
+
+* Passed cross wall #1 through its east gap, lane east ~4.2-4.7, north 8.2 -> 9.2, at 1.3-2.0 m,
+  no contact.
+* **Blocked at north ~22.3-22.4, east ~3.9-4.2.** Northward `goto` *and* world-frame `velocity north 3.0`
+  both give `velocity_north ~ 0.0` while `velocity east -1.5` moves the aircraft normally, i.e. a real
+  physical obstruction, not wind or a controller limit. Neither the depth camera nor the 30 deg ring
+  reports it at the blocking range: depth has a ~4.0 m minimum range (blind) and the ring clamps its
+  nearest return at ~1.0 m, so a thin central pillar/end face at <1 m is invisible to both. Height was
+  scanned 1.15 -> 2.3 m without clearing it: it is not a low kerb or an overhang.
+* From (22.2, 3.2) the depth cone (+-45 deg) then shows a further face at north ~26.5 spanning
+  east -2 .. 8 (4.1-4.8 m ahead), with the west side of the cone unread (-3.5 .. -7 m had no returns).
+* Conclusion for the next run: the `goto`/`velocity` **position** controllers are fine; the failure mode
+  is sensing, not control. Fly a **wider lateral offset** (keep >= 1.5 m from any face the ring reports
+  within 2 m, and never advance north when the ring's forward sectors are silent but a side return is
+  inside 1.5 m), and prefer a commanded `velocity` with `seconds` over re-issued `goto` (re-issuing
+  `goto` every 0.25 s restarts the ramp and caps the achieved speed at ~1.3 m/s).

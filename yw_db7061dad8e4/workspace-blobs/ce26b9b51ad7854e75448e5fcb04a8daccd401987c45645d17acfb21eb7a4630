@@ -1,0 +1,15 @@
+import json,os,subprocess,time,urllib.request
+B=subprocess.check_output(["ht-resource","url","airspace"],text=True).strip()
+T=os.environ["HT_RESOURCE_TOKEN"]
+def g(p):
+    r=urllib.request.Request(B+p,headers={"Authorization":"Bearer "+T})
+    with urllib.request.urlopen(r,timeout=10) as x: return x.read()
+t0=time.time()
+for i in range(300):
+    try:
+        g("/member/status")
+        if i%25==0: print(i,round(time.time()-t0,1),flush=True)
+    except Exception as e:
+        print("FAIL at",i,round(time.time()-t0,1),repr(e),flush=True); break
+else:
+    print("OK 300 in",round(time.time()-t0,1),flush=True)

@@ -1,0 +1,9 @@
+import json
+from api import *
+def rec():
+    f, a = status()
+    print(f['sim_time'], a['north'], a['east'], a['height'], a['velocity_north'], a['velocity_east'], a['velocity_up'], a['pitch_deg'], a['roll_deg'], a['command'])
+r = command('velocity', north=2.0, east=1.0, up=0.5, seconds=1.0, step_seconds=0.1)
+for i in range(16):
+    rec(); step(0.1)
+rec()

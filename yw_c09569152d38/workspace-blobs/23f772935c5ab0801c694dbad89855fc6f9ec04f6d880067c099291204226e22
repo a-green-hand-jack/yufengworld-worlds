@@ -1,0 +1,87 @@
+#!/usr/bin/env python3
+"""Tower watch loop: step the lockstep clock, log tracks, make the standing calls.
+
+Exits (so the controller can speak) on: a verdict, a new pilot comment on the
+frequency, a conflict, or the wall-clock limit.
+"""
+import json, subprocess, sys, time, os
+
+FREQ = "2"
+LOG = "/hutian/repo/tower/tracks.jsonl"
+STATE = "/hutian/repo/tower/state.json"
+STEP = float(sys.argv[1]) if len(sys.argv) > 1 else 1.0
+WALL = float(sys.argv[2]) if len(sys.argv) > 2 else 420.0
+
+
+def sh(*a, timeout=120):
+    try:
+        return subprocess.run(a, capture_output=True, text=True, timeout=timeout, cwd="/hutian/repo").stdout
+    except subprocess.TimeoutExpired:
+        return ""
+
+
+def js(*a, **k):
+    try:
+        return json.loads(sh(*a, **k))
+    except Exception:
+        return {}
+
+
+def comments():
+    return js("forge", "api", f"repos/world/tower/issues/{FREQ}/comments") or []
+
+
+def say(text):
+    sh("forge", "issue", "comment", FREQ, "-b", text)
+    print("SAID:", text, flush=True)
+
+
+st = json.load(open(STATE)) if os.path.exists(STATE) else {}
+st.setdefault("seen", len(comments()))
+st.setdefault("said", [])
+t0 = time.time()
+while time.time() - t0 < WALL:
+    r = js("ht-role", "step", "--seconds", str(STEP), timeout=100)
+    tr = js("ht-role", "tracks")
+    with open(LOG, "a") as f:
+        f.write(json.dumps({"step": r, "tracks": tr}) + "\n")
+    print(json.dumps({"t": tr.get("sim_time"), "wait": r.get("waiting_for"), "ev": r.get("events"),
+                      "tr": tr.get("stations")}), flush=True)
+    stop = None
+    if tr.get("verdict") or r.get("verdict") or tr.get("phase") != "flying":
+        stop = "verdict/phase"
+    cs = comments()
+    new = [c for c in cs[st["seen"]:] if c["user"]["login"] != "tower"]
+    st["seen"] = len(cs)
+    for c in new:
+        print("NEW", c["user"]["login"], ":", c["body"], flush=True)
+    if new:
+        stop = stop or "comment"
+    tk = {a["aircraft"]: a for a in tr.get("stations", {}).get("tower", [])}
+    a1, a2 = tk.get("A1"), tk.get("A2")
+    t = tr.get("sim_time")
+    if a1:
+        st["a1_last"] = a1
+    if a2 and a2["east"] >= 13.5 and abs(a2["north"]) < 3.0 and "bay" not in st["said"]:
+        st["said"].append("bay")
+        say(f"**tower → A1: bay occupied, continue.** Tracked at t={t}: A2 E {a2['east']} N {a2['north']} h {a2['height']} in the bay. A1 continue (9,0) then north leg, stay west of E 10.5. A2 hold at H until released.")
+    if "rel" not in st["said"]:
+        l = st.get("a1_last")
+        north_leg = l and 5.6 <= l["east"] <= 12.4 and l["north"] >= (5.0 if a1 else 3.6) and (l["heading_deg"] < 60 or l["heading_deg"] > 300)
+        if north_leg and (a2 is None or a2["east"] >= 12.4 or True):
+            st["said"].append("rel")
+            how = "tracked now" if a1 else "last tracked (then lost in the north-wall shadow)"
+            say(f"**tower → A2: released.** A1 {how} at t={t}: E {l['east']} N {l['north']} h {l['height']} hdg {l['heading_deg']} speed {l['speed']}, northbound in the north leg. A2: H → (9,0) → west on N 0 → S-corner (-9,0) → south leg → goal. A1: keep north, do not come back into the corridor.")
+    if a1 and a2:
+        d = ((a1["east"]-a2["east"])**2 + (a1["north"]-a2["north"])**2) ** 0.5
+        if d < 6.0 and abs(a1["height"]-a2["height"]) < 2.0:
+            stop = stop or f"CONFLICT d={d:.1f}"
+    for a in (a1, a2):
+        if a and (a["height"] > 10.8 or a["speed"] > 7.8):
+            stop = stop or f"LIMIT {a}"
+    if "--raw" in sys.argv and tr.get("stations", {}).get("tower"):
+        stop = stop or "first track"
+    json.dump(st, open(STATE, "w"))
+    if stop:
+        print("STOP:", stop)
+        break

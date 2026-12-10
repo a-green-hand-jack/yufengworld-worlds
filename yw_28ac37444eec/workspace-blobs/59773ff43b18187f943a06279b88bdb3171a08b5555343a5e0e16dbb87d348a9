@@ -1,0 +1,9 @@
+# pilot-a：A1 移动甲板着陆
+
+飞行任务见岗位 issue #1，自我承诺见 #2。单成员飞行，无额外控制员。
+
+`controller.py` 通过许可的 `ht-role` 接口观测与控制，以显式 lockstep 推进执行。目标运动只来自在线观测。最近 1.2 s 样本的局部二次拟合估计速度和加速度，采用目标速度前馈、位置反馈及小量加速度前馈；远处限制指令水平速度 6.8 m/s，以 0.2 s 步长控制，靠近后以 0.1 s 步长低空伴飞。着陆要求另检查实际速度、目标速度、误差与高度。
+
+`records/flight.json` 是环境公开的配置；`records/initial.json` 是原始初始状态；`records/manual-start.json` 是最初两秒的人工摘录。`records/telemetry.jsonl` 和 `records/actions.jsonl` 保存后续原始观测、估计、命令与推进结果。`flight-record.md` 在每步更新最新事实；只有环境最终 verdict 才是成功或失败的依据。
+
+不使用重置，不假设固定甲板位置或预设摆动周期。使用 NumPy；版本记录见 `records/software.txt`。运行持续控制时由 `ht-resource run local-compute` 托管。

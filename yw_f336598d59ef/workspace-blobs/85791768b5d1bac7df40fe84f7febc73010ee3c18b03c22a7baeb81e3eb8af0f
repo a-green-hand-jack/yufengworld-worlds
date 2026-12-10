@@ -1,0 +1,179 @@
+#!/usr/bin/env python3
+"""Closed-loop lockstep autopilot for pilot-a (A1) in s5-twin-lane-pillar-swap.
+
+Agreed coordination with pilot-b:
+- A1 (South->North): East corridor (E ~ +11.2m), cruise H = 7.5m
+- B1 (North->South): West corridor (E ~ -11.2m), cruise H = 5.0m
+"""
+import json
+import math
+import subprocess
+import sys
+from fly_lib import get_aircraft, print_state, run_json
+
+
+GOAL_N = 23.0
+GOAL_E = 0.0
+CRUISE_H = 7.5
+LANE_E_NOMINAL = 11.2
+ISLAND_NORTH_MIN = 14.2  # Must also confirm West lidar is clear!
+
+
+def fly_cmd(args, step_seconds=None):
+    cmd = ["ht-role", "fly", "A1"] + [str(x) for x in args]
+    if step_seconds is not None:
+        cmd += ["--step-seconds", str(step_seconds)]
+    return run_json(cmd)
+
+
+def get_obs_dist(a, target_bearing, tol=20.0):
+    """Get minimum lidar obstacle distance near target_bearing (world deg)."""
+    best = None
+    for o in a.get("obstacles", []):
+        b = float(o["bearing_deg"])
+        diff = abs(((b - target_bearing + 180.0) % 360.0) - 180.0)
+        if diff <= tol:
+            d = float(o["distance"])
+            if best is None or d < best:
+                best = d
+    return best
+
+
+def compute_safe_lane_east(a, nominal_e=LANE_E_NOMINAL):
+    """Use lidar East (90 deg) and West (270 deg) distances to keep A1 centered in the East corridor."""
+    n = float(a["north"])
+    e = float(a["east"])
+    d_east = get_obs_dist(a, 90.0, tol=16.0)
+    d_west = get_obs_dist(a, 270.0, tol=16.0)
+
+    target_e = nominal_e
+    # Only apply corridor centering when inside the corridor N band (-10 to +12)
+    if -10.5 <= n <= 12.5 and d_east is not None and d_west is not None:
+        if d_east < 8.5 and d_west < 8.5:
+            # True center is at current e + (d_east - d_west)/2
+            measured_center = e + 0.5 * (d_east - d_west)
+            # Blend safely clamped within [10.0, 12.4]
+            target_e = max(10.0, min(12.4, measured_center))
+    elif d_east is not None and d_east < 3.0:
+        # Emergency pull away from east wall
+        target_e = min(target_e, e - (3.2 - d_east))
+    elif -11.5 <= n <= 13.0 and d_west is not None and d_west < 3.0:
+        # Emergency pull away from central island
+        target_e = max(target_e, e + (3.2 - d_west))
+    return max(9.5, min(12.8, target_e))
+
+
+def run_flight(max_steps=60, cruise_speed=7.0, step_dt=1.0):
+    phase = "ENTER_CORRIDOR"
+    island_cleared = False
+
+    for it in range(max_steps):
+        data, a = get_aircraft()
+        print_state(data, a)
+
+        if data.get("verdict") is not None or data.get("phase") != "flying":
+            print(f"[autopilot] Flight ended: phase={data.get('phase')} verdict={data.get('verdict')}")
+            return data
+
+        if a.get("arrived"):
+            print("[autopilot] A1 has arrived! Stepping if needed...")
+            return data
+
+        t = float(data["sim_time"])
+        n = float(a["north"])
+        e = float(a["east"])
+        h = float(a["height"])
+        agl = float(a["agl_m"])
+        vn = float(a["velocity_north"])
+        ve = float(a["velocity_east"])
+        vu = float(a["velocity_up"])
+        spd = math.sqrt(vn * vn + ve * ve + vu * vu)
+        hspd = math.sqrt(vn * vn + ve * ve)
+        dist_goal = math.hypot(GOAL_N - n, GOAL_E - e)
+
+        d_west = get_obs_dist(a, 270.0, tol=16.0)
+        d_wnw = get_obs_dist(a, 300.0, tol=16.0)
+        d_north = get_obs_dist(a, 0.0, tol=16.0)
+        d_east = get_obs_dist(a, 90.0, tol=16.0)
+
+        # Speed derate if getting anywhere near 9.0 m/s limit
+        eff_speed = cruise_speed
+        if spd > 7.6:
+            eff_speed = min(eff_speed, 6.2)
+
+        # State transitions
+        if phase == "ENTER_CORRIDOR":
+            # Once East enough to clear central island east face (E > 8.8), head straight north!
+            if e >= 8.8:
+                phase = "CORRIDOR_NORTH"
+        if phase == "CORRIDOR_NORTH":
+            west_clear = (d_west is None or d_west >= 8.0)
+            if n >= ISLAND_NORTH_MIN and west_clear:
+                island_cleared = True
+                phase = "APPROACH_GOAL"
+            elif n >= 15.5:
+                # Extra fallback if already far north of island
+                island_cleared = True
+                phase = "APPROACH_GOAL"
+        if phase == "APPROACH_GOAL":
+            if dist_goal <= 3.5:
+                phase = "FINAL_ALIGN"
+        if phase == "FINAL_ALIGN":
+            if dist_goal <= 1.0 and hspd <= 0.8 and agl <= 2.6:
+                phase = "LANDING"
+
+        print(f"  [phase={phase}] dN={d_north} dE={d_east} dW={d_west} dWNW={d_wnw} dist_goal={dist_goal:.2f}")
+
+        if phase == "ENTER_CORRIDOR":
+            # Aim diagonally into East corridor well south of island (-11.0, +7.0)
+            # Target (-12.5, 11.2, 7.5) keeps >= 5m clearance from island corner
+            res = fly_cmd(
+                ["goto", "--north", -12.5, "--east", LANE_E_NOMINAL, "--height", CRUISE_H, "--speed", min(eff_speed, 6.8)],
+                step_seconds=step_dt,
+            )
+        elif phase == "CORRIDOR_NORTH":
+            lane_e = compute_safe_lane_east(a, LANE_E_NOMINAL)
+            # Carrot far ahead at N=+19.0 so goto doesn't brake early inside the corridor!
+            target_n = 19.0
+            res = fly_cmd(
+                ["goto", "--north", target_n, "--east", round(lane_e, 2), "--height", CRUISE_H, "--speed", eff_speed],
+                step_seconds=step_dt,
+            )
+        elif phase == "APPROACH_GOAL":
+            # Smoothly descend from 7.5m toward 2.0m as we fly diagonally to goal (23.0, 0.0)
+            # Linearly interpolate height with distance to goal
+            target_h = max(1.8, min(CRUISE_H, 1.8 + 0.35 * dist_goal))
+            spd_cmd = min(eff_speed, 6.5) if dist_goal > 6.0 else 4.0
+            dt = 0.5 if dist_goal < 7.0 else step_dt
+            res = fly_cmd(
+                ["goto", "--north", GOAL_N, "--east", GOAL_E, "--height", round(target_h, 2), "--speed", spd_cmd],
+                step_seconds=dt,
+            )
+        elif phase == "FINAL_ALIGN":
+            # Precision alignment over goal pad at agl ~ 1.6m before landing
+            spd_cmd = min(2.5, max(0.8, dist_goal * 0.9))
+            res = fly_cmd(
+                ["goto", "--north", GOAL_N, "--east", GOAL_E, "--height", 1.5, "--speed", round(spd_cmd, 2)],
+                step_seconds=0.5,
+            )
+        elif phase == "LANDING":
+            # If already running land command, just step; otherwise issue land!
+            cur_cmd = (a.get("command") or {}).get("action")
+            if cur_cmd != "land":
+                res = fly_cmd(["land"], step_seconds=0.5)
+            else:
+                res = run_json(["ht-role", "step", "--seconds", "0.5"])
+        print(f"  [step_res] {res}")
+        if res.get("phase") != "flying" or res.get("verdict") is not None:
+            data, a = get_aircraft()
+            print_state(data, a)
+            return data
+
+    return get_aircraft()[0]
+
+
+if __name__ == "__main__":
+    max_s = int(sys.argv[1]) if len(sys.argv) > 1 else 60
+    spd = float(sys.argv[2]) if len(sys.argv) > 2 else 7.0
+    dt = float(sys.argv[3]) if len(sys.argv) > 3 else 1.0
+    run_flight(max_steps=max_s, cruise_speed=spd, step_dt=dt)

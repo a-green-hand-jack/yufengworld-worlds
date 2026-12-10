@@ -1,0 +1,70 @@
+import math
+
+def generate_trajectory(step=0.2):
+    points = []
+    
+    # 1. Approach to G1 entry (11.0 to 12.0)
+    # current: north=11.0, east=-2.4, height=2.8
+    n = 11.2
+    while n <= 12.0 + 1e-6:
+        alpha = (n - 11.0) / 1.0
+        e = -2.4 + alpha * (-2.6 - (-2.4))
+        h = 2.8 + alpha * (3.0 - 2.8)
+        points.append([round(n, 3), round(e, 3), round(h, 3)])
+        n += step
+        
+    # 2. Gate 1 straight passage (12.0 to 16.0)
+    # G1 center at 14.0, east=-2.6, height=3.0
+    while n <= 16.0 + 1e-6:
+        points.append([round(n, 3), -2.6, 3.0])
+        n += step
+        
+    # 3. Transition G1 -> G2 (16.0 to 26.0)
+    while n <= 26.0 + 1e-6:
+        s = (n - 16.0) / 10.0
+        f = (1.0 - math.cos(math.pi * s)) / 2.0
+        e = -2.6 + 5.2 * f
+        h = 3.0 + 1.0 * f
+        points.append([round(n, 3), round(e, 3), round(h, 3)])
+        n += step
+        
+    # 4. Gate 2 straight passage (26.0 to 30.0)
+    # G2 center at 28.0, east=2.6, height=4.0
+    while n <= 30.0 + 1e-6:
+        points.append([round(n, 3), 2.6, 4.0])
+        n += step
+        
+    # 5. Transition G2 -> G3 (30.0 to 40.0)
+    while n <= 40.0 + 1e-6:
+        s = (n - 30.0) / 10.0
+        f = (1.0 - math.cos(math.pi * s)) / 2.0
+        e = 2.6 - 5.2 * f
+        h = 4.0 - 0.8 * f
+        points.append([round(n, 3), round(e, 3), round(h, 3)])
+        n += step
+        
+    # 6. Gate 3 straight passage (40.0 to 44.0)
+    # G3 center at 42.0, east=-2.6, height=3.2
+    while n <= 44.0 + 1e-6:
+        points.append([round(n, 3), -2.6, 3.2])
+        n += step
+        
+    # 7. Transition G3 -> Goal (44.0 to 54.0)
+    # Goal at 54.0, east=0.0, height=1.5
+    while n <= 54.0 + 1e-6:
+        s = (n - 44.0) / 10.0
+        f = (1.0 - math.cos(math.pi * s)) / 2.0
+        e = -2.6 + 2.6 * f
+        h = 3.2 - 1.7 * f
+        points.append([round(n, 3), round(e, 3), round(h, 3)])
+        n += step
+        
+    return points
+
+pts = generate_trajectory(step=0.4)
+print(f"Total points: {len(pts)}")
+print("First 5:", pts[:5])
+print("Around G1 (14.0):", [p for p in pts if 13.5 <= p[0] <= 14.5])
+print("Around G2 (28.0):", [p for p in pts if 27.5 <= p[0] <= 28.5])
+print("Around G3 (42.0):", [p for p in pts if 41.5 <= p[0] <= 42.5])
+print("Last 5:", pts[-5:])

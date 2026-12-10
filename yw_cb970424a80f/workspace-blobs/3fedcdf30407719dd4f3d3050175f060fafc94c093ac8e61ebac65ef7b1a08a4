@@ -1,0 +1,267 @@
+import json
+import math
+import time
+import numpy as np
+from airspace_client import AirspaceClient
+
+CORRIDOR_HALF_W = 6.60
+
+
+def obs_dict(ac):
+    return {int(round(o["bearing_deg"])) % 360: float(o["distance"]) for o in ac.get("obstacles", [])}
+
+
+class CorridorController:
+    def __init__(self, client: AirspaceClient, log_path="/hutian/repo/scratch/flight_trace.jsonl"):
+        self.c = client
+        self.log_path = log_path
+        st, ac = self.c.a1()
+        self.east_bias = 0.0
+        self.north_bias = 0.10  # initial estimate from t=0..3 calibration
+        self.N_est = float(ac["north"]) - self.north_bias
+        self.E_est = float(ac["east"]) - self.east_bias
+        self.H_est = float(ac["clearance_down_m"]) if ac.get("clearance_down_m") is not None else float(ac["height"])
+        self.vN_est = float(ac["velocity_north"])
+        self.vE_est = float(ac["velocity_east"])
+        self.vU_est = float(ac["velocity_up"])
+        self.int_vN = 0.0
+        self.int_vE = 0.0
+        self.int_vU = 0.0
+        self.last_v_des = (0.0, 0.0, 0.0)
+        self.last_t = float(st["sim_time"])
+        # Immediately refine E_est from side walls if clean
+        self._update_state(st, ac, dt=0.0)
+
+    def _log(self, rec):
+        with open(self.log_path, "a") as f:
+            f.write(json.dumps(rec) + "\n")
+
+    def _update_state(self, st, ac, dt):
+        om = obs_dict(ac)
+        d90 = om.get(90)
+        d270 = om.get(270)
+
+        # Predict
+        N_pred = self.N_est + self.vN_est * dt
+        E_pred = self.E_est + self.vE_est * dt
+        H_pred = self.H_est + self.vU_est * dt
+
+        # Smooth velocity
+        a_v = 0.55 if dt > 0 else 1.0
+        self.vN_est = (1 - a_v) * self.vN_est + a_v * float(ac["velocity_north"])
+        self.vE_est = (1 - a_v) * self.vE_est + a_v * float(ac["velocity_east"])
+        self.vU_est = (1 - a_v) * self.vU_est + a_v * float(ac["velocity_up"])
+
+        # Wall-anchored East estimate
+        E_m_raw = float(ac["east"])
+        E_wall = None
+        wall_mode = "none"
+        if d90 is not None and d270 is not None and abs((d90 + d270) - 2 * CORRIDOR_HALF_W) <= 0.7:
+            E_wall = (d270 - d90) / 2.0
+            wall_mode = "both"
+            # Update east_bias EMA
+            self.east_bias = 0.85 * self.east_bias + 0.15 * (E_m_raw - E_wall)
+        else:
+            # Check single outer wall consistency with bias-corrected telemetry
+            E_corr = E_m_raw - self.east_bias
+            cand_r = (CORRIDOR_HALF_W - d90) if d90 is not None else None
+            cand_l = (-CORRIDOR_HALF_W + d270) if d270 is not None else None
+            if cand_r is not None and abs(cand_r - E_corr) < 0.9:
+                E_wall = cand_r
+                wall_mode = "right"
+            elif cand_l is not None and abs(cand_l - E_corr) < 0.9:
+                E_wall = cand_l
+                wall_mode = "left"
+
+        if dt == 0.0:
+            if E_wall is not None:
+                self.E_est = E_wall
+            else:
+                self.E_est = E_m_raw - self.east_bias
+            self.N_est = float(ac["north"]) - self.north_bias
+            h_meas = float(ac["clearance_down_m"]) if ac.get("clearance_down_m") is not None else float(ac["height"])
+            self.H_est = h_meas
+        else:
+            E_corr = E_m_raw - self.east_bias
+            if E_wall is not None:
+                self.E_est = 0.30 * E_pred + 0.55 * E_wall + 0.15 * E_corr
+            else:
+                self.E_est = 0.55 * E_pred + 0.45 * E_corr
+
+            N_corr = float(ac["north"]) - self.north_bias
+            self.N_est = 0.55 * N_pred + 0.45 * N_corr
+
+            h_meas = float(ac["clearance_down_m"]) if ac.get("clearance_down_m") is not None else float(ac["height"])
+            self.H_est = 0.45 * H_pred + 0.55 * h_meas
+
+        self.last_t = float(st["sim_time"])
+        return om, wall_mode, E_wall
+
+    def fly_waypoints(
+        self,
+        waypoints,
+        v_max=2.8,
+        dt=0.2,
+        max_steps=120,
+        final_tol=0.45,
+        final_v_tol=0.6,
+        wp_tol=0.85,
+        shield_dist=1.8,
+        verbose=True,
+    ):
+        """
+        waypoints: list of (N, E, H) tuples.
+        Follows each waypoint smoothly using closed-loop velocity + integral disturbance rejection + lidar shield.
+        """
+        idx = 0
+        st, ac = self.c.a1()
+        om, wall_mode, E_wall = self._update_state(st, ac, dt=0.0)
+
+        for step_i in range(max_steps):
+            if st["phase"] != "flying":
+                if verbose:
+                    print(f"PHASE CHANGED: {st['phase']} verdict={st.get('verdict')}")
+                return False, st, ac
+            if ac.get("contacts"):
+                print(f"CONTACT DETECTED: {ac['contacts']}")
+                self.c.command("hover")
+                return False, st, ac
+
+            tgt_N, tgt_E, tgt_H = waypoints[idx]
+            is_last = idx == len(waypoints) - 1
+            dN = tgt_N - self.N_est
+            dE = tgt_E - self.E_est
+            dH = tgt_H - self.H_est
+            dist_xy = math.hypot(dN, dE)
+            spd_xy = math.hypot(self.vN_est, self.vE_est)
+
+            # Advance intermediate waypoint smoothly
+            if not is_last and dist_xy < wp_tol:
+                idx += 1
+                tgt_N, tgt_E, tgt_H = waypoints[idx]
+                is_last = idx == len(waypoints) - 1
+                dN = tgt_N - self.N_est
+                dE = tgt_E - self.E_est
+                dH = tgt_H - self.H_est
+                dist_xy = math.hypot(dN, dE)
+
+            if is_last and dist_xy < final_tol and abs(dH) < 0.35 and spd_xy < final_v_tol:
+                self.c.command("hover")
+                if verbose:
+                    print(f"ARRIVED at waypoint ({tgt_N:.2f}, {tgt_E:.2f}, {tgt_H:.2f}) at t={st['sim_time']:.1f}s "
+                          f"est=({self.N_est:.2f},{self.E_est:.2f},{self.H_est:.2f}) v=({self.vN_est:.2f},{self.vE_est:.2f})")
+                return True, st, ac
+
+            # Velocity tracking integral (rejects steady wind/load bias)
+            vN_prev_des, vE_prev_des, vU_prev_des = self.last_v_des
+            if step_i > 0:
+                self.int_vN = max(-1.2, min(1.2, self.int_vN + 0.30 * (vN_prev_des - self.vN_est) * dt))
+                self.int_vE = max(-1.2, min(1.2, self.int_vE + 0.30 * (vE_prev_des - self.vE_est) * dt))
+                self.int_vU = max(-0.8, min(0.8, self.int_vU + 0.25 * (vU_prev_des - self.vU_est) * dt))
+
+            # Proportional desired velocity with smooth deceleration
+            kp_xy = 1.15
+            vN_des = kp_xy * dN
+            vE_des = kp_xy * dE
+            # Limit horizontal speed
+            v_norm = math.hypot(vN_des, vE_des)
+            # Slow down near tight obstacles
+            min_obs = min(om.values()) if om else 10.0
+            eff_vmax = v_max if min_obs > 2.4 else max(1.6, v_max * (min_obs / 2.4))
+            if v_norm > eff_vmax:
+                vN_des *= eff_vmax / v_norm
+                vE_des *= eff_vmax / v_norm
+
+            vU_des = max(-1.2, min(1.2, 1.0 * dH))
+            self.last_v_des = (vN_des, vE_des, vU_des)
+
+            # Command = desired + integral feedforward
+            vN_cmd = vN_des + self.int_vN
+            vE_cmd = vE_des + self.int_vE
+            vU_cmd = vU_des + self.int_vU
+
+            # Lidar safety shield (360-degree repulsive buffer!)
+            # Note: bearings are clockwise from north (0=N, 90=E, 180=S, 270=W)
+            for b_deg, dist in om.items():
+                if dist < shield_dist:
+                    rad = math.radians(b_deg)
+                    # Obstacle direction unit vector in (N, E)
+                    uN = math.cos(rad)
+                    uE = math.sin(rad)
+                    # Project current command onto obstacle direction
+                    closing = vN_cmd * uN + vE_cmd * uE
+                    # Repulsive push proportional to penetration into safety zone
+                    pen = shield_dist - dist
+                    push = 2.0 * pen
+                    if closing > -push:
+                        # Remove closing component and push away
+                        delta = closing + push
+                        vN_cmd -= delta * uN
+                        vE_cmd -= delta * uE
+
+            # Hard speed limit clamp (well under 7.0 m/s)
+            cmd_spd = math.hypot(vN_cmd, vE_cmd)
+            if cmd_spd > 3.8:
+                vN_cmd *= 3.8 / cmd_spd
+                vE_cmd *= 3.8 / cmd_spd
+            vU_cmd = max(-1.5, min(1.5, vU_cmd))
+
+            # Emergency check
+            if min_obs < 0.85:
+                print(f"EMERGENCY PROXIMITY STOP! min_obs={min_obs:.2f}, om={om}")
+                self.c.command("hover")
+                return False, st, ac
+
+            self.c.command("velocity", north=vN_cmd, east=vE_cmd, up=vU_cmd, seconds=1.0, step_seconds=dt)
+            st, ac = self.c.a1()
+            om, wall_mode, E_wall = self._update_state(st, ac, dt=dt)
+
+            rec = {
+                "t": st["sim_time"],
+                "wp_idx": idx,
+                "tgt": [tgt_N, tgt_E, tgt_H],
+                "est": [round(self.N_est, 3), round(self.E_est, 3), round(self.H_est, 3)],
+                "raw": [ac["north"], ac["east"], ac["height"]],
+                "v": [round(self.vN_est, 2), round(self.vE_est, 2), round(self.vU_est, 2)],
+                "cmd": [round(vN_cmd, 2), round(vE_cmd, 2), round(vU_cmd, 2)],
+                "min_obs": round(min(om.values()) if om else 99.0, 2),
+                "d0": om.get(0),
+                "d90": om.get(90),
+                "d270": om.get(270),
+                "wall_mode": wall_mode,
+                "batt": ac["battery_percent"],
+            }
+            self._log(rec)
+            if verbose and (step_i % 2 == 0 or min_obs < 2.2):
+                print(
+                    f"t={st['sim_time']:5.1f} wp={idx} est=({self.N_est:5.2f},{self.E_est:5.2f},{self.H_est:4.2f}) "
+                    f"v=({self.vN_est:5.2f},{self.vE_est:5.2f}) cmd=({vN_cmd:5.2f},{vE_cmd:5.2f},{vU_cmd:4.2f}) "
+                    f"obs(0,90,270,min)=({om.get(0)},{om.get(90)},{om.get(270)},{min(om.values()):.1f}) wm={wall_mode}"
+                )
+
+        self.c.command("hover")
+        print(f"MAX STEPS REACHED at t={st['sim_time']:.1f}s")
+        return False, st, ac
+
+
+def scan_ahead(client: AirspaceClient, N_est, E_est, heading_deg=0.0):
+    """
+    Scans forward with yaw=0 and optionally yaw=-45/+45 to locate the next baffle(s)
+    and return exact (N_baffle, side, E_tip, E_gap_center).
+    """
+    df = client.depth(pitch_deg=0.0, yaw_deg=0.0)
+    strip = df[140:220, :]
+    pts = []
+    # Collect 1-pixel or 4-pixel column medians
+    for col in range(0, 640, 4):
+        p = strip[:, col:col+4]
+        v = p[p > 0.5]
+        if len(v) < 10:
+            continue
+        z = float(np.median(v))
+        u = col + 2.0
+        x = z * (u - 320.0) / 320.0
+        N_w = N_est + 0.25 + z
+        E_w = E_est + x
+        pts.append((u, z, N_w, E_w))
+    return pts

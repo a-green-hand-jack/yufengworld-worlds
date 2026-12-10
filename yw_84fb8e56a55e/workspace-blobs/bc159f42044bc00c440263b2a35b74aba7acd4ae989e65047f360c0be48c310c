@@ -1,0 +1,24 @@
+import json, numpy as np, sys
+def load():
+    seen = {}
+    for l in open('log.jsonl'):
+        d = json.loads(l); seen[round(d['t'], 2)] = d['goal']
+    t = np.array(sorted(seen)); g = np.array([seen[k] for k in t])
+    return t, g
+def fit_axis(t, y, nh=1):
+    best = None
+    for w in np.linspace(0.1, 4.0, 1561):
+        cols = [np.ones_like(t), t]
+        for k in range(1, nh + 1):
+            cols += [np.sin(k * w * t), np.cos(k * w * t)]
+        A = np.stack(cols, 1)
+        c, *_ = np.linalg.lstsq(A, y, rcond=None)
+        r = np.sqrt(np.mean((A @ c - y) ** 2))
+        if best is None or r < best[0]:
+            best = (r, w, c)
+    return best
+if __name__ == '__main__':
+    t, g = load()
+    for ax in (0, 1):
+        r, w, c = fit_axis(t, g[:, ax])
+        print('axis', ax, 'rms', round(r, 5), 'w', round(w, 4), 'T', round(2*np.pi/w, 2), 'c', np.round(c, 4), 'amp', round(np.hypot(c[2], c[3]), 3), 'vamp', round(w*np.hypot(c[2], c[3]), 3))

@@ -1,0 +1,7 @@
+# A1 flight summary (scene s2-overhang-depth-slalom, lockstep, privileged: obstacle truth given)
+
+- Takeoff, then one `path` at 3 m height, 3.5 m/s through gap centres: (8,5.5) (15,5.5) (21,-5.5) (27,-5.5) (33,5.5) (40,5.5) (46,0).
+- Walls (north 11-13, 23-25, 35-37) leave gaps at east 3..9, -9..-3, 3..9; waypoints keep ~3 m side margin.
+- Then `goto` (48,0) at 2 m and `land`. No contacts. Wind was not compensated by hand; the controller's tracking was enough.
+- Verdict from the environment: `arrived` at sim time 31.3 s of 80 s, 0.2 m from goal.
+- No camera/stereo/lidar loop was used: ground truth was public and no closed-loop program was needed.

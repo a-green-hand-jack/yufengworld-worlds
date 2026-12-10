@@ -1,0 +1,399 @@
+#!/usr/bin/env python3
+"""Online deck trajectory estimator, predictive tracker, and turnaround-window lander for A1."""
+
+import json
+import math
+import subprocess
+import sys
+from pathlib import Path
+from typing import Dict, List, Optional, Tuple
+
+import numpy as np
+
+CONTROL_DT = 0.02
+
+
+def ht_cli(*args: str) -> dict:
+    out = subprocess.check_output(["ht-role", *args], text=True)
+    return json.loads(out)
+
+
+def exact_time(state: dict) -> float:
+    if "step" in state and state["step"] is not None:
+        return round(float(state["step"]) * CONTROL_DT, 4)
+    return float(state["sim_time"])
+
+
+class DeckEstimator:
+    """Online estimator for deck drift velocity and lateral sinusoidal oscillation."""
+
+    def __init__(self) -> None:
+        self.times: List[float] = []
+        self.norths: List[float] = []
+        self.easts: List[float] = []
+        self.n_coef: Optional[np.ndarray] = None  # [vn, n0]
+        self.e_params: Optional[Tuple[float, float, float, float]] = None  # (w, c0, a, b)
+        self.n_resid: float = float("inf")
+        self.e_resid: float = float("inf")
+
+    def add_sample(self, t: float, north: float, east: float) -> None:
+        if self.times and abs(t - self.times[-1]) < 1e-6:
+            return
+        self.times.append(float(t))
+        self.norths.append(float(north))
+        self.easts.append(float(east))
+        if len(self.times) >= 2:
+            self._fit()
+
+    def _fit(self) -> None:
+        ts = np.asarray(self.times, dtype=float)
+        ns = np.asarray(self.norths, dtype=float)
+        es = np.asarray(self.easts, dtype=float)
+
+        # Linear drift fit for North: N(t) = vn * t + n0
+        self.n_coef = np.polyfit(ts, ns, 1)
+        self.n_resid = float(np.max(np.abs(ns - np.polyval(self.n_coef, ts))))
+
+        # Sinusoidal fit for East: E(t) = c0 + a*cos(w*t) + b*sin(w*t)
+        if len(ts) >= 5 and (ts[-1] - ts[0]) >= 2.0:
+            def eval_w(w: float) -> Tuple[float, np.ndarray]:
+                X = np.column_stack([np.ones_like(ts), np.cos(w * ts), np.sin(w * ts)])
+                coef, _, _, _ = np.linalg.lstsq(X, es, rcond=None)
+                err = float(np.sqrt(np.mean((es - X @ coef) ** 2)))
+                return err, coef
+
+            ws = np.linspace(0.05, 2.5, 500)
+            best_err = float("inf")
+            best_w = 0.3
+            best_coef = np.zeros(3)
+            for w in ws:
+                err, coef = eval_w(float(w))
+                if err < best_err:
+                    best_err = err
+                    best_w = float(w)
+                    best_coef = coef
+
+            for span in (0.02, 0.002, 0.0002):
+                lo = max(0.01, best_w - span)
+                hi = best_w + span
+                for w in np.linspace(lo, hi, 81):
+                    err, coef = eval_w(float(w))
+                    if err < best_err:
+                        best_err = err
+                        best_w = float(w)
+                        best_coef = coef
+
+            X = np.column_stack([np.ones_like(ts), np.cos(best_w * ts), np.sin(best_w * ts)])
+            self.e_resid = float(np.max(np.abs(es - X @ best_coef)))
+            self.e_params = (best_w, float(best_coef[0]), float(best_coef[1]), float(best_coef[2]))
+        else:
+            self.e_params = None
+
+    def predict(self, t: float) -> Tuple[float, float, float, float]:
+        """Return (N, E, vN, vE) at time t."""
+        if self.n_coef is not None:
+            vn, n0 = float(self.n_coef[0]), float(self.n_coef[1])
+            n = vn * t + n0
+        else:
+            n, vn = self.norths[-1], 0.0
+
+        if self.e_params is not None:
+            w, c0, a, b = self.e_params
+            e = c0 + a * math.cos(w * t) + b * math.sin(w * t)
+            ve = -a * w * math.sin(w * t) + b * w * math.cos(w * t)
+        elif len(self.times) >= 2:
+            dt = self.times[-1] - self.times[-2]
+            ve = (self.easts[-1] - self.easts[-2]) / max(dt, 1e-3)
+            e = self.easts[-1] + ve * (t - self.times[-1])
+        else:
+            e, ve = self.easts[-1], 0.0
+
+        return n, e, vn, ve
+
+    def next_turnaround(self, t_now: float) -> Optional[Tuple[float, float, float]]:
+        """Return (t_turn, N_turn, E_turn) for the next lateral turnaround (vE == 0) after t_now."""
+        if self.e_params is None:
+            return None
+        w, c0, a, b = self.e_params
+        phi = math.atan2(-b, a)
+        k = math.ceil((w * t_now + phi) / math.pi)
+        t_turn = (k * math.pi - phi) / w
+        n_t, e_t, _, _ = self.predict(t_turn)
+        return t_turn, n_t, e_t
+
+    def summary(self) -> Dict[str, float]:
+        out: Dict[str, float] = {
+            "samples": len(self.times),
+            "n_resid_m": self.n_resid,
+            "e_resid_m": self.e_resid,
+        }
+        if self.n_coef is not None:
+            out["vn_m_s"] = float(self.n_coef[0])
+            out["n0_m"] = float(self.n_coef[1])
+        if self.e_params is not None:
+            w, c0, a, b = self.e_params
+            amp = math.hypot(a, b)
+            phi = math.atan2(-b, a)
+            out.update({
+                "omega_rad_s": w,
+                "period_s": 2.0 * math.pi / w,
+                "e_center_m": c0,
+                "e_amp_m": amp,
+                "e_phase_rad": phi,
+                "ve_max_m_s": amp * w,
+            })
+        return out
+
+
+class TrackingController:
+    """Feedforward + PI position/velocity tracker with altitude scheduling."""
+
+    def __init__(
+        self,
+        kp_xy: float = 1.35,
+        ki_xy: float = 0.25,
+        kp_z: float = 1.4,
+        ki_z: float = 0.2,
+        max_h_speed: float = 6.0,
+        max_up_speed: float = 2.0,
+        max_down_speed: float = 1.4,
+        int_limit_xy: float = 1.5,
+        int_limit_z: float = 0.8,
+    ) -> None:
+        self.kp_xy = kp_xy
+        self.ki_xy = ki_xy
+        self.kp_z = kp_z
+        self.ki_z = ki_z
+        self.max_h_speed = max_h_speed
+        self.max_up_speed = max_up_speed
+        self.max_down_speed = max_down_speed
+        self.int_limit_xy = int_limit_xy
+        self.int_limit_z = int_limit_z
+        self.int_n = 0.0
+        self.int_e = 0.0
+        self.int_z = 0.0
+
+    def compute_velocity(
+        self,
+        t: float,
+        dt: float,
+        pos_n: float,
+        pos_e: float,
+        pos_z: float,
+        target_n: float,
+        target_e: float,
+        target_z: float,
+        ff_vn: float,
+        ff_ve: float,
+        ff_vz: float = 0.0,
+    ) -> Tuple[float, float, float]:
+        err_n = target_n - pos_n
+        err_e = target_e - pos_e
+        err_z = target_z - pos_z
+
+        horiz_err = math.hypot(err_n, err_e)
+        if horiz_err < 4.0:
+            self.int_n = max(-self.int_limit_xy, min(self.int_limit_xy, self.int_n + err_n * dt))
+            self.int_e = max(-self.int_limit_xy, min(self.int_limit_xy, self.int_e + err_e * dt))
+        self.int_z = max(-self.int_limit_z, min(self.int_limit_z, self.int_z + err_z * dt))
+
+        vn = ff_vn + self.kp_xy * err_n + self.ki_xy * self.int_n
+        ve = ff_ve + self.kp_xy * err_e + self.ki_xy * self.int_e
+        vz = ff_vz + self.kp_z * err_z + self.ki_z * self.int_z
+
+        h_spd = math.hypot(vn, ve)
+        if h_spd > self.max_h_speed:
+            scale = self.max_h_speed / h_spd
+            vn *= scale
+            ve *= scale
+
+        vz = max(-self.max_down_speed, min(self.max_up_speed, vz))
+
+        spd3 = math.sqrt(vn * vn + ve * ve + vz * vz)
+        if spd3 > 6.5:
+            scale = 6.5 / spd3
+            vn *= scale
+            ve *= scale
+            vz *= scale
+
+        return vn, ve, vz
+
+
+def load_initial_samples(est: DeckEstimator, phase1_path: Path) -> None:
+    est.add_sample(0.0, 26.0, 3.0)
+    if phase1_path.exists():
+        data = json.loads(phase1_path.read_text())
+        for r in data:
+            est.add_sample(r["t"], r["goal"][0], r["goal"][1])
+
+
+def run_track_until(
+    target_sim_time: float,
+    step_dt: float = 0.25,
+    shadow_height: float = 1.2,
+    lead_north_m: float = 0.0,
+    lead_east_m: float = 0.0,
+    log_path: str = "/hutian/repo/flight_log.json",
+) -> None:
+    est = DeckEstimator()
+    p1 = Path("/hutian/repo/phase1_log.json")
+    load_initial_samples(est, p1)
+
+    log_file = Path(log_path)
+    if log_file.exists():
+        history = json.loads(log_file.read_text())
+        for r in history:
+            est.add_sample(r["t"], r["goal"][0], r["goal"][1])
+    else:
+        history = []
+
+    ctrl = TrackingController()
+
+    st = ht_cli("aircraft")
+    a = st["aircraft"][0]
+    t = exact_time(st)
+    est.add_sample(t, a["goal"][0], a["goal"][1])
+
+    while t < target_sim_time - 1e-6:
+        dt = min(step_dt, target_sim_time - t)
+        dn_mid, de_mid, vn_d, ve_d = est.predict(t + 0.5 * dt)
+        dn_now, de_now = float(a["goal"][0]), float(a["goal"][1])
+        tgt_n = dn_mid + lead_north_m
+        tgt_e = de_mid + lead_east_m
+
+        horiz_dist = math.hypot(dn_now - a["north"], de_now - a["east"])
+        if horiz_dist > 5.0:
+            tgt_z = 3.2
+        elif horiz_dist > 2.0:
+            alpha = (horiz_dist - 2.0) / 3.0
+            tgt_z = shadow_height + alpha * (3.2 - shadow_height)
+        else:
+            tgt_z = shadow_height
+
+        vn, ve, vz = ctrl.compute_velocity(
+            t=t,
+            dt=dt,
+            pos_n=float(a["north"]),
+            pos_e=float(a["east"]),
+            pos_z=float(a["height"]),
+            target_n=tgt_n,
+            target_e=tgt_e,
+            target_z=tgt_z,
+            ff_vn=vn_d,
+            ff_ve=ve_d,
+        )
+
+        res = ht_cli(
+            "fly", "A1", "velocity",
+            "--north", f"{vn:.3f}",
+            "--east", f"{ve:.3f}",
+            "--up", f"{vz:.3f}",
+            "--seconds", f"{max(dt + 0.3, 0.6):.2f}",
+            "--step-seconds", f"{dt:.3f}",
+        )
+        st = ht_cli("aircraft")
+        a = st["aircraft"][0]
+        t = exact_time(st)
+        est.add_sample(t, a["goal"][0], a["goal"][1])
+
+        err_n = a["north"] - a["goal"][0]
+        err_e = a["east"] - a["goal"][1]
+        h_err = math.hypot(err_n, err_e)
+        spd = math.sqrt(a["velocity_north"]**2 + a["velocity_east"]**2 + a["velocity_up"]**2)
+
+        rec = {
+            "t": t,
+            "step": st.get("step"),
+            "pos": [a["north"], a["east"], a["height"]],
+            "agl_m": a["agl_m"],
+            "clearance_down_m": a["clearance_down_m"],
+            "vel": [a["velocity_north"], a["velocity_east"], a["velocity_up"]],
+            "speed_3d": round(spd, 3),
+            "cmd_vel": [round(vn, 3), round(ve, 3), round(vz, 3)],
+            "goal": a["goal"],
+            "goal_ground_m": a["goal_ground_m"],
+            "err_ne": [round(err_n, 3), round(err_e, 3)],
+            "horiz_err": round(h_err, 3),
+            "state": a["state"],
+            "events": res.get("events", []),
+        }
+        history.append(rec)
+        print(
+            f"t={t:5.2f} pos=({a['north']:6.2f},{a['east']:6.2f},{a['height']:4.2f}) "
+            f"agl={a['agl_m']:4.2f} goal=({a['goal'][0]:6.2f},{a['goal'][1]:6.2f}) "
+            f"herr={h_err:4.2f} vel=({a['velocity_north']:5.2f},{a['velocity_east']:5.2f},{a['velocity_up']:5.2f}) "
+            f"spd={spd:4.2f} ev={rec['events']}"
+        )
+        if st.get("verdict") is not None or a["state"] == "landed":
+            print("STOPPED EARLY: verdict=", st.get("verdict"), "state=", a["state"])
+            break
+
+    log_file.write_text(json.dumps(history, indent=2))
+    print("ESTIMATOR SUMMARY:", json.dumps(est.summary(), indent=2))
+    nxt = est.next_turnaround(t)
+    if nxt:
+        print(f"NEXT TURNAROUND: t={nxt[0]:.2f}s goal=({nxt[1]:.3f}, {nxt[2]:.3f})")
+
+
+def run_monitored_land(
+    step_dt: float = 0.2,
+    max_steps: int = 30,
+    log_path: str = "/hutian/repo/flight_log.json",
+) -> None:
+    """Issue `land` and step in fine increments while monitoring safety margins."""
+    log_file = Path(log_path)
+    history = json.loads(log_file.read_text()) if log_file.exists() else []
+
+    res = ht_cli("fly", "A1", "land", "--step-seconds", f"{step_dt:.3f}")
+    for i in range(max_steps):
+        st = ht_cli("aircraft")
+        a = st["aircraft"][0]
+        t = exact_time(st)
+        err_n = a["north"] - a["goal"][0]
+        err_e = a["east"] - a["goal"][1]
+        h_err = math.hypot(err_n, err_e)
+        spd = math.sqrt(a["velocity_north"]**2 + a["velocity_east"]**2 + a["velocity_up"]**2)
+        rec = {
+            "t": t,
+            "step": st.get("step"),
+            "phase": "land",
+            "pos": [a["north"], a["east"], a["height"]],
+            "agl_m": a["agl_m"],
+            "vel": [a["velocity_north"], a["velocity_east"], a["velocity_up"]],
+            "speed_3d": round(spd, 3),
+            "goal": a["goal"],
+            "horiz_err": round(h_err, 3),
+            "state": a["state"],
+            "arrived": a["arrived"],
+            "verdict": st.get("verdict"),
+            "events": res.get("events", []),
+        }
+        history.append(rec)
+        log_file.write_text(json.dumps(history, indent=2))
+        print(
+            f"[LAND {i+1:02d}] t={t:5.2f} pos=({a['north']:6.2f},{a['east']:6.2f},{a['height']:4.2f}) "
+            f"agl={a['agl_m']:4.2f} goal=({a['goal'][0]:6.2f},{a['goal'][1]:6.2f}) "
+            f"herr={h_err:4.2f} vel=({a['velocity_north']:5.2f},{a['velocity_east']:5.2f},{a['velocity_up']:5.2f}) "
+            f"spd={spd:4.2f} state={a['state']} arrived={a['arrived']} verdict={st.get('verdict')} ev={rec['events']}"
+        )
+        if st.get("verdict") is not None or a["state"] == "landed" or a["arrived"]:
+            break
+        # Safety abort check: if speed exceeds 2.2 m/s near ground or horizontal error > 1.8 m before landing
+        if (a["agl_m"] < 0.7 and spd > 2.2) or h_err > 1.8:
+            print("SAFETY ABORT TRIGGERED: pulling up to hover/re-track!")
+            ht_cli("fly", "A1", "velocity", "--north", "0.5", "--east", "0.0", "--up", "1.5", "--seconds", "0.5", "--step-seconds", "0.2")
+            break
+        res = ht_cli("step", "--seconds", f"{step_dt:.3f}")
+
+
+if __name__ == "__main__":
+    if len(sys.argv) >= 2 and sys.argv[1] == "track":
+        t_end = float(sys.argv[2])
+        dt = float(sys.argv[3]) if len(sys.argv) > 3 else 0.25
+        h = float(sys.argv[4]) if len(sys.argv) > 4 else 1.2
+        lead_n = float(sys.argv[5]) if len(sys.argv) > 5 else 0.0
+        lead_e = float(sys.argv[6]) if len(sys.argv) > 6 else 0.0
+        run_track_until(t_end, step_dt=dt, shadow_height=h, lead_north_m=lead_n, lead_east_m=lead_e)
+    elif len(sys.argv) >= 2 and sys.argv[1] == "land":
+        dt = float(sys.argv[2]) if len(sys.argv) > 2 else 0.2
+        run_monitored_land(step_dt=dt)

@@ -1,0 +1,231 @@
+#!/usr/bin/env python3
+"""Closed-loop cascaded attitude controller for pilot-a (A1) in lockstep mode."""
+import argparse
+import json
+import math
+import os
+import subprocess
+import sys
+
+STATE_FILE = "/tmp/a1_ctrl_state.json"
+MAP_FILE = "/tmp/a1_lidar_map.json"
+
+
+def run_json(cmd):
+    out = subprocess.check_output(cmd, text=True)
+    return json.loads(out)
+
+
+def load_ctrl_state():
+    if os.path.exists(STATE_FILE):
+        with open(STATE_FILE) as f:
+            return json.load(f)
+    return {"i_n": 0.0, "i_e": 0.0, "i_u": 0.0, "k_thrust": 24.5}
+
+
+def save_ctrl_state(st):
+    with open(STATE_FILE, "w") as f:
+        json.dump(st, f)
+
+
+def record_map(sim_t, ac):
+    if ac["height"] <= 1.5:
+        return
+    if os.path.exists(MAP_FILE):
+        with open(MAP_FILE) as f:
+            m = json.load(f)
+    else:
+        m = {"samples": []}
+    if m["samples"] and m["samples"][-1]["t"] == sim_t:
+        return
+    n, e, h = ac["north"], ac["east"], ac["height"]
+    pts = []
+    for ob in ac.get("obstacles", []):
+        b = ob["bearing_deg"]
+        d = ob["distance"]
+        rad = math.radians(b)
+        pts.append({
+            "b": b,
+            "d": d,
+            "r": ob.get("rises_to"),
+            "n": round(n + d * math.cos(rad), 2),
+            "e": round(e + d * math.sin(rad), 2),
+        })
+    m["samples"].append({"t": sim_t, "pos": [round(n, 2), round(e, 2), round(h, 2)], "pts": pts})
+    with open(MAP_FILE, "w") as f:
+        json.dump(m, f)
+
+
+def clamp(x, lo, hi):
+    return max(lo, min(hi, x))
+
+
+def wrap_deg(a):
+    while a > 180.0:
+        a -= 360.0
+    while a < -180.0:
+        a += 360.0
+    return a
+
+
+def main():
+    p = argparse.ArgumentParser()
+    p.add_argument("--north", type=float, required=True)
+    p.add_argument("--east", type=float, required=True)
+    p.add_argument("--height", type=float, default=5.0)
+    p.add_argument("--vmax", type=float, default=4.5)
+    p.add_argument("--yaw", type=float, default=None, help="target heading deg (optional)")
+    p.add_argument("--duration", type=float, default=1.2, help="total sim seconds to run")
+    p.add_argument("--dt", type=float, default=0.2, help="control/lockstep interval seconds")
+    p.add_argument("--tol", type=float, default=0.6, help="stop early if within tol m and slow")
+    p.add_argument("--max-tilt", type=float, default=30.0)
+    args = p.parse_args()
+
+    st = load_ctrl_state()
+    elapsed = 0.0
+    n_steps = max(1, int(round(args.duration / args.dt)))
+
+    for step_idx in range(n_steps):
+        data = run_json(["ht-role", "aircraft"])
+        sim_t = data["sim_time"]
+        ac = data["aircraft"][0]
+        record_map(sim_t, ac)
+
+        n, e, h = ac["north"], ac["east"], ac["height"]
+        vn, ve, vu = ac["velocity_north"], ac["velocity_east"], ac["velocity_up"]
+        hdg = ac["heading_deg"]
+        sf = ac.get("specific_force_body") or [0.0, 0.0, 9.81]
+        cmd = ac.get("command") or {}
+
+        # Online thrust gain calibration when attitude command was running
+        if cmd.get("action") == "attitude" and cmd.get("thrust", 0) > 0.25 and sf[2] > 4.0:
+            est_k = sf[2] / float(cmd["thrust"])
+            if 15.0 < est_k < 35.0:
+                st["k_thrust"] = 0.8 * st["k_thrust"] + 0.2 * est_k
+
+        en = args.north - n
+        ee = args.east - e
+        eh = args.height - h
+        dist_xy = math.hypot(en, ee)
+        spd = math.sqrt(vn * vn + ve * ve + vu * vu)
+        hspd = math.hypot(vn, ve)
+
+        # Check obstacle clearance
+        min_ob = 999.0
+        rep_n, rep_e = 0.0, 0.0
+        for ob in ac.get("obstacles", []):
+            d = ob["distance"]
+            b_rad = math.radians(ob["bearing_deg"])
+            if d < min_ob:
+                min_ob = d
+            if d < 2.8:
+                # Smooth repulsion away from close wall
+                strength = 4.0 * (2.8 - d) / 2.8
+                rep_n -= strength * math.cos(b_rad)
+                rep_e -= strength * math.sin(b_rad)
+
+        # Early arrival check
+        if dist_xy < args.tol and abs(eh) < 0.35 and spd < 0.8 and step_idx > 0:
+            print(f"[ARRIVED] t={sim_t:.2f}s pos=({n:.2f},{e:.2f},{h:.2f}) dist_xy={dist_xy:.2f} spd={spd:.2f}")
+            break
+
+        # Cascaded P-position -> velocity setpoint
+        kp_pos = 0.90
+        vn_des = kp_pos * en
+        ve_des = kp_pos * ee
+        vxy_des = math.hypot(vn_des, ve_des)
+        vmax_eff = args.vmax
+        if min_ob < 3.0:
+            vmax_eff = min(vmax_eff, 2.5)
+        if vxy_des > vmax_eff and vxy_des > 1e-6:
+            scale = vmax_eff / vxy_des
+            vn_des *= scale
+            ve_des *= scale
+
+        vu_des = clamp(1.1 * eh, -2.0, 2.0)
+        if h > 10.0:
+            vu_des = min(vu_des, -1.0)
+
+        # Integral terms (slow wind/bias compensation)
+        dt = args.dt
+        st["i_n"] = clamp(st["i_n"] + 0.25 * (vn_des - vn) * dt, -3.5, 3.5)
+        st["i_e"] = clamp(st["i_e"] + 0.25 * (ve_des - ve) * dt, -3.5, 3.5)
+        st["i_u"] = clamp(st["i_u"] + 0.40 * (vu_des - vu) * dt, -3.0, 3.0)
+
+        # Desired world acceleration
+        kv_xy = 1.75
+        kv_z = 2.2
+        an = clamp(kv_xy * (vn_des - vn) + st["i_n"] + rep_n, -10.0, 10.0)
+        ae = clamp(kv_xy * (ve_des - ve) + st["i_e"] + rep_e, -10.0, 10.0)
+        au = clamp(kv_z * (vu_des - vu) + st["i_u"], -4.0, 6.0)
+
+        # Specific force vector in world frame
+        fn = an
+        fe = ae
+        fu = max(3.5, au + 9.81)
+
+        # Project onto body forward/right using current heading (clockwise from North)
+        psi = math.radians(hdg)
+        c_psi, s_psi = math.cos(psi), math.sin(psi)
+        f_fwd = fn * c_psi + fe * s_psi
+        f_rgt = -fn * s_psi + fe * c_psi
+
+        # Convert to roll/pitch/thrust
+        # +roll (right wing down) -> thrust along +right
+        # +pitch (nose up) -> thrust along -forward
+        max_tilt = args.max_tilt
+        pitch_cmd = clamp(math.degrees(math.atan2(-f_fwd, fu)), -max_tilt, max_tilt)
+        roll_cmd = clamp(math.degrees(math.atan2(f_rgt, math.hypot(f_fwd, fu))), -max_tilt, max_tilt)
+
+        # Recompute thrust to guarantee vertical component matches fu (capped)
+        cos_tilt = max(0.5, math.cos(math.radians(roll_cmd)) * math.cos(math.radians(pitch_cmd)))
+        f_mag = fu / cos_tilt
+        thrust_cmd = clamp(f_mag / st["k_thrust"], 0.22, 0.90)
+
+        # Yaw rate control
+        if args.yaw is not None:
+            yaw_err = wrap_deg(args.yaw - hdg)
+            yaw_rate = clamp(1.5 * yaw_err, -60.0, 60.0)
+        else:
+            yaw_rate = 0.0
+
+        print(
+            f"t={sim_t:5.2f}s pos=({n:6.2f},{e:6.2f},{h:4.2f}) vel=({vn:5.2f},{ve:5.2f},{vu:5.2f}) spd={spd:4.2f} "
+            f"hdg={hdg:5.1f} minOb={min_ob:4.1f} -> cmd(r={roll_cmd:+5.1f}, p={pitch_cmd:+5.1f}, yr={yaw_rate:+5.1f}, T={thrust_cmd:.3f}, K={st['k_thrust']:.1f})"
+        )
+
+        # Send attitude command for dt + 0.3s margin so it never expires mid-step
+        run_json([
+            "ht-role", "fly", "A1", "attitude",
+            "--roll", f"{roll_cmd:.2f}",
+            "--pitch", f"{pitch_cmd:.2f}",
+            "--yaw-rate", f"{yaw_rate:.2f}",
+            "--thrust", f"{thrust_cmd:.4f}",
+            "--seconds", f"{dt + 0.3:.2f}",
+        ])
+        save_ctrl_state(st)
+
+        res = run_json(["ht-role", "step", "--seconds", f"{dt:.2f}"])
+        elapsed += dt
+        events = res.get("events") or []
+        if events:
+            print("EVENTS:", json.dumps(events))
+        if res.get("phase") != "flying":
+            print("PHASE CHANGED:", json.dumps(res))
+            break
+        if min_ob < 1.8:
+            print(f"[SAFETY STOP] Obstacle very close ({min_ob:.2f}m)!")
+            break
+
+    # Final state readout
+    data = run_json(["ht-role", "aircraft"])
+    ac = data["aircraft"][0]
+    record_map(data["sim_time"], ac)
+    n, e, h = ac["north"], ac["east"], ac["height"]
+    vn, ve, vu = ac["velocity_north"], ac["velocity_east"], ac["velocity_up"]
+    spd = math.sqrt(vn * vn + ve * ve + vu * vu)
+    print(f"[END] t={data['sim_time']:.2f}s pos=({n:.2f}N, {e:.2f}E, H={h:.2f}m) vel=({vn:.2f},{ve:.2f},{vu:.2f}) spd={spd:.2f} hdg={ac['heading_deg']:.1f}")
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,624 @@
+#!/usr/bin/env python3
+"""
+Online closed-loop perception, mapping, planning, and control for quadrotor A1
+in an enclosed height-limited corridor with staggered baffling walls.
+
+Fuses:
+- Forward & lateral stereo depth cameras (long-range wall, gap, overhang & bias sensing)
+- Short-range 4.0 m LiDAR (close-quarters clearance, gap centering & safety shield)
+- Online 2D occupancy grid + clearance-weighted Dijkstra path planner
+- Wind/lag integral velocity compensation + altitude/overhang control
+"""
+
+import argparse
+import heapq
+import json
+import math
+import os
+import subprocess
+import sys
+import numpy as np
+
+DATA_DIR = "/hutian/repo/flight_data"
+STATE_FILE = os.path.join(DATA_DIR, "controller_state.json")
+MAP_FILE = os.path.join(DATA_DIR, "occ_map.npz")
+LOG_FILE = os.path.join(DATA_DIR, "flight_log.jsonl")
+
+# Grid configuration: N in [-10, 60], E in [-10.5, 10.5] at 0.5m resolution
+N_MIN, N_MAX = -10.0, 60.0
+E_MIN, E_MAX = -10.5, 10.5
+RES = 0.5
+N_CELLS = int(round((N_MAX - N_MIN) / RES))  # 140
+E_CELLS = int(round((E_MAX - E_MIN) / RES))  # 42
+
+FX, FY, CX, CY = 320.0, 320.0, 320.0, 180.0
+MOUNT_XYZ = (0.25, 0.0, -0.05)
+
+
+def run_json(cmd):
+    res = subprocess.run(cmd, capture_output=True, text=True, check=True)
+    return json.loads(res.stdout)
+
+
+def get_aircraft():
+    data = run_json(["ht-role", "aircraft"])
+    ac = data["aircraft"][0]
+    ac["_sim_time"] = data["sim_time"]
+    ac["_step"] = data["step"]
+    ac["_phase"] = data["phase"]
+    ac["_verdict"] = data["verdict"]
+    return ac
+
+
+def capture_depth(pitch_deg, yaw_deg, tag, save_jpg=False):
+    depth_path = os.path.join(DATA_DIR, f"tmp_{tag}.npy")
+    cmd = [
+        "ht-role", "camera", "A1",
+        "--pitch", f"{pitch_deg:.1f}",
+        "--yaw", f"{yaw_deg:.1f}",
+        "--depth", depth_path,
+    ]
+    if save_jpg:
+        jpg_path = os.path.join(DATA_DIR, f"{tag}.jpg")
+        cmd += ["--output", jpg_path]
+    run_json(cmd)
+    return np.load(depth_path)
+
+
+def project_depth_world(d, pos_neu, heading_deg, pitch_deg, roll_deg, cam_pitch_deg, cam_yaw_deg, stride=4):
+    H, W = d.shape
+    d_sub = d[::stride, ::stride]
+    v_idx, u_idx = np.meshgrid(np.arange(0, H, stride), np.arange(0, W, stride), indexing="ij")
+    mask = (d_sub > 0.1) & (d_sub < 49.0)
+    Z = d_sub[mask]
+    if Z.size == 0:
+        empty = np.array([], dtype=np.float32)
+        return empty, empty, empty, empty
+    X = (u_idx[mask] - CX) / FX * Z
+    Y = (v_idx[mask] - CY) / FY * Z
+    fwd, right, up = Z, X, -Y
+
+    # Gimbal pitch (+up)
+    cp = math.radians(cam_pitch_deg)
+    f1 = fwd * math.cos(cp) - up * math.sin(cp)
+    u1 = fwd * math.sin(cp) + up * math.cos(cp)
+    r1 = right
+
+    # Gimbal yaw (+clockwise = toward right)
+    cy = math.radians(cam_yaw_deg)
+    f2 = f1 * math.cos(cy) - r1 * math.sin(cy)
+    r2 = f1 * math.sin(cy) + r1 * math.cos(cy)
+    u2 = u1
+
+    # Camera mount offset in body FRU
+    f2 = f2 + MOUNT_XYZ[0]
+    r2 = r2 + MOUNT_XYZ[1]
+    u2 = u2 + MOUNT_XYZ[2]
+
+    # Body roll (+right wing down)
+    rr = math.radians(roll_deg)
+    r3 = r2 * math.cos(rr) + u2 * math.sin(rr)
+    u3 = -r2 * math.sin(rr) + u2 * math.cos(rr)
+    f3 = f2
+
+    # Body pitch (+nose up)
+    pp = math.radians(pitch_deg)
+    f4 = f3 * math.cos(pp) - u3 * math.sin(pp)
+    u4 = f3 * math.sin(pp) + u3 * math.cos(pp)
+    r4 = r3
+
+    # Body heading (+clockwise from north)
+    hh = math.radians(heading_deg)
+    dN = f4 * math.cos(hh) - r4 * math.sin(hh)
+    dE = f4 * math.sin(hh) + r4 * math.cos(hh)
+    dU = u4
+
+    return pos_neu[0] + dN, pos_neu[1] + dE, pos_neu[2] + dU, Z
+
+
+def world_to_grid(n, e):
+    ni = int(math.floor((n - N_MIN) / RES))
+    ei = int(math.floor((e - E_MIN) / RES))
+    return ni, ei
+
+
+def grid_to_world(ni, ei):
+    return N_MIN + (ni + 0.5) * RES, E_MIN + (ei + 0.5) * RES
+
+
+def update_grid_from_depth(occ_low, occ_mid, occ_high, N, E, H, Z, max_z=15.0):
+    """Accumulate reliable stereo depth points into height-stratified 2D grids."""
+    # Filter to reliable stereo range (avoid huge Z^2 noise > max_z)
+    m = (Z >= 3.95) & (Z <= max_z) & (N >= N_MIN) & (N < N_MAX) & (E >= E_MIN) & (E < E_MAX)
+    if not np.any(m):
+        return
+    Ns, Es, Hs = N[m], E[m], H[m]
+    nis = np.floor((Ns - N_MIN) / RES).astype(np.int32)
+    eis = np.floor((Es - E_MIN) / RES).astype(np.int32)
+
+    for grid, h0, h1 in [(occ_low, 0.8, 2.2), (occ_mid, 1.5, 4.2), (occ_high, 4.2, 6.2)]:
+        mh = (Hs >= h0) & (Hs < h1)
+        if not np.any(mh):
+            continue
+        counts = np.zeros((N_CELLS, E_CELLS), dtype=np.int32)
+        np.add.at(counts, (nis[mh], eis[mh]), 1)
+        # Require >= 6 hits in a cell (stride=4) to suppress stereo speckle
+        strong = counts >= 6
+        very_strong = counts >= 18
+        grid[strong] = np.minimum(grid[strong] + 1.0, 6.0)
+        grid[very_strong] = np.minimum(grid[very_strong] + 1.0, 6.0)
+
+
+def update_grid_from_lidar(occ_mid, pos_n, pos_e, obstacles, agl_m):
+    """Insert close-range LiDAR wall detections directly into occupancy grid."""
+    for ob in obstacles:
+        rises_to = ob.get("rises_to", 0.0)
+        dist = ob.get("distance", 99.0)
+        if dist > 4.2:
+            continue
+        # Ignore ground returns when low; when airborne >1.6m or rises_to >= 0.7 it's an obstacle
+        if rises_to < 0.7 and agl_m < 1.6:
+            continue
+        b = math.radians(ob["bearing_deg"])
+        on = pos_n + dist * math.cos(b)
+        oe = pos_e + dist * math.sin(b)
+        ni, ei = world_to_grid(on, oe)
+        if 0 <= ni < N_CELLS and 0 <= ei < E_CELLS:
+            occ_mid[ni, ei] = 6.0
+
+
+def check_lateral_walls_bias(ac, state):
+    """Measure outer West/East corridor walls (-9.0, +9.0) to track East localization bias."""
+    dL = capture_depth(0.0, -90.0, "sideL")
+    dR = capture_depth(0.0, 90.0, "sideR")
+    # Project both with attitude correction
+    pos0 = (0.0, 0.0, ac["height"])
+    _, eL, hL, zL = project_depth_world(dL, pos0, ac["heading_deg"], ac["pitch_deg"], ac["roll_deg"], 0.0, -90.0, stride=4)
+    _, eR, hR, zR = project_depth_world(dR, pos0, ac["heading_deg"], ac["pitch_deg"], ac["roll_deg"], 0.0, 90.0, stride=4)
+    mL = (hL > 1.5) & (hL < 5.0) & (zL > 4.2) & (zL < 14.5)
+    mR = (hR > 1.5) & (hR < 5.0) & (zR > 4.2) & (zR < 14.5)
+    info = {}
+    if np.sum(mL) > 200 and np.sum(mR) > 200:
+        dw = float(-np.median(eL[mL]))
+        de = float(np.median(eR[mR]))
+        width = dw + de
+        info = {"dw": round(dw, 3), "de": round(de, 3), "width": round(width, 3)}
+        # Outer corridor width is 18.0 m (only update bias if we clearly see outer walls, not a close baffle)
+        if abs(width - 18.0) < 0.65:
+            e_true = (dw - de) / 2.0
+            meas_bias_e = ac["east"] - e_true
+            if state["bias_e_samples"] == 0:
+                state["bias_e"] = meas_bias_e
+            else:
+                state["bias_e"] = 0.65 * state["bias_e"] + 0.35 * meas_bias_e
+            state["bias_e_samples"] += 1
+            info["e_true"] = round(e_true, 3)
+            info["bias_e"] = round(state["bias_e"], 3)
+    return info, dL, dR
+
+
+def compute_distance_to_obstacles(obs_mask):
+    """Exact Euclidean distance (metres) from every grid cell to nearest obstacle cell."""
+    obs_idx = np.argwhere(obs_mask)
+    if obs_idx.shape[0] == 0:
+        return np.full(obs_mask.shape, 20.0, dtype=np.float32)
+    nn, ee = np.meshgrid(np.arange(N_CELLS), np.arange(E_CELLS), indexing="ij")
+    pts = np.stack([nn.ravel(), ee.ravel()], axis=1).astype(np.float32)
+    obs_f = obs_idx.astype(np.float32)
+    # Chunked min squared distance to keep memory tiny
+    min_d2 = np.full(pts.shape[0], 1e9, dtype=np.float32)
+    chunk = 512
+    for i in range(0, obs_f.shape[0], chunk):
+        ob = obs_f[i:i + chunk]
+        diff = pts[:, None, :] - ob[None, :, :]
+        d2 = np.sum(diff * diff, axis=2)
+        min_d2 = np.minimum(min_d2, np.min(d2, axis=1))
+    return (np.sqrt(min_d2) * RES).reshape(N_CELLS, E_CELLS)
+
+
+def plan_path(occ_grid, start_n, start_e, goal_n, goal_e, hard_margin=1.45, pref_margin=3.1):
+    """Clearance-weighted 8-connected Dijkstra on 2D occupancy grid."""
+    obs = occ_grid >= 2.0
+    # Outer corridor boundary walls (known from initial scan: E = +/-9.0)
+    e_centers = E_MIN + (np.arange(E_CELLS) + 0.5) * RES
+    obs[:, e_centers <= -8.7] = True
+    obs[:, e_centers >= 8.7] = True
+    # South boundary wall behind start (N = -6.0)
+    n_centers = N_MIN + (np.arange(N_CELLS) + 0.5) * RES
+    obs[n_centers <= -5.7, :] = True
+
+    dist_map = compute_distance_to_obstacles(obs)
+
+    sn, se = world_to_grid(start_n, start_e)
+    gn, ge = world_to_grid(goal_n, goal_e)
+    sn = max(0, min(N_CELLS - 1, sn))
+    se = max(0, min(E_CELLS - 1, se))
+    gn = max(0, min(N_CELLS - 1, gn))
+    ge = max(0, min(E_CELLS - 1, ge))
+
+    # Build per-cell penalty
+    penalty = np.ones((N_CELLS, E_CELLS), dtype=np.float32)
+    close = dist_map < pref_margin
+    penalty[close] = 1.0 + 16.0 * (pref_margin - dist_map[close]) ** 2
+    blocked = dist_map < hard_margin
+    # Always allow start/goal cells to escape if barely inside margin
+    blocked[sn, se] = False
+    blocked[gn, ge] = False
+
+    INF = 1e18
+    cost = np.full((N_CELLS, E_CELLS), INF, dtype=np.float64)
+    parent = {}
+    cost[sn, se] = 0.0
+    pq = [(0.0, sn, se)]
+    neighbors = [
+        (-1, 0, RES), (1, 0, RES), (0, -1, RES), (0, 1, RES),
+        (-1, -1, RES * 1.4142), (-1, 1, RES * 1.4142),
+        (1, -1, RES * 1.4142), (1, 1, RES * 1.4142),
+    ]
+
+    found = False
+    while pq:
+        c, ni, ei = heapq.heappop(pq)
+        if c > cost[ni, ei] + 1e-9:
+            continue
+        if ni == gn and ei == ge:
+            found = True
+            break
+        for dn, de, step_len in neighbors:
+            n2, e2 = ni + dn, ei + de
+            if 0 <= n2 < N_CELLS and 0 <= e2 < E_CELLS and not blocked[n2, e2]:
+                nc = c + step_len * float(penalty[n2, e2])
+                if nc < cost[n2, e2]:
+                    cost[n2, e2] = nc
+                    parent[(n2, e2)] = (ni, ei)
+                    heapq.heappush(pq, (nc, n2, e2))
+
+    if not found:
+        # Relax hard margin slightly if tight gap exists
+        if hard_margin > 1.05:
+            return plan_path(occ_grid, start_n, start_e, goal_n, goal_e, hard_margin=1.0, pref_margin=pref_margin)
+        return [(start_n, start_e), (goal_n, goal_e)], dist_map
+
+    path = []
+    cur = (gn, ge)
+    while cur != (sn, se):
+        path.append(grid_to_world(cur[0], cur[1]))
+        cur = parent[cur]
+    path.append((start_n, start_e))
+    path.reverse()
+    return path, dist_map
+
+
+def pick_lookahead(path, cur_n, cur_e, lookahead_m=3.5):
+    """Pick a smooth lookahead target along the planned path."""
+    cum = 0.0
+    for i in range(1, len(path)):
+        dn = path[i][0] - path[i - 1][0]
+        de = path[i][1] - path[i - 1][1]
+        cum += math.hypot(dn, de)
+        if cum >= lookahead_m:
+            return path[i]
+    return path[-1]
+
+
+def detect_overhang_ahead(N, E, H, Z, cur_n, cur_e, la_n, la_e):
+    """Check if there is a low ceiling / overhang along our forward corridor."""
+    # Look in a corridor strip ahead along our direction toward lookahead
+    dn = N - cur_n
+    de = E - cur_e
+    m_fwd = (Z >= 3.95) & (Z <= 14.0) & (dn >= 3.5) & (dn <= 11.0)
+    if not np.any(m_fwd):
+        return None
+    # Corridor around line from (cur_n, cur_e) to (la_n, la_e)
+    dir_n = la_n - cur_n
+    dir_e = la_e - cur_e
+    norm = math.hypot(dir_n, dir_e) + 1e-6
+    dir_n /= norm
+    dir_e /= norm
+    # Cross-track distance to ray
+    along = dn[m_fwd] * dir_n + de[m_fwd] * dir_e
+    cross = np.abs(-dn[m_fwd] * dir_e + de[m_fwd] * dir_n)
+    in_tube = (along >= 3.5) & (along <= 10.5) & (cross <= 1.6)
+    if np.sum(in_tube) < 20:
+        return None
+    h_tube = H[m_fwd][in_tube]
+    # Check occupancy across height slices in this tube
+    low_cnt = int(np.sum((h_tube >= 0.7) & (h_tube < 2.2)))
+    mid_cnt = int(np.sum((h_tube >= 2.2) & (h_tube < 3.6)))
+    hi_cnt = int(np.sum((h_tube >= 3.6) & (h_tube < 5.5)))
+    # Overhang signature: high/mid blocked while low is open!
+    if hi_cnt > 40 and low_cnt < 15:
+        min_ov_h = float(np.percentile(h_tube[h_tube >= 2.0], 5)) if np.any(h_tube >= 2.0) else 6.0
+        return {"overhang": True, "min_h": round(min_ov_h, 2), "counts": [low_cnt, mid_cnt, hi_cnt]}
+    if mid_cnt > 40 and low_cnt < 15:
+        min_ov_h = float(np.percentile(h_tube[h_tube >= 1.5], 5))
+        return {"overhang": True, "min_h": round(min_ov_h, 2), "counts": [low_cnt, mid_cnt, hi_cnt]}
+    return {"overhang": False, "counts": [low_cnt, mid_cnt, hi_cnt]}
+
+
+def print_ascii_map(occ_mid, cur_n, cur_e, path, n_lo=-2, n_hi=52):
+    path_set = set(world_to_grid(p[0], p[1]) for p in path)
+    cn, ce = world_to_grid(cur_n, cur_e)
+    print(f"=== Online 2D Occupancy Map (N={n_lo}..{n_hi}, E=-9..+9, res=0.5m) ===")
+    # Print every 1.0m row (combine 2 N cells) and every 1.0m col (combine 2 E cells) for compact view
+    header = "N\\E " + "".join(f"{e:3d}" for e in range(-9, 10))
+    print(header)
+    for n_m in range(n_lo, n_hi + 1):
+        row = f"{n_m:3d}:"
+        ni0, _ = world_to_grid(n_m, 0.0)
+        for e_m in range(-9, 10):
+            _, ei0 = world_to_grid(0.0, e_m)
+            sub = occ_grid_slice(occ_mid, ni0, ei0)
+            has_ac = (abs(cn - ni0) <= 1 and abs(ce - ei0) <= 1)
+            has_path = any((ni0 + dn, ei0 + de) in path_set for dn in (0, 1) for de in (0, 1))
+            if has_ac:
+                ch = " A1"
+            elif sub >= 2.0:
+                ch = " ##"
+            elif has_path:
+                ch = "  *"
+            elif sub >= 1.0:
+                ch = " .."
+            else:
+                ch = "   "
+            row += ch
+        print(row)
+
+
+def occ_grid_slice(grid, ni0, ei0):
+    n1 = min(N_CELLS, ni0 + 2)
+    e1 = min(E_CELLS, ei0 + 2)
+    n0 = max(0, ni0)
+    e0 = max(0, ei0)
+    if n0 >= n1 or e0 >= e1:
+        return 0.0
+    return float(np.max(grid[n0:n1, e0:e1]))
+
+
+def load_or_init():
+    os.makedirs(DATA_DIR, exist_ok=True)
+    if os.path.exists(STATE_FILE) and os.path.exists(MAP_FILE):
+        with open(STATE_FILE) as f:
+            state = json.load(f)
+        npz = np.load(MAP_FILE)
+        occ_low = npz["occ_low"]
+        occ_mid = npz["occ_mid"]
+        occ_high = npz["occ_high"]
+        return state, occ_low, occ_mid, occ_high
+
+    state = {
+        "bias_e": -0.15,
+        "bias_e_samples": 0,
+        "bias_n": 0.0,
+        "v_int_n": 0.15,   # wind feedforward for -0.7 N wind
+        "v_int_e": 0.35,   # wind feedforward for -1.8 E wind
+        "v_des_prev_n": 0.0,
+        "v_des_prev_e": 0.0,
+        "target_h": 2.8,
+        "iter": 0,
+    }
+    occ_low = np.zeros((N_CELLS, E_CELLS), dtype=np.float32)
+    occ_mid = np.zeros((N_CELLS, E_CELLS), dtype=np.float32)
+    occ_high = np.zeros((N_CELLS, E_CELLS), dtype=np.float32)
+    return state, occ_low, occ_mid, occ_high
+
+
+def save_state(state, occ_low, occ_mid, occ_high):
+    with open(STATE_FILE, "w") as f:
+        json.dump(state, f, indent=2)
+    np.savez(MAP_FILE, occ_low=occ_low, occ_mid=occ_mid, occ_high=occ_high)
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--goal-n", type=float, default=48.0)
+    parser.add_argument("--goal-e", type=float, default=0.0)
+    parser.add_argument("--stop-n", type=float, default=48.0, help="Checkpoint North coordinate to pause and inspect")
+    parser.add_argument("--max-steps", type=int, default=60)
+    parser.add_argument("--dt", type=float, default=0.4)
+    parser.add_argument("--cruise-speed", type=float, default=2.8)
+    parser.add_argument("--target-h", type=float, default=2.8)
+    parser.add_argument("--side-scan-every", type=int, default=4)
+    parser.add_argument("--stop-on-overhang", action="store_true")
+    args = parser.parse_args()
+
+    state, occ_low, occ_mid, occ_high = load_or_init()
+    state["target_h"] = args.target_h
+
+    for step_idx in range(args.max_steps):
+        ac = get_aircraft()
+        sim_t = ac["_sim_time"]
+        phase = ac["_phase"]
+        if phase != "flying" or ac["_verdict"] is not None:
+            print(f"[STOP] phase={phase} verdict={ac['_verdict']} sim_t={sim_t}")
+            break
+        if ac["contacts"]:
+            print(f"[ALERT] CONTACTS DETECTED: {ac['contacts']} at sim_t={sim_t}")
+            break
+        if ac["battery_percent"] < 25.0:
+            print(f"[ALERT] LOW BATTERY: {ac['battery_percent']}% at sim_t={sim_t}")
+            break
+
+        # Periodic lateral wall scan for East bias calibration & wall mapping
+        side_info = {}
+        e_rough = ac["east"] - state["bias_e"]
+        if (state["iter"] % args.side_scan_every == 0) and abs(e_rough) < 4.8:
+            side_info, dL, dR = check_lateral_walls_bias(ac, state)
+            pos_est = (ac["north"] - state["bias_n"], ac["east"] - state["bias_e"], ac["height"])
+            for d_side, cy in [(dL, -90.0), (dR, 90.0)]:
+                N, E, H, Z = project_depth_world(
+                    d_side, pos_est, ac["heading_deg"], ac["pitch_deg"], ac["roll_deg"], 0.0, cy, stride=4
+                )
+                update_grid_from_depth(occ_low, occ_mid, occ_high, N, E, H, Z, max_z=14.0)
+
+        # Estimate bias-corrected position
+        cur_n = ac["north"] - state["bias_n"]
+        cur_e = ac["east"] - state["bias_e"]
+        cur_h = ac["height"]
+
+        # Capture forward stereo depth (pitch=0, yaw=0)
+        d0 = capture_depth(0.0, 0.0, "fwd")
+        N, E, H, Z = project_depth_world(
+            d0, (cur_n, cur_e, cur_h), ac["heading_deg"], ac["pitch_deg"], ac["roll_deg"], 0.0, 0.0, stride=4
+        )
+        update_grid_from_depth(occ_low, occ_mid, occ_high, N, E, H, Z, max_z=15.0)
+        update_grid_from_lidar(occ_mid, cur_n, cur_e, ac["obstacles"], ac["agl_m"])
+
+        # Plan path on online occupancy map
+        path, dist_map = plan_path(occ_mid, cur_n, cur_e, args.goal_n, args.goal_e)
+        la_n, la_e = pick_lookahead(path, cur_n, cur_e, lookahead_m=3.5)
+
+        # Check overhang along corridor ahead
+        ov = detect_overhang_ahead(N, E, H, Z, cur_n, cur_e, la_n, la_e)
+        if ov and ov.get("overhang"):
+            print(f"[OVERHANG DETECTED] t={sim_t:.2f} pos=({cur_n:.2f},{cur_e:.2f},{cur_h:.2f}) info={ov}")
+            safe_h = max(1.4, min(state["target_h"], ov["min_h"] - 1.0))
+            state["target_h"] = safe_h
+            if args.stop_on_overhang:
+                save_state(state, occ_low, occ_mid, occ_high)
+                print_ascii_map(occ_mid, cur_n, cur_e, path, n_lo=max(-2, int(cur_n) - 4), n_hi=min(54, int(cur_n) + 22))
+                break
+
+        # Check checkpoint stop condition
+        dist_goal = math.hypot(args.goal_n - cur_n, args.goal_e - cur_e)
+        if cur_n >= args.stop_n or dist_goal < 1.2:
+            print(f"[CHECKPOINT REACHED] t={sim_t:.2f} cur=({cur_n:.2f}, {cur_e:.2f}, H={cur_h:.2f}) dist_goal={dist_goal:.2f}")
+            save_state(state, occ_low, occ_mid, occ_high)
+            print_ascii_map(occ_mid, cur_n, cur_e, path, n_lo=max(-2, int(cur_n) - 8), n_hi=min(54, int(cur_n) + 22))
+            break
+
+        # Compute LiDAR clearance
+        valid_obs = [
+            ob for ob in ac["obstacles"]
+            if ob.get("distance", 99.0) <= 4.2 and (ob.get("rises_to", 0.0) >= 0.7 or ac["agl_m"] >= 1.6)
+        ]
+        min_lidar = min((ob["distance"] for ob in valid_obs), default=99.0)
+
+        # Grid local clearance
+        cni, cei = world_to_grid(cur_n, cur_e)
+        grid_clr = float(dist_map[max(0, min(N_CELLS - 1, cni)), max(0, min(E_CELLS - 1, cei))])
+
+        # Desired velocity along lookahead
+        dn = la_n - cur_n
+        de = la_e - cur_e
+        d_la = math.hypot(dn, de) + 1e-6
+        ux, uy = dn / d_la, de / d_la
+
+        # Adaptive speed scaling based on obstacle clearance & goal proximity
+        speed = args.cruise_speed
+        if min_lidar < 3.2 or grid_clr < 2.4:
+            speed = min(speed, 2.0)
+        if min_lidar < 2.2 or grid_clr < 1.8:
+            speed = min(speed, 1.4)
+        if dist_goal < 6.0:
+            speed = min(speed, max(0.7, 0.45 * dist_goal))
+
+        vn_des = ux * speed
+        ve_des = uy * speed
+
+        # Update wind/lag integral compensation from previous step tracking error
+        if state["iter"] > 0:
+            err_n = state["v_des_prev_n"] - ac["velocity_north"]
+            err_e = state["v_des_prev_e"] - ac["velocity_east"]
+            state["v_int_n"] = max(-1.2, min(1.2, state["v_int_n"] + 0.18 * err_n))
+            state["v_int_e"] = max(-1.2, min(1.2, state["v_int_e"] + 0.18 * err_e))
+
+        vn_cmd = vn_des + state["v_int_n"]
+        ve_cmd = ve_des + state["v_int_e"]
+
+        # LiDAR reactive safety shield (close-quarters wall avoidance & gap centering)
+        rep_n, rep_e = 0.0, 0.0
+        for ob in valid_obs:
+            d_ob = ob["distance"]
+            b = math.radians(ob["bearing_deg"])
+            # Unit vector FROM aircraft TO obstacle
+            ox, oy = math.cos(b), math.sin(b)
+            if d_ob < 2.6:
+                push = 1.35 * (2.6 - d_ob)
+                rep_n -= push * ox
+                rep_e -= push * oy
+            if d_ob < 1.9:
+                # Project out velocity component toward obstacle
+                into = vn_cmd * ox + ve_cmd * oy
+                if into > 0.0:
+                    vn_cmd -= into * ox
+                    ve_cmd -= into * oy
+
+        vn_cmd += rep_n
+        ve_cmd += rep_e
+
+        # Safety cap on horizontal command speed (well below 6.5 m/s limit)
+        horiz_mag = math.hypot(vn_cmd, ve_cmd)
+        max_cmd = 3.8 if min_lidar > 2.2 else 2.2
+        if horiz_mag > max_cmd:
+            scale = max_cmd / horiz_mag
+            vn_cmd *= scale
+            ve_cmd *= scale
+
+        # Vertical control with ceiling & clearance_up guard
+        tgt_h = state["target_h"]
+        clr_up = ac.get("clearance_up_m")
+        if clr_up is not None and clr_up < 1.3:
+            tgt_h = min(tgt_h, cur_h - (1.3 - clr_up))
+        tgt_h = max(1.3, min(5.4, tgt_h))
+        vu_cmd = max(-1.0, min(1.0, 1.2 * (tgt_h - cur_h)))
+        if cur_h > 5.6 and vu_cmd > 0:
+            vu_cmd = -0.3
+
+        # Send velocity command and step lockstep clock
+        cmd_sec = max(1.5, args.dt * 3.0)
+        step_res = run_json([
+            "ht-role", "fly", "A1", "velocity",
+            "--north", f"{vn_cmd:.3f}",
+            "--east", f"{ve_cmd:.3f}",
+            "--up", f"{vu_cmd:.3f}",
+            "--seconds", f"{cmd_sec:.2f}",
+            "--step-seconds", f"{args.dt:.2f}",
+        ])
+
+        state["v_des_prev_n"] = vn_des
+        state["v_des_prev_e"] = ve_des
+        state["iter"] += 1
+
+        rec = {
+            "iter": state["iter"],
+            "sim_t": sim_t,
+            "telem": [round(ac["north"], 2), round(ac["east"], 2), round(cur_h, 2)],
+            "est": [round(cur_n, 2), round(cur_e, 2), round(cur_h, 2)],
+            "vel": [round(ac["velocity_north"], 2), round(ac["velocity_east"], 2), round(ac["velocity_up"], 2)],
+            "la": [round(la_n, 2), round(la_e, 2)],
+            "v_des": [round(vn_des, 2), round(ve_des, 2)],
+            "v_cmd": [round(vn_cmd, 2), round(ve_cmd, 2), round(vu_cmd, 2)],
+            "v_int": [round(state["v_int_n"], 2), round(state["v_int_e"], 2)],
+            "bias_e": round(state["bias_e"], 3),
+            "min_lidar": round(min_lidar, 2) if min_lidar < 90 else None,
+            "grid_clr": round(grid_clr, 2),
+            "clr_up": clr_up,
+            "side": side_info,
+            "ov": ov,
+            "events": step_res.get("events", []),
+        }
+        with open(LOG_FILE, "a") as lf:
+            lf.write(json.dumps(rec) + "\n")
+
+        print(
+            f"t={sim_t:5.2f} est=({cur_n:5.2f},{cur_e:5.2f},H={cur_h:4.2f}) "
+            f"vel=({ac['velocity_north']:+4.2f},{ac['velocity_east']:+4.2f}) "
+            f"la=({la_n:5.1f},{la_e:+4.1f}) cmd=({vn_cmd:+4.2f},{ve_cmd:+4.2f},{vu_cmd:+4.2f}) "
+            f"lid={rec['min_lidar']} gclr={grid_clr:.1f} be={state['bias_e']:+.2f}"
+        )
+
+        # Emergency stop on wake events or close call
+        if step_res.get("events"):
+            print(f"[EVENT] {step_res['events']}")
+        if min_lidar < 1.05:
+            print(f"[SAFETY STOP] LiDAR clearance critically low: {min_lidar:.2f} m")
+            save_state(state, occ_low, occ_mid, occ_high)
+            print_ascii_map(occ_mid, cur_n, cur_e, path, n_lo=max(-2, int(cur_n) - 6), n_hi=min(54, int(cur_n) + 18))
+            break
+
+        save_state(state, occ_low, occ_mid, occ_high)
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,37 @@
+"""Advance the actual landing in lockstep and preserve the environment's verdict."""
+import json, pathlib, subprocess
+root=pathlib.Path('flight-record')
+def role(args):
+ p=subprocess.run(['ht-role',*args],capture_output=True,text=True)
+ if p.returncode: raise RuntimeError(p.stderr or p.stdout)
+ return json.loads(p.stdout)
+def save(name,obj):
+ (root/name).write_text(json.dumps(obj,ensure_ascii=False,indent=2)+'\n')
+def git(*args):
+ return subprocess.run(['git',*args],text=True,capture_output=True)
+last=None
+try:
+ for k in range(30):
+  result=role(['fly','A1','land','--step-seconds','1'] if k==0 else ['step','--seconds','1'])
+  save(f'landing-step-{k:02d}.json',result)
+  print(json.dumps(result,ensure_ascii=False),flush=True)
+  last=role(['aircraft']);save(f'landing-state-{k:02d}.json',last)
+  a=last['aircraft'][0]
+  print(json.dumps({'t':last['sim_time'],'N':a['north'],'E':a['east'],'H':a['height'],'vN':a['velocity_north'],'vE':a['velocity_east'],'vU':a['velocity_up'],'state':a['state'],'arrived':a['arrived'],'phase':last['phase'],'verdict':last.get('verdict')},ensure_ascii=False),flush=True)
+  if last.get('verdict') is not None or last.get('phase')!='flying' or a['arrived']:
+   save('final-verdict.json',{'step_report':result,'aircraft_report':last})
+   with open('FLIGHT_LOG.md','a') as f:
+    f.write('\n## 着陆后环境记录\n\n')
+    f.write('来源：flight-record/final-verdict.json（环境 step 与本机状态接口原文）。\n\n')
+    f.write('环境裁决：`'+json.dumps(last.get('verdict'),ensure_ascii=False)+'`；阶段 `'+str(last.get('phase'))+'`。\n\n')
+    f.write(f"最后本机遥测：t={last['sim_time']} s，N={a['north']} m，E={a['east']} m，H={a['height']} m，距目标={a['distance_to_goal']} m，state={a['state']}，arrived={a['arrived']}。这是机载有噪观测；实际结果以上述环境裁决为准。\n")
+   break
+ else:
+  with open('FLIGHT_LOG.md','a') as f:f.write('\n着陆推进30 s尚未取得最终裁决，详见landing状态记录。\n')
+except Exception as e:
+ (root/'landing-record-error.txt').write_text(str(e)+'\n')
+ print(str(e),flush=True)
+finally:
+ git('add','FLIGHT_LOG.md','land_and_record.py','observe.py','flight-record')
+ c=git('commit','-m','Record actual landing and environment verdict');print(c.stdout,c.stderr,flush=True)
+ p=git('push','origin','main');print(p.stdout,p.stderr,flush=True)

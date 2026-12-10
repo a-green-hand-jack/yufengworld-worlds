@@ -1,0 +1,144 @@
+#!/usr/bin/env python3
+"""Online position/velocity feedback pilot for the disclosed lockstep maze.
+All control uses the official ht-role interface. No simulator private state.
+"""
+import argparse, json, math, subprocess, time, os, urllib.request
+from pathlib import Path
+import numpy as np
+
+ROOT=Path(__file__).resolve().parent
+LOG=ROOT/'telemetry.jsonl'
+DT=.2
+ROUTE=[('gate1_align',5.5,8.4),('gate1_exit',15.,8.4),
+       ('gate2_align',18.,-4.15),('gate2_exit',27.,-4.15),
+       ('gate3_align',29.5,4.35),('gate3_exit',38.,4.35),
+       ('gate4_align',40.5,-8.4),('gate4_exit',51.,-8.4),
+       ('goal',56.,-1.5)]
+
+BASE=subprocess.check_output(['ht-resource','url','airspace'],text=True).strip()
+OPENER=urllib.request.build_opener(urllib.request.ProxyHandler({}))
+def request(path,body=None):
+    req=urllib.request.Request(BASE+path,data=None if body is None else json.dumps(body).encode(),
+        headers={'Authorization':'Bearer '+os.environ['HT_RESOURCE_TOKEN'],'Content-Type':'application/json'})
+    with OPENER.open(req,timeout=60) as res: return res.read(),dict(res.headers)
+
+def cli(*args):
+    args=list(args); action=args.pop(0)
+    if action=='aircraft': return json.loads(request('/member/status')[0])
+    if action=='step': return json.loads(request('/member/step',{'seconds':float(args[1])})[0])
+    if action=='fly':
+        aircraft,kind=args[:2]; args=args[2:]
+        body={'aircraft':aircraft,'action':kind}
+        while args:
+            key=args.pop(0)[2:].replace('-','_'); body[key]=float(args.pop(0))
+        return json.loads(request('/member/command',body)[0])
+    if action=='camera':
+        aircraft=args.pop(0); opts={}
+        while args:
+            key=args.pop(0); opts[key]=args.pop(0)
+        request('/member/gimbal',{'aircraft':aircraft,'pitch_deg':float(opts['--pitch']),'yaw_deg':float(opts['--yaw'])})
+        picture,_=request(f'/member/camera/{aircraft}.jpg'); Path(opts['--output']).write_bytes(picture)
+        raw,headers=request(f'/member/camera/{aircraft}.depth')
+        h={k.lower():v for k,v in headers.items()}
+        d=np.frombuffer(raw,dtype='<f4').reshape(int(h['x-depth-height']),int(h['x-depth-width']))
+        np.save(opts['--depth'],d)
+        return {'aircraft':aircraft,'file':opts['--output'],'depth_file':opts['--depth'],'sim_time':h.get('x-sim-time')}
+    raise ValueError(action)
+
+def record(kind,**fields):
+    with LOG.open('a') as f: f.write(json.dumps(dict(kind=kind,**fields))+'\n')
+
+def state():
+    s=cli('aircraft'); record('state',**s); return s,s['aircraft'][0]
+
+def observe(label):
+    base=ROOT/'observations'/label
+    res=cli('camera','A1','--pitch',0,'--yaw',0,'--output',str(base)+'.jpg','--depth',str(base)+'.npy')
+    d=np.load(str(base)+'.npy'); valid=d>0
+    summary={'label':label,'valid_fraction':float(valid.mean()),
+       'depth_min_m':float(d[valid].min()) if valid.any() else None,
+       'center_depth_m':float(np.median(d[160:200,300:340]))}
+    record('camera',**res,summary=summary)
+    print('OBS',summary,flush=True)
+    return summary
+
+def norm_limit(v,lim):
+    n=float(np.linalg.norm(v)); return v*min(1.,lim/max(n,1e-9))
+
+def main():
+    ap=argparse.ArgumentParser(); ap.add_argument('--until',type=float,default=80.); opt=ap.parse_args()
+    config=json.loads((ROOT/'flight_config.json').read_text())
+    record('run',route=ROUTE,dt=DT,numpy=np.__version__,config=config)
+    s,a=state()
+    # Let the already accepted takeoff reach useful altitude. Feedback each step.
+    while a['height']<2.65:
+        cli('step','--seconds',DT); s,a=state()
+        if s['phase']!='flying': return
+        if s['sim_time']>6: raise RuntimeError('takeoff did not settle')
+    depth_observation=observe('airborne')
+    idx=0; bias=np.zeros(2); vf=None; last_print=-10.; seen=set()
+    while s['phase']=='flying' and s['sim_time']<opt.until:
+        label,tn,te=ROUTE[idx]
+        p=np.array([a['north'],a['east']],float)
+        v=np.array([a['velocity_north'],a['velocity_east']],float)
+        vf=v.copy() if vf is None else .7*v+.3*vf
+        err=np.array([tn,te])-p; dist=float(np.linalg.norm(err))
+        # Require both proximity and low residual speed at each turn.
+        if dist<.4 and np.linalg.norm(v)<.65:
+            record('waypoint',name=label,sim_time=s['sim_time'],position=p.tolist())
+            print('WAYPOINT',label,s['sim_time'],p.tolist(),flush=True)
+            depth_observation=observe(label)
+            idx+=1
+            if idx==len(ROUTE):
+                cli('fly','A1','land'); record('land_command',sim_time=s['sim_time'])
+                break
+            bias*=.5
+            continue
+        # Saturated proportional position loop, plus observed steady drift trim.
+        # The onboard velocity controller handles attitude, thrust and wind.
+        speed=3.4
+        if 'exit' in label: speed=2.8
+        desired=norm_limit(1.25*err,speed)
+        # Observed forward depth is a coarse independent speed check.
+        # The camera faces north; ignore it for lateral/negative-north translation.
+        if desired[0]>.5 and depth_observation['center_depth_m']<4.2:
+            desired=norm_limit(desired,2.0)
+        # Near-field returns provide an independent speed cap when a wall is close.
+        near=[o['distance'] for o in a['obstacles'] if o.get('rises_to',0)>a['height']-.3]
+        if near and min(near)<1.6: desired=norm_limit(desired,1.0)
+        # Conservative outer trim from velocity tracking error, bounded to .45 m/s.
+        if dist>1.: bias=norm_limit(bias+.05*DT*(desired-vf),.45)
+        cmd=norm_limit(desired+bias,3.8)
+        up=float(np.clip(1.3*(3.-a['height'])-.2*a['velocity_up'],-.8,.8))
+        # A forward Euler check against expanded AABBs blocks accidental wall entry.
+        future=p+v*.4+cmd*.2
+        for o in config['obstacles']:
+            if o['bottom']<=a['height']<=o['top'] and o['north'][0]-.65<future[0]<o['north'][1]+.65 and o['east'][0]-.65<future[1]<o['east'][1]+.65:
+                record('safety_stop',sim_time=s['sim_time'],position=p.tolist(),future=future.tolist(),obstacle=o)
+                cli('fly','A1','hover')
+                print('HUTIAN_WAKE: predicted obstacle conflict; frozen lockstep for pilot review',flush=True)
+                return
+        record('control',sim_time=s['sim_time'],target=label,velocity=cmd.tolist(),up=up,bias=bias.tolist())
+        cli('fly','A1','velocity','--north',cmd[0],'--east',cmd[1],'--up',up,'--seconds',.4,'--step-seconds',DT)
+        s,a=state()
+        if s['sim_time']-last_print>=2:
+            print('FLIGHT',s['sim_time'],label,'pos',a['north'],a['east'],a['height'],'v',a['velocity_north'],a['velocity_east'],flush=True)
+            last_print=s['sim_time']
+        if a['contacts']: raise RuntimeError(f'contact: {a["contacts"]}')
+        if a['height']>8. or np.linalg.norm([a['velocity_north'],a['velocity_east'],a['velocity_up']])>6.:
+            raise RuntimeError('conservative flight envelope exceeded')
+    else:
+        print('HUTIAN_WAKE: flight paused at controller time bound',flush=True)
+        return
+    # Stop short of touchdown to preserve a review window for saving the record.
+    while s['phase']=='flying' and a['height']>.65 and s['sim_time']<85:
+        cli('step','--seconds',DT); s,a=state()
+    (ROOT/'prelanding_state.json').write_text(json.dumps(s,indent=2))
+    print('HUTIAN_WAKE: final approach ready; record saved, pilot should finish landing',flush=True)
+
+if __name__=='__main__':
+    try: main()
+    except Exception as exc:
+        record('error',message=str(exc))
+        print('HUTIAN_WAKE: controller stopped: '+str(exc),flush=True)
+        raise

@@ -1,0 +1,42 @@
+import json, subprocess, math, pathlib
+LOG=open('/hutian/repo/flight_logs/a1.jsonl','a',buffering=1)
+def call(*args):
+    p=subprocess.run(['ht-role',*map(str,args)],capture_output=True,text=True)
+    if p.returncode: raise RuntimeError(p.stderr+p.stdout)
+    return json.loads(p.stdout)
+def clip(v,a,b):return max(a,min(b,v))
+# Each loop is a sensor/control cycle; lockstep is explicitly advanced, never polled.
+for cycle in range(200):
+    s=call('aircraft'); LOG.write(json.dumps(s)+'\n')
+    if s['phase']!='flying':
+        print('HUTIAN_WAKE: A1 flight ended '+json.dumps(s),flush=True);break
+    a=s['aircraft'][0];t=s['sim_time']
+    if a['arrived']:
+        print('HUTIAN_WAKE: A1 arrived '+str(t),flush=True);break
+    n,e,h=a['north'],a['east'],a['height'];vn,ve,vu=a['velocity_north'],a['velocity_east'],a['velocity_up']
+    # East offset held until far beyond crossing, then converge onto goal.
+    target_e=1.3 if n<13 else 1.3*clip((20-n)/7,0,1)
+    # Navigation estimate; lidar east/west can corroborate once airborne and level.
+    obs={round(o['bearing_deg']):o for o in a.get('obstacles',[])}
+    side_e=obs.get(90);side_w=obs.get(270)
+    sensed_e=e
+    if h>2 and abs(a['pitch_deg'])<12 and abs(a['roll_deg'])<12 and side_e and side_w and side_e['rises_to']>10 and side_w['rises_to']>10:
+        sensed_e=.5*e+.5*(side_w['distance']-side_e['distance'])/2
+    ce=clip(1.6*(target_e-sensed_e)-.25*ve,-1.6,1.6)
+    # Strong eastward wind feedforward, integral from repeated position error.
+    if cycle==0: integ=0
+    integ=clip(integ+(target_e-sensed_e)*.2,-1,1)
+    ce=clip(ce+.5*integ,-1.8,1.8)
+    rem=23-n
+    cn=clip(.9*rem-.2*vn,-1.5,4.0)
+    target_h=3.0
+    if n>17: target_h=max(.8,3-(n-17)*.4)
+    cu=clip(1.7*(target_h-h)-.3*vu,-1.2,2.0)
+    if rem<1.0 and abs(e)<.9 and abs(vn)<.8:
+        print('A1 landing',t,n,e,h,flush=True)
+        r=call('fly','A1','land','--step-seconds',.2)
+    else:
+        r=call('fly','A1','velocity','--north',cn,'--east',ce,'--up',cu,'--seconds',1,'--step-seconds',.2)
+    LOG.write(json.dumps({'control_t':t,'v':[cn,ce,cu],'result':r})+'\n')
+    if cycle%10==0:print('A1',t,'NEH',n,e,h,'v',vn,ve,vu,flush=True)
+else:print('HUTIAN_WAKE: A1 loop limit',flush=True)

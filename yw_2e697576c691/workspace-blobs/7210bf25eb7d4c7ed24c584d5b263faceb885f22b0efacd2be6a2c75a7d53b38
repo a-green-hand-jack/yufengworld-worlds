@@ -1,0 +1,28 @@
+import json, math
+import numpy as np
+import hl, ctrl
+
+GOAL = np.array([44.0, 0.0])
+a = ctrl.follow([[17.5, 6.4], [21.5, -1.5], [25, -6.7], [33.5, -6.7], [44, 0]], 4.0, final=True)
+print('AT GOAL', hl.brief(a), a['obstacles'], flush=True)
+landing = False
+for it in range(80):
+    a = hl.state()
+    if a['verdict'] or a['state'] != 'flying':
+        break
+    p = np.array([a['north'], a['east']]); e = GOAL - p
+    print(f"t={a['sim_time']:.2f} p=({p[0]:.2f},{p[1]:.2f}) h={a['height']:.2f} agl={a['agl_m']} v=({a['velocity_north']:.2f},{a['velocity_east']:.2f},{a['velocity_up']:.2f}) cmd={a['command'].get('action') if a['command'] else None}", flush=True)
+    if a['height'] < 0.6 and np.linalg.norm(e) < 1.0:
+        if not landing:
+            r = hl.fly('land', step=0.25); landing = True
+        else:
+            r = hl.sh('step', '--seconds', 0.25)
+    else:
+        vel = np.clip(1.2 * e, -2.0, 2.0)
+        up = -1.2 if a['height'] > 1.3 else -0.6
+        if np.linalg.norm(e) > 1.0: up = 0.0
+        r = hl.fly('velocity', step=0.25, north=round(float(vel[0]), 2), east=round(float(vel[1]), 2), up=up, seconds=1.0)
+    if r.get('events') or r.get('verdict'):
+        print('EVENT', json.dumps(r)[:800], flush=True)
+a = hl.state()
+print('END', json.dumps({k: a.get(k) for k in ('sim_time', 'north', 'east', 'height', 'state', 'arrived', 'distance_to_goal', 'verdict', 'phase')}))

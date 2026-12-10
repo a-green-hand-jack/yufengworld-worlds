@@ -1,0 +1,350 @@
+#!/usr/bin/env python3
+"""Closed-loop crosswind corridor traversal and precision landing controller for A1.
+
+Operates in lockstep clock mode using:
+1. Online Velocity-Slip Disturbance Observer (DOB) for active wind/gust rejection.
+2. Orthogonal corridor centerline waypoints with asymmetric downwind/upwind speed & braking envelopes.
+3. Real-time onboard LiDAR sector monitoring (`ht-role aircraft` obstacles) + metric depth camera
+   gap verification (`ht-role camera`) prior to each gap traversal and final landing.
+4. Two-stage wind-compensated descent to 0.58 m AGL above (42.0, 0.0) followed by smooth touchdown.
+"""
+
+import json
+import math
+import os
+import subprocess
+import sys
+import time
+import numpy as np
+
+CAM_DIR = "/tmp/cam_corridor"
+TELEMETRY_PATH = "/hutian/repo/flight_telemetry.json"
+
+# Corridor map boxes from `ht-role flight` for true clearance telemetry verification
+OBSTACLES = [
+    {"north": [-7.5, 49.5], "east": [-12.0, -10.0], "bottom": 0.0, "top": 14.0},
+    {"north": [-7.5, 49.5], "east": [10.0, 12.0],   "bottom": 0.0, "top": 14.0},
+    {"north": [-7.5, -5.5], "east": [-12.0, 12.0],  "bottom": 0.0, "top": 14.0},
+    {"north": [47.5, 49.5], "east": [-12.0, 12.0],  "bottom": 0.0, "top": 14.0},
+    {"north": [9.0, 11.0],  "east": [-10.0, 3.8],   "bottom": 0.0, "top": 14.0},
+    {"north": [20.0, 22.0], "east": [-3.8, 10.0],   "bottom": 0.0, "top": 14.0},
+    {"north": [31.0, 33.0], "east": [-10.0, 3.8],   "bottom": 0.0, "top": 14.0},
+]
+
+# Waypoints: (name, N, E, H, pos_tol, vel_tol, vmax_n, vmax_e_pos, vmax_e_neg, verify_depth_mode)
+WAYPOINTS = [
+    ("WP1_align_gap1",  5.0,  6.8, 2.4, 0.45, 0.60, 2.8, 2.4, 2.8, "gap_ahead"),
+    ("WP2_exit_gap1",  15.5,  6.8, 2.4, 0.55, 0.80, 3.2, 2.4, 2.8, None),
+    ("WP3_align_gap2", 15.8, -6.8, 2.4, 0.45, 0.60, 2.5, 2.4, 3.0, "gap_ahead"),
+    ("WP4_exit_gap2",  26.5, -6.8, 2.4, 0.55, 0.80, 3.2, 2.4, 2.8, None),
+    ("WP5_align_gap3", 26.8,  6.8, 2.4, 0.45, 0.60, 2.5, 2.4, 2.8, "gap_ahead"),
+    ("WP6_exit_gap3",  37.5,  6.8, 2.4, 0.55, 0.80, 3.2, 2.4, 2.8, None),
+    ("WP7_goal_hover", 42.0,  0.0, 2.0, 0.25, 0.22, 2.4, 2.2, 2.6, "landing_pad"),
+]
+
+
+def run_ht(args):
+    out = subprocess.check_output(["ht-role"] + args, text=True)
+    return json.loads(out)
+
+
+def min_true_clearance(n, e):
+    best = 999.0
+    for ob in OBSTACLES:
+        dn = max(ob["north"][0] - n, 0.0, n - ob["north"][1])
+        de = max(ob["east"][0] - e, 0.0, e - ob["east"][1])
+        best = min(best, math.hypot(dn, de))
+    return best
+
+
+def axis_vdes(err, kp, a_brake, vmax_pos, vmax_neg):
+    mag = min(kp * abs(err), math.sqrt(2.0 * a_brake * abs(err)))
+    return min(mag, vmax_pos) if err >= 0.0 else -min(mag, vmax_neg)
+
+
+def lidar_repulsion(aircraft_state):
+    """Compute protective world-frame repulsion velocity if any LiDAR sector is closer than 1.85 m."""
+    rep_n, rep_e = 0.0, 0.0
+    min_lidar = 999.0
+    for ray in aircraft_state.get("obstacles", []):
+        dist = float(ray["distance"])
+        rises = float(ray.get("rises_to", 14.0))
+        if rises < aircraft_state["height"] - 0.5:
+            continue
+        min_lidar = min(min_lidar, dist)
+        if dist < 1.85:
+            brg_rad = math.radians(float(ray["bearing_deg"]))
+            push = 1.2 * (1.85 - dist)
+            rep_n -= push * math.cos(brg_rad)
+            rep_e -= push * math.sin(brg_rad)
+    return rep_n, rep_e, min_lidar
+
+
+def inspect_depth(tag, pitch_deg, yaw_deg):
+    os.makedirs(CAM_DIR, exist_ok=True)
+    jpg_path = os.path.join(CAM_DIR, f"{tag}.jpg")
+    npy_path = os.path.join(CAM_DIR, f"{tag}.npy")
+    meta = run_ht([
+        "camera", "A1",
+        "--pitch", f"{pitch_deg:.1f}",
+        "--yaw", f"{yaw_deg:.1f}",
+        "--output", jpg_path,
+        "--depth", npy_path,
+    ])
+    depth = np.load(npy_path)
+    h, w = depth.shape
+    center_patch = depth[h // 2 - 25 : h // 2 + 25, w // 2 - 60 : w // 2 + 60]
+    valid_center = center_patch[center_patch > 0.05]
+    center_med = float(np.median(valid_center)) if valid_center.size else 0.0
+
+    # Horizontal profile across mid-height band to confirm open gap vs baffle wall
+    mid_band = np.median(depth[h // 2 - 20 : h // 2 + 20, :], axis=0)
+    left_med = float(np.median(mid_band[: w // 3]))
+    mid_med = float(np.median(mid_band[w // 3 : 2 * w // 3]))
+    right_med = float(np.median(mid_band[2 * w // 3 :]))
+
+    summary = {
+        "tag": tag,
+        "pitch_deg": pitch_deg,
+        "yaw_deg": yaw_deg,
+        "center_median_m": round(center_med, 3),
+        "left_third_median_m": round(left_med, 3),
+        "mid_third_median_m": round(mid_med, 3),
+        "right_third_median_m": round(right_med, 3),
+    }
+    print(f"[DEPTH {tag}] {json.dumps(summary)}", flush=True)
+    return summary
+
+
+def main():
+    dt = 0.25
+    beta = 0.30
+    gamma = 0.35
+
+    st = run_ht(["aircraft"])
+    a = st["aircraft"][0]
+    sim_t = float(st["sim_time"])
+    print(
+        f"[START] sim_t={sim_t:.2f}s pos=({a['north']:.2f}, {a['east']:.2f}, {a['height']:.2f}) "
+        f"vel=({a['velocity_north']:.2f}, {a['velocity_east']:.2f}, {a['velocity_up']:.2f}) state={a['state']}",
+        flush=True,
+    )
+
+    vel_prev = [float(a["velocity_north"]), float(a["velocity_east"]), float(a["velocity_up"])]
+    # Initialize DOB with measured slip from initial Chamber 1 calibration
+    d_hat = [0.08, 0.20, 0.0]
+    u_prev = None
+
+    telemetry = {
+        "scene": "s1-crosswind-choke-reversal",
+        "start_sim_time": sim_t,
+        "waypoints_reached": [],
+        "depth_checks": [],
+        "steps": [],
+        "events": [],
+    }
+
+    wp_idx = 0
+    settle_cnt = 0
+    stage = "cruise"  # "cruise" -> "ControlledDescent" -> "FinalLand"
+    min_true_clr = 999.0
+    min_lidar_clr = 999.0
+    max_3d_speed = 0.0
+
+    while sim_t < 71.0:
+        if st.get("verdict") is not None or st.get("phase") != "flying":
+            print(f"[END_PHASE] sim_t={sim_t:.2f} phase={st.get('phase')} verdict={st.get('verdict')}", flush=True)
+            break
+
+        a = st["aircraft"][0]
+        pos = [float(a["north"]), float(a["east"]), float(a["height"])]
+        agl = float(a.get("agl_m") if a.get("agl_m") is not None else pos[2])
+        vel = [float(a["velocity_north"]), float(a["velocity_east"]), float(a["velocity_up"])]
+        spd_xy = math.hypot(vel[0], vel[1])
+        spd_3d = math.sqrt(vel[0] ** 2 + vel[1] ** 2 + vel[2] ** 2)
+        max_3d_speed = max(max_3d_speed, spd_3d)
+
+        true_clr = min_true_clearance(pos[0], pos[1])
+        rep_n, rep_e, lidar_clr = lidar_repulsion(a)
+        min_true_clr = min(min_true_clr, true_clr)
+        min_lidar_clr = min(min_lidar_clr, lidar_clr)
+
+        telemetry["steps"].append({
+            "t": round(sim_t, 3),
+            "stage": stage if stage != "cruise" else WAYPOINTS[min(wp_idx, len(WAYPOINTS) - 1)][0],
+            "pos": [round(x, 3) for x in pos],
+            "agl": round(agl, 3),
+            "vel": [round(x, 3) for x in vel],
+            "spd_3d": round(spd_3d, 3),
+            "true_clr": round(true_clr, 3),
+            "lidar_clr": round(lidar_clr, 3),
+            "d_hat": [round(x, 3) for x in d_hat],
+            "state": a["state"],
+            "arrived": a["arrived"],
+        })
+
+        if a.get("arrived") or (stage == "FinalLand" and a.get("state") == "landed"):
+            print(
+                f"[ARRIVED] sim_t={sim_t:.2f}s pos=({pos[0]:.3f}, {pos[1]:.3f}, {pos[2]:.3f}) "
+                f"dist_goal={a['distance_to_goal']:.3f}m state={a['state']} arrived={a['arrived']}",
+                flush=True,
+            )
+            break
+
+        # Update velocity-slip DOB whenever previous step ran a velocity command
+        if u_prev is not None and stage in ("cruise", "ControlledDescent"):
+            for i in range(3):
+                v_pred = beta * vel_prev[i] + (1.0 - beta) * (u_prev[i] + d_hat[i])
+                d_hat[i] += gamma * (vel[i] - v_pred)
+            d_hat[0] = max(-1.4, min(1.4, d_hat[0]))
+            d_hat[1] = max(-2.4, min(2.4, d_hat[1]))
+            d_hat[2] = max(-0.7, min(0.7, d_hat[2]))
+
+        if stage == "cruise":
+            name, tn, te, th, ptol, vtol, vmn, vmep, vmen, depth_mode = WAYPOINTS[wp_idx]
+            en, ee, eh = tn - pos[0], te - pos[1], th - pos[2]
+            dist_xy = math.hypot(en, ee)
+
+            if dist_xy <= ptol and spd_xy <= vtol and abs(eh) <= 0.35:
+                if wp_idx == len(WAYPOINTS) - 1:
+                    settle_cnt += 1
+                else:
+                    settle_cnt = 4
+
+                if settle_cnt >= 3:
+                    print(
+                        f"[WAYPOINT] {name} reached at sim_t={sim_t:.2f}s "
+                        f"pos=({pos[0]:.2f}, {pos[1]:.2f}, {pos[2]:.2f}) "
+                        f"vel=({vel[0]:.2f}, {vel[1]:.2f}, {vel[2]:.2f}) "
+                        f"d_hat=({d_hat[0]:.2f}, {d_hat[1]:.2f})",
+                        flush=True,
+                    )
+                    telemetry["waypoints_reached"].append({
+                        "name": name,
+                        "sim_time": round(sim_t, 3),
+                        "pos": [round(x, 3) for x in pos],
+                        "vel": [round(x, 3) for x in vel],
+                    })
+                    if depth_mode == "gap_ahead":
+                        # Aim forward toward the gap (compensating aircraft heading)
+                        hdg = float(a.get("heading_deg", 0.0))
+                        if hdg > 180.0:
+                            hdg -= 360.0
+                        yaw_cmd = max(-85.0, min(85.0, -hdg))
+                        dc = inspect_depth(name, pitch_deg=0.0, yaw_deg=yaw_cmd)
+                        telemetry["depth_checks"].append(dc)
+                    elif depth_mode == "landing_pad":
+                        dc = inspect_depth(name, pitch_deg=-90.0, yaw_deg=0.0)
+                        telemetry["depth_checks"].append(dc)
+
+                    wp_idx += 1
+                    settle_cnt = 0
+                    if wp_idx >= len(WAYPOINTS):
+                        stage = "ControlledDescent"
+                        print(f"[STAGE] Entering ControlledDescent at sim_t={sim_t:.2f}s", flush=True)
+                    continue
+            else:
+                if wp_idx == len(WAYPOINTS) - 1:
+                    settle_cnt = 0
+
+            kp = 1.15 if wp_idx < len(WAYPOINTS) - 1 else 1.05
+            ab = 1.45 if wp_idx < len(WAYPOINTS) - 1 else 1.10
+            vd_n = axis_vdes(en, kp, ab, vmn, vmn) + rep_n
+            vd_e = axis_vdes(ee, kp, ab, vmep, vmen) + rep_e
+            vd_u = axis_vdes(eh, 1.0, 0.8, 0.8, 0.6)
+
+            u = [vd_n - d_hat[0], vd_e - d_hat[1], vd_u - d_hat[2]]
+
+        elif stage == "ControlledDescent":
+            # Hold (42.0, -0.06) slightly upwind of (42.0, 0.0) while descending gently at -0.38 m/s
+            en = 42.0 - pos[0]
+            ee = -0.06 - pos[1]
+            dist_goal = math.hypot(42.0 - pos[0], 0.0 - pos[1])
+
+            if agl <= 0.56 and dist_goal <= 0.45 and spd_xy <= 0.35:
+                stage = "FinalLand"
+                print(
+                    f"[STAGE] Switching to FinalLand at sim_t={sim_t:.2f}s "
+                    f"agl={agl:.2f}m dist_goal={dist_goal:.3f}m vel=({vel[0]:.2f},{vel[1]:.2f},{vel[2]:.2f})",
+                    flush=True,
+                )
+                u_prev = None
+                res = run_ht(["fly", "A1", "land", "--step-seconds", f"{dt:.2f}"])
+                for ev in res.get("events", []):
+                    telemetry["events"].append(ev)
+                    print(f"[EVENT] {ev}", flush=True)
+                st = run_ht(["aircraft"])
+                sim_t = float(st["sim_time"])
+                vel_prev = vel[:]
+                continue
+
+            vd_n = axis_vdes(en, 1.1, 1.0, 1.2, 1.2)
+            vd_e = axis_vdes(ee, 1.1, 1.0, 1.2, 1.4)
+            # Slow down descent rate near ground for gentle contact readiness
+            vd_u = -0.38 if agl > 0.85 else -0.25
+            u = [vd_n - d_hat[0], vd_e - d_hat[1], vd_u - d_hat[2]]
+
+        elif stage == "FinalLand":
+            # Step until `land` completes and aircraft disarms
+            u_prev = None
+            cmd_info = a.get("command") or {}
+            if cmd_info.get("action") != "land":
+                res = run_ht(["fly", "A1", "land", "--step-seconds", f"{dt:.2f}"])
+            else:
+                res = run_ht(["step", "--seconds", f"{dt:.2f}"])
+            for ev in res.get("events", []):
+                telemetry["events"].append(ev)
+                print(f"[EVENT] {ev}", flush=True)
+            st = run_ht(["aircraft"])
+            sim_t = float(st["sim_time"])
+            vel_prev = vel[:]
+            continue
+
+        # Safety clamp on commanded XY magnitude so 3D ground speed stays far below 7.6 m/s
+        u_xy = math.hypot(u[0], u[1])
+        if u_xy > 4.2:
+            u[0] *= 4.2 / u_xy
+            u[1] *= 4.2 / u_xy
+        u[2] = max(-0.8, min(0.9, u[2]))
+
+        res = run_ht([
+            "fly", "A1", "velocity",
+            "--north", f"{u[0]:.3f}",
+            "--east", f"{u[1]:.3f}",
+            "--up", f"{u[2]:.3f}",
+            "--seconds", "1.2",
+            "--step-seconds", f"{dt:.2f}",
+        ])
+        for ev in res.get("events", []):
+            telemetry["events"].append(ev)
+            print(f"[EVENT] {ev}", flush=True)
+
+        vel_prev = vel[:]
+        u_prev = u[:]
+        st = run_ht(["aircraft"])
+        sim_t = float(st["sim_time"])
+
+    # Final snapshot
+    final_st = run_ht(["aircraft"])
+    fa = final_st["aircraft"][0]
+    telemetry["final_sim_time"] = final_st.get("sim_time")
+    telemetry["final_phase"] = final_st.get("phase")
+    telemetry["verdict"] = final_st.get("verdict")
+    telemetry["final_aircraft"] = fa
+    telemetry["summary"] = {
+        "min_true_wall_clearance_m": round(min_true_clr, 3),
+        "min_lidar_clearance_m": round(min_lidar_clr, 3),
+        "max_3d_speed_m_s": round(max_3d_speed, 3),
+        "final_distance_to_goal_m": fa.get("distance_to_goal"),
+        "final_state": fa.get("state"),
+        "arrived": fa.get("arrived"),
+    }
+    with open(TELEMETRY_PATH, "w", encoding="utf-8") as f:
+        json.dump(telemetry, f, indent=2, ensure_ascii=False)
+
+    print(f"[SUMMARY] {json.dumps(telemetry['summary'])}", flush=True)
+    print(f"[VERDICT] phase={final_st.get('phase')} verdict={json.dumps(final_st.get('verdict'))}", flush=True)
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,54 @@
+"""Stereo-depth gimbal scan -> world-frame horizontal points (north, east)."""
+import numpy as np, ac
+
+FX = 320.0; CX = 320.0; CY = 180.0
+
+
+def scan(st, yaws=(-60, 0, 60), rows=(140, 178), maxr=45.0):
+    """Return Nx2 array of (north, east) hits at about camera height, median-filtered over a row band."""
+    pts = []
+    hd = np.radians(st['heading_deg'])
+    for gy in yaws:
+        ac.gimbal(pitch=0, yaw=gy)
+        d, _ = ac.depth()
+        band = d[rows[0]:rows[1]].astype(float)
+        band[band <= 0.05] = np.nan
+        z = np.nanmedian(band, axis=0)
+        # light horizontal median filter against stereo speckle
+        zp = np.pad(z, 3, mode='edge')
+        z = np.nanmedian(np.stack([zp[i:i + z.size] for i in range(7)]), axis=0)
+        u = np.arange(z.size)
+        ok = np.isfinite(z) & (z < maxr)
+        f = z[ok]; r = (u[ok] - CX) / FX * z[ok]
+        th = hd + np.radians(gy)
+        f = f + 0.25 * np.cos(np.radians(gy))
+        n = st['north'] + f * np.cos(th) - r * np.sin(th)
+        e = st['east'] + f * np.sin(th) + r * np.cos(th)
+        pts.append(np.stack([n, e], 1))
+    ac.gimbal(pitch=0, yaw=0)
+    return np.concatenate(pts)
+
+
+def ascii_map(pts, st, n0=-6, n1=62, e0=-16, e1=16, res=0.5):
+    H = int((n1 - n0) / res); W = int((e1 - e0) / res)
+    g = np.zeros((H, W), int)
+    i = ((pts[:, 0] - n0) / res).astype(int); j = ((pts[:, 1] - e0) / res).astype(int)
+    ok = (i >= 0) & (i < H) & (j >= 0) & (j < W)
+    np.add.at(g, (i[ok], j[ok]), 1)
+    out = []
+    for a in range(H - 1, -1, -1):
+        row = ''.join('#' if c >= 3 else ('.' if c else ' ') for c in g[a])
+        row = list(row)
+        ai = int((st['north'] - n0) / res); aj = int((st['east'] - e0) / res)
+        if a == ai and 0 <= aj < W: row[aj] = 'A'
+        gi = int((56.0 - n0) / res); gj = int((-1.5 - e0) / res)
+        if a == gi: row[gj] = 'G'
+        out.append(f'{n0 + a * res:5.1f} ' + ''.join(row))
+    return '\n'.join(out)
+
+
+if __name__ == '__main__':
+    st = ac.status()
+    p = scan(st, yaws=(-90, -45, 0, 45, 90))
+    print(st['sim_time'], st['north'], st['east'], st['height'], st['heading_deg'])
+    print(ascii_map(p, st))

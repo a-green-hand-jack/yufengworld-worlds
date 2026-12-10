@@ -1,0 +1,14 @@
+#include <math.h>
+#include <stdlib.h>
+static void line(double *f, double *out, int n) {
+  int v[512]; double z[513]; int k=0;v[0]=0;z[0]=-1e30;z[1]=1e30;
+  for(int q=1;q<n;q++){double s; do{s=((f[q]+q*q)-(f[v[k]]+v[k]*v[k]))/(2.0*(q-v[k])); if(s<=z[k])k--;else break;}while(k>=0);if(k<0){k=0;v[0]=q;z[0]=-1e30;z[1]=1e30;}else{k++;v[k]=q;z[k]=s;z[k+1]=1e30;}}
+  k=0;for(int q=0;q<n;q++){while(z[k+1]<q)k++;out[q]=(q-v[k])*(q-v[k])+f[v[k]];}
+}
+void edt(unsigned char *a,double *out,int n,int m,int p){
+  int total=n*m*p;for(int i=0;i<total;i++)out[i]=a[i]?1e9:0;
+  double f[512],d[512];
+  for(int j=0;j<m;j++)for(int k=0;k<p;k++){for(int i=0;i<n;i++)f[i]=out[(i*m+j)*p+k];line(f,d,n);for(int i=0;i<n;i++)out[(i*m+j)*p+k]=d[i];}
+  for(int i=0;i<n;i++)for(int k=0;k<p;k++){for(int j=0;j<m;j++)f[j]=out[(i*m+j)*p+k];line(f,d,m);for(int j=0;j<m;j++)out[(i*m+j)*p+k]=d[j];}
+  for(int i=0;i<n;i++)for(int j=0;j<m;j++){for(int k=0;k<p;k++)f[k]=out[(i*m+j)*p+k];line(f,d,p);for(int k=0;k<p;k++)out[(i*m+j)*p+k]=sqrt(d[k]);}
+}

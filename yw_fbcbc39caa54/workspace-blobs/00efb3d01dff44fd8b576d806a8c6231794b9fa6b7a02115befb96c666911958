@@ -1,0 +1,9 @@
+import json, sys
+import air
+r = air.command('takeoff')
+print('takeoff ->', json.dumps(r)[:600])
+for i in range(5):
+    r = air.step(0.2)
+    if i == 0: print('step ->', json.dumps(r)[:1500])
+    a = air.status(); k = air.log(a)
+    print(k)

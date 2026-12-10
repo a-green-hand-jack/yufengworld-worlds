@@ -1,0 +1,125 @@
+#!/usr/bin/env python3
+import os
+import sys
+import json
+import time
+import urllib.request
+import math
+
+URL_BASE = 'http://172.17.0.1:44729/r/airspace'
+TOKEN = os.environ.get('HT_RESOURCE_TOKEN', '')
+
+def ask(path, body=None):
+    data = None if body is None else json.dumps(body).encode()
+    req = urllib.request.Request(
+        URL_BASE + path,
+        data=data,
+        headers={'Authorization': 'Bearer ' + TOKEN, 'Content-Type': 'application/json'}
+    )
+    with urllib.request.urlopen(req, timeout=30) as resp:
+        return json.loads(resp.read().decode())
+
+def get_status():
+    status = ask('/member/status')
+    ac = status['aircraft'][0]
+    return status, ac
+
+def step_sim(seconds=0.5):
+    return ask('/member/step', {'seconds': seconds})
+
+def fly_goto(name, north, east, height=2.5, speed=2.2, timeout_s=30.0):
+    print(f"\n--- Commanding {name}: goto (N={north:.1f}, E={east:.1f}, H={height:.1f}) @ {speed} m/s ---")
+    cmd_resp = ask('/member/command', {
+        'aircraft': name,
+        'action': 'goto',
+        'north': north,
+        'east': east,
+        'height': height,
+        'speed': speed
+    })
+    print(f"Command accepted at sim_time={cmd_resp.get('sim_time', 0.0):.2f}")
+    
+    start_sim_time = None
+    while True:
+        step_resp = step_sim(0.5)
+        sim_time = step_resp['sim_time']
+        if start_sim_time is None:
+            start_sim_time = sim_time
+            
+        events = step_resp.get('events', [])
+        status, ac = get_status()
+        
+        pos_str = f"pos=({ac['north']:.2f}, {ac['east']:.2f}, {ac['height']:.2f})"
+        vel_mag = math.hypot(ac['velocity_north'], ac['velocity_east'])
+        vel_str = f"vel=({ac['velocity_north']:.2f}, {ac['velocity_east']:.2f}, {ac['velocity_up']:.2f}) |v|={vel_mag:.2f}"
+        print(f"[t={sim_time:5.2f}s] {pos_str} | {vel_str} | batt={ac['battery_percent']:.1f}% | arrived={ac['arrived']}")
+        
+        # Check finish event
+        finished = any(e.get('kind') == 'command' and 'finished' in e.get('text', '') for e in events)
+        if finished:
+            print(f"Waypoint reached: {pos_str} at sim_time={sim_time:.2f}s")
+            break
+            
+        if status.get('phase') != 'flying':
+            print(f"Flight phase changed to {status.get('phase')}, verdict={status.get('verdict')}")
+            break
+            
+        if sim_time - start_sim_time > timeout_s:
+            print(f"Warning: leg timeout after {timeout_s} sim seconds")
+            break
+
+def fly_land(name, timeout_s=30.0):
+    print(f"\n--- Commanding {name}: land ---")
+    cmd_resp = ask('/member/command', {
+        'aircraft': name,
+        'action': 'land'
+    })
+    print(f"Command accepted at sim_time={cmd_resp.get('sim_time', 0.0):.2f}")
+    
+    start_sim_time = None
+    while True:
+        step_resp = step_sim(0.5)
+        sim_time = step_resp['sim_time']
+        if start_sim_time is None:
+            start_sim_time = sim_time
+            
+        events = step_resp.get('events', [])
+        status, ac = get_status()
+        
+        pos_str = f"pos=({ac['north']:.2f}, {ac['east']:.2f}, {ac['height']:.2f})"
+        vel_str = f"vel=({ac['velocity_north']:.2f}, {ac['velocity_east']:.2f}, {ac['velocity_up']:.2f})"
+        print(f"[t={sim_time:5.2f}s] {pos_str} | {vel_str} | state={ac['state']} | arrived={ac['arrived']} | verdict={status.get('verdict')}")
+        
+        if ac['arrived'] or ac['state'] == 'landed' or status.get('phase') != 'flying':
+            print(f"\n*** FLIGHT COMPLETED ***\nArrived: {ac['arrived']}, State: {ac['state']}, Phase: {status.get('phase')}, Verdict: {status.get('verdict')}")
+            break
+            
+        if sim_time - start_sim_time > timeout_s:
+            print(f"Warning: landing timeout after {timeout_s} sim seconds")
+            break
+
+def main():
+    status, ac = get_status()
+    print(f"Initial status: t={status['sim_time']:.2f}s, pos=({ac['north']:.2f}, {ac['east']:.2f}, {ac['height']:.2f})")
+    
+    waypoints = [
+        ("wp2_pass", 25.0, -6.9, 2.5, 2.2),
+        ("wp3_approach", 28.5, 6.9, 2.5, 2.0),
+        ("wp3_pass", 36.0, 6.9, 2.5, 2.2),
+        ("wp_goal", 42.0, 0.0, 2.5, 2.0),
+    ]
+    
+    for name, north, east, height, speed in waypoints:
+        fly_goto('A1', north, east, height=height, speed=speed)
+        # Small settling step
+        step_sim(0.2)
+        
+    # Final landing at goal
+    fly_land('A1')
+    
+    final_status = ask('/member/status')
+    print("\nFinal Airspace Status:")
+    print(json.dumps(final_status, indent=2))
+
+if __name__ == '__main__':
+    main()
